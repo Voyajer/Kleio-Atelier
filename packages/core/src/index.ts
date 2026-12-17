@@ -1,0 +1,17 @@
+export { runTurn, type RunTurnOptions, type TurnResult } from './agent/run-turn.js';
+export { createFakeModel, type FakeModel, type FakeModelOptions } from './agent/fake-model.js';
+export { createInMemoryHistory, type History } from './history/in-memory-history.js';
+export {
+  isAbortError,
+  ModelError,
+  type ModelClient,
+  type ModelErrorKind,
+  type StreamChunk,
+  type StreamUsage,
+} from './model/client.js';
+export { createOpenAiClient, type OpenAiClientOptions } from './model/openai-client.js';
+export {
+  createAgentService,
+  type AgentService,
+  type AgentServiceOptions,
+} from './agent/agent-service.js';

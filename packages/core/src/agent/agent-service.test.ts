@@ -1,0 +1,232 @@
+import { describe, expect, it } from 'vitest';
+import type { CommandResult, ConnectionState, CoreEvent } from '@kleio/protocol';
+
+import { createAgentService } from './agent-service.js';
+import { createFakeModel } from './fake-model.js';
+import { ModelError } from '../model/client.js';
+
+const base = { agentId: 'main', chatId: 'chat-1' };
+
+/** Narrow a command result to the state shape, failing the test if it is not. */
+function asState(result: CommandResult): {
+  history: Array<{ role: string; content: string }>;
+  running: boolean;
+  config: unknown;
+  state: ConnectionState;
+} {
+  if (!result.ok || !('history' in result)) {
+    throw new Error(`expected a state result, got ${JSON.stringify(result)}`);
+  }
+  return result;
+}
+
+/** Narrow a command result to the settings shape. */
+function asSettings(result: CommandResult): { config: unknown; state: ConnectionState } {
+  if (!result.ok || !('state' in result)) {
+    throw new Error(`expected a settings result, got ${JSON.stringify(result)}`);
+  }
+  return result;
+}
+
+/** Narrow a command result to the models shape. */
+function asModels(result: CommandResult): { models: string[] } {
+  if (!result.ok || !('models' in result)) {
+    throw new Error(`expected a models result, got ${JSON.stringify(result)}`);
+  }
+  return result;
+}
+
+function setup(options: { failWith?: ModelError; hang?: boolean } = {}) {
+  const events: CoreEvent[] = [];
+  const client = createFakeModel({
+    textChunks: ['Hello', ' there'],
+    ...(options.failWith ? { failWith: options.failWith } : {}),
+    ...(options.hang ? { hangAfterChunks: 1 } : {}),
+  });
+  const service = createAgentService({
+    emit: (event) => events.push(event),
+    createClient: () => client,
+  });
+  return { service, client, events };
+}
+
+describe('agent service', () => {
+  it('rejects an invalid command instead of throwing', async () => {
+    const { service } = setup();
+    const result = await service.handle({ ...base, type: 'not-a-command' });
+    expect(result.ok).toBe(false);
+    expect(result.ok === false ? result.code : null).toBe('invalid-command');
+  });
+
+  it('rejects a command with no ids', async () => {
+    const { service } = setup();
+    const result = await service.handle({ type: 'stop' });
+    expect(result.ok).toBe(false);
+  });
+
+  it('streams a reply as events and stores it in history', async () => {
+    const { service, events } = setup();
+
+    await service.handle({
+      ...base,
+      type: 'set-connection',
+      config: {
+        provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://x/v1' },
+        model: 'm',
+      },
+    });
+    const result = await service.handle({ ...base, type: 'send-message', text: 'hi' });
+    expect(result.ok).toBe(true);
+
+    const kinds = events.map((event) => event.type);
+    expect(kinds).toContain('text-delta');
+    expect(kinds).toContain('turn-finished');
+
+    const state = await service.handle({ ...base, type: 'get-state' });
+    expect(asState(state).history.at(-1)?.content).toBe('Hello there');
+  });
+
+  it('refuses a second message while one is running', async () => {
+    const { service } = setup({ hang: true });
+    await service.handle({
+      ...base,
+      type: 'set-connection',
+      config: {
+        provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://x/v1' },
+        model: 'm',
+      },
+    });
+
+    const first = service.handle({ ...base, type: 'send-message', text: 'hi' });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const second = await service.handle({ ...base, type: 'send-message', text: 'again' });
+    expect(second.ok).toBe(false);
+
+    await service.handle({ ...base, type: 'stop' });
+    await first;
+  });
+
+  it('stops a running turn on the stop command', async () => {
+    const { service, events } = setup({ hang: true });
+    await service.handle({
+      ...base,
+      type: 'set-connection',
+      config: {
+        provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://x/v1' },
+        model: 'm',
+      },
+    });
+
+    const running = service.handle({ ...base, type: 'send-message', text: 'hi' });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const stopped = await service.handle({ ...base, type: 'stop' });
+    expect(stopped.ok).toBe(true);
+    await running;
+
+    const finished = events.find((event) => event.type === 'turn-finished');
+    expect(finished?.type === 'turn-finished' ? finished.reason : null).toBe('stopped');
+  });
+
+  it('reports a server error through an event and a failed result', async () => {
+    const { service, events } = setup({
+      failWith: new ModelError('server-unreachable', 'Cannot reach the server', true),
+    });
+    await service.handle({
+      ...base,
+      type: 'set-connection',
+      config: {
+        provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://x/v1' },
+        model: 'm',
+      },
+    });
+
+    const result: CommandResult = await service.handle({
+      ...base,
+      type: 'send-message',
+      text: 'hi',
+    });
+    // The send itself succeeded as a command; the failure is reported as an event.
+    expect(result.ok).toBe(true);
+    const error = events.find((event) => event.type === 'error');
+    expect(error?.type === 'error' ? error.code : null).toBe('server-unreachable');
+  });
+
+  it('tests the connection and lists models', async () => {
+    const { service } = setup();
+    await service.handle({
+      ...base,
+      type: 'set-connection',
+      config: {
+        provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://x/v1' },
+        model: 'm',
+      },
+    });
+
+    const tested = await service.handle({ ...base, type: 'test-connection' });
+    expect(asSettings(tested).state.reachable).toBe(true);
+    expect(asSettings(tested).state.models).toEqual(['fake-model']);
+
+    const listed = await service.handle({ ...base, type: 'list-models' });
+    expect(asModels(listed).models).toEqual(['fake-model']);
+  });
+
+  it('reports an unreachable server on test-connection', async () => {
+    const events: CoreEvent[] = [];
+    const service = createAgentService({
+      emit: (event) => events.push(event),
+      createClient: () =>
+        createFakeModel({
+          failWith: new ModelError('server-unreachable', 'down', true),
+        }),
+    });
+
+    const result = await service.handle({
+      ...base,
+      type: 'set-connection',
+      config: {
+        provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://x/v1' },
+        model: 'm',
+      },
+    });
+    expect(asSettings(result).state.reachable).toBe(false);
+    expect(asSettings(result).state.error).toBe('down');
+    expect(events.some((event) => event.type === 'error')).toBe(true);
+  });
+
+  it('keeps per-chat history separate', async () => {
+    const { service } = setup();
+    await service.handle({
+      ...base,
+      type: 'set-connection',
+      config: {
+        provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://x/v1' },
+        model: 'm',
+      },
+    });
+
+    await service.handle({ ...base, chatId: 'chat-a', type: 'send-message', text: 'a' });
+    await service.handle({ ...base, chatId: 'chat-b', type: 'send-message', text: 'b' });
+
+    const stateA = await service.handle({ ...base, chatId: 'chat-a', type: 'get-state' });
+    const stateB = await service.handle({ ...base, chatId: 'chat-b', type: 'get-state' });
+    expect(asState(stateA).history).toHaveLength(2);
+    expect(asState(stateB).history).toHaveLength(2);
+  });
+
+  it('resets history', async () => {
+    const { service } = setup();
+    await service.handle({
+      ...base,
+      type: 'set-connection',
+      config: {
+        provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://x/v1' },
+        model: 'm',
+      },
+    });
+    await service.handle({ ...base, type: 'send-message', text: 'hi' });
+    await service.handle({ ...base, type: 'reset-history', history: [] });
+
+    const state = await service.handle({ ...base, type: 'get-state' });
+    expect(asState(state).history).toEqual([]);
+  });
+});

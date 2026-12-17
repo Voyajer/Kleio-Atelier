@@ -1,0 +1,268 @@
+import {
+  commandSchema,
+  connectionConfigSchema,
+  coreEventSchema,
+  type Command,
+  type CommandResult,
+  type ConnectionConfig,
+  type ConnectionState,
+  type CoreEvent,
+} from '@kleio/protocol';
+
+import { createInMemoryHistory, type History } from '../history/in-memory-history.js';
+import { ModelError, type ModelClient } from '../model/client.js';
+import { createOpenAiClient } from '../model/openai-client.js';
+import { runTurn } from './run-turn.js';
+
+/** One chat's worth of state. Stage 1 keeps everything in memory. */
+interface ChatState {
+  history: History;
+  controller: AbortController | null;
+  seq: number;
+}
+
+export interface AgentServiceOptions {
+  /** Where events go. The desktop host forwards them over IPC. */
+  emit: (event: CoreEvent) => void;
+  /** Injected in tests; defaults to a real OpenAI-compatible client. */
+  createClient?: (config: ConnectionConfig) => ModelClient;
+  agentId?: string;
+}
+
+export interface AgentService {
+  /** Validate and dispatch one command. Never throws for bad input. */
+  handle(raw: unknown): Promise<CommandResult>;
+  /** Current connection settings, or undefined before the first save. */
+  getConfig(): ConnectionConfig | undefined;
+  stop(chatId: string): void;
+}
+
+const DEFAULT_CONFIG: ConnectionConfig = {
+  provider: {
+    id: 'unsloth',
+    name: 'Unsloth Studio',
+    type: 'openai-compatible',
+    baseUrl: 'http://localhost:8888/v1',
+  },
+  model: '',
+};
+
+/**
+ * Ties commands to the turn runner. Deliberately small: stage 1 has one provider,
+ * in-memory history and no tools. The shape (command in, events out) is what later
+ * stages grow into.
+ */
+export function createAgentService(options: AgentServiceOptions): AgentService {
+  const emit = options.emit;
+  const agentId = options.agentId ?? 'main';
+  const chats = new Map<string, ChatState>();
+  let config: ConnectionConfig = DEFAULT_CONFIG;
+  let state: ConnectionState = { reachable: false, models: [] };
+
+  const chatState = (chatId: string): ChatState => {
+    const existing = chats.get(chatId);
+    if (existing) return existing;
+    const created: ChatState = { history: createInMemoryHistory(), controller: null, seq: 0 };
+    chats.set(chatId, created);
+    return created;
+  };
+
+  const nextSeq = (chatId: string): number => {
+    const chat = chatState(chatId);
+    chat.seq += 1;
+    return chat.seq;
+  };
+
+  /**
+   * Emit an event that already carries its own `type`. The payload is validated
+   * against the protocol schema, so a malformed event fails here instead of
+   * crossing the IPC boundary.
+   */
+  /**
+   * `Omit` does not distribute over a union, so strip the identity fields per
+   * member instead. The result is the event payload without agentId/chatId/seq.
+   */
+  type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
+  type EventPayload = DistributiveOmit<CoreEvent, 'agentId' | 'chatId' | 'seq'>;
+
+  const emitFor = (chatId: string, event: EventPayload): void => {
+    const full = { ...event, agentId, chatId, seq: nextSeq(chatId) };
+    // Validate on the way out: a bad event should fail here, not in the UI.
+    emit(coreEventSchema.parse(full));
+  };
+
+  const clientFor = (cfg: ConnectionConfig): ModelClient => {
+    if (options.createClient) return options.createClient(cfg);
+    return createOpenAiClient({
+      baseUrl: cfg.provider.baseUrl,
+      ...(cfg.provider.apiKey ? { apiKey: cfg.provider.apiKey } : {}),
+    });
+  };
+
+  const probe = async (chatId: string, cfg: ConnectionConfig): Promise<ConnectionState> => {
+    const controller = new AbortController();
+    try {
+      const client = clientFor(cfg);
+      const models = await client.listModels(controller.signal);
+      const detectedContextSize = await client
+        .detectContextSize(cfg.model, controller.signal)
+        .catch(() => undefined);
+      const next: ConnectionState = {
+        reachable: true,
+        models,
+        ...(detectedContextSize ? { detectedContextSize } : {}),
+      };
+      state = next;
+      return next;
+    } catch (error) {
+      const kind = error instanceof ModelError ? error.kind : 'unknown';
+      const message = error instanceof Error ? error.message : String(error);
+      const next: ConnectionState = {
+        reachable: false,
+        models: [],
+        error: message,
+      };
+      state = next;
+      emitFor(chatId, {
+        type: 'error',
+        code: kind === 'unknown' ? 'unknown' : kind,
+        message,
+        retryable: error instanceof ModelError ? error.retryable : false,
+      });
+      return next;
+    }
+  };
+
+  const runChat = async (chatId: string, text: string): Promise<CommandResult> => {
+    const chat = chatState(chatId);
+    if (chat.controller) {
+      return {
+        ok: false,
+        code: 'bad-request',
+        message: 'A reply is already running. Stop it first.',
+      };
+    }
+
+    const controller = new AbortController();
+    chat.controller = controller;
+    chat.history.append({ role: 'user', content: text });
+
+    const messageId = `msg-${chat.seq + 1}`;
+    emitFor(chatId, { type: 'status', status: 'connecting' });
+
+    const result = await runTurn({
+      client: clientFor(config),
+      history: chat.history,
+      model: config.model,
+      ...(config.temperature !== undefined ? { temperature: config.temperature } : {}),
+      agentId,
+      chatId,
+      messageId,
+      emit: (event: CoreEvent) => emit(event),
+      signal: controller.signal,
+    });
+
+    chat.controller = null;
+    void result;
+    return { ok: true };
+  };
+
+  const handle = async (raw: unknown): Promise<CommandResult> => {
+    const parsed = commandSchema.safeParse(raw);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        code: 'invalid-command',
+        message: parsed.error.issues.map((issue) => issue.message).join('; ') || 'Invalid command',
+      };
+    }
+
+    const command: Command = parsed.data;
+    const chatId = command.chatId;
+
+    switch (command.type) {
+      case 'send-message':
+        return runChat(chatId, command.text);
+
+      case 'stop': {
+        const chat = chatState(chatId);
+        if (chat.controller) {
+          chat.controller.abort();
+          emitFor(chatId, { type: 'status', status: 'stopped' });
+        }
+        return { ok: true };
+      }
+
+      case 'get-connection':
+        return { ok: true, config, state };
+
+      case 'set-connection': {
+        const parsedConfig = connectionConfigSchema.safeParse(command.config);
+        if (!parsedConfig.success) {
+          return {
+            ok: false,
+            code: 'invalid-command',
+            message: 'Connection settings are invalid',
+          };
+        }
+        config = parsedConfig.data;
+        const nextState = await probe(chatId, config);
+        return { ok: true, config, state: nextState };
+      }
+
+      case 'test-connection': {
+        const nextState = await probe(chatId, config);
+        return { ok: true, config, state: nextState };
+      }
+
+      case 'list-models': {
+        const controller = new AbortController();
+        try {
+          const models = await clientFor(config).listModels(controller.signal);
+          return { ok: true, models };
+        } catch (error) {
+          const kind = error instanceof ModelError ? error.kind : 'unknown';
+          return {
+            ok: false,
+            code: kind,
+            message: error instanceof Error ? error.message : String(error),
+          };
+        }
+      }
+
+      case 'get-state': {
+        const chat = chatState(chatId);
+        return {
+          ok: true,
+          history: chat.history.snapshot(),
+          running: chat.controller !== null,
+          config,
+          state,
+        };
+      }
+
+      case 'reset-history': {
+        const chat = chatState(chatId);
+        chat.history.replaceAll(command.history);
+        return { ok: true };
+      }
+
+      default: {
+        const exhaustive: never = command;
+        return {
+          ok: false,
+          code: 'invalid-command',
+          message: `Unknown command ${JSON.stringify(exhaustive)}`,
+        };
+      }
+    }
+  };
+
+  return {
+    handle,
+    getConfig: (): ConnectionConfig | undefined => config,
+    stop(chatId: string): void {
+      chatState(chatId).controller?.abort();
+    },
+  };
+}

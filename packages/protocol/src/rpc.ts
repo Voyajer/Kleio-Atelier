@@ -1,0 +1,86 @@
+import { z } from 'zod';
+
+import { connectionConfigSchema, connectionStateSchema } from './connection.js';
+import { commandSchema } from './commands.js';
+import { coreEventSchema } from './events.js';
+import { chatMessageSchema } from './messages.js';
+
+/**
+ * Result envelopes. Commands are fire-and-forget for streaming (the reply arrives
+ * as events); these are the synchronous answers to queries.
+ */
+export const okResultSchema = z.object({ ok: z.literal(true) });
+
+export const settingsResultSchema = z.object({
+  ok: z.literal(true),
+  config: connectionConfigSchema,
+  state: connectionStateSchema,
+});
+
+export const modelsResultSchema = z.object({
+  ok: z.literal(true),
+  models: z.array(z.string()),
+  detectedContextSize: z.number().int().positive().optional(),
+});
+
+export const stateResultSchema = z.object({
+  ok: z.literal(true),
+  history: z.array(chatMessageSchema),
+  /** True while a turn is running, so the UI can show stop immediately. */
+  running: z.boolean(),
+  config: connectionConfigSchema,
+  state: connectionStateSchema,
+});
+
+export const failureResultSchema = z.object({
+  ok: z.literal(false),
+  code: z.enum([
+    'server-unreachable',
+    'model-loading',
+    'model-not-found',
+    'unauthorized',
+    'bad-request',
+    'aborted',
+    'invalid-command',
+    'unknown',
+  ]),
+  message: z.string(),
+});
+
+export const commandResultSchema = z.union([
+  okResultSchema,
+  settingsResultSchema,
+  modelsResultSchema,
+  stateResultSchema,
+  failureResultSchema,
+]);
+
+export type CommandResult = z.infer<typeof commandResultSchema>;
+export type SettingsResult = z.infer<typeof settingsResultSchema>;
+export type ModelsResult = z.infer<typeof modelsResultSchema>;
+export type StateResult = z.infer<typeof stateResultSchema>;
+export type FailureResult = z.infer<typeof failureResultSchema>;
+
+/**
+ * Wire format for one IPC round trip. Both sides validate with Zod, so a bad or
+ * unknown command is rejected instead of crashing the core.
+ */
+export const rpcRequestSchema = z.object({
+  id: z.number().int().nonnegative(),
+  command: commandSchema,
+});
+
+export const rpcResponseSchema = z.object({
+  id: z.number().int().nonnegative(),
+  result: commandResultSchema,
+});
+
+export type RpcRequest = z.infer<typeof rpcRequestSchema>;
+export type RpcResponse = z.infer<typeof rpcResponseSchema>;
+
+/** Event envelope pushed from core to UI, independent of any request. */
+export const eventEnvelopeSchema = z.object({
+  event: coreEventSchema,
+});
+
+export type EventEnvelope = z.infer<typeof eventEnvelopeSchema>;

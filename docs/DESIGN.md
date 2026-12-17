@@ -37,6 +37,7 @@ kleio/
 ```
 
 Allowed imports:
+
 - `protocol` imports Zod only.
 - `core` imports `protocol`. Never Electron, React or `ui`.
 - `server` imports `protocol`, `core`.
@@ -61,11 +62,13 @@ extra request parameters (JSON passed through), prices.
 Blank settings are not sent, so the server default applies.
 
 **Model selection:**
+
 1. The agent's preferred model, if usable (downloaded but not loaded counts).
 2. The parent's model, with a notification.
 3. Whatever is loaded, with a notification. If the API can't report that, the provider's default model.
 
 No preference: inherit the parent silently. A main agent uses the user's chosen default, then whatever is loaded.
+
 - Unusable means provider unreachable, model not listed, or load failure.
 - Settings follow the model actually used.
 - If the fallback lacks a needed ability (vision), say so and stop.
@@ -73,6 +76,7 @@ No preference: inherit the parent silently. A main agent uses the user's chosen 
 - Ask before a fallback that moves from a local model to a paid/cloud one.
 
 **Unsloth Studio notes (verify against the running server, do not assume):**
+
 - `GET /v1/models` lists models and whether each is loaded.
 - "Model auto-switch" (Settings > API) loads the requested model. A cold start with nothing loaded has been reported to fail; if so, call the load endpoint and retry.
 - llama.cpp's `/props` and `timings` may not be passed through. Always allow a manual context size.
@@ -94,6 +98,7 @@ Compaction defaults to the chat's own model. If unset or unreachable: use the ch
 (An embedding model, later, is a separate setting.)
 
 **Sharing a model:** one queue per provider with a concurrency limit (1 for a single-GPU machine).
+
 - Queue by request (each agent step), not by task.
 - Release the slot while running tools, waiting for approval or waiting on a subagent.
 - Priority: user messages, permission decisions, agent/subagent steps, background jobs.
@@ -111,6 +116,7 @@ Uses AI SDK `streamText` with tools that have no `execute`; iterate the result s
 through `tools.run(call, signal)`. Skip invalid calls correctly. Check the installed SDK's types for exact names.
 
 Rules:
+
 - Every tool call gets a result, even "Not run: the user stopped".
 - Tool errors are returned to the model as text.
 - One AbortSignal reaches everything. A subagent's signal follows its parent's.
@@ -146,6 +152,7 @@ trim output (keep start and end), readable errors, log.
 - A message from another character never counts as user approval.
 
 **Subagent requests:**
+
 - Off or Never: refused.
 - Main agent has it on auto: the **main agent** decides: grant once, grant for the rest of this task (that action only, ends with the task), deny, or defer to the user if really unsure (should be rare).
 - Main agent would have to ask: goes to the user (approve / deny / defer).
@@ -154,11 +161,13 @@ trim output (keep start and end), readable errors, log.
 
 **Approval box:** exact action first and prominent; then the agent's **justification**, labelled as its claim (rules never read it);
 optional **response text** from whoever decides, delivered with the decision.
+
 - On deny the note returns with the refusal. On approve the action runs exactly as shown and the note is read after ("yes, but differently" should be a deny).
 - Core adds the note in a marked section and strips that marker from all tool output, so output can't imitate the user.
   (Check how the chat template treats added user messages before choosing where the note goes.)
 
 **Timer:**
+
 - Default 5 minutes, adjustable. The requesting agent can set longer, shorter or indefinite. Suggested floor: 30 s.
 - Expiry **defers**, never denies. The agent is told it's pending and continues with unrelated work.
 - Pauses while the user types a response or moves the mouse over the banner (phone: taps or expands it).
@@ -178,6 +187,7 @@ summary of older conversation; recent messages.
 It changes only what is sent; keep the full history and store the summary beside it.
 
 **Memory:**
+
 - `memory` tool: search, save, update, delete. Small set of core facts in every chat.
 - Ranked full-text word search (verify FTS5 is available in `node:sqlite`); embeddings later.
 - Memories have a `subject`; a `links` table (from, relation, to) uses a short fixed list of relations.
@@ -189,6 +199,7 @@ It changes only what is sent; keep the full history and store the summary beside
 ## 9. Characters and multi-agent
 
 One concept: a **chat with participants**.
+
 - Character (card, avatar, model settings), Participant (character in a chat, with permissions),
   Scheduler (who speaks next, calls `runTurn`), Spawning (child chat or added participant).
   Delegated work is a child chat that reports back.

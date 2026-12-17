@@ -1,0 +1,9 @@
+packages:
+  - "packages/*"
+  - "apps/*"
+
+sharedWorkspaceLockfile: true
+
+onlyBuiltDependencies:
+  - electron
+  - esbuild

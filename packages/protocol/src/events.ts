@@ -1,0 +1,97 @@
+import { z } from 'zod';
+
+import { agentIdSchema, chatIdSchema, messageIdSchema } from './ids.js';
+import { roleSchema } from './messages.js';
+
+/**
+ * Events emitted by the core. Plain data only, so they can cross an IPC boundary
+ * or a WebSocket without transformation. Every event carries `agentId`
+ * (DESIGN.md section 5).
+ */
+export const eventBaseSchema = z.object({
+  agentId: agentIdSchema,
+  chatId: chatIdSchema,
+  /** Monotonic per-chat sequence number, used to drop duplicates and reorder. */
+  seq: z.number().int().nonnegative(),
+});
+
+/** A chunk of assistant text. */
+export const textDeltaEventSchema = eventBaseSchema.extend({
+  type: z.literal('text-delta'),
+  messageId: messageIdSchema,
+  text: z.string(),
+});
+
+/** A chunk of assistant reasoning, shown collapsed in the UI. */
+export const reasoningDeltaEventSchema = eventBaseSchema.extend({
+  type: z.literal('reasoning-delta'),
+  messageId: messageIdSchema,
+  text: z.string(),
+});
+
+/** Emitted once when a reply finishes, normally or because it was stopped. */
+export const turnFinishedEventSchema = eventBaseSchema.extend({
+  type: z.literal('turn-finished'),
+  messageId: messageIdSchema,
+  /** How the turn ended. `stopped` means the user pressed stop. */
+  reason: z.enum(['done', 'stopped', 'error', 'step-limit']),
+  usage: z
+    .object({
+      inputTokens: z.number().int().nonnegative().optional(),
+      outputTokens: z.number().int().nonnegative().optional(),
+    })
+    .optional(),
+});
+
+/** A problem the user must see: server down, model loading, bad request. */
+export const errorEventSchema = eventBaseSchema.extend({
+  type: z.literal('error'),
+  /** Stable machine-readable code, so the UI can special-case it. */
+  code: z.enum([
+    'server-unreachable',
+    'model-loading',
+    'model-not-found',
+    'unauthorized',
+    'bad-request',
+    'aborted',
+    'unknown',
+  ]),
+  message: z.string(),
+  /** True when the core will retry or the user can simply try again. */
+  retryable: z.boolean(),
+});
+
+/** Status change worth showing: connecting, streaming, idle. */
+export const statusEventSchema = eventBaseSchema.extend({
+  type: z.literal('status'),
+  status: z.enum(['connecting', 'streaming', 'idle', 'stopped']),
+  detail: z.string().optional(),
+});
+
+/** A completed assistant message, appended to history. */
+export const messageCompletedEventSchema = eventBaseSchema.extend({
+  type: z.literal('message-completed'),
+  message: z.object({
+    id: messageIdSchema,
+    role: roleSchema,
+    content: z.string(),
+    reasoning: z.string().optional(),
+  }),
+});
+
+export const coreEventSchema = z.discriminatedUnion('type', [
+  textDeltaEventSchema,
+  reasoningDeltaEventSchema,
+  turnFinishedEventSchema,
+  errorEventSchema,
+  statusEventSchema,
+  messageCompletedEventSchema,
+]);
+
+export type CoreEvent = z.infer<typeof coreEventSchema>;
+export type TextDeltaEvent = z.infer<typeof textDeltaEventSchema>;
+export type ReasoningDeltaEvent = z.infer<typeof reasoningDeltaEventSchema>;
+export type TurnFinishedEvent = z.infer<typeof turnFinishedEventSchema>;
+export type ErrorEvent = z.infer<typeof errorEventSchema>;
+export type StatusEvent = z.infer<typeof statusEventSchema>;
+export type MessageCompletedEvent = z.infer<typeof messageCompletedEventSchema>;
