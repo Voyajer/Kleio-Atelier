@@ -1,0 +1,162 @@
+import { useEffect, useRef, useState } from 'react';
+
+import type { ChatStoreState, UiMessage } from '../../state/chat-store.js';
+
+export interface ChatViewProps {
+  state: ChatStoreState;
+  onSend: (text: string) => void;
+  onStop: () => void;
+  onOpenSettings: () => void;
+}
+
+/** One message bubble. Reasoning stays collapsed until opened. */
+function MessageBubble({ message }: { message: UiMessage }): React.ReactNode {
+  const [open, setOpen] = useState(false);
+
+  return (
+    <div className={`message message-${message.role}`}>
+      <div className="message-role">{message.role === 'user' ? 'You' : 'Kleio'}</div>
+      {message.reasoning.length > 0 && (
+        <div className="reasoning">
+          <button
+            type="button"
+            className="reasoning-toggle"
+            aria-expanded={open}
+            onClick={() => setOpen((previous) => !previous)}
+          >
+            {open ? 'Hide reasoning' : 'Show reasoning'}
+          </button>
+          {open && <pre className="reasoning-text">{message.reasoning}</pre>}
+        </div>
+      )}
+      <div className="message-content">
+        {message.content}
+        {message.streaming && (
+          <span className="cursor" aria-hidden="true">
+            ▍
+          </span>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/** Clear states for server down, model loading and other errors. */
+function ErrorBanner({
+  error,
+  onDismiss,
+}: {
+  error: NonNullable<ChatStoreState['error']>;
+  onDismiss: () => void;
+}): React.ReactNode {
+  const label =
+    error.code === 'server-unreachable'
+      ? 'Server not reachable'
+      : error.code === 'model-loading'
+        ? 'Model is loading'
+        : error.code === 'unauthorized'
+          ? 'Server rejected the API key'
+          : error.code === 'model-not-found'
+            ? 'Model not found'
+            : 'Problem';
+
+  return (
+    <div className={`error-banner error-${error.code}`} role="alert">
+      <strong>{label}.</strong> <span>{error.message}</span>
+      {error.retryable && <span className="error-hint"> You can try again.</span>}
+      <button type="button" onClick={onDismiss} aria-label="Dismiss error">
+        ×
+      </button>
+    </div>
+  );
+}
+
+export function ChatView({
+  state,
+  onSend,
+  onStop,
+  onOpenSettings,
+}: ChatViewProps): React.ReactNode {
+  const [draft, setDraft] = useState('');
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const lastCount = useRef(0);
+
+  // Follow the stream: scroll to the bottom when new content arrives.
+  useEffect(() => {
+    const node = scrollRef.current;
+    if (!node) return;
+    const total = state.messages.reduce((sum, message) => sum + message.content.length, 0);
+    if (total !== lastCount.current) {
+      lastCount.current = total;
+      node.scrollTop = node.scrollHeight;
+    }
+  }, [state.messages]);
+
+  const submit = (): void => {
+    const text = draft.trim();
+    if (text.length === 0 || state.running) return;
+    setDraft('');
+    onSend(text);
+  };
+
+  return (
+    <section className="chat-view">
+      <header className="chat-header">
+        <span className={`status status-${state.status}`}>
+          {state.status === 'streaming'
+            ? 'Replying…'
+            : state.status === 'connecting'
+              ? 'Connecting…'
+              : state.status === 'stopped'
+                ? 'Stopped'
+                : 'Ready'}
+        </span>
+        <button type="button" onClick={onOpenSettings}>
+          Settings
+        </button>
+      </header>
+
+      {state.error && <ErrorBanner error={state.error} onDismiss={() => undefined} />}
+
+      <div className="messages" ref={scrollRef}>
+        {state.messages.length === 0 && (
+          <p className="empty">
+            No messages yet. Configure a server in Settings, then say something.
+          </p>
+        )}
+        {state.messages.map((message) => (
+          <MessageBubble key={message.id} message={message} />
+        ))}
+      </div>
+
+      <footer className="composer">
+        <textarea
+          value={draft}
+          placeholder="Message Kleio…"
+          aria-label="Message"
+          onChange={(event) => setDraft(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter' && !event.shiftKey) {
+              event.preventDefault();
+              submit();
+            }
+          }}
+        />
+        {state.running ? (
+          <button type="button" className="stop" onClick={onStop}>
+            Stop
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="send"
+            onClick={submit}
+            disabled={draft.trim().length === 0}
+          >
+            Send
+          </button>
+        )}
+      </footer>
+    </section>
+  );
+}

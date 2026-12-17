@@ -43,19 +43,24 @@ export const turnFinishedEventSchema = eventBaseSchema.extend({
     .optional(),
 });
 
+/** Machine-readable error codes the UI can special-case. */
+export const errorCodeSchema = z.enum([
+  'server-unreachable',
+  'model-loading',
+  'model-not-found',
+  'unauthorized',
+  'bad-request',
+  'aborted',
+  'unknown',
+]);
+
+export type ErrorCode = z.infer<typeof errorCodeSchema>;
+
 /** A problem the user must see: server down, model loading, bad request. */
 export const errorEventSchema = eventBaseSchema.extend({
   type: z.literal('error'),
   /** Stable machine-readable code, so the UI can special-case it. */
-  code: z.enum([
-    'server-unreachable',
-    'model-loading',
-    'model-not-found',
-    'unauthorized',
-    'bad-request',
-    'aborted',
-    'unknown',
-  ]),
+  code: errorCodeSchema,
   message: z.string(),
   /** True when the core will retry or the user can simply try again. */
   retryable: z.boolean(),

@@ -18,7 +18,7 @@ working remote, so commits stay local unless told otherwise). **Check with the u
 | 1   | pnpm workspace, TS strict, Biome, Vitest, `pnpm check` script                                                          | done            |
 | 2   | `packages/protocol`: Zod command + event shapes, tests                                                                 | done (12 tests) |
 | 3   | `packages/core`: model client, minimal `runTurn` with AbortSignal, in-memory history, tests with a fake model          | done (27 tests) |
-| 4   | `packages/ui`: chat view (streaming, collapsed reasoning, stop) + settings form, only through a `Connection` interface | pending         |
+| 4   | `packages/ui`: chat view (streaming, collapsed reasoning, stop) + settings form, only through a `Connection` interface | done (26 tests) |
 | 5   | `apps/desktop`: Electron main, preload, core in `utilityProcess`, renderer with IPC `Connection`                       | pending         |
 | 6   | API key in `safeStorage`, record which backend is really used                                                          | pending         |
 | 7   | `pnpm check`, app build, README                                                                                        | pending         |
@@ -74,4 +74,12 @@ Record every ambiguity resolution here.
   events, one AbortSignal, returns done/stopped/error/step-limit), `agent/fake-model.ts` (test
   double), `agent/agent-service.ts` (command dispatch, per-chat history and abort controllers).
   27 tests pass, covering streaming, stop mid-reply, server error, invalid commands.
-- Next: `packages/ui`, then `apps/desktop`.
+- Step 4: `packages/ui` — `connection/connection.ts` (the `Connection` interface, the only way
+  the UI reaches the core), `connection/fake-connection.ts` (scripted replies for tests),
+  `state/chat-store.ts` (framework-free store applying core events), `features/chat/ChatView.tsx`
+  (streaming, collapsed reasoning toggle, always-visible Stop, error banners, empty state),
+  `features/settings/SettingsForm.tsx` (base URL, API key, model picker, temperature, context
+  size, test connection; blank fields dropped by `draftToConfig`), `App.tsx`. 26 tests pass
+  (10 store, 10 settings, 6 chat view). Installed react 19.3.1, @testing-library/react 16.3.3,
+  jsdom 31.3.0. UI imports only `@kleio/protocol` and React — no core, Node or Electron.
+- Next: `apps/desktop` (step 5), then safeStorage check, README and the report.

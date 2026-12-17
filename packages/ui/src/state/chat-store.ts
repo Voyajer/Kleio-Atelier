@@ -1,0 +1,264 @@
+import type {
+  CommandResult,
+  ConnectionConfig,
+  ConnectionState,
+  CoreEvent,
+  MessageCompletedEvent,
+} from '@kleio/protocol';
+
+import type { Connection } from '../connection/connection.js';
+
+/** One message as the chat view shows it. */
+export interface UiMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  /** Reasoning text, shown collapsed. Empty when the model sent none. */
+  reasoning: string;
+  /** True while this message is still receiving deltas. */
+  streaming: boolean;
+}
+
+export interface ChatStoreState {
+  messages: UiMessage[];
+  /** True between sending a message and the turn finishing. */
+  running: boolean;
+  status: 'connecting' | 'streaming' | 'idle' | 'stopped';
+  /** Last error the user should see, cleared when a new turn starts. */
+  error: { code: string; message: string; retryable: boolean } | undefined;
+  config: ConnectionConfig | undefined;
+  connectionState: ConnectionState | undefined;
+  models: string[];
+}
+
+/**
+ * Holds chat state and applies core events to it. Written without a framework so
+ * it can be tested on its own and reused by any UI.
+ */
+export class ChatStore {
+  private state: ChatStoreState = {
+    messages: [],
+    running: false,
+    status: 'idle',
+    error: undefined,
+    config: undefined,
+    connectionState: undefined,
+    models: [],
+  };
+
+  private readonly listeners = new Set<(state: ChatStoreState) => void>();
+  private unsubscribe: (() => void) | undefined;
+  private agentId: string;
+  private chatId: string;
+
+  constructor(
+    private readonly connection: Connection,
+    ids: { agentId: string; chatId: string },
+  ) {
+    this.agentId = ids.agentId;
+    this.chatId = ids.chatId;
+  }
+
+  /** Start listening for core events. */
+  attach(): void {
+    if (this.unsubscribe) return;
+    this.unsubscribe = this.connection.onEvent((event) => this.applyEvent(event));
+  }
+
+  detach(): void {
+    this.unsubscribe?.();
+    this.unsubscribe = undefined;
+  }
+
+  getState(): ChatStoreState {
+    return this.state;
+  }
+
+  subscribe(listener: (state: ChatStoreState) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  private set(patch: Partial<ChatStoreState>): void {
+    this.state = { ...this.state, ...patch };
+    for (const listener of this.listeners) listener(this.state);
+  }
+
+  private applyEvent(event: CoreEvent): void {
+    switch (event.type) {
+      case 'text-delta':
+        this.appendDelta(event.messageId, 'content', event.text);
+        break;
+
+      case 'reasoning-delta':
+        this.appendDelta(event.messageId, 'reasoning', event.text);
+        break;
+
+      case 'message-completed':
+        this.finishMessage(event);
+        break;
+
+      case 'turn-finished':
+        this.set({ running: false, status: event.reason === 'stopped' ? 'stopped' : 'idle' });
+        break;
+
+      case 'status':
+        this.set({
+          status: event.status,
+          ...(event.status === 'connecting' ? { running: true } : {}),
+        });
+        break;
+
+      case 'error':
+        this.set({
+          error: { code: event.code, message: event.message, retryable: event.retryable },
+          running: false,
+        });
+        break;
+    }
+  }
+
+  private appendDelta(messageId: string, field: 'content' | 'reasoning', text: string): void {
+    const existing = this.state.messages.find((message) => message.id === messageId);
+    if (existing) {
+      const messages = this.state.messages.map((message) =>
+        message.id === messageId
+          ? { ...message, [field]: message[field] + text, streaming: true }
+          : message,
+      );
+      this.set({ messages });
+      return;
+    }
+
+    const created: UiMessage = {
+      id: messageId,
+      role: 'assistant',
+      content: field === 'content' ? text : '',
+      reasoning: field === 'reasoning' ? text : '',
+      streaming: true,
+    };
+    this.set({ messages: [...this.state.messages, created], running: true });
+  }
+
+  private finishMessage(event: MessageCompletedEvent): void {
+    const messages = this.state.messages.map((message) =>
+      message.id === event.message.id
+        ? {
+            ...message,
+            content: event.message.content,
+            reasoning: event.message.reasoning ?? message.reasoning,
+            streaming: false,
+          }
+        : message,
+    );
+    this.set({ messages });
+  }
+
+  /** Send a user message. Resolves with the core's answer. */
+  async send(text: string): Promise<CommandResult> {
+    const trimmed = text.trim();
+    if (trimmed.length === 0) {
+      return { ok: false, code: 'bad-request', message: 'Message must not be empty' };
+    }
+    if (this.state.running) {
+      return { ok: false, code: 'bad-request', message: 'A reply is already running.' };
+    }
+
+    const userMessage: UiMessage = {
+      id: `user-${this.state.messages.length + 1}`,
+      role: 'user',
+      content: trimmed,
+      reasoning: '',
+      streaming: false,
+    };
+
+    this.set({
+      messages: [...this.state.messages, userMessage],
+      running: true,
+      error: undefined,
+      status: 'connecting',
+    });
+
+    return this.connection.send({
+      type: 'send-message',
+      agentId: this.agentId,
+      chatId: this.chatId,
+      text: trimmed,
+    });
+  }
+
+  /** Stop the running reply. */
+  async stop(): Promise<CommandResult> {
+    return this.connection.send({ type: 'stop', agentId: this.agentId, chatId: this.chatId });
+  }
+
+  /** Load settings and current state from the core. */
+  async load(): Promise<CommandResult> {
+    const result = await this.connection.send({
+      type: 'get-state',
+      agentId: this.agentId,
+      chatId: this.chatId,
+    });
+    // Only the get-state result carries `history` and `running`.
+    if (result.ok && 'history' in result) {
+      this.set({
+        config: result.config,
+        connectionState: result.state,
+        models: result.state.models,
+        running: result.running,
+      });
+    }
+    return result;
+  }
+
+  /** Save settings. Blank fields are already omitted by the form. */
+  async saveConfig(config: ConnectionConfig): Promise<CommandResult> {
+    const result = await this.connection.send({
+      type: 'set-connection',
+      agentId: this.agentId,
+      chatId: this.chatId,
+      config,
+    });
+    if (result.ok && 'state' in result) {
+      this.set({
+        config: result.config,
+        connectionState: result.state,
+        models: result.state.models,
+      });
+    }
+    return result;
+  }
+
+  async testConnection(): Promise<CommandResult> {
+    const result = await this.connection.send({
+      type: 'test-connection',
+      agentId: this.agentId,
+      chatId: this.chatId,
+    });
+    if (result.ok && 'state' in result) {
+      this.set({ connectionState: result.state, models: result.state.models });
+    }
+    return result;
+  }
+
+  async listModels(): Promise<string[]> {
+    const result = await this.connection.send({
+      type: 'list-models',
+      agentId: this.agentId,
+      chatId: this.chatId,
+    });
+    if (result.ok && 'models' in result) {
+      this.set({ models: result.models });
+      return result.models;
+    }
+    return [];
+  }
+
+  clearError(): void {
+    this.set({ error: undefined });
+  }
+
+  reset(): void {
+    this.set({ messages: [], running: false, status: 'idle', error: undefined });
+  }
+}

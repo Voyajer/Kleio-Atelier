@@ -1,0 +1,148 @@
+// @vitest-environment jsdom
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+
+import { draftToConfig, SettingsForm } from './SettingsForm.js';
+
+describe('draftToConfig', () => {
+  it('drops blank fields so the server default applies', () => {
+    const config = draftToConfig({
+      baseUrl: 'http://localhost:8888/v1',
+      apiKey: '',
+      model: 'qwen3',
+      temperature: '',
+      contextSize: '  ',
+    });
+
+    expect(config.provider.apiKey).toBeUndefined();
+    expect(config.temperature).toBeUndefined();
+    expect(config.contextSize).toBeUndefined();
+    expect(config.model).toBe('qwen3');
+  });
+
+  it('keeps values that were typed', () => {
+    const config = draftToConfig({
+      baseUrl: 'http://localhost:8888/v1',
+      apiKey: 'secret',
+      model: 'qwen3',
+      temperature: '0.7',
+      contextSize: '8192',
+    });
+
+    expect(config.provider.apiKey).toBe('secret');
+    expect(config.temperature).toBe(0.7);
+    expect(config.contextSize).toBe(8192);
+  });
+
+  it('ignores a non-numeric temperature', () => {
+    const config = draftToConfig({
+      baseUrl: 'http://x/v1',
+      apiKey: '',
+      model: 'm',
+      temperature: 'abc',
+      contextSize: '',
+    });
+    expect(config.temperature).toBeUndefined();
+  });
+
+  it('always sends the provider id and type', () => {
+    const config = draftToConfig({
+      baseUrl: 'http://x/v1',
+      apiKey: '',
+      model: 'm',
+      temperature: '',
+      contextSize: '',
+    });
+    expect(config.provider.id).toBe('unsloth');
+    expect(config.provider.type).toBe('openai-compatible');
+  });
+});
+
+describe('SettingsForm', () => {
+  // Without this, renders pile up in one document and queries match twice.
+  afterEach(cleanup);
+
+  const baseProps = {
+    config: undefined,
+    models: ['qwen3', 'llama'],
+    detectedContextSize: undefined,
+    reachable: false,
+    onSave: vi.fn(),
+    onTest: vi.fn(),
+    onRefreshModels: vi.fn(),
+    onClose: vi.fn(),
+  };
+
+  it('shows the server state and the model list', () => {
+    render(<SettingsForm {...baseProps} />);
+    expect(screen.getByText('Server not reached yet')).toBeTruthy();
+    expect(screen.getByRole('option', { name: 'qwen3' })).toBeTruthy();
+  });
+
+  it('saves a typed config without blank fields', () => {
+    const onSave = vi.fn();
+    render(<SettingsForm {...baseProps} onSave={onSave} />);
+
+    fireEvent.change(screen.getByLabelText(/Base URL/i), {
+      target: { value: 'http://localhost:9999/v1' },
+    });
+    fireEvent.change(screen.getByLabelText(/Model/i), { target: { value: 'llama' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    expect(onSave).toHaveBeenCalledTimes(1);
+    const saved = onSave.mock.calls[0]?.[0];
+    expect(saved.provider.baseUrl).toBe('http://localhost:9999/v1');
+    expect(saved.model).toBe('llama');
+    expect(saved.provider.apiKey).toBeUndefined();
+  });
+
+  it('refuses to save without a base URL', () => {
+    const onSave = vi.fn();
+    render(<SettingsForm {...baseProps} onSave={onSave} />);
+
+    fireEvent.change(screen.getByLabelText(/Base URL/i), { target: { value: '   ' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    expect(onSave).not.toHaveBeenCalled();
+    expect(screen.getByText('Base URL is required.')).toBeTruthy();
+  });
+
+  it('calls test connection and refresh models', () => {
+    const onTest = vi.fn();
+    const onRefreshModels = vi.fn();
+    render(<SettingsForm {...baseProps} onTest={onTest} onRefreshModels={onRefreshModels} />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Test connection' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh models' }));
+
+    expect(onTest).toHaveBeenCalledOnce();
+    expect(onRefreshModels).toHaveBeenCalledOnce();
+  });
+
+  it('fills in a detected context size the user has not typed', () => {
+    render(<SettingsForm {...baseProps} detectedContextSize={4096} />);
+    const field = screen.getByLabelText(/Context size/i) as HTMLInputElement;
+    expect(field.value).toBe('4096');
+  });
+
+  it('does not overwrite a context size the user typed', () => {
+    render(
+      <SettingsForm
+        {...baseProps}
+        config={{
+          provider: {
+            id: 'unsloth',
+            name: 'Unsloth',
+            type: 'openai-compatible',
+            baseUrl: 'http://x/v1',
+          },
+          model: 'm',
+          contextSize: 2048,
+        }}
+        detectedContextSize={4096}
+      />,
+    );
+    const field = screen.getByLabelText(/Context size/i) as HTMLInputElement;
+    expect(field.value).toBe('2048');
+  });
+});
