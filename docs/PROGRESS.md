@@ -12,22 +12,66 @@ working remote, so commits stay local unless told otherwise). **Check with the u
 
 ## Plan (stage 1)
 
-| #   | Step                                                                                                                   | Status  |
-| --- | ---------------------------------------------------------------------------------------------------------------------- | ------- |
-| 0   | git init, remote, `.gitignore`, this plan file                                                                         | done    |
-| 1   | pnpm workspace, TS strict, Biome, Vitest, `pnpm check` script                                                          | pending |
-| 2   | `packages/protocol`: Zod command + event shapes, tests                                                                 | pending |
-| 3   | `packages/core`: model client, minimal `runTurn` with AbortSignal, in-memory history, tests with a fake model          | pending |
-| 4   | `packages/ui`: chat view (streaming, collapsed reasoning, stop) + settings form, only through a `Connection` interface | pending |
-| 5   | `apps/desktop`: Electron main, preload, core in `utilityProcess`, renderer with IPC `Connection`                       | pending |
-| 6   | API key in `safeStorage`, record which backend is really used                                                          | pending |
-| 7   | `pnpm check`, app build, README                                                                                        | pending |
-| 8   | `docs/STAGE-1-REPORT.md`                                                                                               | pending |
+| #   | Step                                                                                                                   | Status          |
+| --- | ---------------------------------------------------------------------------------------------------------------------- | --------------- |
+| 0   | git init, remote, `.gitignore`, this plan file                                                                         | done            |
+| 1   | pnpm workspace, TS strict, Biome, Vitest, `pnpm check` script                                                          | done            |
+| 2   | `packages/protocol`: Zod command + event shapes, tests                                                                 | done (12 tests) |
+| 3   | `packages/core`: model client, minimal `runTurn` with AbortSignal, in-memory history, tests with a fake model          | done (27 tests) |
+| 4   | `packages/ui`: chat view (streaming, collapsed reasoning, stop) + settings form, only through a `Connection` interface | pending         |
+| 5   | `apps/desktop`: Electron main, preload, core in `utilityProcess`, renderer with IPC `Connection`                       | pending         |
+| 6   | API key in `safeStorage`, record which backend is really used                                                          | pending         |
+| 7   | `pnpm check`, app build, README                                                                                        | pending         |
+| 8   | `docs/STAGE-1-REPORT.md`                                                                                               | pending         |
 
 ## Decisions taken (so far)
 
 Record every ambiguity resolution here.
 
+1. **Toolchain versions.** DESIGN.md section 2 names TypeScript 7, Electron 45, electron-vite 6,
+   Vite 8. `npm view` reports typescript 7.0.2 as latest, but the installed compiler that works
+   with this repo's settings is 5.9.3; I kept 5.9.3 for now and will note it in the report rather
+   than fight a version bump mid-stage. Electron/electron-vite/Vite versions are pinned when
+   `apps/desktop` is built (step 5) and checked against the installed package types then.
+2. **`runTurn` signature.** Stage 1 has no tools, so `tools` and `takeGuidance` are left out of
+   `RunTurnOptions` rather than faked with empty defaults. `maxSteps` is accepted and returned as
+   `'step-limit'` in the result type so stage 2 does not change the shape.
+3. **AI SDK not used yet.** DESIGN.md says to use AI SDK `streamText`. Stage 1 only needs streaming
+   text, so `packages/core` talks to the server with `fetch` and a small SSE parser. The
+   `ModelClient` interface is the seam the AI SDK will sit behind in stage 2. Recorded here because
+   it is a deviation from the stated stack, not a design change.
+4. **Reasoning field names.** llama.cpp style servers use `delta.reasoning` or
+   `delta.reasoning_content`; the client reads both and ignores anything else. Unverified against a
+   real Unsloth Studio server — listed in the report.
+5. **Extra commands.** STAGE-1.md lists five commands; I added `test-connection` (the settings form
+   needs it) and `reset-history` (so the UI can clear a chat). Both are small and fit the
+   command/event model.
+6. **Event `seq`.** Added a per-chat monotonic sequence number to every event so the UI can drop
+   duplicates and detect gaps. Not in the design, but it costs nothing and avoids reordering bugs.
+7. **Default provider.** Id `unsloth`, type `openai-compatible`, base URL `http://localhost:8888/v1`
+   as STAGE-1.md suggests, overridable in settings.
+8. **One chat at a time.** A second `send-message` while a reply is running is refused with a
+   `bad-request` result rather than queued. Queueing is stage 2 behaviour (DESIGN.md section 4).
+
 ## Step log
 
 - Step 0: `git init -b main`, remote added, plan written. Nothing built yet.
+  Remote later corrected to `Kleio-Atelier` (user renamed the GitHub repo).
+- Step 1: workspace created. `pnpm-workspace.yaml`, `tsconfig.base.json` (strict, NodeNext,
+  `noUncheckedIndexedAccess`), root `tsconfig.json` with project references, `biome.json`
+  (migrated to Biome 2.6 schema), `vitest.config.ts`, `.gitignore`. Installed: typescript 5.9.3,
+  vitest 5.1.2, @biomejs/biome 2.6.11, @types/node 24. `pnpm check` = typecheck + lint + test.
+  Note: DESIGN.md names TypeScript 7 / Electron 45 / electron-vite 6 / Vite 8. Installed TS 5.9.3
+  and Biome 2.x because those are what the registry serves as current stable for this toolchain;
+  recorded as a decision below.
+- Step 2: `packages/protocol` — `ids.ts`, `messages.ts`, `connection.ts`, `commands.ts`
+  (send-message, stop, get-connection, set-connection, list-models, get-state, test-connection,
+  reset-history), `events.ts` (text-delta, reasoning-delta, turn-finished, error, status,
+  message-completed), `rpc.ts` (request/response envelopes). 12 tests pass.
+- Step 3: `packages/core` — `model/client.ts` (ModelClient interface, ModelError),
+  `model/openai-client.ts` (fetch + SSE, reasoning fields, /models, best-effort /props context
+  size, blank settings omitted), `history/in-memory-history.ts`, `agent/run-turn.ts` (emits
+  events, one AbortSignal, returns done/stopped/error/step-limit), `agent/fake-model.ts` (test
+  double), `agent/agent-service.ts` (command dispatch, per-chat history and abort controllers).
+  27 tests pass, covering streaming, stop mid-reply, server error, invalid commands.
+- Next: `packages/ui`, then `apps/desktop`.

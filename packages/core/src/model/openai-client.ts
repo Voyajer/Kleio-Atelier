@@ -9,9 +9,8 @@ import { ModelError, type ModelClient, type StreamChunk, type StreamUsage } from
  * streaming text and reasoning deltas plus model listing; it does not need the
  * AI SDK's tool-calling machinery yet (that arrives with the agent loop).
  *
- * Reasoning is read from the non-standard `reasoning` / `reasoning_content` fields
- * that llama.cpp servers emit, and from `delta.reasoning`. Anything unrecognised is
- * ignored rather than guessed at.
+ * Reasoning is read from the `reasoning` and `reasoning_content` fields that
+ * llama.cpp style servers emit. Anything unrecognised is ignored rather than guessed.
  */
 
 const modelsResponseSchema = z.object({
@@ -49,8 +48,19 @@ export interface OpenAiClientOptions {
   fetchImpl?: typeof fetch;
 }
 
-export function createOpenAiClient(options: OpenAiClientOptions): ModelClient {
-  const doFetch = options.fetchImpl ?? fetch;
+interface ChatRequest {
+  messages: ChatMessage[];
+  model: string;
+  temperature?: number;
+}
+
+/** Everything the client needs to talk to one server. */
+interface Transport {
+  request(path: string, init: RequestInit, signal: AbortSignal): Promise<Response>;
+  headers(): Record<string, string>;
+}
+
+function createTransport(options: OpenAiClientOptions, doFetch: typeof fetch): Transport {
   const timeoutMs = options.timeoutMs ?? 120_000;
 
   const url = (path: string): string => {
@@ -134,9 +144,116 @@ export function createOpenAiClient(options: OpenAiClientOptions): ModelClient {
     return response;
   };
 
+  return { request, headers };
+}
+
+/** Read the context window a server reports, if it reports one at all. */
+function readContextSize(body: unknown): number | undefined {
+  if (typeof body !== 'object' || body === null) return undefined;
+  const record = body as Record<string, unknown>;
+  for (const key of ['n_ctx', 'context_size', 'contextLength', 'n_context']) {
+    const value = record[key];
+    if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+      return Math.floor(value);
+    }
+  }
+  return undefined;
+}
+
+/** Pull one chunk of interest out of an SSE data payload. */
+function parseChunk(payload: string): { chunk?: StreamChunk; usage?: StreamUsage } {
+  if (payload === '[DONE]') return {};
+  const parsed = chatChunkSchema.safeParse(tryJson(payload));
+  if (!parsed.success) return {};
+
+  const choice = parsed.data.choices[0];
+  const result: { chunk?: StreamChunk; usage?: StreamUsage } = {};
+
+  if (choice) {
+    const reasoning = choice.delta.reasoning ?? choice.delta.reasoning_content ?? undefined;
+    if (reasoning !== undefined && reasoning.length > 0) {
+      result.chunk = { kind: 'reasoning', text: reasoning };
+    }
+    const text = choice.delta.content ?? undefined;
+    if (text !== undefined && text.length > 0) {
+      result.chunk = { kind: 'text', text };
+    }
+  }
+
+  const rawUsage = parsed.data.usage;
+  if (rawUsage) {
+    result.usage = {
+      inputTokens: rawUsage.prompt_tokens,
+      outputTokens: rawUsage.completion_tokens,
+    };
+  }
+  return result;
+}
+
+/** Parse an SSE body into chunks, stopping when the signal is aborted. */
+async function* readSseStream(
+  response: Response,
+  signal: AbortSignal,
+): AsyncGenerator<StreamChunk, StreamUsage | undefined> {
+  const reader = response.body?.getReader();
+  if (!reader) {
+    throw new ModelError('bad-request', 'Server returned no response body');
+  }
+
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let usage: StreamUsage | undefined;
+
+  try {
+    for (;;) {
+      if (signal.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      let newlineIndex = buffer.indexOf('\n');
+      while (newlineIndex !== -1) {
+        const line = buffer.slice(0, newlineIndex).trim();
+        buffer = buffer.slice(newlineIndex + 1);
+        newlineIndex = buffer.indexOf('\n');
+
+        if (line.length === 0 || line.startsWith(':')) continue;
+        if (!line.startsWith('data:')) continue;
+
+        const parsed = parseChunk(line.slice(5).trim());
+        if (parsed.chunk) yield parsed.chunk;
+        if (parsed.usage) usage = parsed.usage;
+        if (line.slice(5).trim() === '[DONE]') return usage;
+      }
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
+
+  return usage;
+}
+
+function tryJson(payload: string): unknown {
+  try {
+    return JSON.parse(payload);
+  } catch {
+    return null;
+  }
+}
+
+export function createOpenAiClient(options: OpenAiClientOptions): ModelClient {
+  const doFetch = options.fetchImpl ?? fetch;
+  const transport = createTransport(options, doFetch);
+
   return {
     async listModels(signal: AbortSignal): Promise<string[]> {
-      const response = await request('/models', { method: 'GET', headers: headers() }, signal);
+      const response = await transport.request(
+        '/models',
+        { method: 'GET', headers: transport.headers() },
+        signal,
+      );
       const parsed = modelsResponseSchema.safeParse(await response.json());
       if (!parsed.success) {
         throw new ModelError('bad-request', 'Server returned an unexpected /models response');
@@ -146,27 +263,24 @@ export function createOpenAiClient(options: OpenAiClientOptions): ModelClient {
 
     async detectContextSize(model: string, signal: AbortSignal): Promise<number | undefined> {
       // llama.cpp exposes the window on /props, but proxy servers often do not pass
-      // it through (DESIGN.md section 4), so this is best effort and may return undefined.
+      // it through (DESIGN.md section 4), so this is best effort. The UI always
+      // allows a manual context size.
+      void model;
       try {
-        const response = await request(`/props`, { method: 'GET', headers: headers() }, signal);
-        const body: unknown = await response.json();
-        if (typeof body !== 'object' || body === null) return undefined;
-        const record = body as Record<string, unknown>;
-        for (const key of ['n_ctx', 'context_size', 'contextLength', 'n_context']) {
-          const value = record[key];
-          if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
-            return Math.floor(value);
-          }
-        }
+        const response = await transport.request(
+          '/props',
+          { method: 'GET', headers: transport.headers() },
+          signal,
+        );
+        return readContextSize(await response.json());
       } catch (error) {
         if (error instanceof ModelError && error.kind === 'server-unreachable') throw error;
+        return undefined;
       }
-      void model;
-      return undefined;
     },
 
     async *stream(
-      req: { messages: ChatMessage[]; model: string; temperature?: number },
+      req: ChatRequest,
       signal: AbortSignal,
     ): AsyncGenerator<StreamChunk, StreamUsage | undefined> {
       // Blank settings are not sent, so the server default applies.
@@ -177,76 +291,14 @@ export function createOpenAiClient(options: OpenAiClientOptions): ModelClient {
       };
       if (req.temperature !== undefined) body.temperature = req.temperature;
 
-      const response = await request(
+      const response = await transport.request(
         '/chat/completions',
-        { method: 'POST', headers: headers(), body: JSON.stringify(body) },
+        { method: 'POST', headers: transport.headers(), body: JSON.stringify(body) },
         signal,
       );
 
-      const reader = response.body?.getReader();
-      if (!reader) {
-        throw new ModelError('bad-request', 'Server returned no response body');
-      }
-
-      const decoder = new TextDecoder();
-      let buffer = '';
-      let usage: StreamUsage | undefined;
-
-      try {
-        for (;;) {
-          if (signal.aborted) {
-            throw new DOMException('Aborted', 'AbortError');
-          }
-          const { done, value } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-
-          let newlineIndex = buffer.indexOf('\n');
-          while (newlineIndex !== -1) {
-            const line = buffer.slice(0, newlineIndex).trim();
-            buffer = buffer.slice(newlineIndex + 1);
-            newlineIndex = buffer.indexOf('\n');
-
-            if (line.length === 0 || line.startsWith(':')) continue;
-            if (!line.startsWith('data:')) continue;
-            const payload = line.slice(5).trim();
-            if (payload === '[DONE]') return usage;
-
-            const parsed = chatChunkSchema.safeParse(tryJson(payload));
-            if (!parsed.success) continue;
-            const choice = parsed.data.choices[0];
-            if (!choice) continue;
-
-            const reasoning = choice.delta.reasoning ?? choice.delta.reasoning_content ?? undefined;
-            if (reasoning !== undefined && reasoning.length > 0) {
-              yield { kind: 'reasoning', text: reasoning };
-            }
-            const text = choice.delta.content ?? undefined;
-            if (text !== undefined && text.length > 0) {
-              yield { kind: 'text', text };
-            }
-            const rawUsage = parsed.data.usage;
-            if (rawUsage) {
-              usage = {
-                inputTokens: rawUsage.prompt_tokens,
-                outputTokens: rawUsage.completion_tokens,
-              };
-            }
-          }
-        }
-      } finally {
-        await reader.cancel().catch(() => undefined);
-      }
-
+      const usage = yield* readSseStream(response, signal);
       return usage;
     },
   };
-}
-
-function tryJson(payload: string): unknown {
-  try {
-    return JSON.parse(payload);
-  } catch {
-    return null;
-  }
 }
