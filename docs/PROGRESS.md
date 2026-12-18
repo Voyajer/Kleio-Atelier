@@ -5,10 +5,9 @@ Rule reminder: read `AGENTS.md`, `docs/DESIGN.md`, `docs/STAGE-1.md` and this fi
 
 ## Remote
 
-`origin` = https://github.com/Voyajer/Kleio-Atelier.git (empty repo, `git ls-remote` succeeds, no refs yet).
-Never push unless explicitly asked (AGENTS.md says never push; the user asked us to use this repo as the
-working remote, so commits stay local unless told otherwise). **Check with the user's instruction: "use that"
-= build into this repo. Pushing is not done.**
+`origin` = https://github.com/Voyajer/Kleio-Atelier.git. AGENTS.md says never push, but the user
+explicitly asked to push, so `main` was pushed on 2026-12-17 (`git push -u origin main`, all six
+stage-1 commits). Future pushes still require an explicit instruction.
 
 ## Plan (stage 1)
 

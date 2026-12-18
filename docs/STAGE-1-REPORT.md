@@ -138,6 +138,7 @@ from an OpenAI-compatible server, and stop it mid-reply.
 
 ## Not done (and why)
 
-- **Nothing was pushed.** AGENTS.md says never push; the GitHub remote is
-  configured but all commits stay local.
+- **Pushed on explicit request.** AGENTS.md says never push; the user asked for
+  it, so `main` was pushed to `origin` (all six stage-1 commits). Without that
+  instruction nothing would have left the machine.
 - Stage 2 was not started, per STAGE-1.md.
