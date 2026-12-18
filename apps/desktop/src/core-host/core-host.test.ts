@@ -74,4 +74,18 @@ describe('core host (built entry, real agent service)', () => {
     const result = response.result as { ok: boolean; code?: string };
     expect(result.code).toBe('invalid-command');
   }, 10_000);
+
+  it('unwraps the Electron {data, ports} IPC envelope (process.parentPort delivery)', async () => {
+    // Inside a real utilityProcess, process.parentPort delivers messages
+    // wrapped as {data, ports}. The host must unwrap them; before the fix it
+    // listened on worker_threads.parentPort, which is null there, so every
+    // command hung. A Worker simulates both delivery shapes.
+    const response = await request({
+      data: { id: 3, command: { type: 'get-connection', agentId: 'main', chatId: 'main' } },
+      ports: [],
+    });
+
+    expect(response.id).toBe(3);
+    expect(response.result.ok).toBe(true);
+  }, 10_000);
 });

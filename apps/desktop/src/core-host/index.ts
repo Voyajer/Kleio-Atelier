@@ -5,11 +5,62 @@
  * This file runs in a separate process with no Electron renderer APIs, which is
  * the point: the core never learns about the UI (DESIGN.md section 1).
  */
-import { parentPort } from 'node:worker_threads';
-
 import { createAgentService } from '@kleio/core';
 import { eventEnvelopeSchema, rpcRequestSchema } from '@kleio/protocol';
 import type { CommandResult, CoreEvent } from '@kleio/protocol';
+
+/**
+ * Message port for talking to the main process. Inside an Electron
+ * utilityProcess, `node:worker_threads.parentPort` is null — Electron
+ * exposes the port as `process.parentPort` instead (verified with a probe
+ * script on Electron 45; the old code used only the worker_threads port, so
+ * every command silently hung in the real app). A plain
+ * `node:worker_threads.Worker` (used by the integration test) provides only
+ * the worker_threads port, so accept either. On process.parentPort the
+ * payload arrives wrapped as Electron's `{data, ports}` IPC message.
+ */
+interface PortLike {
+  postMessage(message: unknown): void;
+  on(event: 'message', listener: (message: never) => void): unknown;
+}
+
+interface WorkerThreadsModule {
+  parentPort: PortLike | null;
+}
+
+/** Load worker_threads defensively; it may not exist in every embedder. */
+function workerThreadsPort(): PortLike | null {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const wt = require('node:worker_threads') as WorkerThreadsModule;
+    return wt.parentPort;
+  } catch {
+    return null;
+  }
+}
+
+const workerPort = workerThreadsPort();
+const electronPort = (process as unknown as { parentPort?: PortLike }).parentPort ?? null;
+
+/** Unwrap Electron's `{data, ports}` IPC envelope if present. */
+function unwrap(message: unknown): unknown {
+  if (
+    typeof message === 'object' &&
+    message !== null &&
+    'data' in message &&
+    typeof (message as { data: unknown }).data !== 'undefined'
+  ) {
+    return (message as { data: unknown }).data;
+  }
+  return message;
+}
+
+function postToMain(message: unknown): void {
+  if (workerPort) workerPort.postMessage(message);
+  else electronPort?.postMessage(message);
+}
+
+const inboundPort: PortLike | null = workerPort ?? electronPort;
 
 interface HostResponse {
   type: 'response';
@@ -25,18 +76,18 @@ interface HostEvent {
 const service = createAgentService({
   emit: (event: CoreEvent) => {
     const envelope = eventEnvelopeSchema.parse({ event });
-    parentPort?.postMessage({ type: 'event', envelope } satisfies HostEvent);
+    postToMain({ type: 'event', envelope } satisfies HostEvent);
   },
 });
 
-parentPort?.on('message', (message: unknown) => {
-  void handleMessage(message);
-});
+inboundPort?.on('message', ((message: unknown) => {
+  void handleMessage(unwrap(message));
+}) as (message: never) => void);
 
 async function handleMessage(message: unknown): Promise<void> {
   const parsed = rpcRequestSchema.safeParse(message);
   if (!parsed.success) {
-    parentPort?.postMessage({
+    postToMain({
       type: 'response',
       id: -1,
       result: {
@@ -49,7 +100,7 @@ async function handleMessage(message: unknown): Promise<void> {
   }
 
   const result = await service.handle(parsed.data.command);
-  parentPort?.postMessage({
+  postToMain({
     type: 'response',
     id: parsed.data.id,
     result,
