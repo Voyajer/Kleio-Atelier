@@ -111,3 +111,43 @@ Record every ambiguity resolution here.
   and `pnpm run build` both pass; the app launches and renders.
 - Step 8: `docs/STAGE-1-REPORT.md` written. Stage 1 complete. Stopping here;
   nothing pushed (AGENTS.md), stage 2 not started.
+- Bugfix 1 (2026-12-18, commit 2c6618f): RPC wire mismatch. `CoreProcess.send()`
+  validated the request with `rpcRequestSchema` but posted only `parsed.data.command`
+  to the utility process, while the core host expects the full `{id, command}`
+  envelope — every UI command hung. Fixed by posting `parsed.data`. New tests:
+  `apps/desktop/src/main/core-process.test.ts` (stubbed `utilityProcess.fork`,
+  asserts the full envelope is posted and the promise resolves on the matching
+  response) and `apps/desktop/src/core-host/core-host.test.ts` (rebuilds
+  `out/core-host/index.cjs`, loads it in a `node:worker_threads` Worker, checks
+  `get-connection` returns defaults and a bare command gets an `invalid-command`
+  failure instead of a hang).
+- Bugfix 2 (2026-12-18, commit 5bc2380): `pnpm dev` never built the core host,
+  and a dead core was silent. Root `dev` script is now
+  `pnpm run build:core-host && electron-vite dev apps/desktop`. Limitation: no
+  watcher — electron-vite dev does not watch the core host, so after editing
+  core sources restart `pnpm dev` (a watcher was judged not worth a new dev
+  dependency). `CoreProcess` now emits a synthetic `error` CoreEvent (valid per
+  `coreEventSchema`, agentId/chatId `main`, monotonic counter for `seq`) to the
+  renderer when the utility process exits or a command arrives while the core is
+  not running; pending requests still resolve with failure results. `ChatStore`
+  records failed CommandResults (send/stop/load/saveConfig/testConnection/
+  listModels) into `state.error`, clearing `running` only when a turn was in
+  flight, so ChatView's error banner shows what `void store.send(...)` used to
+  swallow. Tests extended in `core-process.test.ts` (exit emits a valid error
+  event; send while not running fails and emits) and `chat-store.test.ts`.
+- Bugfix 3 (2026-12-18, commit 6c9e0b3): settings overlay/card CSS.
+  `styles.css` treated `.settings-form` as both the fixed overlay and, via
+  `.settings-form > *`, a per-child card style — a mess of cards. The form is
+  now wrapped in `<div className="settings-overlay">`; overlay positioning moved
+  to `.settings-overlay` and `.settings-form` is one bordered card. Structural
+  regression test added in `packages/ui/src/features/settings/settings.test.tsx`
+  (jsdom cannot verify pixels, so it asserts the DOM structure the CSS depends
+  on).
+- After the three fixes: `pnpm check` passes (76 tests in 9 files) and
+  `pnpm run build` succeeds. Nothing pushed; stage 2 not started.
+- Observation (not a design change, per AGENTS.md): DESIGN.md section 1 says
+  the core runs in an Electron `utilityProcess`; Electron's utility process
+  actually uses `MessagePort`-style `process.parentPort`, but the current host
+  imports `parentPort` from `node:worker_threads`. It works because
+  `utilityProcess.fork` runs the entry in a worker-threads context, verified by
+  the new integration test, but it is worth re-checking when the host grows.
