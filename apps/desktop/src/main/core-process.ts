@@ -82,7 +82,7 @@ export class CoreProcess {
 
     return new Promise<CommandResult>((resolve) => {
       this.pending.set(parsed.data.id, resolve);
-      this.process?.postMessage(parsed.data.command);
+      this.process?.postMessage(parsed.data);
     });
   }
 
