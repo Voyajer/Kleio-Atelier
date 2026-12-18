@@ -1,3 +1,5 @@
+import './zod-env.js';
+
 import { z } from 'zod';
 
 import { connectionConfigSchema, connectionStateSchema } from './connection.js';
@@ -47,11 +49,18 @@ export const failureResultSchema = z.object({
   message: z.string(),
 });
 
+/**
+ * Zod unions parse left-to-right and STRIP keys that did not match, so a
+ * `{ok: true, config, state}` result would be squeezed into `okResultSchema`
+ * and the payload silently dropped (the UI then saw an empty result). Order
+ * the schemas most-specific-first: the discriminating keys differ, so each
+ * result shape still matches exactly one branch.
+ */
 export const commandResultSchema = z.union([
-  okResultSchema,
+  stateResultSchema,
   settingsResultSchema,
   modelsResultSchema,
-  stateResultSchema,
+  okResultSchema,
   failureResultSchema,
 ]);
 

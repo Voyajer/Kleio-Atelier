@@ -1,11 +1,31 @@
 import { describe, expect, it } from 'vitest';
+import { z } from 'zod';
 
-import { commandSchema } from './commands.js';
-import { connectionConfigSchema } from './connection.js';
-import { coreEventSchema } from './events.js';
-import { rpcRequestSchema, rpcResponseSchema } from './rpc.js';
+// Import through the package index on purpose: it is the module that sets
+// zod's jitless config, and it is how the desktop app consumes the package.
+import {
+  commandSchema,
+  connectionConfigSchema,
+  coreEventSchema,
+  rpcRequestSchema,
+  rpcResponseSchema,
+} from './index.js';
 
 const base = { agentId: 'main', chatId: 'chat-1' };
+
+describe('zod configuration', () => {
+  it('runs jitless so schemas work under a no-eval CSP', () => {
+    // The renderer CSP blocks `new Function`, which zod 4 uses to compile
+    // object fast paths. The protocol package sets jitless at import time;
+    // prove the flag is actually visible to zod (core.globalConfig) and that
+    // parsing still works without code generation.
+    expect(z.core.globalConfig.jitless).toBe(true);
+
+    // Parsing a nested object schema must succeed without code generation.
+    const parsed = commandSchema.parse({ agentId: 'main', chatId: 'main', type: 'stop' });
+    expect(parsed.type).toBe('stop');
+  });
+});
 
 describe('commands', () => {
   it('parses a send-message command', () => {
@@ -141,5 +161,43 @@ describe('rpc envelope', () => {
 
   it('rejects a response whose id does not match a number', () => {
     expect(() => rpcResponseSchema.parse({ id: 'one', result: { ok: true } })).toThrow();
+  });
+
+  it('keeps every payload field through the result union (no left-to-right stripping)', () => {
+    // Regression: zod unions try branches in order and strip unmatched keys,
+    // so `{ok: true, config, state}` used to be squeezed into the bare
+    // `{ok: true}` branch and the UI received an empty result. Each result
+    // shape must survive rpcResponseSchema intact.
+    const config = {
+      provider: {
+        id: 'unsloth',
+        name: 'Unsloth',
+        type: 'openai-compatible',
+        baseUrl: 'http://x/v1',
+      },
+      model: 'm',
+    };
+    const state = { reachable: true, models: ['a', 'b'] };
+
+    const settings = rpcResponseSchema.parse({ id: 1, result: { ok: true, config, state } });
+    expect(settings.result).toEqual({ ok: true, config, state });
+
+    const models = rpcResponseSchema.parse({ id: 2, result: { ok: true, models: ['a'] } });
+    expect(models.result).toEqual({ ok: true, models: ['a'] });
+
+    const full = rpcResponseSchema.parse({
+      id: 3,
+      result: { ok: true, history: [], running: false, config, state },
+    });
+    expect(full.result).toEqual({ ok: true, history: [], running: false, config, state });
+
+    const failure = rpcResponseSchema.parse({
+      id: 4,
+      result: { ok: false, code: 'server-unreachable', message: 'down' },
+    });
+    expect(failure.result).toEqual({ ok: false, code: 'server-unreachable', message: 'down' });
+
+    const bare = rpcResponseSchema.parse({ id: 5, result: { ok: true } });
+    expect(bare.result).toEqual({ ok: true });
   });
 });
