@@ -353,3 +353,483 @@ describe('runTurn usage passthrough', () => {
     });
   });
 });
+
+/**
+ * Characterisation tests (stage 1.5 item 7).
+ *
+ * `runTurn` was refactored — extracted helpers, no intended behaviour change —
+ * and "no behaviour change" has to be PROVEN, not assumed. These tests pin the
+ * externally observable contract: the exact event sequence, the `seq` values,
+ * what lands in history and what the function returns, for each way a turn can
+ * end. They were written against the ORIGINAL implementation and must pass
+ * unchanged before and after the refactor.
+ *
+ * If a helper extraction changes event ORDER, event COUNT, a `seq` value, when
+ * `message-completed` is emitted or is emitted at all, or the `reason` on
+ * `turn-finished`, one of these fails.
+ */
+describe('runTurn event sequence (characterisation)', () => {
+  /** One event as a compact string: its distinguishing fields plus its `seq`. */
+  function describeEvent(event: CoreEvent): string {
+    switch (event.type) {
+      case 'status':
+        return `status:${event.status}@${event.seq}`;
+      case 'text-delta':
+        return `text-delta:${event.text}@${event.seq}`;
+      case 'reasoning-delta':
+        return `reasoning-delta:${event.text}@${event.seq}`;
+      case 'message-completed':
+        return `message-completed:${event.message.content}@${event.seq}`;
+      case 'turn-finished':
+        return `turn-finished:${event.reason}@${event.seq}`;
+      case 'error':
+        return `error:${event.code}:${event.retryable}@${event.seq}`;
+      case 'settings-load-failed':
+        return `settings-load-failed@${event.seq}`;
+      default: {
+        // Exhaustive today; a new event type must be described here, not skipped.
+        const never: never = event;
+        throw new Error(`unhandled event in fingerprint: ${JSON.stringify(never)}`);
+      }
+    }
+  }
+
+  /** The events in emission order, with `seq`, as one compact string. */
+  function fingerprint(events: CoreEvent[]): string {
+    const parts: string[] = [];
+    for (const event of events) {
+      parts.push(describeEvent(event));
+    }
+    return parts.join(' | ');
+  }
+
+  it('happy path: streaming, deltas, reply, finish, idle — in that order', async () => {
+    const client = createFakeModel({
+      reasoningChunks: ['think '],
+      textChunks: ['Hello', ', world'],
+      usage: { inputTokens: 3, outputTokens: 2 },
+    });
+    const history = createInMemoryHistory([{ role: 'user', content: 'hi' }]);
+    const { events, emit } = collector();
+
+    const result = await runTurn({
+      client,
+      history,
+      model: 'fake-model',
+      ...base,
+      emit,
+      signal: new AbortController().signal,
+    });
+
+    expect(result).toBe('done');
+    expect(fingerprint(events)).toBe(
+      [
+        'status:streaming@0',
+        'reasoning-delta:think @1',
+        'text-delta:Hello@2',
+        'text-delta:, world@3',
+        'message-completed:Hello, world@4',
+        'turn-finished:done@5',
+        'status:idle@6',
+      ].join(' | '),
+    );
+    // seq is a per-turn counter that starts at 0 and has no gaps.
+    expect(events.map((event) => event.seq)).toEqual([0, 1, 2, 3, 4, 5, 6]);
+    expect(history.snapshot()).toEqual([
+      { role: 'user', content: 'hi' },
+      { role: 'assistant', content: 'Hello, world' },
+    ]);
+  });
+
+  it('the completed message carries reasoning when there was any', async () => {
+    const client = createFakeModel({ reasoningChunks: ['think '], textChunks: ['ok'] });
+    const { events, emit } = collector();
+
+    await runTurn({
+      client,
+      history: createInMemoryHistory(),
+      model: 'fake-model',
+      ...base,
+      emit,
+      signal: new AbortController().signal,
+    });
+
+    const completed = events.find((event) => event.type === 'message-completed');
+    expect(completed?.type === 'message-completed' ? completed.message : null).toEqual({
+      id: 'msg-1',
+      role: 'assistant',
+      content: 'ok',
+      reasoning: 'think ',
+    });
+  });
+
+  it('the completed message has no reasoning key when nothing was reasoned', async () => {
+    const client = createFakeModel({ textChunks: ['ok'] });
+    const { events, emit } = collector();
+
+    await runTurn({
+      client,
+      history: createInMemoryHistory(),
+      model: 'fake-model',
+      ...base,
+      emit,
+      signal: new AbortController().signal,
+    });
+
+    const completed = events.find((event) => event.type === 'message-completed');
+    expect(completed?.type === 'message-completed' ? 'reasoning' in completed.message : true).toBe(
+      false,
+    );
+  });
+
+  it('an empty reply appends nothing and emits no message-completed', async () => {
+    const client = createFakeModel({});
+    const history = createInMemoryHistory([{ role: 'user', content: 'hi' }]);
+    const { events, emit } = collector();
+
+    const result = await runTurn({
+      client,
+      history,
+      model: 'fake-model',
+      ...base,
+      emit,
+      signal: new AbortController().signal,
+    });
+
+    expect(result).toBe('done');
+    expect(fingerprint(events)).toBe(
+      ['status:streaming@0', 'turn-finished:done@1', 'status:idle@2'].join(' | '),
+    );
+    // No empty assistant message, and no `usage` key because the server said none.
+    expect(history.snapshot()).toEqual([{ role: 'user', content: 'hi' }]);
+    const finished = events.find((event) => event.type === 'turn-finished');
+    expect(finished?.type === 'turn-finished' ? 'usage' in finished : true).toBe(false);
+  });
+
+  it('a reasoning-only reply is stored with empty content but keeps its reasoning', async () => {
+    const client = createFakeModel({ reasoningChunks: ['only thinking'] });
+    const history = createInMemoryHistory();
+    const { events, emit } = collector();
+
+    const result = await runTurn({
+      client,
+      history,
+      model: 'fake-model',
+      ...base,
+      emit,
+      signal: new AbortController().signal,
+    });
+
+    expect(result).toBe('done');
+    expect(fingerprint(events)).toBe(
+      [
+        'status:streaming@0',
+        'reasoning-delta:only thinking@1',
+        'message-completed:@2',
+        'turn-finished:done@3',
+        'status:idle@4',
+      ].join(' | '),
+    );
+    // The assistant turn is kept (content empty) so the next turn sees it.
+    expect(history.snapshot()).toEqual([{ role: 'assistant', content: '' }]);
+  });
+
+  it('instructions become a system message and nothing else changes', async () => {
+    const client = createFakeModel({ textChunks: ['ok'] });
+    const { events, emit } = collector();
+
+    const result = await runTurn({
+      client,
+      history: createInMemoryHistory([{ role: 'user', content: 'q' }]),
+      model: 'fake-model',
+      instructions: 'You are Kleio.',
+      ...base,
+      emit,
+      signal: new AbortController().signal,
+    });
+
+    expect(result).toBe('done');
+    expect(client.requests[0]?.messages).toEqual([
+      { role: 'system', content: 'You are Kleio.' },
+      { role: 'user', content: 'q' },
+    ]);
+    expect(fingerprint(events)).toBe(
+      [
+        'status:streaming@0',
+        'text-delta:ok@1',
+        'message-completed:ok@2',
+        'turn-finished:done@3',
+        'status:idle@4',
+      ].join(' | '),
+    );
+  });
+
+  it('an empty instruction string adds no system message', async () => {
+    const client = createFakeModel({ textChunks: ['ok'] });
+    await runTurn({
+      client,
+      history: createInMemoryHistory([{ role: 'user', content: 'q' }]),
+      model: 'fake-model',
+      instructions: '',
+      ...base,
+      emit: () => undefined,
+      signal: new AbortController().signal,
+    });
+    expect(client.requests[0]?.messages).toEqual([{ role: 'user', content: 'q' }]);
+  });
+
+  it('abort mid-reply: stopped status, the partial reply is kept, then a stopped status', async () => {
+    // Aborting BEFORE the first chunk makes the outcome deterministic: the
+    // generator's first `sleep` rejects, so nothing was delivered and nothing
+    // was stored. (The existing "stops mid-reply" test covers the racy
+    // mid-stream case and asserts only what is stable there.)
+    const controller = new AbortController();
+    const client = createFakeModel({
+      textChunks: ['one', 'two', 'three', 'four'],
+      chunkDelayMs: 5,
+    });
+    const history = createInMemoryHistory([{ role: 'user', content: 'go' }]);
+    const { events, emit } = collector();
+
+    const running = runTurn({
+      client,
+      history,
+      model: 'fake-model',
+      ...base,
+      emit,
+      signal: controller.signal,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    controller.abort();
+    const result = await running;
+
+    expect(result).toBe('stopped');
+    // The abort path emits a `stopped` status and a `turn-finished` with
+    // reason `stopped`, then the trailing status — and NO error event, because
+    // the user asked for the stop.
+    expect(events.map((event) => event.type)).toEqual([
+      'status',
+      'status',
+      'turn-finished',
+      'status',
+    ]);
+    const statuses = events.filter(
+      (event): event is Extract<CoreEvent, { type: 'status' }> => event.type === 'status',
+    );
+    expect(statuses.map((event) => event.status)).toEqual(['streaming', 'stopped', 'stopped']);
+    expect(events.filter((event) => event.type === 'error')).toHaveLength(0);
+    const finished = events.find((event) => event.type === 'turn-finished');
+    expect(finished?.type === 'turn-finished' ? finished.reason : null).toBe('stopped');
+    expect(client.deliveredChunks).toBeLessThan(4);
+    expect(history.snapshot()).toEqual([{ role: 'user', content: 'go' }]);
+  });
+
+  it('a stop after some chunks keeps the partial reply and emits message-completed', async () => {
+    const controller = new AbortController();
+    const client = createFakeModel({
+      textChunks: ['one', 'two', 'three', 'four'],
+      chunkDelayMs: 5,
+    });
+    const history = createInMemoryHistory([{ role: 'user', content: 'go' }]);
+    const { events, emit } = collector();
+
+    const running = runTurn({
+      client,
+      history,
+      model: 'fake-model',
+      ...base,
+      emit,
+      signal: controller.signal,
+    });
+    // Let the first chunk through, then stop.
+    await new Promise((resolve) => setTimeout(resolve, 12));
+    controller.abort();
+    const result = await running;
+
+    expect(result).toBe('stopped');
+    const kinds = events.map((event) => event.type);
+    expect(kinds.at(-2)).toBe('turn-finished');
+    expect(kinds.at(-1)).toBe('status');
+    // Whatever arrived is kept, so a stopped reply is not lost.
+    const completed = events.find((event) => event.type === 'message-completed');
+    expect(completed).toBeDefined();
+    const last = history.snapshot().at(-1);
+    expect(last?.role).toBe('assistant');
+    expect(last?.content.length).toBeGreaterThan(0);
+  });
+
+  it('abort before any chunk: stopped with nothing stored and no reply event', async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const client = createFakeModel({ textChunks: ['never'] });
+    const history = createInMemoryHistory([{ role: 'user', content: 'go' }]);
+    const { events, emit } = collector();
+
+    const result = await runTurn({
+      client,
+      history,
+      model: 'fake-model',
+      ...base,
+      emit,
+      signal: controller.signal,
+    });
+
+    expect(result).toBe('stopped');
+    expect(fingerprint(events)).toBe(
+      [
+        'status:streaming@0',
+        'status:stopped@1',
+        'turn-finished:stopped@2',
+        'status:stopped@3',
+      ].join(' | '),
+    );
+    expect(history.snapshot()).toEqual([{ role: 'user', content: 'go' }]);
+  });
+
+  it('a server error: one error event, no reply, no trailing status', async () => {
+    const client = createFakeModel({
+      failWith: new ModelError('server-unreachable', 'Cannot reach the server', true),
+    });
+    const history = createInMemoryHistory([{ role: 'user', content: 'hi' }]);
+    const { events, emit } = collector();
+
+    const result = await runTurn({
+      client,
+      history,
+      model: 'fake-model',
+      ...base,
+      emit,
+      signal: new AbortController().signal,
+    });
+
+    expect(result).toBe('error');
+    expect(fingerprint(events)).toBe(
+      ['status:streaming@0', 'error:server-unreachable:true@1', 'turn-finished:error@2'].join(
+        ' | ',
+      ),
+    );
+    // An error is reported by the error event alone: no reply, no idle status.
+    expect(events.filter((event) => event.type === 'status')).toHaveLength(1);
+    expect(history.snapshot()).toEqual([{ role: 'user', content: 'hi' }]);
+  });
+
+  it('a non-ModelError failure is reported as unknown and not retryable', async () => {
+    const client = createFakeModel({});
+    const boom = (): never => {
+      throw new Error('exploded');
+    };
+    const broken: typeof client = {
+      ...client,
+      stream(): AsyncGenerator<{ kind: 'text'; text: string }, undefined> {
+        boom();
+        // Unreachable; the generator body never runs because `boom` throws.
+        throw new Error('unreachable');
+      },
+    };
+    const { events, emit } = collector();
+
+    const result = await runTurn({
+      client: broken,
+      history: createInMemoryHistory(),
+      model: 'fake-model',
+      ...base,
+      emit,
+      signal: new AbortController().signal,
+    });
+
+    expect(result).toBe('error');
+    expect(fingerprint(events)).toBe(
+      ['status:streaming@0', 'error:unknown:false@1', 'turn-finished:error@2'].join(' | '),
+    );
+  });
+
+  it('a failure that races an abort is reported as an error, not a stop', async () => {
+    // `isAbortError(error) || signal.aborted`: the signal flag only turns a
+    // failure into a stop when the failure IS the abort. Here the failure is a
+    // genuine ModelError that merely landed after the user pressed stop, so it
+    // is reported as an error. RECORDED AS-IS on purpose: this is the current
+    // behaviour, and item 7 must not change it in either direction.
+    const controller = new AbortController();
+    const client = createFakeModel({
+      failWith: new ModelError('unknown', 'boom', false),
+    });
+    const { events, emit } = collector();
+
+    const running = runTurn({
+      client,
+      history: createInMemoryHistory(),
+      model: 'fake-model',
+      ...base,
+      emit,
+      signal: controller.signal,
+    });
+    // The fake awaits a macrotask before throwing, so abort inside that window.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    controller.abort();
+    const result = await running;
+
+    expect(result).toBe('error');
+    expect(events.filter((event) => event.type === 'error')).toHaveLength(1);
+  });
+
+  it('a finished turn ignores maxSteps: it is not a step limit', async () => {
+    const client = createFakeModel({ textChunks: ['x'] });
+    const { events, emit } = collector();
+
+    const result = await runTurn({
+      client,
+      history: createInMemoryHistory(),
+      model: 'fake-model',
+      maxSteps: 1,
+      ...base,
+      emit,
+      signal: new AbortController().signal,
+    });
+
+    expect(result).toBe('done');
+    expect(fingerprint(events)).toBe(
+      [
+        'status:streaming@0',
+        'text-delta:x@1',
+        'message-completed:x@2',
+        'turn-finished:done@3',
+        'status:idle@4',
+      ].join(' | '),
+    );
+  });
+
+  it('seq counts within one turn and restarts at 0 on the next call', async () => {
+    // NOTE: `runTurn` owns a LOCAL counter starting at 0 per call, while
+    // `agent-service` stamps its own per-chat counter on the events it emits
+    // itself, so two turns through one collector repeat seq values. That is
+    // pre-existing (the UI does not read `seq` today), so it is recorded here
+    // rather than changed by a refactor.
+    const first = createFakeModel({ textChunks: ['a', 'b'] });
+    const { events, emit } = collector();
+    await runTurn({
+      client: first,
+      history: createInMemoryHistory(),
+      model: 'fake-model',
+      ...base,
+      emit,
+      signal: new AbortController().signal,
+    });
+
+    // streaming + 2 deltas + completed + finished + idle. Every event still
+    // validates against the protocol schema (the collector parses each one).
+    expect(events.map((event) => event.seq)).toEqual([0, 1, 2, 3, 4, 5]);
+    expect(events).toHaveLength(6);
+
+    const second = createFakeModel({ textChunks: ['c'] });
+    await runTurn({
+      client: second,
+      history: createInMemoryHistory(),
+      model: 'fake-model',
+      ...base,
+      emit,
+      signal: new AbortController().signal,
+    });
+    // The second turn's seq values start from 0 again.
+    expect(events.slice(6).map((event) => event.seq)).toEqual([0, 1, 2, 3, 4]);
+  });
+});

@@ -564,3 +564,82 @@ Record every ambiguity resolution here.
       remains (run-turn.ts cognitive complexity 30 — item 7, untouched). The
       untracked `Kleio.code-workspace` was NOT committed and NOT touched
       (autofix was scoped to the changed files). Nothing pushed (AGENTS.md).
+- Step 1.5-7 (2026-12-18): reduce `runTurn` cognitive complexity — pure refactor.
+  One commit on `main` (see `git log` for the hash).
+  - **The requirement, verbatim:** "Complexity. Refactor run-turn.ts so the
+    cognitive complexity warning is gone, with no behavior change." The rule
+    (`noExcessiveCognitiveComplexity`, limit 25, level `warn` in `biome.json`)
+    was the only remaining warning in the repo, and because it is a warning
+    `pnpm check` still passed with it — so the user asked for it explicitly.
+  - **Method: characterise first, then extract.** Before touching the
+    implementation I added 15 characterisation tests to
+    `run-turn.test.ts` (new `runTurn event sequence (characterisation)`
+    describe) and ran them against the UNMODIFIED `run-turn.ts`: 27/27 passed
+    in that file (12 pre-existing + 15 new). Only then did I refactor, and the
+    same 27 pass afterwards. That is the evidence that "no behaviour change" is
+    measured rather than assumed. The tests assert the FULL emitted event
+    sequence — type, distinguishing fields and `seq` — via a `fingerprint()`
+    helper, plus what lands in `history` and what `runTurn` returns.
+  - **Extracted helpers** (all in the same module, `packages/core/src/agent/`
+    — nothing spread across packages; the exported `runTurn` signature, the
+    `ModelClient` seam and every protocol schema are byte-identical):
+    - `createTurnEvents(options)` → owns the per-turn `seq` counter and one
+      method per event shape (`streaming`, `stopped`, `failed`, `textDelta`,
+      `reasoningDelta`, `messageCompleted`, `finished`, `trailingStatus`). The
+      counter stays in a closure, so DESIGN.md §5 "The loop only emits events.
+      No global state." still holds — no module-level mutable state.
+    - `initialMessages(history, instructions)` → builds the request message
+      list (history + the per-request system instruction).
+    - `classifyFailure(error, signal, events)` → maps a thrown value to a result
+      and its event: abort → `stopped` + status; otherwise `error` + error event.
+    - `applyChunk(chunk, output, events)` → records one chunk and emits its delta.
+    - `drainStream(stream, output, events)` → iterates one stream to completion
+      and keeps the stream's return value (the usage report).
+    - `recordReply(history, output, events, messageId)` → appends the assistant
+      message and emits `message-completed`, but only when there was output.
+    - `closeTurn(result, output, events)` → `turn-finished`, then the trailing
+      status (skipped for `error`, which already spoke through the error event).
+      `runTurn` is now 22 lines that read as the sequence of those steps.
+  - **Complexity, measured with Biome:** `runTurn` was **30** (limit 25, so a
+    warning). After the refactor the HIGHEST score anywhere in the file is
+    **5** (`recordReply`), with the rest between 2 and 5. Measured by
+    temporarily lowering `maxAllowedComplexity` to 1 and reading every score,
+    then restoring `biome.json` (verified clean with `git diff biome.json`).
+    `pnpm exec biome check packages/core/src/agent/run-turn.ts` now reports
+    nothing at all.
+  - **The threshold was NOT touched.** `biome.json` still says 25 / `warn`, and
+    no rule was disabled or skipped anywhere — AGENTS.md forbids buying a pass
+    that way. `git status` shows `biome.json` unmodified.
+  - **Event order preserved exactly**, including one ordering question I chose
+    to resolve conservatively: I first built the message list _after_ the
+    `streaming` event, then moved it back _before_ so the sequence is
+    byte-identical to the original. (`history.snapshot()` is pure — verified by
+    a throwaway probe test that it emits nothing, cannot throw and returns a
+    copy — so the reorder was unobservable either way; the original order is
+    kept so the diff is a pure extraction.)
+  - **Two pre-existing quirks found, REPORTED and deliberately NOT fixed** (a
+    refactor that also fixes a bug is no longer a no-behaviour-change refactor):
+    - `runTurn` owns a LOCAL `seq` counter that restarts at 0 on every call,
+      while `agent-service` stamps its own per-chat counter on the events it
+      emits itself (`connecting`, `stopped`, probe errors). So a chat's event
+      stream repeats `seq` values. Latent, not user-visible: no UI code reads
+      `seq` today (`grep -rn "seq" packages/ui apps/desktop/src` finds only
+      `fake-connection.ts`'s own counter and a synthetic one in `core-process.ts`).
+      Pinned by a characterisation test so a future change is a decision, not an accident.
+    - A genuine failure that merely _lands after_ the user pressed stop is
+      reported as `error`, not `stopped`: `isAbortError(error) || signal.aborted`
+      only converts an abort-shaped failure into a stop. Pinned by a test.
+      Debatable, but changing it would be a behaviour change.
+    - Neither is written up in `docs/decisions/`: they are findings, not design
+      decisions taken, and item 7's scope is the refactor. Listed here so item 9
+      (verification) can pick them up.
+  - **Tests:** +15 (180 total in 11 files, baseline was 165). The 12 pre-existing
+    `run-turn.test.ts` tests were NOT modified — `git diff` on that file is
+    purely additive (`@@ -355,0 +356,480 @@`, 0 deletions), which is the proof
+    that no existing test was weakened to make the refactor pass.
+  - **Flakiness checked:** the abort tests use timers, so `run-turn.test.ts` was
+    run 5 times consecutively — exit 0 every time.
+  - `pnpm check` passes: 180 tests in 11 files, ~0.75 s, and **zero lint
+    warnings** (the repo is now warning-free for the first time). The untracked
+    `Kleio.code-workspace` was NOT committed; autofix was scoped to the two
+    changed files, never `biome check --write .`. Nothing pushed (AGENTS.md).
