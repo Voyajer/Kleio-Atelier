@@ -1,6 +1,10 @@
 import { z } from 'zod';
 
-import type { ChatMessage } from '@kleio/protocol';
+import {
+  IDLE_TIMEOUT_DEFAULT_SECONDS,
+  PROBE_TIMEOUT_SECONDS,
+  type ChatMessage,
+} from '@kleio/protocol';
 
 import { ModelError, type ModelClient, type StreamChunk, type StreamUsage } from './client.js';
 
@@ -49,8 +53,22 @@ export interface OpenAiClientOptions {
   apiKey?: string;
   /** Extra headers, e.g. for a server that wants a specific user agent. */
   headers?: Record<string, string>;
-  /** Milliseconds before an abandoned request gives up. Default 120s. */
-  timeoutMs?: number;
+  /**
+   * Seconds of silence allowed before a streaming response is treated as
+   * stalled (stage 1.5 item 4). The timer resets on every chunk, so a slow
+   * but progressing reply is never cut off — only genuine silence aborts,
+   * reported as `server-slow` rather than `server-unreachable`. Defaults to
+   * IDLE_TIMEOUT_DEFAULT_SECONDS (300).
+   */
+  idleTimeoutSeconds?: number;
+  /**
+   * Milliseconds before a /models or /props probe gives up. These answer
+   * near-instantly on a reachable server; a slow answer means the server is
+   * busy processing something, not that it is down. Defaults to
+   * PROBE_TIMEOUT_SECONDS (10). Not user-configurable on purpose: it is a
+   * property of the probe, not a preference.
+   */
+  probeTimeoutMs?: number;
   fetchImpl?: typeof fetch;
 }
 
@@ -62,7 +80,18 @@ interface ChatRequest {
 
 /** Everything the client needs to talk to one server. */
 interface Transport {
-  request(path: string, init: RequestInit, signal: AbortSignal): Promise<Response>;
+  /**
+   * Perform one request. `timeoutMs` bounds the wait for the response headers
+   * (the probe path: /models, /props). `idleTimeoutMs`, when given, bounds the
+   * wait for the FIRST byte of a streaming body and is then handed to
+   * `readSseStream` to keep bounding silence between chunks.
+   */
+  request(
+    path: string,
+    init: RequestInit,
+    signal: AbortSignal,
+    timeouts: { timeoutMs: number; idleTimeoutMs?: number },
+  ): Promise<Response>;
   headers(): Record<string, string>;
 }
 
@@ -76,8 +105,6 @@ function rootOf(baseUrl: string): string {
 }
 
 function createTransport(options: OpenAiClientOptions, doFetch: typeof fetch): Transport {
-  const timeoutMs = options.timeoutMs ?? 120_000;
-
   const url = (path: string): string => {
     // Absolute URLs (used for the root /props probe) pass through unchanged.
     if (/^https?:\/\//i.test(path)) return path;
@@ -131,9 +158,20 @@ function createTransport(options: OpenAiClientOptions, doFetch: typeof fetch): T
     path: string,
     init: RequestInit,
     signal: AbortSignal,
+    timeouts: { timeoutMs: number; idleTimeoutMs?: number },
   ): Promise<Response> => {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    // Set when OUR timer fires, so a fetch rejection can be told apart from a
+    // caller abort and from a genuine connection refusal.
+    let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const onTimeout = (): void => {
+      timedOut = true;
+      controller.abort();
+    };
+    timer = setTimeout(onTimeout, timeouts.timeoutMs);
+
     const onAbort = (): void => controller.abort();
     signal.addEventListener('abort', onAbort, { once: true });
 
@@ -141,6 +179,13 @@ function createTransport(options: OpenAiClientOptions, doFetch: typeof fetch): T
     try {
       response = await doFetch(url(path), { ...init, signal: controller.signal });
     } catch (error) {
+      if (timedOut) {
+        throw new ModelError(
+          'server-slow',
+          `The server did not start a response within ${Math.round(timeouts.timeoutMs / 1000)}s. It may still be processing a long prompt — this is not the same as being unreachable.`,
+          true,
+        );
+      }
       if (signal.aborted) {
         throw new DOMException('Aborted', 'AbortError');
       }
@@ -151,7 +196,7 @@ function createTransport(options: OpenAiClientOptions, doFetch: typeof fetch): T
         true,
       );
     } finally {
-      clearTimeout(timer);
+      if (timer !== undefined) clearTimeout(timer);
       signal.removeEventListener('abort', onAbort);
     }
 
@@ -227,10 +272,40 @@ function parseChunk(payload: string): { chunk?: StreamChunk; usage?: StreamUsage
   return result;
 }
 
-/** Parse an SSE body into chunks, stopping when the signal is aborted. */
+/**
+ * One complete SSE line's worth of work: parse it, collect any chunk or usage,
+ * and report whether the stream is over (`[DONE]`). Extracted from
+ * `readSseStream` to keep that function's complexity down.
+ */
+function consumeLine(
+  line: string,
+  state: { usage: StreamUsage | undefined },
+): { chunk?: StreamChunk; done: boolean } {
+  if (line.length === 0 || line.startsWith(':')) return { done: false };
+  if (!line.startsWith('data:')) return { done: false };
+
+  const payload = line.slice(5).trim();
+  const parsed = parseChunk(payload);
+  if (parsed.chunk) return { chunk: parsed.chunk, done: false };
+  if (parsed.usage) state.usage = parsed.usage;
+  return { done: payload === '[DONE]' };
+}
+
+/**
+ * Parse an SSE body into chunks, stopping when the signal is aborted.
+ *
+ * `idleTimeoutMs` bounds SILENCE, not total time: the timer is (re)armed after
+ * every read that produced bytes, so a slow but progressing reply is never cut
+ * off (stage 1.5 item 4). A stall longer than that aborts the read and raises
+ * `server-slow`, which the UI shows as "still processing" rather than
+ * "unreachable". The caller's own signal still wins: aborting it ends the
+ * stream quietly, exactly as before (DESIGN.md section 5, one signal reaches
+ * everything).
+ */
 async function* readSseStream(
   response: Response,
   signal: AbortSignal,
+  idleTimeoutMs?: number,
 ): AsyncGenerator<StreamChunk, StreamUsage | undefined> {
   const reader = response.body?.getReader();
   if (!reader) {
@@ -238,16 +313,39 @@ async function* readSseStream(
   }
 
   const decoder = new TextDecoder();
-  let buffer = '';
-  let usage: StreamUsage | undefined;
+  const state: { usage: StreamUsage | undefined } = { usage: undefined };
+
+  // Idle-timeout plumbing. `stalled` is set only by our own timer, so the
+  // catch below can tell a stall apart from a user abort.
+  let stalled = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const controller = idleTimeoutMs === undefined ? undefined : new AbortController();
+  const onIdle = (): void => {
+    stalled = true;
+    controller?.abort();
+  };
+  const arm = (): void => {
+    if (controller === undefined || idleTimeoutMs === undefined) return;
+    if (timer !== undefined) clearTimeout(timer);
+    timer = setTimeout(onIdle, idleTimeoutMs);
+  };
+  const onCallerAbort = (): void => controller?.abort();
+  if (controller !== undefined) {
+    signal.addEventListener('abort', onCallerAbort, { once: true });
+    arm();
+  }
 
   try {
+    let buffer = '';
     for (;;) {
       if (signal.aborted) {
         throw new DOMException('Aborted', 'AbortError');
       }
-      const { done, value } = await reader.read();
+      const { done, value } = await readWithIdleTimeout(reader, controller?.signal);
       if (done) break;
+      // Any bytes at all reset the silence timer — including SSE keep-alive
+      // comments, which are traffic even when they carry no chunk.
+      arm();
       buffer += decoder.decode(value, { stream: true });
 
       let newlineIndex = buffer.indexOf('\n');
@@ -256,20 +354,54 @@ async function* readSseStream(
         buffer = buffer.slice(newlineIndex + 1);
         newlineIndex = buffer.indexOf('\n');
 
-        if (line.length === 0 || line.startsWith(':')) continue;
-        if (!line.startsWith('data:')) continue;
-
-        const parsed = parseChunk(line.slice(5).trim());
-        if (parsed.chunk) yield parsed.chunk;
-        if (parsed.usage) usage = parsed.usage;
-        if (line.slice(5).trim() === '[DONE]') return usage;
+        const consumed = consumeLine(line, state);
+        if (consumed.chunk) yield consumed.chunk;
+        if (consumed.done) return state.usage;
       }
     }
+  } catch (error) {
+    if (stalled) {
+      throw new ModelError(
+        'server-slow',
+        `The server stopped sending data for more than ${Math.round((idleTimeoutMs ?? 0) / 1000)}s. It may still be processing a long prompt — this is not the same as being unreachable.`,
+        true,
+      );
+    }
+    throw error;
   } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    signal.removeEventListener('abort', onCallerAbort);
     await reader.cancel().catch(() => undefined);
   }
 
-  return usage;
+  return state.usage;
+}
+
+/**
+ * One `reader.read()` that gives up when `idleSignal` fires. A read cannot be
+ * interrupted directly, so the abort is observed with a race: whichever
+ * settles first wins, and the losing promise is left to settle on its own
+ * (the reader is cancelled by the caller's `finally`).
+ */
+async function readWithIdleTimeout(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  idleSignal: AbortSignal | undefined,
+): Promise<{ done: boolean; value?: Uint8Array }> {
+  const reading = reader.read();
+  if (idleSignal === undefined) return reading;
+
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = (): void => reject(new DOMException('Aborted', 'AbortError'));
+    if (idleSignal.aborted) onAbort();
+    else idleSignal.addEventListener('abort', onAbort, { once: true });
+  });
+
+  try {
+    return await Promise.race([reading, aborted]);
+  } finally {
+    if (onAbort !== undefined) idleSignal.removeEventListener('abort', onAbort);
+  }
 }
 
 function tryJson(payload: string): unknown {
@@ -284,12 +416,18 @@ export function createOpenAiClient(options: OpenAiClientOptions): ModelClient {
   const doFetch = options.fetchImpl ?? fetch;
   const transport = createTransport(options, doFetch);
 
+  const idleTimeoutMs = (options.idleTimeoutSeconds ?? IDLE_TIMEOUT_DEFAULT_SECONDS) * 1000;
+  const probeTimeoutMs = options.probeTimeoutMs ?? PROBE_TIMEOUT_SECONDS * 1000;
+
   return {
     async listModels(signal: AbortSignal): Promise<string[]> {
+      // Probes get the SHORT timeout: /models answers near-instantly on a
+      // reachable server, so a slow answer means the server is busy, not down.
       const response = await transport.request(
         '/models',
         { method: 'GET', headers: transport.headers() },
         signal,
+        { timeoutMs: probeTimeoutMs },
       );
       const parsed = modelsResponseSchema.safeParse(await response.json());
       if (!parsed.success) {
@@ -305,9 +443,10 @@ export function createOpenAiClient(options: OpenAiClientOptions): ModelClient {
       // fallback. Best effort overall: proxies may not pass /props through at all
       // (DESIGN.md section 4), and the UI always allows a manual context size.
       //
-      // Each candidate goes through the same transport.request path, so a short
-      // per-request timeout can be applied here later (stage 1.5 item 4) without
-      // restructuring this probe.
+      // Stage 1.5 item 4: each candidate carries the SHORT probe timeout, so a
+      // busy server cannot hang the settings UI. A probe timeout is reported as
+      // `server-slow` and is NOT swallowed here — the caller needs to know the
+      // server was reached but busy, which is different from "no /props".
       void model;
       const candidates: string[] = [];
       for (const base of [rootOf(options.baseUrl), options.baseUrl.replace(/\/+$/, '')]) {
@@ -321,12 +460,19 @@ export function createOpenAiClient(options: OpenAiClientOptions): ModelClient {
             candidate,
             { method: 'GET', headers: transport.headers() },
             signal,
+            { timeoutMs: probeTimeoutMs },
           );
           const size = readContextSize(await response.json());
           if (size !== undefined) return size;
         } catch (error) {
-          // An unreachable server cannot answer at either location — rethrow.
-          if (error instanceof ModelError && error.kind === 'server-unreachable') throw error;
+          // An unreachable OR busy server cannot answer at either location —
+          // rethrow so the caller can distinguish the two.
+          if (
+            error instanceof ModelError &&
+            (error.kind === 'server-unreachable' || error.kind === 'server-slow')
+          ) {
+            throw error;
+          }
           // Otherwise (404, bad JSON, no context size in the body) try the next
           // location; after all candidates fail the caller sees undefined.
         }
@@ -346,13 +492,18 @@ export function createOpenAiClient(options: OpenAiClientOptions): ModelClient {
       };
       if (req.temperature !== undefined) body.temperature = req.temperature;
 
+      // The response-START wait for a chat request is the IDLE timeout, not the
+      // short probe timeout: with a very long prompt llama.cpp withholds the
+      // response headers until the first token, which can legitimately take
+      // minutes. Aborting that at 10 s would report a working server as broken.
       const response = await transport.request(
         '/chat/completions',
         { method: 'POST', headers: transport.headers(), body: JSON.stringify(body) },
         signal,
+        { timeoutMs: idleTimeoutMs, idleTimeoutMs },
       );
 
-      const usage = yield* readSseStream(response, signal);
+      const usage = yield* readSseStream(response, signal, idleTimeoutMs);
       return usage;
     },
   };

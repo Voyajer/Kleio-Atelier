@@ -61,6 +61,9 @@ function startupSettingsCommand(): Command {
           ...(loaded.config.contextSize !== undefined
             ? { contextSize: loaded.config.contextSize }
             : {}),
+          ...(loaded.config.idleTimeoutSeconds !== undefined
+            ? { idleTimeoutSeconds: loaded.config.idleTimeoutSeconds }
+            : {}),
         },
       },
     };

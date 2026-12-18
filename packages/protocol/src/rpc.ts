@@ -38,6 +38,7 @@ export const failureResultSchema = z.object({
   ok: z.literal(false),
   code: z.enum([
     'server-unreachable',
+    'server-slow',
     'model-loading',
     'model-not-found',
     'unauthorized',

@@ -49,6 +49,7 @@ export const turnFinishedEventSchema = eventBaseSchema.extend({
 /** Machine-readable error codes the UI can special-case. */
 export const errorCodeSchema = z.enum([
   'server-unreachable',
+  'server-slow',
   'model-loading',
   'model-not-found',
   'unauthorized',
@@ -69,7 +70,14 @@ export const errorEventSchema = eventBaseSchema.extend({
   retryable: z.boolean(),
 });
 
-/** Status change worth showing: connecting, streaming, idle. */
+/**
+ * Status change worth showing: connecting, streaming, idle.
+ *
+ * Note (stage 1.5 item 4): the "unreachable vs still processing" distinction is
+ * carried by the ERROR code (`server-slow` vs `server-unreachable`) and the
+ * event message, not by a new status value — the status enum describes the turn
+ * lifecycle, and a timeout is a failure of the current turn, not a new phase.
+ */
 export const statusEventSchema = eventBaseSchema.extend({
   type: z.literal('status'),
   status: z.enum(['connecting', 'streaming', 'idle', 'stopped']),

@@ -1,10 +1,21 @@
 import { useEffect, useState } from 'react';
-import type { ConnectionConfig } from '@kleio/protocol';
+import {
+  IDLE_TIMEOUT_DEFAULT_SECONDS,
+  IDLE_TIMEOUT_MAX_SECONDS,
+  IDLE_TIMEOUT_MIN_SECONDS,
+  type ConnectionConfig,
+  type ConnectionState,
+} from '@kleio/protocol';
 
 export interface SettingsFormProps {
   config: ConnectionConfig | undefined;
   models: string[];
   detectedContextSize: number | undefined;
+  /**
+   * The last probe's connection state, used to tell "server not reached"
+   * apart from "server reached but still processing" (stage 1.5 item 4).
+   */
+  connectionState: ConnectionState | undefined;
   /**
    * True when the probe reached the server but no context size could be read
    * (llama.cpp's /props may not be passed through — DESIGN.md section 4). The
@@ -31,11 +42,12 @@ export interface SettingsFormProps {
 }
 
 /** What the form holds while the user is typing. Empty string means "not set". */
-interface Draft {
+export interface Draft {
   baseUrl: string;
   model: string;
   temperature: string;
   contextSize: string;
+  idleTimeoutSeconds: string;
 }
 
 const EMPTY_DRAFT: Draft = {
@@ -43,6 +55,7 @@ const EMPTY_DRAFT: Draft = {
   model: '',
   temperature: '',
   contextSize: '',
+  idleTimeoutSeconds: '',
 };
 
 function toDraft(config: ConnectionConfig | undefined): Draft {
@@ -52,6 +65,8 @@ function toDraft(config: ConnectionConfig | undefined): Draft {
     model: config.model,
     temperature: config.temperature === undefined ? '' : String(config.temperature),
     contextSize: config.contextSize === undefined ? '' : String(config.contextSize),
+    idleTimeoutSeconds:
+      config.idleTimeoutSeconds === undefined ? '' : String(config.idleTimeoutSeconds),
   };
 }
 
@@ -80,6 +95,19 @@ export function draftToConfig(draft: Draft): ConnectionConfig {
     config.contextSize = contextSize;
   }
 
+  // Idle timeout: whole seconds inside the protocol's bounds. Blank, non-numeric
+  // or out-of-range values are dropped so the default (300 s) applies rather
+  // than sending something the core would reject (stage 1.5 item 4).
+  const idleTimeoutSeconds = Number(draft.idleTimeoutSeconds);
+  if (
+    draft.idleTimeoutSeconds.trim().length > 0 &&
+    Number.isInteger(idleTimeoutSeconds) &&
+    idleTimeoutSeconds >= IDLE_TIMEOUT_MIN_SECONDS &&
+    idleTimeoutSeconds <= IDLE_TIMEOUT_MAX_SECONDS
+  ) {
+    config.idleTimeoutSeconds = idleTimeoutSeconds;
+  }
+
   return config;
 }
 
@@ -87,6 +115,7 @@ export function SettingsForm({
   config,
   models,
   detectedContextSize,
+  connectionState,
   contextSizeDetectionFailed,
   reachable,
   hasApiKey,
@@ -130,7 +159,11 @@ export function SettingsForm({
         <header>
           <h2>Settings</h2>
           <span className={`probe ${reachable ? 'probe-ok' : 'probe-bad'}`}>
-            {reachable ? 'Server reachable' : 'Server not reached yet'}
+            {reachable
+              ? 'Server reachable'
+              : connectionState?.probeTimedOut
+                ? 'Server is still processing a request'
+                : 'Server not reached yet'}
           </span>
         </header>
 
@@ -220,6 +253,21 @@ export function SettingsForm({
         {detectedContextSize === undefined && contextSizeDetectionFailed === true && (
           <p className="settings-hint">Couldn't detect the context size. Enter it manually.</p>
         )}
+
+        <label>
+          Idle timeout (seconds)
+          <input
+            value={draft.idleTimeoutSeconds}
+            onChange={(event) => set('idleTimeoutSeconds', event.target.value)}
+            placeholder={`default: ${IDLE_TIMEOUT_DEFAULT_SECONDS}`}
+            inputMode="numeric"
+          />
+        </label>
+        <p className="settings-hint">
+          How long the server may stay silent before a reply is treated as stalled. The timer resets
+          on every chunk, so a slow reply is not cut off. Between {IDLE_TIMEOUT_MIN_SECONDS} and{' '}
+          {IDLE_TIMEOUT_MAX_SECONDS} seconds.
+        </p>
 
         {message && <p className="settings-message">{message}</p>}
 

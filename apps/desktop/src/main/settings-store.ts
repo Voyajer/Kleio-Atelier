@@ -65,6 +65,9 @@ export function loadSettings(filePath: string): SettingsFileResult {
     model: persisted.model,
     ...(persisted.temperature !== undefined ? { temperature: persisted.temperature } : {}),
     ...(persisted.contextSize !== undefined ? { contextSize: persisted.contextSize } : {}),
+    ...(persisted.idleTimeoutSeconds !== undefined
+      ? { idleTimeoutSeconds: persisted.idleTimeoutSeconds }
+      : {}),
   };
   return { kind: 'loaded', config };
 }

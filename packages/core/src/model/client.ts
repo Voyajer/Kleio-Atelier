@@ -39,6 +39,7 @@ export interface ModelClient {
 /** Error codes the UI understands. Kept next to the client that produces them. */
 export type ModelErrorKind =
   | 'server-unreachable'
+  | 'server-slow'
   | 'model-loading'
   | 'model-not-found'
   | 'unauthorized'

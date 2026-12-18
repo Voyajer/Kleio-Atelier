@@ -80,6 +80,9 @@ export function toConnectionConfig(raw: unknown): SettingsLoadResult {
       model: persisted.model,
       ...(persisted.temperature !== undefined ? { temperature: persisted.temperature } : {}),
       ...(persisted.contextSize !== undefined ? { contextSize: persisted.contextSize } : {}),
+      ...(persisted.idleTimeoutSeconds !== undefined
+        ? { idleTimeoutSeconds: persisted.idleTimeoutSeconds }
+        : {}),
     },
   };
 }
@@ -111,6 +114,9 @@ export function toPersistedConfig(config: ConnectionConfig): PersistedConnection
   };
   if (config.temperature !== undefined) persisted.temperature = config.temperature;
   if (config.contextSize !== undefined) persisted.contextSize = config.contextSize;
+  if (config.idleTimeoutSeconds !== undefined) {
+    persisted.idleTimeoutSeconds = config.idleTimeoutSeconds;
+  }
   return persisted;
 }
 

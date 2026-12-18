@@ -358,3 +358,92 @@ Record every ambiguity resolution here.
     (run-turn.ts cognitive complexity 30 — item 7, untouched). The untracked
     `Kleio.code-workspace` was NOT committed and NOT touched (autofix was
     scoped to the nine changed files). Nothing pushed (AGENTS.md).
+- Step 1.5-4 (2026-12-18): timeouts — idle timeout for streaming, short
+  timeout for probes, and an "unreachable" vs "still processing" distinction.
+  One commit on `main` (see `git log` for the hash).
+  - **The bug:** the single 120 s `timeoutMs` covered only the wait for
+    response headers, and every timeout abort was mapped to
+    `server-unreachable`. A long prompt whose headers llama.cpp withholds until
+    the first token was therefore reported as an unreachable server, and a
+    stall _during_ body streaming was not covered by any timer at all.
+  - **Three timeouts, three meanings** (`packages/core/src/model/openai-client.ts`):
+    - Response-start for `/chat/completions` uses the IDLE timeout (not a
+      short one): a server withholding headers until the first token is still
+      working.
+    - Idle timeout bounds SILENCE, default 300 s, re-armed after every read
+      that produced bytes (including SSE keep-alive comments), so a
+      slow-but-progressing reply is never cut off. 200k tokens at ~400 tok/s is
+      ~8 minutes of work, but 300 s of silence is a stall.
+    - Probe timeout for `/models` and `/props`: 10 s, fixed, NOT configurable —
+      these answer near-instantly, so a slow answer means "busy", and a hung
+      probe must not freeze the settings UI.
+  - **Composition with the caller's signal (DESIGN.md §5):** both timers abort
+    an INTERNAL controller chained to the caller's signal, as before. A
+    user-initiated abort still yields a quiet `AbortError`; a local flag
+    (`timedOut` in `request`, `stalled` in `readSseStream`) is what distinguishes
+    our timer from the caller. One signal still reaches everything.
+  - **New error code `server-slow`** added to `errorCodeSchema` (events.ts) and
+    the failure-result enum (rpc.ts). Rationale: "we gave up waiting" is a
+    different fact for the user than "the connection was refused", and
+    reusing `server-unreachable` reproduces the reported bug. Additive: the
+    command-result union ordering is untouched and every exhaustive mapper was
+    checked (agent-service probe + list-models, run-turn, ChatView label chain,
+    chat-store). `ChatView` labels it "Server is still working".
+    HONESTY: from outside `fetch`, a refused TCP connection and a withheld
+    header are NOT cleanly distinguishable — both reject the fetch promise and
+    the DOMException names are not stable across engines. What IS reliably
+    detectable is our own timer firing, so `server-slow` means "we gave up
+    waiting" and a genuine refusal still maps to `server-unreachable`. Stated
+    plainly in `docs/decisions/002-timeout-semantics.md` rather than overclaimed.
+  - **New optional `probeTimedOut` on `connectionStateSchema`**, set by
+    `agent-service.ts` when the probe failed with `server-slow`. The settings
+    header then reads "Server is still processing a request" instead of "Server
+    not reached yet". Chosen over a new `status` enum value: status describes
+    the turn lifecycle, and a timeout is a failure of the current turn.
+  - **The setting:** `idleTimeoutSeconds` on `connectionConfigSchema` AND
+    `persistedConfigSchema` (protocol/src/connection.ts), integer 10–3600
+    (`IDLE_TIMEOUT_MIN_SECONDS` / `IDLE_TIMEOUT_MAX_SECONDS`, default
+    `IDLE_TIMEOUT_DEFAULT_SECONDS` = 300, probe `PROBE_TIMEOUT_SECONDS` = 10).
+    Lives on the CONNECTION config, not the model profile: it bounds the
+    server's network behaviour, a property of the provider endpoint
+    (DESIGN.md §4 separates providers from the per-model profile). Persisted to
+    `<userData>/settings.json` through the existing item-1 path
+    (`toConnectionConfig` / `toPersistedConfig` in core, `loadSettings` /
+    `saveSettings` in main, `apply-settings` at startup), edited in
+    `SettingsForm.tsx` with a hint naming the default and the bounds. Out-of-
+    range values are REJECTED by the schema, not clamped, so a bad file is
+    reported instead of silently defaulted. `clientFor()` passes it to
+    `createOpenAiClient`; `fake-connection.ts` mirrors it.
+  - **Complexity refactors (no behaviour change):** `readSseStream` exceeded
+    the lint budget after the idle plumbing, so per-line parsing moved to a
+    `consumeLine` helper; `fake-connection.ts` `send()` likewise, so the
+    `apply-settings` branch moved to `applySettingsCommand`. Both are
+    extractions only. (run-turn.ts's pre-existing warning is item 7, untouched.)
+  - **Tests:** +9 (141 total in 11 files, baseline was 132).
+    - openai-client.test.ts (15→20): a REAL `node:http` server on an ephemeral
+      port withholds response headers for 150 ms on both `/v1/chat/completions`
+      and `/props` (exactly llama.cpp's slow-prompt behaviour, real socket):
+      a 50 ms idle timeout reports `server-slow` (retryable, message does not
+      say "cannot reach"); a 2 s idle timeout delivers the reply intact (the
+      regression the user reported); a stubbed fetch whose body goes silent
+      mid-stream is reported as `server-slow` "stopped sending data" (the case
+      no timer covered before); a 20 ms probe timeout on the slow `/props`
+      route reports `server-slow` instead of swallowing it; `/models` still
+      answers instantly on the same server.
+    - settings-store.test.ts (9→10): idle timeout survives the persisted round
+      trip; 0, -5, 1.5 and 999999 are rejected as a corrupt file.
+    - settings.test.tsx (18→21): the field is editable and saves; blank,
+      fractional and out-of-range values are dropped by `draftToConfig`; the
+      hint names the bounds.
+  - **Decision write-up:** `docs/decisions/002-timeout-semantics.md` records
+    the three timeouts, why the setting is on the connection config, why a new
+    error code instead of reusing `server-unreachable`, and the honest limit of
+    what is detectable from outside `fetch`.
+  - **Not verified in this environment:** real Unsloth Studio / llama.cpp
+    behaviour under a genuinely long prompt (no server running here); whether a
+    proxy buffers SSE in a way that defeats the idle timer. The fake server
+    covers the socket-level behaviour, not a real engine.
+  - `pnpm check` passes (141 tests, ~1.0 s); the one pre-existing warning
+    remains (run-turn.ts cognitive complexity 30 — item 7, untouched). The
+    untracked `Kleio.code-workspace` was NOT committed and NOT touched
+    (autofix was scoped to the changed files). Nothing pushed (AGENTS.md).

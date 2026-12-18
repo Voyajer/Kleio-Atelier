@@ -52,13 +52,15 @@ function ErrorBanner({
   const label =
     error.code === 'server-unreachable'
       ? 'Server not reachable'
-      : error.code === 'model-loading'
-        ? 'Model is loading'
-        : error.code === 'unauthorized'
-          ? 'Server rejected the API key'
-          : error.code === 'model-not-found'
-            ? 'Model not found'
-            : 'Problem';
+      : error.code === 'server-slow'
+        ? 'Server is still working'
+        : error.code === 'model-loading'
+          ? 'Model is loading'
+          : error.code === 'unauthorized'
+            ? 'Server rejected the API key'
+            : error.code === 'model-not-found'
+              ? 'Model not found'
+              : 'Problem';
 
   return (
     <div className={`error-banner error-${error.code}`} role="alert">

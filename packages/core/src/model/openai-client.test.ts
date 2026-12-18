@@ -1,4 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { once } from 'node:events';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { ModelError, type ModelClient } from './client.js';
 import { llamaCppProps, llamaCppPropsWithoutContext } from './fixtures/props.js';
@@ -255,5 +259,150 @@ describe('createOpenAiClient', () => {
     // Either an AbortError or a clean end; both mean "no more chunks".
     const ended = second instanceof Error ? second.name === 'AbortError' : second.done === true;
     expect(ended).toBe(true);
+  });
+});
+
+/**
+ * Timeouts (stage 1.5 item 4).
+ *
+ * The first two tests use a REAL node:http server on an ephemeral port, so the
+ * delayed-first-byte case exercises actual socket behaviour rather than a
+ * fetch stub: the server holds the response open (headers withheld, exactly as
+ * llama.cpp does while it digests a long prompt) and then either sends a chunk
+ * or stays silent. The mid-stream stall test uses a stubbed fetch whose body
+ * simply stops producing bytes, because the interesting part there is the
+ * reset rule, not the socket.
+ *
+ * Timeouts are kept short (tens of milliseconds) so the suite stays fast.
+ */
+describe('timeouts', () => {
+  let server: Server;
+  let baseUrl: string;
+  /** Resolved once the slow routes have written their (late) answer. */
+  let slowResponded: Promise<void>;
+  let resolveSlowResponded: (() => void) | undefined;
+
+  beforeAll(async () => {
+    slowResponded = new Promise<void>((resolve) => {
+      resolveSlowResponded = resolve;
+    });
+
+    server = createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://localhost');
+
+      if (url.pathname === '/v1/models') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ data: [{ id: 'm' }] }));
+        return;
+      }
+
+      if (url.pathname === '/v1/chat/completions' || url.pathname === '/props') {
+        // Delayed first byte: hold the response open for 150 ms before any
+        // header or body byte is written. A 50 ms timeout must fire first;
+        // a generous one must not.
+        setTimeout(() => {
+          if (url.pathname === '/v1/chat/completions') {
+            res.writeHead(200, { 'content-type': 'text/event-stream' });
+            res.write('data: {"choices":[{"delta":{"content":"late"}}]}\n\n');
+            res.write('data: [DONE]\n\n');
+          } else {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify(llamaCppProps));
+          }
+          res.end();
+          resolveSlowResponded?.();
+        }, 150);
+        return;
+      }
+
+      res.writeHead(404);
+      res.end();
+    });
+
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (address === null || typeof address === 'string') {
+      throw new Error('test server did not bind a port');
+    }
+    baseUrl = `http://127.0.0.1:${String((address as AddressInfo).port)}/v1`;
+  });
+
+  afterAll(async () => {
+    server.close();
+    await once(server, 'close');
+  });
+
+  it('reports a delayed first byte as server-slow, not unreachable', async () => {
+    // 50 ms idle timeout against a server that starts after 150 ms.
+    const client = createOpenAiClient({ baseUrl, idleTimeoutSeconds: 0.05 });
+    const error = await collect(client, new AbortController().signal).catch(
+      (cause: unknown) => cause,
+    );
+    expect(error).toBeInstanceOf(ModelError);
+    expect((error as ModelError).kind).toBe('server-slow');
+    expect((error as ModelError).retryable).toBe(true);
+    // The message must not claim the server is down.
+    expect((error as ModelError).message).not.toMatch(/cannot reach/i);
+    await slowResponded;
+  });
+
+  it('does NOT time out a slow-but-alive response when the timeout is generous', async () => {
+    // Same server, 2 s idle timeout: the 150 ms delay is well within it, so
+    // the reply must arrive intact. This is the regression the user reported.
+    const client = createOpenAiClient({ baseUrl, idleTimeoutSeconds: 2 });
+    await expect(collect(client, new AbortController().signal)).resolves.toEqual(['text:late']);
+  });
+
+  it('aborts a stream that goes silent mid-body, and says so', async () => {
+    // A stubbed fetch whose body produces one chunk and then nothing at all.
+    // The idle timer must fire during that silence and report a stall — the
+    // case the old code did not handle at all (no timeout covered the body).
+    const impl = (async () => {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller): void {
+          const encoder = new TextEncoder();
+          controller.enqueue(
+            encoder.encode('data: {"choices":[{"delta":{"content":"first"}}]}\n\n'),
+          );
+          // Then silence: the stream is never closed and sends no more bytes.
+        },
+      });
+      return new Response(stream, { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const client = createOpenAiClient({
+      baseUrl: 'http://x/v1',
+      idleTimeoutSeconds: 0.05,
+      fetchImpl: impl,
+    });
+    const stream = client.stream({ messages: [], model: 'm' }, new AbortController().signal);
+
+    const first = await stream.next();
+    expect(first.done).toBe(false);
+    expect(first.value).toMatchObject({ kind: 'text', text: 'first' });
+
+    const second = await stream.next().catch((cause: unknown) => cause);
+    expect(second).toBeInstanceOf(ModelError);
+    expect((second as ModelError).kind).toBe('server-slow');
+    expect((second as ModelError).message).toMatch(/stopped sending data/i);
+  });
+
+  it('keeps the short probe timeout from hanging on a busy server', async () => {
+    // A 20 ms probe timeout against the 150 ms /props route: the probe must
+    // give up quickly and say the server is busy, not "no context size".
+    const client = createOpenAiClient({ baseUrl, probeTimeoutMs: 20 });
+    const error = await client
+      .detectContextSize('m', new AbortController().signal)
+      .catch((cause: unknown) => cause);
+    expect(error).toBeInstanceOf(ModelError);
+    expect((error as ModelError).kind).toBe('server-slow');
+    await slowResponded;
+  });
+
+  it('still answers /models instantly on the same server', async () => {
+    // The short probe timeout must not interfere with a server that answers.
+    const client = createOpenAiClient({ baseUrl });
+    await expect(client.listModels(new AbortController().signal)).resolves.toEqual(['m']);
   });
 });

@@ -19,6 +19,7 @@ const FULL_CONFIG: ConnectionConfig = {
   model: 'qwen3',
   temperature: 0.7,
   contextSize: 8192,
+  idleTimeoutSeconds: 300,
 };
 
 describe('toConnectionConfig', () => {
@@ -33,6 +34,7 @@ describe('toConnectionConfig', () => {
       model: 'qwen3',
       temperature: 0.7,
       contextSize: 8192,
+      idleTimeoutSeconds: 300,
     });
 
     expect('settings' in result).toBe(true);
@@ -41,6 +43,26 @@ describe('toConnectionConfig', () => {
       expect(result.settings.model).toBe('qwen3');
       expect(result.settings.temperature).toBe(0.7);
       expect(result.settings.contextSize).toBe(8192);
+      expect(result.settings.idleTimeoutSeconds).toBe(300);
+    }
+  });
+
+  it('rejects an idle timeout outside the allowed bounds', () => {
+    // Zero or negative would mean "abort instantly"; a fractional or enormous
+    // value is not a stall detector. All are refused rather than clamped, so
+    // the user hears about a bad file instead of silently getting a default.
+    for (const bad of [0, -5, 1.5, 999_999]) {
+      const result = toConnectionConfig({
+        provider: {
+          id: 'unsloth',
+          name: 'Unsloth Studio',
+          type: 'openai-compatible',
+          baseUrl: 'http://localhost:8888/v1',
+        },
+        model: 'qwen3',
+        idleTimeoutSeconds: bad,
+      });
+      expect('settingsProblem' in result).toBe(true);
     }
   });
 
@@ -131,6 +153,7 @@ describe('toPersistedConfig', () => {
     expect(persisted.model).toBe('qwen3');
     expect(persisted.temperature).toBe(0.7);
     expect(persisted.contextSize).toBe(8192);
+    expect(persisted.idleTimeoutSeconds).toBe(300);
     // The whole point: no API key in the persisted shape.
     expect('apiKey' in persisted.provider).toBe(false);
   });
@@ -148,6 +171,7 @@ describe('toPersistedConfig', () => {
 
     expect(persisted.temperature).toBeUndefined();
     expect(persisted.contextSize).toBeUndefined();
+    expect(persisted.idleTimeoutSeconds).toBeUndefined();
   });
 });
 

@@ -130,6 +130,9 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     return createOpenAiClient({
       baseUrl: cfg.provider.baseUrl,
       ...(apiKey ? { apiKey } : {}),
+      ...(cfg.idleTimeoutSeconds !== undefined
+        ? { idleTimeoutSeconds: cfg.idleTimeoutSeconds }
+        : {}),
     });
   };
 
@@ -152,11 +155,17 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     } catch (error) {
       const kind = error instanceof ModelError ? error.kind : 'unknown';
       const message = error instanceof Error ? error.message : String(error);
+      // A probe that TIMED OUT means the server is reachable but busy (it may
+      // be processing a long prompt), which is a different story for the user
+      // than a refused connection. Flagged separately so the UI can say so
+      // (stage 1.5 item 4).
+      const timedOut = kind === 'server-slow';
       const next: ConnectionState = {
         reachable: false,
         models: [],
         error: message,
         contextSizeDetectionFailed: true,
+        ...(timedOut ? { probeTimedOut: true } : {}),
       };
       state = next;
       emitFor(chatId, {
@@ -230,6 +239,9 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
           : {}),
         ...(loaded.settings.contextSize !== undefined
           ? { contextSize: loaded.settings.contextSize }
+          : {}),
+        ...(loaded.settings.idleTimeoutSeconds !== undefined
+          ? { idleTimeoutSeconds: loaded.settings.idleTimeoutSeconds }
           : {}),
       }),
     );

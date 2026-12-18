@@ -1,17 +1,25 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { IDLE_TIMEOUT_MAX_SECONDS, IDLE_TIMEOUT_MIN_SECONDS } from '@kleio/protocol';
 
-import { draftToConfig, SettingsForm } from './SettingsForm.js';
+import { draftToConfig, SettingsForm, type Draft } from './SettingsForm.js';
+
+/** A draft with every field present; tests override what they care about. */
+function draft(overrides: Partial<Draft> = {}): Draft {
+  return {
+    baseUrl: 'http://localhost:8888/v1',
+    model: '',
+    temperature: '',
+    contextSize: '',
+    idleTimeoutSeconds: '',
+    ...overrides,
+  };
+}
 
 describe('draftToConfig', () => {
   it('drops blank fields so the server default applies', () => {
-    const config = draftToConfig({
-      baseUrl: 'http://localhost:8888/v1',
-      model: 'qwen3',
-      temperature: '',
-      contextSize: '  ',
-    });
+    const config = draftToConfig(draft({ model: 'qwen3', contextSize: '  ' }));
 
     expect('apiKey' in config.provider).toBe(false);
     expect(config.temperature).toBeUndefined();
@@ -20,12 +28,9 @@ describe('draftToConfig', () => {
   });
 
   it('keeps values that were typed', () => {
-    const config = draftToConfig({
-      baseUrl: 'http://localhost:8888/v1',
-      model: 'qwen3',
-      temperature: '0.7',
-      contextSize: '8192',
-    });
+    const config = draftToConfig(
+      draft({ model: 'qwen3', temperature: '0.7', contextSize: '8192' }),
+    );
 
     expect('apiKey' in config.provider).toBe(false);
     expect(config.temperature).toBe(0.7);
@@ -33,24 +38,35 @@ describe('draftToConfig', () => {
   });
 
   it('ignores a non-numeric temperature', () => {
-    const config = draftToConfig({
-      baseUrl: 'http://x/v1',
-      model: 'm',
-      temperature: 'abc',
-      contextSize: '',
-    });
+    const config = draftToConfig(draft({ temperature: 'abc' }));
     expect(config.temperature).toBeUndefined();
   });
 
   it('always sends the provider id and type', () => {
-    const config = draftToConfig({
-      baseUrl: 'http://x/v1',
-      model: 'm',
-      temperature: '',
-      contextSize: '',
-    });
+    const config = draftToConfig(draft());
     expect(config.provider.id).toBe('unsloth');
     expect(config.provider.type).toBe('openai-compatible');
+  });
+
+  it('keeps an idle timeout inside the allowed bounds', () => {
+    const config = draftToConfig(draft({ idleTimeoutSeconds: '45' }));
+    expect(config.idleTimeoutSeconds).toBe(45);
+  });
+
+  it('drops an idle timeout that is blank, fractional or out of bounds', () => {
+    // Zero or negative would mean "abort instantly"; above the maximum is not
+    // a stall detector any more. All of these fall back to the default.
+    expect(draftToConfig(draft({ idleTimeoutSeconds: '0' })).idleTimeoutSeconds).toBeUndefined();
+    expect(draftToConfig(draft({ idleTimeoutSeconds: '-5' })).idleTimeoutSeconds).toBeUndefined();
+    expect(draftToConfig(draft({ idleTimeoutSeconds: '1.5' })).idleTimeoutSeconds).toBeUndefined();
+    expect(
+      draftToConfig(draft({ idleTimeoutSeconds: String(IDLE_TIMEOUT_MAX_SECONDS + 1) }))
+        .idleTimeoutSeconds,
+    ).toBeUndefined();
+    expect(
+      draftToConfig(draft({ idleTimeoutSeconds: String(IDLE_TIMEOUT_MIN_SECONDS - 1) }))
+        .idleTimeoutSeconds,
+    ).toBeUndefined();
   });
 });
 
@@ -62,6 +78,7 @@ describe('SettingsForm', () => {
     config: undefined,
     models: ['qwen3', 'llama'],
     detectedContextSize: undefined,
+    connectionState: undefined,
     contextSizeDetectionFailed: undefined,
     reachable: false,
     hasApiKey: false,
@@ -166,6 +183,22 @@ describe('SettingsForm', () => {
     );
     const field = screen.getByLabelText(/Context size/i) as HTMLInputElement;
     expect(field.value).toBe('2048');
+  });
+
+  it('edits the idle timeout and shows its bounds', () => {
+    const onSave = vi.fn();
+    render(<SettingsForm {...baseProps} onSave={onSave} />);
+
+    const field = screen.getByLabelText(/Idle timeout/i) as HTMLInputElement;
+    fireEvent.change(field, { target: { value: '60' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    const saved = onSave.mock.calls[0]?.[0] as { idleTimeoutSeconds?: number } | undefined;
+    expect(saved?.idleTimeoutSeconds).toBe(60);
+    // The hint tells the user what the default and the bounds are.
+    expect(
+      screen.getByText(new RegExp(`${IDLE_TIMEOUT_MIN_SECONDS} and ${IDLE_TIMEOUT_MAX_SECONDS}`)),
+    ).toBeTruthy();
   });
 
   it('renders the form card inside a single overlay wrapper', () => {
