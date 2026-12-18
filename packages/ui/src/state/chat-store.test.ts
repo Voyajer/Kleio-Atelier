@@ -185,4 +185,54 @@ describe('ChatStore', () => {
     // send() set running: true before dispatching; the failure must clear it.
     expect(state.running).toBe(false);
   });
+
+  it('surfaces a settings-load-failed event as a user-visible error', async () => {
+    // The persisted settings file was corrupt: the core kept the defaults and
+    // emitted an event. The store must show it, not swallow it.
+    const connection = createFakeConnection();
+    const store = new ChatStore(connection, ids);
+    store.attach();
+
+    await connection.send({
+      type: 'apply-settings',
+      agentId: ids.agentId,
+      chatId: ids.chatId,
+      result: { settingsProblem: { code: 'invalid', message: 'Unexpected token' } },
+    });
+
+    const state = store.getState();
+    expect(state.error?.code).toBe('settings-load-failed');
+    expect(state.error?.message).toContain('Saved settings could not be read');
+    expect(state.running).toBe(false);
+  });
+
+  it('applies a persisted config through apply-settings', async () => {
+    const connection = createFakeConnection();
+    const store = new ChatStore(connection, ids);
+    store.attach();
+
+    await connection.send({
+      type: 'apply-settings',
+      agentId: ids.agentId,
+      chatId: ids.chatId,
+      result: {
+        settings: {
+          provider: {
+            id: 'unsloth',
+            name: 'Saved Studio',
+            type: 'openai-compatible',
+            baseUrl: 'http://saved:4321/v1',
+          },
+          model: 'saved-model',
+        },
+      },
+    });
+
+    // get-state must now report the persisted config.
+    const result = await store.load();
+    expect(result.ok).toBe(true);
+    const state = store.getState();
+    expect(state.config?.provider.baseUrl).toBe('http://saved:4321/v1');
+    expect(state.config?.model).toBe('saved-model');
+  });
 });

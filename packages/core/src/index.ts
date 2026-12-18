@@ -1,5 +1,13 @@
 export { runTurn, type RunTurnOptions, type TurnResult } from './agent/run-turn.js';
 export { createFakeModel, type FakeModel, type FakeModelOptions } from './agent/fake-model.js';
+export {
+  serialiseSettings,
+  toConnectionConfig,
+  toPersistedConfig,
+  validateConfig,
+  type SettingsLoadProblem,
+  type SettingsLoadResult,
+} from './settings/settings-store.js';
 export { createInMemoryHistory, type History } from './history/in-memory-history.js';
 export {
   isAbortError,

@@ -2,7 +2,11 @@ import './zod-env.js';
 
 import { z } from 'zod';
 
-import { connectionConfigSchema } from './connection.js';
+import {
+  connectionConfigSchema,
+  persistedConfigSchema,
+  settingsLoadProblemSchema,
+} from './connection.js';
 import { agentIdSchema, chatIdSchema } from './ids.js';
 import { chatMessageSchema } from './messages.js';
 
@@ -52,6 +56,28 @@ export const resetHistoryCommandSchema = commandBaseSchema.extend({
   history: z.array(chatMessageSchema),
 });
 
+/**
+ * Apply the persisted settings the main process read from the settings file at
+ * startup. The core has no file access (DESIGN.md section 3 import boundaries),
+ * so the main process owns the file and hands the result over exactly once,
+ * before any UI command can act on the config:
+ *
+ * - `{settings: config}` — a valid file was read; use it as the connection config.
+ * - `{settingsProblem: …}` — the file was corrupt or unreadable; keep the
+ *   defaults and surface a notice (the core emits a `settings-load-failed`
+ *   event so the UI banner can show it).
+ *
+ * It is NOT part of the command-result union: it is a core-to-main instruction,
+ * not a query, so its result is always the plain `{ok: true}`.
+ */
+export const applySettingsCommandSchema = commandBaseSchema.extend({
+  type: z.literal('apply-settings'),
+  result: z.union([
+    z.object({ settings: persistedConfigSchema }),
+    z.object({ settingsProblem: settingsLoadProblemSchema }),
+  ]),
+});
+
 export const commandSchema = z.discriminatedUnion('type', [
   sendMessageCommandSchema,
   stopCommandSchema,
@@ -61,6 +87,7 @@ export const commandSchema = z.discriminatedUnion('type', [
   getStateCommandSchema,
   testConnectionCommandSchema,
   resetHistoryCommandSchema,
+  applySettingsCommandSchema,
 ]);
 
 export type Command = z.infer<typeof commandSchema>;
@@ -72,3 +99,4 @@ export type ListModelsCommand = z.infer<typeof listModelsCommandSchema>;
 export type GetStateCommand = z.infer<typeof getStateCommandSchema>;
 export type TestConnectionCommand = z.infer<typeof testConnectionCommandSchema>;
 export type ResetHistoryCommand = z.infer<typeof resetHistoryCommandSchema>;
+export type ApplySettingsCommand = z.infer<typeof applySettingsCommandSchema>;

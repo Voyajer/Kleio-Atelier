@@ -2,6 +2,7 @@ import {
   commandSchema,
   connectionConfigSchema,
   coreEventSchema,
+  type ApplySettingsCommand,
   type Command,
   type CommandResult,
   type ConnectionConfig,
@@ -12,6 +13,7 @@ import {
 import { createInMemoryHistory, type History } from '../history/in-memory-history.js';
 import { ModelError, type ModelClient } from '../model/client.js';
 import { createOpenAiClient } from '../model/openai-client.js';
+import { toConnectionConfig } from '../settings/settings-store.js';
 import { runTurn } from './run-turn.js';
 
 /** One chat's worth of state. Stage 1 keeps everything in memory. */
@@ -27,6 +29,12 @@ export interface AgentServiceOptions {
   /** Injected in tests; defaults to a real OpenAI-compatible client. */
   createClient?: (config: ConnectionConfig) => ModelClient;
   agentId?: string;
+  /**
+   * Called after the connection config changes (user save, or the startup
+   * `apply-settings` from the main process). The host uses this to persist the
+   * new config; the core itself never touches the file.
+   */
+  onConfigChange?: (config: ConnectionConfig) => void;
 }
 
 export interface AgentService {
@@ -58,6 +66,11 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
   const chats = new Map<string, ChatState>();
   let config: ConnectionConfig = DEFAULT_CONFIG;
   let state: ConnectionState = { reachable: false, models: [] };
+
+  const applyConfig = (next: ConnectionConfig): void => {
+    config = next;
+    options.onConfigChange?.(next);
+  };
 
   const chatState = (chatId: string): ChatState => {
     const existing = chats.get(chatId);
@@ -167,6 +180,39 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     return { ok: true };
   };
 
+  /**
+   * Apply the result of reading the persisted settings file (see
+   * applySettingsCommandSchema). A valid payload replaces the defaults; a
+   * corrupt or unreadable one keeps them and raises a notice instead of
+   * throwing. Extracted from `handle` to keep its cognitive complexity down.
+   */
+  const applySettings = (chatId: string, result: ApplySettingsCommand['result']): CommandResult => {
+    if ('settingsProblem' in result) {
+      emitFor(chatId, { type: 'settings-load-failed', problem: result.settingsProblem });
+      return { ok: true };
+    }
+    // Re-validate the persisted payload before trusting it, then build the
+    // live config. The persisted shape is a strict subset of the config.
+    const loaded = toConnectionConfig(result.settings);
+    if ('settingsProblem' in loaded) {
+      emitFor(chatId, { type: 'settings-load-failed', problem: loaded.settingsProblem });
+      return { ok: true };
+    }
+    applyConfig(
+      connectionConfigSchema.parse({
+        provider: loaded.settings.provider,
+        model: loaded.settings.model,
+        ...(loaded.settings.temperature !== undefined
+          ? { temperature: loaded.settings.temperature }
+          : {}),
+        ...(loaded.settings.contextSize !== undefined
+          ? { contextSize: loaded.settings.contextSize }
+          : {}),
+      }),
+    );
+    return { ok: true };
+  };
+
   const handle = async (raw: unknown): Promise<CommandResult> => {
     const parsed = commandSchema.safeParse(raw);
     if (!parsed.success) {
@@ -205,10 +251,13 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
             message: 'Connection settings are invalid',
           };
         }
-        config = parsedConfig.data;
+        applyConfig(parsedConfig.data);
         const nextState = await probe(chatId, config);
         return { ok: true, config, state: nextState };
       }
+
+      case 'apply-settings':
+        return applySettings(chatId, command.result);
 
       case 'test-connection': {
         const nextState = await probe(chatId, config);

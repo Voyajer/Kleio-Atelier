@@ -1,13 +1,17 @@
 import { app, BrowserWindow, ipcMain, shell } from 'electron';
 import { join } from 'node:path';
 
+import type { Command, ConnectionConfig } from '@kleio/protocol';
+
 import { CoreProcess } from './core-process.js';
 import { backendName, isEncryptionAvailable, isKeyringBackend, setSecret } from './secrets.js';
+import { loadSettings, saveSettings } from './settings-store.js';
 import { IPC } from '../shared/ipc.js';
 
 /**
- * Electron main process. It owns the window, the core utility process and the
- * secret store. Nothing here belongs to the UI or the core.
+ * Electron main process. It owns the window, the core utility process, the
+ * secret store and the connection-settings file. Nothing here belongs to the
+ * UI or the core.
  */
 
 let mainWindow: BrowserWindow | null = null;
@@ -17,6 +21,66 @@ function hostEntryPath(): string {
   // electron-vite compiles the core host into out/core-host/ next to out/main/.
   // KLEIO_CORE_HOST overrides this, which is what the headless backend probe uses.
   return process.env.KLEIO_CORE_HOST ?? join(__dirname, '../core-host/index.cjs');
+}
+
+/** Where the connection settings file lives. User data only, never the repo. */
+function settingsPath(): string {
+  return join(app.getPath('userData'), 'settings.json');
+}
+
+/**
+ * The `apply-settings` command that carries the persisted config (or the load
+ * problem) to the core at startup. The core has no file access, so the main
+ * process owns the file and hands the result over before any UI command can
+ * act on the config. Ids live in a namespace far from the renderer's so a
+ * response can never be confused with a renderer request.
+ */
+function startupSettingsCommand(): Command {
+  const loaded = loadSettings(settingsPath());
+  if (loaded.kind === 'loaded') {
+    return {
+      type: 'apply-settings',
+      agentId: 'main',
+      chatId: 'main',
+      result: {
+        settings: {
+          provider: { ...loaded.config.provider },
+          model: loaded.config.model,
+          ...(loaded.config.temperature !== undefined
+            ? { temperature: loaded.config.temperature }
+            : {}),
+          ...(loaded.config.contextSize !== undefined
+            ? { contextSize: loaded.config.contextSize }
+            : {}),
+        },
+      },
+    };
+  }
+  if (loaded.kind === 'problem') {
+    return {
+      type: 'apply-settings',
+      agentId: 'main',
+      chatId: 'main',
+      result: { settingsProblem: loaded.problem },
+    };
+  }
+  // Unreachable: the caller only builds this command when the file is not
+  // missing. Kept as an explicit fallback so a future caller cannot send a
+  // half-built command.
+  throw new Error('startupSettingsCommand called for a missing settings file');
+}
+
+/**
+ * Persist a config change to the settings file, atomically. Called by the core
+ * host through the `onConfigChange` hook on every config change. A failure to
+ * write is logged, never thrown into the core.
+ */
+function onConfigChanged(config: ConnectionConfig): void {
+  try {
+    saveSettings(settingsPath(), config);
+  } catch (error) {
+    console.error('[main] failed to save settings:', error);
+  }
 }
 
 function createWindow(): void {
@@ -89,9 +153,19 @@ void app.whenReady().then(() => {
   // Keep user data out of the repo (DESIGN.md section 3).
   app.setPath('userData', join(app.getPath('appData'), 'kleio'));
 
-  core = new CoreProcess(hostEntryPath(), (event) => {
-    mainWindow?.webContents.send(IPC.event, { event });
-  });
+  core = new CoreProcess(
+    hostEntryPath(),
+    (event) => {
+      mainWindow?.webContents.send(IPC.event, { event });
+    },
+    {
+      onConfigChanged,
+      // The persisted config (or the load problem) reaches the core before any
+      // UI command can act on it. A missing file sends no command at all.
+      initialCommands:
+        loadSettings(settingsPath()).kind === 'missing' ? [] : [startupSettingsCommand()],
+    },
+  );
   core.start();
 
   registerIpc();

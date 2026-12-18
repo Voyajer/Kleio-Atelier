@@ -7,6 +7,7 @@ import {
   commandSchema,
   connectionConfigSchema,
   coreEventSchema,
+  persistedConfigSchema,
   rpcRequestSchema,
   rpcResponseSchema,
 } from './index.js';
@@ -100,6 +101,42 @@ describe('connection config', () => {
         temperature: 5,
       }),
     ).toThrow();
+  });
+});
+
+describe('persisted config', () => {
+  it('parses the persisted shape and has no apiKey field', () => {
+    const parsed = persistedConfigSchema.parse({
+      provider: {
+        id: 'unsloth',
+        name: 'Unsloth Studio',
+        type: 'openai-compatible',
+        baseUrl: 'http://localhost:8888/v1',
+      },
+      model: 'qwen3',
+      temperature: 0.7,
+      contextSize: 8192,
+    });
+
+    expect(parsed.provider.baseUrl).toBe('http://localhost:8888/v1');
+    expect(parsed.model).toBe('qwen3');
+    // The persisted shape must never carry a key (DESIGN.md section 4).
+    expect('apiKey' in parsed.provider).toBe(false);
+  });
+
+  it('strips an apiKey that a hand-edited file smuggles in', () => {
+    const parsed = persistedConfigSchema.parse({
+      provider: {
+        id: 'unsloth',
+        name: 'Unsloth Studio',
+        type: 'openai-compatible',
+        baseUrl: 'http://localhost:8888/v1',
+        apiKey: 'sk-leak',
+      },
+      model: 'qwen3',
+    });
+
+    expect('apiKey' in parsed.provider).toBe(false);
   });
 });
 

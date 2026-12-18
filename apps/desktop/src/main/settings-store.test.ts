@@ -1,0 +1,156 @@
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { afterEach, describe, expect, it } from 'vitest';
+import type { ConnectionConfig } from '@kleio/protocol';
+
+import { loadSettings, saveSettings } from './settings-store.js';
+
+/**
+ * The settings file is owned by the main process. These tests use a real temp
+ * directory (no Electron) so the atomic-write and corrupt-file behaviour is
+ * exercised exactly as it is in the app.
+ */
+
+const CONFIG: ConnectionConfig = {
+  provider: {
+    id: 'unsloth',
+    name: 'Unsloth Studio',
+    type: 'openai-compatible',
+    baseUrl: 'http://saved:9999/v1',
+    apiKey: 'sk-must-not-be-persisted',
+  },
+  model: 'qwen3',
+  temperature: 0.7,
+  contextSize: 8192,
+};
+
+let dir: string;
+
+afterEach(() => {
+  if (dir) rmSync(dir, { recursive: true, force: true });
+});
+
+function freshDir(): string {
+  dir = mkdtempSync(join(tmpdir(), 'kleio-settings-'));
+  return dir;
+}
+
+describe('settings-store (main process)', () => {
+  it('saves a config and returns it on load', () => {
+    const path = join(freshDir(), 'settings.json');
+    saveSettings(path, CONFIG);
+
+    const loaded = loadSettings(path);
+    expect(loaded.kind).toBe('loaded');
+    if (loaded.kind === 'loaded') {
+      expect(loaded.config.provider.baseUrl).toBe('http://saved:9999/v1');
+      expect(loaded.config.model).toBe('qwen3');
+      expect(loaded.config.temperature).toBe(0.7);
+      expect(loaded.config.contextSize).toBe(8192);
+    }
+  });
+
+  it('persists no API key even when one is set on the config', () => {
+    const path = join(freshDir(), 'settings.json');
+    saveSettings(path, CONFIG);
+
+    const raw = readFileSync(path, 'utf8');
+    expect(raw).not.toContain('apiKey');
+    expect(raw).not.toContain('sk-must-not-be-persisted');
+
+    // And the round trip never carries a key either.
+    const loaded = loadSettings(path);
+    expect(loaded.kind).toBe('loaded');
+    if (loaded.kind === 'loaded') {
+      expect(loaded.config.provider.apiKey).toBeUndefined();
+    }
+  });
+
+  it('atomic write leaves no temp file behind and produces valid JSON', () => {
+    const directory = freshDir();
+    const path = join(directory, 'settings.json');
+
+    saveSettings(path, CONFIG);
+
+    const files = readdirSync(directory);
+    expect(files).toEqual(['settings.json']);
+
+    const parsed: unknown = JSON.parse(readFileSync(path, 'utf8'));
+    expect(parsed).toMatchObject({
+      provider: { baseUrl: 'http://saved:9999/v1' },
+      model: 'qwen3',
+    });
+  });
+
+  it('reports a corrupt file as a problem instead of throwing', () => {
+    const path = join(freshDir(), 'settings.json');
+    writeFileSync(path, '{ not valid json', 'utf8');
+
+    const loaded = loadSettings(path);
+    expect(loaded.kind).toBe('problem');
+    if (loaded.kind === 'problem') {
+      expect(loaded.problem.code).toBe('invalid');
+      expect(loaded.problem.message.length).toBeGreaterThan(0);
+    }
+  });
+
+  it('reports a schema-invalid file as a problem', () => {
+    const path = join(freshDir(), 'settings.json');
+    writeFileSync(
+      path,
+      JSON.stringify({
+        provider: { id: '', name: 'x', type: 'openai-compatible', baseUrl: 'u' },
+        model: 'm',
+      }),
+      'utf8',
+    );
+
+    const loaded = loadSettings(path);
+    expect(loaded.kind).toBe('problem');
+  });
+
+  it('reports a file that carries an API key as a problem', () => {
+    const path = join(freshDir(), 'settings.json');
+    writeFileSync(
+      path,
+      JSON.stringify({
+        provider: {
+          id: 'unsloth',
+          name: 'Unsloth Studio',
+          type: 'openai-compatible',
+          baseUrl: 'http://saved:9999/v1',
+          apiKey: 'sk-leak',
+        },
+        model: 'qwen3',
+      }),
+      'utf8',
+    );
+
+    const loaded = loadSettings(path);
+    expect(loaded.kind).toBe('problem');
+    if (loaded.kind === 'problem') {
+      expect(loaded.problem.message).toContain('API key');
+    }
+  });
+
+  it('reports a missing file as missing, not a problem', () => {
+    const loaded = loadSettings(join(freshDir(), 'does-not-exist.json'));
+    expect(loaded.kind).toBe('missing');
+  });
+
+  it('overwrites an existing file atomically', () => {
+    const directory = freshDir();
+    const path = join(directory, 'settings.json');
+    saveSettings(path, CONFIG);
+    saveSettings(path, { ...CONFIG, model: 'other' });
+
+    expect(readdirSync(directory)).toEqual(['settings.json']);
+    const loaded = loadSettings(path);
+    expect(loaded.kind).toBe('loaded');
+    if (loaded.kind === 'loaded') {
+      expect(loaded.config.model).toBe('other');
+    }
+  });
+});

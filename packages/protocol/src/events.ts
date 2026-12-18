@@ -2,6 +2,7 @@ import './zod-env.js';
 
 import { z } from 'zod';
 
+import { settingsLoadProblemSchema } from './connection.js';
 import { agentIdSchema, chatIdSchema, messageIdSchema } from './ids.js';
 import { roleSchema } from './messages.js';
 
@@ -86,6 +87,18 @@ export const messageCompletedEventSchema = eventBaseSchema.extend({
   }),
 });
 
+/**
+ * Emitted once at startup when the persisted settings file could not be read
+ * (missing, corrupt or failing validation). The core keeps running on the
+ * defaults; this is how the user learns the saved settings were ignored.
+ * Delivered as an event rather than a field on a command result so the
+ * command-result union keeps its most-specific-first ordering untouched.
+ */
+export const settingsLoadFailedEventSchema = eventBaseSchema.extend({
+  type: z.literal('settings-load-failed'),
+  problem: settingsLoadProblemSchema,
+});
+
 export const coreEventSchema = z.discriminatedUnion('type', [
   textDeltaEventSchema,
   reasoningDeltaEventSchema,
@@ -93,6 +106,7 @@ export const coreEventSchema = z.discriminatedUnion('type', [
   errorEventSchema,
   statusEventSchema,
   messageCompletedEventSchema,
+  settingsLoadFailedEventSchema,
 ]);
 
 export type CoreEvent = z.infer<typeof coreEventSchema>;
@@ -102,3 +116,4 @@ export type TurnFinishedEvent = z.infer<typeof turnFinishedEventSchema>;
 export type ErrorEvent = z.infer<typeof errorEventSchema>;
 export type StatusEvent = z.infer<typeof statusEventSchema>;
 export type MessageCompletedEvent = z.infer<typeof messageCompletedEventSchema>;
+export type SettingsLoadFailedEvent = z.infer<typeof settingsLoadFailedEventSchema>;

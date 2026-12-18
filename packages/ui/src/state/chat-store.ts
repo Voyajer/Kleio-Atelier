@@ -115,6 +115,19 @@ export class ChatStore {
           running: false,
         });
         break;
+
+      case 'settings-load-failed':
+        // The persisted settings file could not be read. The core is running
+        // on the defaults; tell the user instead of failing silently.
+        this.set({
+          error: {
+            code: 'settings-load-failed',
+            message: `Saved settings could not be read (${event.problem.message}). Using defaults.`,
+            retryable: false,
+          },
+          running: false,
+        });
+        break;
     }
   }
 

@@ -229,4 +229,117 @@ describe('agent service', () => {
     const state = await service.handle({ ...base, type: 'get-state' });
     expect(asState(state).history).toEqual([]);
   });
+
+  it('applies a persisted config sent by the main process at startup', async () => {
+    const { service } = setup();
+    const result = await service.handle({
+      ...base,
+      type: 'apply-settings',
+      result: {
+        settings: {
+          provider: {
+            id: 'unsloth',
+            name: 'Saved Studio',
+            type: 'openai-compatible',
+            baseUrl: 'http://saved:1234/v1',
+          },
+          model: 'saved-model',
+          temperature: 0.4,
+          contextSize: 4096,
+        },
+      },
+    });
+
+    expect(result.ok).toBe(true);
+    // The saved config is now the live config, before any UI command.
+    const connection = await service.handle({ ...base, type: 'get-connection' });
+    expect(asSettings(connection).config).toMatchObject({
+      provider: { baseUrl: 'http://saved:1234/v1' },
+      model: 'saved-model',
+      temperature: 0.4,
+      contextSize: 4096,
+    });
+  });
+
+  it('keeps the defaults and emits settings-load-failed for a corrupt file', async () => {
+    const { service, events } = setup();
+    const result = await service.handle({
+      ...base,
+      type: 'apply-settings',
+      result: {
+        settingsProblem: { code: 'invalid', message: 'Unexpected token } in JSON' },
+      },
+    });
+
+    // No throw, no crash: the command succeeds and the defaults stay.
+    expect(result.ok).toBe(true);
+    const connection = await service.handle({ ...base, type: 'get-connection' });
+    expect(asSettings(connection).config).toMatchObject({
+      provider: { baseUrl: 'http://localhost:8888/v1' },
+      model: '',
+    });
+
+    // The user hears about it through a valid event.
+    const notice = events.find((event) => event.type === 'settings-load-failed');
+    expect(notice?.type === 'settings-load-failed' ? notice.problem.code : null).toBe('invalid');
+    expect(notice?.type === 'settings-load-failed' ? notice.problem.message : '').toContain('JSON');
+  });
+
+  it('reports a config change through onConfigChange on save', async () => {
+    const changes: Array<{ model: string }> = [];
+    const events: CoreEvent[] = [];
+    const client = createFakeModel({ textChunks: ['ok'] });
+    const service = createAgentService({
+      emit: (event) => events.push(event),
+      createClient: () => client,
+      onConfigChange: (config) => changes.push({ model: config.model }),
+    });
+
+    await service.handle({
+      ...base,
+      type: 'set-connection',
+      config: {
+        provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://x/v1' },
+        model: 'first',
+      },
+    });
+    await service.handle({
+      ...base,
+      type: 'set-connection',
+      config: {
+        provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://x/v1' },
+        model: 'second',
+      },
+    });
+
+    expect(changes).toEqual([{ model: 'first' }, { model: 'second' }]);
+  });
+
+  it('reports the startup config through onConfigChange too', async () => {
+    const changes: Array<{ model: string }> = [];
+    const events: CoreEvent[] = [];
+    const service = createAgentService({
+      emit: (event) => events.push(event),
+      createClient: () => createFakeModel({ textChunks: ['ok'] }),
+      onConfigChange: (config) => changes.push({ model: config.model }),
+    });
+
+    await service.handle({
+      ...base,
+      type: 'apply-settings',
+      result: {
+        settings: {
+          provider: {
+            id: 'unsloth',
+            name: 'Unsloth Studio',
+            type: 'openai-compatible',
+            baseUrl: 'http://localhost:8888/v1',
+          },
+          model: 'persisted-model',
+        },
+      },
+    });
+
+    expect(changes).toEqual([{ model: 'persisted-model' }]);
+  });
 });

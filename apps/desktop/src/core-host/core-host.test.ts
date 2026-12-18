@@ -88,4 +88,75 @@ describe('core host (built entry, real agent service)', () => {
     expect(response.id).toBe(3);
     expect(response.result.ok).toBe(true);
   }, 10_000);
+
+  it('applies a persisted config sent as apply-settings before any UI command', async () => {
+    // Regression for the original problem: a saved config was lost on restart.
+    // The main process reads the file and hands it to the core with
+    // apply-settings; the core must then serve it to get-connection.
+    const response = await request({
+      id: 4,
+      command: {
+        type: 'apply-settings',
+        agentId: 'main',
+        chatId: 'main',
+        result: {
+          settings: {
+            provider: {
+              id: 'unsloth',
+              name: 'Saved Studio',
+              type: 'openai-compatible',
+              baseUrl: 'http://saved:4321/v1',
+            },
+            model: 'saved-model',
+          },
+        },
+      },
+    });
+    expect(response.result.ok).toBe(true);
+
+    const connection = await request({
+      id: 5,
+      command: { type: 'get-connection', agentId: 'main', chatId: 'main' },
+    });
+    const config = connection.result.config as { provider: { baseUrl: string }; model: string };
+    expect(config.provider.baseUrl).toBe('http://saved:4321/v1');
+    expect(config.model).toBe('saved-model');
+  }, 10_000);
+
+  it('keeps the defaults and emits settings-load-failed for a corrupt apply-settings', async () => {
+    const events: Array<Record<string, unknown>> = [];
+    const worker = new Worker(hostEntry);
+    worker.on('message', (message: unknown) => {
+      if (
+        typeof message === 'object' &&
+        message !== null &&
+        (message as { type?: unknown }).type === 'event'
+      ) {
+        events.push(message as Record<string, unknown>);
+      }
+    });
+
+    worker.postMessage({
+      id: 6,
+      command: {
+        type: 'apply-settings',
+        agentId: 'main',
+        chatId: 'main',
+        result: { settingsProblem: { code: 'invalid', message: 'Unexpected token' } },
+      },
+    });
+
+    // Wait for the event to arrive.
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    await worker.terminate();
+
+    const notice = events.find(
+      (event) =>
+        (event.envelope as { event?: { type?: string } })?.event?.type === 'settings-load-failed',
+    );
+    expect(notice).toBeDefined();
+    const envelope = notice?.envelope as { event: { type: string; problem: { code: string } } };
+    expect(envelope.event.type).toBe('settings-load-failed');
+    expect(envelope.event.problem.code).toBe('invalid');
+  }, 15_000);
 });

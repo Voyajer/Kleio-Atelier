@@ -194,3 +194,46 @@ Record every ambiguity resolution here.
     `.settings-form` count 1. Screenshot `/tmp/kleio-08-fixed.png`.
 - After bugfixes 4–6: `pnpm check` passes (79 tests in 9 files) and
   `pnpm run build` succeeds. Nothing pushed (AGENTS.md); stage 2 not started.
+- Stage 1.5 item 1 (2026-12-18): persist the connection config across restarts.
+  - **Where the file lives and who owns it:** the Electron **main process** owns
+    `<userData>/settings.json` (the only place that knows the user-data path).
+    The core (utility process) has no `fs` access — DESIGN.md section 3 import
+    boundaries — so it never touches the file. Chosen arrangement: main loads the
+    file at startup and hands the result to the core over the existing core
+    channel as an `apply-settings` command posted immediately after the fork,
+    ahead of any UI command; on every config change the core reports it back to
+    main (`config-changed` message) and main persists it. Justification: the
+    alternative (utility process reads/writes the file directly) would need the
+    path passed in anyway and would duplicate the load logic in two places; the
+    main-process arrangement keeps one owner, one write path and one load path.
+  - **Persisted shape (no API key, by design):** `{provider: {id, name, type,
+    baseUrl}, model, temperature?, contextSize?}` — `persistedConfigSchema` in
+    `packages/protocol/src/connection.ts`. There is deliberately NO `apiKey`
+    field: DESIGN.md section 4 puts keys in the keyring, and stage 1.5 item 2
+    moves it there, so the persisted type never carries one. A file that contains
+    an `apiKey` key anywhere is treated as corrupt (zod strips unknown keys, so
+    the raw text is checked too).
+  - **Atomic write:** serialise to a temp file in the same directory
+    (`settings.json.tmp-<pid>-<ts>`), `fsync` (best-effort), then `rename` over
+    the target (`apps/desktop/src/main/settings-store.ts`). No partial file
+    survives a crash; no temp file is left behind.
+  - **Corrupt/unreadable file:** never fatal. Main reports the problem; the core
+    keeps its defaults and emits a `settings-load-failed` event
+    (`{type, agentId, chatId, seq, problem: {code: 'unreadable'|'invalid',
+    message}}`) which `ChatStore` surfaces in the existing error banner. Chosen
+    as an event rather than a field on a command result so the command-result
+    union keeps its most-specific-first ordering untouched.
+  - **Validation:** everything read from the file goes through
+    `persistedConfigSchema` (Zod) before use; anything that fails validation is
+    treated as corrupt.
+  - **New files:** `packages/core/src/settings/settings-store.ts` (pure logic,
+    no Node/Electron imports), `apps/desktop/src/main/settings-store.ts` (file
+    I/O, main process only). Protocol additions: `persistedConfigSchema`,
+    `settingsLoadProblemSchema`, `apply-settings` command,
+    `settings-load-failed` event.
+  - **Note (side effect, not a design change):** the untracked
+    `Kleio.code-workspace` file (present before this task, never committed) was
+    reformatted tabs→spaces by `biome check --write` when fixing formatting. It
+    is not committed and its content is otherwise unchanged.
+  - Tests: +27 (106 total in 11 files). `pnpm check` passes; `pnpm run build`
+    succeeds. Nothing pushed (AGENTS.md); stage 1.5 items 2–7 not started.

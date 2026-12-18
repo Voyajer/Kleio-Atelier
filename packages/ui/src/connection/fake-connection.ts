@@ -176,6 +176,29 @@ export function createFakeConnection(options: FakeConnectionOptions = {}): FakeC
           return { ok: true, history: [], running, config, state };
         case 'reset-history':
           return { ok: true };
+        case 'apply-settings': {
+          // The real core applies the persisted config (or reports the load
+          // problem) here. The fake mirrors that: a valid payload replaces the
+          // config, a problem emits the settings-load-failed event.
+          currentAgentId = command.agentId;
+          currentChatId = command.chatId;
+          if ('settings' in command.result) {
+            const persisted = command.result.settings;
+            config = {
+              provider: { ...persisted.provider },
+              model: persisted.model,
+              ...(persisted.temperature !== undefined
+                ? { temperature: persisted.temperature }
+                : {}),
+              ...(persisted.contextSize !== undefined
+                ? { contextSize: persisted.contextSize }
+                : {}),
+            };
+          } else {
+            emitFor({ type: 'settings-load-failed', problem: command.result.settingsProblem });
+          }
+          return { ok: true };
+        }
         default:
           return { ok: false, code: 'invalid-command', message: 'Unknown command' };
       }

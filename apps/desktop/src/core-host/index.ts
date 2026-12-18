@@ -7,7 +7,7 @@
  */
 import { createAgentService } from '@kleio/core';
 import { eventEnvelopeSchema, rpcRequestSchema } from '@kleio/protocol';
-import type { CommandResult, CoreEvent } from '@kleio/protocol';
+import type { CommandResult, ConnectionConfig, CoreEvent } from '@kleio/protocol';
 
 /**
  * Message port for talking to the main process. Inside an Electron
@@ -77,6 +77,12 @@ const service = createAgentService({
   emit: (event: CoreEvent) => {
     const envelope = eventEnvelopeSchema.parse({ event });
     postToMain({ type: 'event', envelope } satisfies HostEvent);
+  },
+  // Report config changes to the main process so it can persist them. The
+  // main process owns the settings file (DESIGN.md section 3: the core never
+  // touches Node fs).
+  onConfigChange: (config: ConnectionConfig) => {
+    postToMain({ type: 'config-changed', config });
   },
 });
 
