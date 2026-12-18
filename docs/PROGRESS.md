@@ -151,3 +151,46 @@ Record every ambiguity resolution here.
   imports `parentPort` from `node:worker_threads`. It works because
   `utilityProcess.fork` runs the entry in a worker-threads context, verified by
   the new integration test, but it is worth re-checking when the host grows.
+- Bugfix 4 (2026-12-18, commit 287f9b1): core host could not reach the main
+  process in the real app. `node:worker_threads.parentPort` is null inside an
+  Electron `utilityProcess`; Electron exposes the port as
+  `process.parentPort` instead, with payloads wrapped in its `{data, ports}`
+  IPC envelope. The host now accepts either port and unwraps the envelope
+  (`apps/desktop/src/core-host/index.ts`); the integration test loads the
+  built entry in a `node:worker_threads` Worker and asserts the envelope is
+  unwrapped. This is the resolution of the observation above: the old code
+  worked only under vitest (Worker context), never in the app.
+- Bugfix 5 (2026-12-18, commit d8bd71a): `commandResultSchema` union order.
+  Zod unions parse left-to-right and strip keys that did not match, so a
+  `{ok: true, config, state}` result squeezed into `okResultSchema` silently
+  lost `config`/`state` — the UI saw empty results from `get-state` and
+  `test-connection`. Branches are now ordered most-specific-first; a
+  regression test round-trips every payload field through the union.
+- Bugfix 6 (2026-12-18, commit 01a1812): zod's `jitless: true` ran too late.
+  The renderer CSP (`script-src 'self'`, no unsafe-eval) blocks the `new
+  Function` codegen zod 4 uses for object fast paths; every schema parse in
+  the renderer threw "Code generation from strings disallowed". The
+  `z.config` call lived in `packages/protocol/src/index.ts`, but ESM/bundle
+  evaluation order runs the re-exported schema modules BEFORE the index body,
+  so schemas had already captured the jit/eager state in their constructors
+  and the flag never took effect. New `zod-env.ts` runs the config and is
+  imported FIRST by every schema-building file (`ids`, `connection`,
+  `messages`, `events`, `commands`, `rpc`) and by the index; verified in all
+  four built bundles that `zod-env` precedes every schema module. Existing
+  jitless test in `protocol.test.ts` covers the flag.
+- Live verification of bugfixes 4–6 (2026-12-18): rebuilt, launched the real
+  app (Electron 45 + `--remote-debugging-port=9222`), opened settings via
+  CDP and clicked both buttons against the running server at
+  `http://localhost:8888/v1`:
+  - "Test connection": probe flips verbatim from "Server not reached yet"
+    (class `probe probe-bad`) to "Server reachable" (class `probe probe-ok`)
+    within one poll cycle; no error banner.
+  - "Refresh models": model picker goes from 1 placeholder option to 6
+    (`(pick a model)`, Qwen4-35B-A3B, Qwen3.8-27B, Qwen3.8-27B:UD-Q4_K_XL,
+    Qwen3.8-27B:UD-IQ4_XS, Cydonia-24B-v4.3-Q6_K_L).
+  - CDP console/exception capture during both clicks recorded zero
+    exceptions (previously `Code generation from strings disallowed` fired
+    on every parse). Single-card confirmation: `.settings-overlay` count 1,
+    `.settings-form` count 1. Screenshot `/tmp/kleio-08-fixed.png`.
+- After bugfixes 4–6: `pnpm check` passes (79 tests in 9 files) and
+  `pnpm run build` succeeds. Nothing pushed (AGENTS.md); stage 2 not started.
