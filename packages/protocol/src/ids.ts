@@ -1,3 +1,5 @@
+import './zod-env.js';
+
 import { z } from 'zod';
 
 /** A provider has an ID and a type so more providers and types can be added later. */

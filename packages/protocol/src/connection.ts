@@ -1,3 +1,5 @@
+import './zod-env.js';
+
 import { z } from 'zod';
 
 import { providerIdSchema, providerTypeSchema } from './ids.js';
