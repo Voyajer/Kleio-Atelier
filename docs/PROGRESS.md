@@ -474,3 +474,93 @@ Record every ambiguity resolution here.
     delta carries both fields. The fixture proves the parsing logic is correct.
   - `pnpm check` passes (145 tests, ~0.9 s); the one pre-existing warning remains
     (run-turn.ts cognitive complexity 30 — item 7, untouched). Nothing pushed (AGENTS.md).
+  - Step 1.5-6 (2026-12-18): usage reporting — ask for token counts, survive
+    servers that refuse the request, pass usage to `turn-finished`. One commit on
+    `main` (see `git log` for the hash).
+    - **The request:** `/chat/completions` now always carries
+      `stream_options: { include_usage: true }` alongside
+      `{model, messages, stream: true}` (+ `temperature` only when set). Sent
+      unconditionally rather than probed: it asks for optional extra data, and a
+      probe would cost a round trip per connection change without telling us
+      whether a given server actually reports usage on streams.
+    - **The retry, and why its boundary is safe:** a server that refuses the
+      field answers `400` BEFORE generating anything. `isUsageRejection(status)`
+      accepts `4xx` EXCEPT `401`/`403` (the key was refused — dropping the field
+      cannot help), `404` (missing route/model) and `429` (busy server — must not
+      be hammered); `5xx` and `2xx` are excluded too. Exactly ONE retry, with
+      `stream_options` removed and everything else unchanged. The decisive
+      property: the decision is made from the response STATUS, before
+      `readSseStream` runs and before a single chunk is yielded — so once a body
+      has started streaming there is NO retry path, and duplicated output is
+      structurally impossible rather than merely unlikely. A caller abort rejects
+      `transport.request` before any status exists and a timeout is raised as
+      `server-slow` from inside `request`, so neither reaches the retry branch:
+      Stop and a busy server are both honoured immediately (composes with
+      decision 002). The retry is a fresh `transport.request`, so both the
+      response-start wait and the idle timer are re-armed from scratch.
+    - **Mechanical change:** `transport.request` resolves with
+      `{ response, status }` instead of throwing on a non-ok response, because
+      `stream()` must see a `400` to decide. Error mapping is unchanged — every
+      call site (`/models`, `/props`, chat) now calls `transport.toError(response)`
+      explicitly, so codes, messages and `retryable` flags are identical.
+    - **Three usage shapes read** (`parseChunk`): (1) a chunk with `choices: []`
+      carrying `usage` — this required making `choices` OPTIONAL in
+      `chatChunkSchema`, which previously rejected such a chunk outright;
+      (2) `usage` as a sibling of `choices` on the last content chunk — previously
+      DROPPED, because `consumeLine` returned early when a line yielded chunks;
+      usage is now recorded before that early return; (3) a JSON object appended
+      to the `[DONE]` marker. Shape (3) is parsed but NOT delivered end to end:
+      the terminal `[DONE]` line ends the stream before the generator can return
+      it. Wiring that would change when a stream is considered over — behaviour
+      item 5 just stabilised — so it is left alone and the limit is documented in
+      the decision file and pinned by a test. Shapes (1) and (2) are tested
+      end to end.
+    - **Absent stays absent (DESIGN.md §4):** `readUsage` returns `undefined`
+      when the wire sent no `usage` or one with neither counter, so
+      `turn-finished.usage` is absent rather than `{inputTokens: 0,
+      outputTokens: 0}`. Nothing substitutes zeros anywhere.
+    - **Path verified end to end:** client → `readSseStream` return value →
+      `runTurn` → `turn-finished`. `run-turn.ts` needed NO change — it already
+      spread `step.value` when present and item 5's array change did not disturb
+      it. Verified by tests rather than assumed. Its pre-existing complexity
+      warning (30 vs 25) is untouched; item 7.
+    - **UI:** the event now carries data the UI did not previously see.
+      `ChatStore` records it as `lastUsage` (`{messageId, inputTokens?,
+      outputTokens?}`) for the later tokens-and-costs milestone; `ChatView`
+      renders no token counts. Deliberate: the requirement was "pass usage
+      through to turn-finished", and inventing a display for unverified numbers
+      is not this item. `fake-connection.ts` gained an optional `usage` so the
+      store's three cases (reported / not reported / partially reported) are
+      testable.
+    - **Decision write-up:** `docs/decisions/003-usage-reporting.md` records the
+      retry boundary, the exclusions, the three shapes, the `[DONE] {json}`
+      limitation and the not-yet-rendered UI state.
+    - **Tests:** +20 (165 total in 11 files, baseline was 145).
+      - openai-client.test.ts (24→36), new `usage reporting` describe: the
+        request body really contains `stream_options`; usage on a usage-only
+        final chunk reaches the caller (the schema change); usage appended to
+        `[DONE]` is parsed but honestly documented as not delivered; absent
+        usage yields `undefined`, not zeros; a REAL `node:http` server that 400s
+        on the field gets exactly ONE retry without it and the reply still
+        arrives; the same server refusing BOTH attempts stops after two requests
+        and reports `bad-request` (no loop); `401`/`404`/`429` are each sent
+        exactly once (no retry); a `500` is sent once and stays `unknown` +
+        retryable; a stream that emitted a chunk and then stalled is NOT retried
+        (the duplication case); a caller abort is not retried; a response-start
+        timeout is not retried; and a retried request gets a fresh idle budget.
+      - run-turn.test.ts (7→12), new `runTurn usage passthrough` describe: usage
+        from a usage-only chunk, usage from the last content chunk, NO `usage`
+        key at all when the server reports none (`'usage' in event` is false, so
+        a zero cannot sneak in), exactly one `turn-finished` with one usage and
+        one text delta after a 400-then-success retry (no double-emit, no
+        double-count), and the `ModelClient` seam with the fake model.
+      - chat-store.test.ts (14→17): usage is recorded; nothing is recorded when
+        the server reports none; a partial report stays partial.
+    - **Not verified in this environment:** real llama.cpp / vLLM / Unsloth
+      Studio behaviour with `stream_options` — whether each ignores it, accepts
+      it or answers `400`, and which shape each uses. The tests cover the three
+      shapes and the retry against a local `node:http` server, not a real engine.
+    - `pnpm check` passes (165 tests, ~1.2 s); the one pre-existing warning
+      remains (run-turn.ts cognitive complexity 30 — item 7, untouched). The
+      untracked `Kleio.code-workspace` was NOT committed and NOT touched
+      (autofix was scoped to the changed files). Nothing pushed (AGENTS.md).

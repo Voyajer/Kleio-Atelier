@@ -5,6 +5,7 @@ import { coreEventSchema } from '@kleio/protocol';
 import { createInMemoryHistory } from '../history/in-memory-history.js';
 import { createFakeModel } from './fake-model.js';
 import { ModelError } from '../model/client.js';
+import { createOpenAiClient } from '../model/openai-client.js';
 import { runTurn } from './run-turn.js';
 
 const base = { agentId: 'main', chatId: 'chat-1', messageId: 'msg-1' };
@@ -178,5 +179,177 @@ describe('runTurn', () => {
       signal: new AbortController().signal,
     });
     expect(result).toBe('done');
+  });
+});
+
+/**
+ * Usage reporting end to end (stage 1.5 item 6).
+ *
+ * The client's own tests prove usage is parsed off the wire; these prove it
+ * reaches the `turn-finished` event through `runTurn`, and — the part DESIGN.md
+ * §4 cares about — that a server which reports nothing produces an event
+ * WITHOUT a `usage` key, never one with zeros.
+ *
+ * `createOpenAiClient` + a stubbed fetch drives the REAL client here, so the
+ * path checked is client → readSseStream return → runTurn → turn-finished.
+ */
+describe('runTurn usage passthrough', () => {
+  async function runWithSse(sse: string): Promise<CoreEvent[]> {
+    const impl = (async () => {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller): void {
+          const encoder = new TextEncoder();
+          controller.enqueue(encoder.encode(sse));
+          controller.close();
+        },
+      });
+      return new Response(stream, { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const client = createOpenAiClient({ baseUrl: 'http://x/v1', fetchImpl: impl });
+    const { events, emit } = collector();
+    await runTurn({
+      client,
+      history: createInMemoryHistory([{ role: 'user', content: 'hi' }]),
+      model: 'm',
+      ...base,
+      emit,
+      signal: new AbortController().signal,
+    });
+    return events;
+  }
+
+  function usageOf(events: CoreEvent[]): CoreEvent[] {
+    return events.filter((event) => event.type === 'turn-finished');
+  }
+
+  it('carries usage from a usage-only final chunk into turn-finished', async () => {
+    const sse = [
+      'data: {"choices":[{"delta":{"content":"hi"}}]}',
+      '',
+      'data: {"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":7}}',
+      '',
+      'data: [DONE]',
+      '',
+    ].join('\n');
+    const events = await runWithSse(sse);
+
+    const finished = usageOf(events);
+    expect(finished).toHaveLength(1);
+    expect(finished[0]?.type === 'turn-finished' ? finished[0].usage : undefined).toEqual({
+      inputTokens: 11,
+      outputTokens: 7,
+    });
+  });
+
+  it('carries usage attached to the last content chunk', async () => {
+    // `usage` is a SIBLING of `choices`, not a member of the choice object.
+    // Servers that attach it to the final delta must still be understood.
+    const sse = [
+      'data: {"choices":[{"delta":{"content":"hi"}}],"usage":{"prompt_tokens":2,"completion_tokens":3}}',
+      '',
+      'data: [DONE]',
+      '',
+    ].join('\n');
+    const events = await runWithSse(sse);
+
+    const finished = usageOf(events);
+    expect(finished[0]?.type === 'turn-finished' ? finished[0].usage : undefined).toEqual({
+      inputTokens: 2,
+      outputTokens: 3,
+    });
+  });
+
+  it('omits usage entirely when the server reports none', async () => {
+    const events = await runWithSse(
+      'data: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: [DONE]\n\n',
+    );
+
+    const finished = usageOf(events);
+    expect(finished).toHaveLength(1);
+    // Absent, NOT zero: DESIGN.md §4 — unknown is shown as unknown, not zero.
+    expect(finished[0]?.type === 'turn-finished' ? 'usage' in finished[0] : true).toBe(false);
+  });
+
+  it('emits exactly one turn-finished with one usage after a stream_options retry', async () => {
+    // A 400 on the first POST (with `stream_options`) and a good SSE body on
+    // the second proves the retry neither double-emits events nor
+    // double-counts tokens: exactly one turn-finished, one usage, one reply.
+    let posts = 0;
+    const impl = (async (_input: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      if (body.stream_options !== undefined) {
+        return new Response(JSON.stringify({ error: 'unknown field' }), { status: 400 });
+      }
+      posts += 1;
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller): void {
+          const encoder = new TextEncoder();
+          controller.enqueue(
+            encoder.encode(
+              [
+                'data: {"choices":[{"delta":{"content":"retried"}}]}',
+                '',
+                'data: {"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":6}}',
+                '',
+                'data: [DONE]',
+                '',
+              ].join('\n'),
+            ),
+          );
+          controller.close();
+        },
+      });
+      return new Response(stream, { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const client = createOpenAiClient({ baseUrl: 'http://x/v1', fetchImpl: impl });
+    const { events, emit } = collector();
+    const result = await runTurn({
+      client,
+      history: createInMemoryHistory([{ role: 'user', content: 'hi' }]),
+      model: 'm',
+      ...base,
+      emit,
+      signal: new AbortController().signal,
+    });
+
+    expect(result).toBe('done');
+    expect(posts).toBe(1);
+    // One text delta only — the refused first attempt emitted nothing.
+    expect(events.filter((event) => event.type === 'text-delta')).toHaveLength(1);
+    expect(events.filter((event) => event.type === 'text-delta')[0]).toMatchObject({
+      text: 'retried',
+    });
+    const finished = usageOf(events);
+    expect(finished).toHaveLength(1);
+    expect(finished[0]?.type === 'turn-finished' ? finished[0].usage : undefined).toEqual({
+      inputTokens: 5,
+      outputTokens: 6,
+    });
+    expect(events.filter((event) => event.type === 'error')).toHaveLength(0);
+  });
+
+  it('keeps a fake-model usage report flowing through unchanged', async () => {
+    // The seam test: `ModelClient.stream` returning a usage value is all
+    // runTurn needs, whatever produced it.
+    const client = createFakeModel({
+      textChunks: ['x'],
+      usage: { inputTokens: 1, outputTokens: 2 },
+    });
+    const { events, emit } = collector();
+    await runTurn({
+      client,
+      history: createInMemoryHistory(),
+      model: 'fake-model',
+      ...base,
+      emit,
+      signal: new AbortController().signal,
+    });
+    const finished = usageOf(events);
+    expect(finished[0]?.type === 'turn-finished' ? finished[0].usage : undefined).toEqual({
+      inputTokens: 1,
+      outputTokens: 2,
+    });
   });
 });

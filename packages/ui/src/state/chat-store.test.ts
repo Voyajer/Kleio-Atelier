@@ -235,4 +235,45 @@ describe('ChatStore', () => {
     expect(state.config?.provider.baseUrl).toBe('http://saved:4321/v1');
     expect(state.config?.model).toBe('saved-model');
   });
+
+  it('records usage from turn-finished when the server reports it', async () => {
+    const { store } = setup({ replyChunks: ['hi'], usage: { inputTokens: 11, outputTokens: 7 } });
+
+    await store.send('go');
+    await new Promise((resolve) => setTimeout(resolve, 5));
+
+    // Stored for the later tokens/costs milestone. Not rendered yet — see
+    // docs/decisions/003-usage-reporting.md.
+    expect(store.getState().lastUsage).toEqual({
+      messageId: expect.any(String),
+      inputTokens: 11,
+      outputTokens: 7,
+    });
+  });
+
+  it('records NO usage when the server reports none — not zeros', async () => {
+    // The fake omits `usage` entirely here, exactly as a server that ignores
+    // `stream_options` does. DESIGN.md §4: unknown stays unknown.
+    const { store } = setup({ replyChunks: ['hi'] });
+
+    await store.send('go');
+    await new Promise((resolve) => setTimeout(resolve, 5));
+
+    expect(store.getState().lastUsage).toBeUndefined();
+  });
+
+  it('keeps a partial usage report partial', async () => {
+    // A server that reports only one counter must not get a zero invented
+    // for the other.
+    const { store } = setup({ replyChunks: ['hi'], usage: { inputTokens: 4 } });
+
+    await store.send('go');
+    await new Promise((resolve) => setTimeout(resolve, 5));
+
+    expect(store.getState().lastUsage).toEqual({
+      messageId: expect.any(String),
+      inputTokens: 4,
+      outputTokens: undefined,
+    });
+  });
 });

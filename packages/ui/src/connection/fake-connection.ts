@@ -25,6 +25,12 @@ export interface FakeConnectionOptions {
   failWith?: { code: ErrorCode; message: string };
   /** Milliseconds between chunks. */
   chunkDelayMs?: number;
+  /**
+   * Usage the scripted `turn-finished` carries (stage 1.5 item 6). Absent by
+   * default, mirroring a server that reports nothing — the store must then
+   * record no usage rather than zeros.
+   */
+  usage?: { inputTokens?: number; outputTokens?: number };
 }
 
 export interface FakeConnection {
@@ -125,7 +131,14 @@ export function createFakeConnection(options: FakeConnectionOptions = {}): FakeC
       type: 'message-completed',
       message: { id: messageId, role: 'assistant', content: text },
     });
-    emitFor({ type: 'turn-finished', messageId, reason: stopped ? 'stopped' : 'done' });
+    emitFor({
+      type: 'turn-finished',
+      messageId,
+      reason: stopped ? 'stopped' : 'done',
+      // Omitted entirely when the fake has no usage, so the "absent stays
+      // absent" path is exercised by default.
+      ...(options.usage ? { usage: options.usage } : {}),
+    });
     emitFor({ type: 'status', status: stopped ? 'stopped' : 'idle' });
 
     running = false;

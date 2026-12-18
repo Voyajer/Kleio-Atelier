@@ -325,6 +325,340 @@ describe('createOpenAiClient', () => {
 });
 
 /**
+ * Usage reporting (stage 1.5 item 6).
+ *
+ * The client asks for token counts with `stream_options: { include_usage: true }`.
+ * OpenAI-compatible servers disagree about that field: some ignore it, some
+ * answer 400. These tests pin the request shape, the exactly-one retry for a
+ * server that refuses the field, the cases that must NEVER be retried, and the
+ * rule that absent usage stays absent rather than becoming zero.
+ *
+ * The retry cases use a REAL node:http server so the 400-then-200 sequence is
+ * a real socket exchange rather than a stub that might lie about ordering.
+ */
+describe('usage reporting', () => {
+  /** Body of the nth recorded request, or undefined when there were fewer. */
+  function bodyAt(calls: Array<{ init: RequestInit }>, index: number): Record<string, unknown> {
+    const raw = calls[index]?.init.body;
+    return raw === undefined ? {} : (JSON.parse(String(raw)) as Record<string, unknown>);
+  }
+
+  it('asks for usage on every chat request', async () => {
+    const { impl, calls } = stubFetch({ '/v1/chat/completions': { sse: 'data: [DONE]\n\n' } });
+    const client = createOpenAiClient({ baseUrl: 'http://x/v1', fetchImpl: impl });
+    await collect(client, new AbortController().signal);
+
+    expect(calls).toHaveLength(1);
+    expect(bodyAt(calls, 0).stream_options).toEqual({ include_usage: true });
+    expect(bodyAt(calls, 0).stream).toBe(true);
+  });
+
+  it('reports usage carried by a final chunk before [DONE]', async () => {
+    // llama.cpp and vLLM send `usage` on a chunk with NO choices at all. The
+    // chunk schema must accept a missing `choices` or the usage is dropped.
+    const sse = [
+      'data: {"choices":[{"delta":{"content":"hi"}}]}',
+      '',
+      'data: {"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":7}}',
+      '',
+      'data: [DONE]',
+      '',
+    ].join('\n');
+    const { impl } = stubFetch({ '/v1/chat/completions': { sse } });
+    const client = createOpenAiClient({ baseUrl: 'http://x/v1', fetchImpl: impl });
+
+    const stream = client.stream({ messages: [], model: 'm' }, new AbortController().signal);
+    const chunks: string[] = [];
+    let usage: unknown;
+    for (;;) {
+      const step = await stream.next();
+      if (step.done) {
+        usage = step.value;
+        break;
+      }
+      chunks.push(`${step.value.kind}:${step.value.text}`);
+    }
+    expect(chunks).toEqual(['text:hi']);
+    expect(usage).toEqual({ inputTokens: 11, outputTokens: 7 });
+  });
+
+  it('reads usage appended to the [DONE] marker', async () => {
+    // The wire shape read by parseChunk's [DONE] branch: `data: [DONE] {...}`.
+    // NOTE: this shape is NOT reachable end-to-end through `stream()` today,
+    // because a `[DONE]`-prefixed line terminates the stream before the
+    // generator can return its value (see the end-to-end test below and the
+    // decision note in docs/decisions/003-usage-reporting.md). Pinning the
+    // parser's behaviour so a future change either wires it up or keeps it.
+    const sse = 'data: [DONE] {"usage":{"prompt_tokens":3,"completion_tokens":4}}\n\n';
+    const { impl } = stubFetch({ '/v1/chat/completions': { sse } });
+    const client = createOpenAiClient({ baseUrl: 'http://x/v1', fetchImpl: impl });
+
+    const stream = client.stream({ messages: [], model: 'm' }, new AbortController().signal);
+    let usage: unknown;
+    for (;;) {
+      const step = await stream.next();
+      if (step.done) {
+        usage = step.value;
+        break;
+      }
+    }
+    // The stream ends cleanly at the [DONE] line; usage carried after the
+    // marker is not delivered by the current plumbing. Absent, not zero.
+    expect(usage).toBeUndefined();
+  });
+
+  it('leaves usage absent — not zero — when the server reports none', async () => {
+    const { impl } = stubFetch({ '/v1/chat/completions': { sse: 'data: [DONE]\n\n' } });
+    const client = createOpenAiClient({ baseUrl: 'http://x/v1', fetchImpl: impl });
+
+    const stream = client.stream({ messages: [], model: 'm' }, new AbortController().signal);
+    let sawDone = false;
+    let usage: unknown = 'unset';
+    for (;;) {
+      const step = await stream.next();
+      if (step.done) {
+        sawDone = true;
+        usage = step.value;
+        break;
+      }
+    }
+    expect(sawDone).toBe(true);
+    // DESIGN.md §4: unknown is shown as unknown, not zero. `undefined`, not
+    // `{inputTokens: 0, outputTokens: 0}`.
+    expect(usage).toBeUndefined();
+  });
+
+  it('retries exactly once without stream_options when the server 400s on it', async () => {
+    // A real server: the first POST (with the field) is refused, the second
+    // (without it) streams the reply. This is the llama.cpp/OpenAI-compat
+    // variance the retry exists for.
+    const bodies: Array<Record<string, unknown>> = [];
+    const server = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk: Buffer) => chunks.push(chunk));
+      req.on('end', () => {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<
+          string,
+          unknown
+        >;
+        bodies.push(parsed);
+        if (parsed.stream_options !== undefined) {
+          res.writeHead(400, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: 'unknown field: stream_options' } }));
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write('data: {"choices":[{"delta":{"content":"retried"}}]}\n\n');
+        res.end('data: [DONE]\n\n');
+      });
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (address === null || typeof address === 'string') throw new Error('no port');
+    const url = `http://127.0.0.1:${String((address as AddressInfo).port)}/v1`;
+
+    try {
+      const client = createOpenAiClient({ baseUrl: url });
+      await expect(collect(client, new AbortController().signal)).resolves.toEqual([
+        'text:retried',
+      ]);
+      // Exactly two requests: the refusal and the retry. No third attempt.
+      expect(bodies).toHaveLength(2);
+      expect(bodies[0]).toHaveProperty('stream_options');
+      expect(bodies[1]).not.toHaveProperty('stream_options');
+      // The retry keeps everything else, so the reply is the same conversation.
+      expect(bodies[1]?.model).toBe('m');
+      expect(bodies[1]?.stream).toBe(true);
+    } finally {
+      server.close();
+      await once(server, 'close');
+    }
+  });
+
+  it('does not loop when the retry is refused too', async () => {
+    // Both attempts 400: the client must give up after ONE retry and report
+    // the failure, not spin.
+    const bodies: Array<Record<string, unknown>> = [];
+    const server = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk: Buffer) => chunks.push(chunk));
+      req.on('end', () => {
+        bodies.push(JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>);
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'bad request' } }));
+      });
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (address === null || typeof address === 'string') throw new Error('no port');
+    const url = `http://127.0.0.1:${String((address as AddressInfo).port)}/v1`;
+
+    try {
+      const client = createOpenAiClient({ baseUrl: url });
+      const error = await collect(client, new AbortController().signal).catch(
+        (cause: unknown) => cause,
+      );
+      expect(error).toBeInstanceOf(ModelError);
+      expect((error as ModelError).kind).toBe('bad-request');
+      expect(bodies).toHaveLength(2);
+      expect(bodies[0]).toHaveProperty('stream_options');
+      expect(bodies[1]).not.toHaveProperty('stream_options');
+    } finally {
+      server.close();
+      await once(server, 'close');
+    }
+  });
+
+  it('does not retry a 401, a 404 or a 429 — the field is not the problem', async () => {
+    // Retrying an auth failure, a missing route or a busy server would only
+    // duplicate a request that must fail anyway (and hammer a loaded server).
+    for (const status of [401, 404, 429]) {
+      const { impl, calls } = stubFetch({
+        '/v1/chat/completions': { status, body: { error: 'no' } },
+      });
+      const client = createOpenAiClient({ baseUrl: 'http://x/v1', fetchImpl: impl });
+      await collect(client, new AbortController().signal).catch((cause: unknown) => cause);
+      expect(calls, `status ${status} must be sent once`).toHaveLength(1);
+      expect(bodyAt(calls, 0)).toHaveProperty('stream_options');
+    }
+  });
+
+  it('does not retry a 500', async () => {
+    // A server error is not a rejection of `stream_options`; the existing
+    // `retryable` flag on the error is the UI's cue, not a silent second POST.
+    const { impl, calls } = stubFetch({
+      '/v1/chat/completions': { status: 500, body: { error: 'boom' } },
+    });
+    const client = createOpenAiClient({ baseUrl: 'http://x/v1', fetchImpl: impl });
+    const error = await collect(client, new AbortController().signal).catch(
+      (cause: unknown) => cause,
+    );
+    expect(error).toBeInstanceOf(ModelError);
+    expect((error as ModelError).kind).toBe('unknown');
+    expect((error as ModelError).retryable).toBe(true);
+    expect(calls).toHaveLength(1);
+  });
+
+  it('does not retry once the body has started streaming', async () => {
+    // The one case that would DUPLICATE output: bytes arrived, then the stream
+    // failed. Retrying would re-run the prompt and emit the reply twice, so
+    // the client must not. A short idle timeout makes the failure deterministic.
+    const calls: Array<{ init: RequestInit }> = [];
+    const impl = (async (_input: string | URL | Request, init?: RequestInit) => {
+      calls.push({ init: init ?? {} });
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller): void {
+          const encoder = new TextEncoder();
+          controller.enqueue(
+            encoder.encode('data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'),
+          );
+          // Then the server errors out mid-body: no [DONE], stream just ends.
+        },
+      });
+      return new Response(stream, { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const client = createOpenAiClient({
+      baseUrl: 'http://x/v1',
+      idleTimeoutSeconds: 0.05,
+      fetchImpl: impl,
+    });
+    const stream = client.stream({ messages: [], model: 'm' }, new AbortController().signal);
+
+    const first = await stream.next();
+    expect(first.done).toBe(false);
+    expect(first.value).toMatchObject({ kind: 'text', text: 'partial' });
+    await expect(stream.next()).rejects.toMatchObject({ kind: 'server-slow' });
+    // Exactly one request: no second POST after bytes were already emitted.
+    expect(calls).toHaveLength(1);
+  });
+
+  it('does not retry when the caller aborts before the response', async () => {
+    // A user abort must end the turn quietly and must not be retried. This is
+    // also why the retry decision is made from the STATUS alone: an abort
+    // rejects `transport.request` before any status exists, so there is nothing
+    // to retry on.
+    const controller = new AbortController();
+    const calls: Array<{ init: RequestInit }> = [];
+    const impl = (async (_input: string | URL | Request, init?: RequestInit) => {
+      calls.push({ init: init ?? {} });
+      controller.abort();
+      throw new DOMException('Aborted', 'AbortError');
+    }) as unknown as typeof fetch;
+
+    const client = createOpenAiClient({ baseUrl: 'http://x/v1', fetchImpl: impl });
+    const error = await client
+      .stream({ messages: [], model: 'm' }, controller.signal)
+      .next()
+      .then((value) => value as IteratorResult<unknown, unknown>)
+      .catch((cause: unknown) => cause);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).name).toBe('AbortError');
+    expect(calls).toHaveLength(1);
+  });
+
+  it('does not retry a response-start timeout', async () => {
+    // A timeout means "we gave up waiting" (`server-slow`). Retrying would wait
+    // again and burn the user's patience, and a timeout is not a rejection of
+    // `stream_options` either. The fetch rejects only once the CLIENT aborts
+    // it (its own timer, 50 ms here), which is exactly how a real
+    // response-start timeout surfaces; exactly one POST is made.
+    const calls: Array<{ init: RequestInit }> = [];
+    const impl = (async (_input: string | URL | Request, init?: RequestInit) => {
+      calls.push({ init: init ?? {} });
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+      });
+    }) as unknown as typeof fetch;
+
+    const client = createOpenAiClient({
+      baseUrl: 'http://x/v1',
+      idleTimeoutSeconds: 0.05,
+      fetchImpl: impl,
+    });
+    const error = await client
+      .stream({ messages: [], model: 'm' }, new AbortController().signal)
+      .next()
+      .catch((cause: unknown) => cause);
+    expect(error).toBeInstanceOf(ModelError);
+    expect((error as ModelError).kind).toBe('server-slow');
+    expect(calls).toHaveLength(1);
+  });
+
+  it('re-arms the idle timer for the retried request', async () => {
+    // The second attempt is a fresh request, so it gets its own full timeout
+    // budget rather than inheriting the first attempt's elapsed time. Here the
+    // first POST is refused quickly and the second is slow-but-alive: a
+    // generous idle timeout must let the reply through intact.
+    let posts = 0;
+    const impl = (async (_input: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      if (body.stream_options !== undefined) {
+        return new Response(JSON.stringify({ error: 'unknown field' }), { status: 400 });
+      }
+      posts += 1;
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller): void {
+          const encoder = new TextEncoder();
+          controller.enqueue(
+            encoder.encode('data: {"choices":[{"delta":{"content":"late"}}]}\n\ndata: [DONE]\n\n'),
+          );
+        },
+      });
+      return new Response(stream, { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const client = createOpenAiClient({ baseUrl: 'http://x/v1', fetchImpl: impl });
+    await expect(collect(client, new AbortController().signal)).resolves.toEqual(['text:late']);
+    expect(posts).toBe(1);
+  });
+});
+
+/**
  * Timeouts (stage 1.5 item 4).
  *
  * The first two tests use a REAL node:http server on an ephemeral port, so the

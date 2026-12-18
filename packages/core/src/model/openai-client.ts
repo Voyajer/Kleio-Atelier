@@ -15,6 +15,13 @@ import { ModelError, type ModelClient, type StreamChunk, type StreamUsage } from
  *
  * Reasoning is read from the `reasoning` and `reasoning_content` fields that
  * llama.cpp style servers emit. Anything unrecognised is ignored rather than guessed.
+ *
+ * Usage reporting (stage 1.5 item 6): chat requests ask for token counts with
+ * `stream_options: { include_usage: true }`. llama.cpp, vLLM and other
+ * OpenAI-compatible servers differ here — some ignore the unknown field, some
+ * answer `400`. When a request that asked for usage is rejected before any body
+ * byte arrives, the request is retried EXACTLY ONCE without the field. The
+ * retry is safe only because nothing has been emitted yet; see `stream()`.
  */
 
 const modelsResponseSchema = z.object({
@@ -22,18 +29,22 @@ const modelsResponseSchema = z.object({
 });
 
 const chatChunkSchema = z.object({
-  choices: z.array(
-    z.object({
-      delta: z
-        .object({
-          content: z.string().nullish(),
-          reasoning: z.string().nullish(),
-          reasoning_content: z.string().nullish(),
-        })
-        .passthrough(),
-      finish_reason: z.string().nullish(),
-    }),
-  ),
+  choices: z
+    .array(
+      z.object({
+        delta: z
+          .object({
+            content: z.string().nullish(),
+            reasoning: z.string().nullish(),
+            reasoning_content: z.string().nullish(),
+          })
+          .passthrough(),
+        finish_reason: z.string().nullish(),
+      }),
+    )
+    // A usage-only chunk carries NO `choices` key at all (OpenAI's
+    // `stream_options.include_usage` final chunk), so this cannot be required.
+    .optional(),
   usage: z
     .object({
       prompt_tokens: z.number().optional(),
@@ -41,6 +52,14 @@ const chatChunkSchema = z.object({
     })
     .optional(),
 });
+
+/**
+ * `stream_options` asks the server to report token usage in the final chunk
+ * (stage 1.5 item 6). llama.cpp, vLLM and other OpenAI-compatible servers
+ * differ: some ignore the unknown field, some answer `400`. The field is sent
+ * unconditionally and the retry in `stream()` covers the servers that refuse it.
+ */
+const INCLUDE_USAGE_STREAM_OPTIONS = { include_usage: true } as const;
 
 export interface OpenAiClientOptions {
   baseUrl: string;
@@ -85,13 +104,22 @@ interface Transport {
    * (the probe path: /models, /props). `idleTimeoutMs`, when given, bounds the
    * wait for the FIRST byte of a streaming body and is then handed to
    * `readSseStream` to keep bounding silence between chunks.
+   *
+   * Resolves with the response AND its status. A non-ok response is NOT thrown
+   * here: `stream()` needs to see a `400` in order to decide whether a retry
+   * without `stream_options` is worth making (stage 1.5 item 6), and that
+   * decision is only meaningful when the status is still available. Callers
+   * that do not retry still turn a non-ok response into a `ModelError` through
+   * `toError`.
    */
   request(
     path: string,
     init: RequestInit,
     signal: AbortSignal,
     timeouts: { timeoutMs: number; idleTimeoutMs?: number },
-  ): Promise<Response>;
+  ): Promise<{ response: Response; status: number }>;
+  /** Turn a non-ok response into the `ModelError` the UI shows. */
+  toError(response: Response): Promise<ModelError>;
   headers(): Record<string, string>;
 }
 
@@ -122,6 +150,9 @@ function createTransport(options: OpenAiClientOptions, doFetch: typeof fetch): T
 
   /** Turn a failed response into a ModelError the UI can show meaningfully. */
   const toError = async (response: Response): Promise<ModelError> => {
+    // Unchanged mapping: 401/403 unauthorized, 404 model-not-found,
+    // 429 model-loading (retryable), 5xx unknown (retryable), anything else
+    // bad-request.
     let detail = '';
     try {
       const body = (await response.text()).slice(0, 500);
@@ -159,7 +190,7 @@ function createTransport(options: OpenAiClientOptions, doFetch: typeof fetch): T
     init: RequestInit,
     signal: AbortSignal,
     timeouts: { timeoutMs: number; idleTimeoutMs?: number },
-  ): Promise<Response> => {
+  ): Promise<{ response: Response; status: number }> => {
     const controller = new AbortController();
     // Set when OUR timer fires, so a fetch rejection can be told apart from a
     // caller abort and from a genuine connection refusal.
@@ -200,13 +231,47 @@ function createTransport(options: OpenAiClientOptions, doFetch: typeof fetch): T
       signal.removeEventListener('abort', onAbort);
     }
 
-    if (!response.ok) {
-      throw await toError(response);
-    }
-    return response;
+    // The caller may need the status code even for a non-ok response (it
+    // decides whether a rejection is worth retrying without `stream_options`),
+    // so a rejected response is returned with its status rather than thrown
+    // here. Everything that used to throw still does, at the call site.
+    return { response, status: response.status };
   };
 
-  return { request, headers };
+  return { request, toError, headers };
+}
+
+/**
+ * True when a response that ASKED for usage was refused before any body byte
+ * arrived — the only situation in which retrying without `stream_options`
+ * cannot duplicate output (stage 1.5 item 6).
+ *
+ * The signal is a 4xx: the request itself was rejected, so nothing was
+ * generated and nothing was emitted. Every other outcome is left alone:
+ *
+ * - `2xx` — the server took the field (it may ignore it and simply send no
+ *   usage). Retrying would regenerate the reply for no reason.
+ * - `5xx` — a server failure, not a rejection of the field; a retry would very
+ *   likely fail the same way and the UI already shows `retryable` for it.
+ * - `401`/`403` — the key was refused. Dropping `stream_options` does not
+ *   change that, so retrying would only double a request that must fail.
+ * - `404`/`429` — a missing route or a busy server; the field is not the
+ *   problem, and `429` must not be hammered.
+ *
+ * So the retry is deliberately narrow: 400 and other 4xx EXCEPT the ones
+ * above. This is the boundary that keeps the retry safe against duplication,
+ * aborts and timeouts: it can only fire while the response is still a status
+ * line, before `readSseStream` has seen a single byte.
+ */
+function isUsageRejection(status: number): boolean {
+  return (
+    status >= 400 &&
+    status < 500 &&
+    status !== 401 &&
+    status !== 403 &&
+    status !== 404 &&
+    status !== 429
+  );
 }
 
 /**
@@ -242,6 +307,44 @@ function readContextSize(body: unknown): number | undefined {
   return undefined;
 }
 
+/** The wire shape of a `usage` object. Kept next to the schema that reads it. */
+interface UsageWire {
+  prompt_tokens?: number;
+  completion_tokens?: number;
+}
+
+/** Marker some OpenAI-compatible servers use for the terminal SSE event. */
+const DONE_MARKER = '[DONE]';
+
+/** True when an SSE data payload is the terminal event, with or without JSON after it. */
+function isDonePayload(payload: string): boolean {
+  return payload.startsWith(DONE_MARKER);
+}
+
+/**
+ * Narrow arbitrary JSON to the `usage` wire shape. Anything that is not an
+ * object with the expected fields is not usage, so it reports nothing rather
+ * than being guessed at.
+ */
+function asUsageWire(value: unknown): UsageWire | undefined {
+  if (typeof value !== 'object' || value === null) return undefined;
+  return value as UsageWire;
+}
+
+/**
+ * Map the wire's `usage` object to `StreamUsage`, or undefined when absent.
+ *
+ * A `usage` object with neither counter is treated as ABSENT: emitting
+ * `{inputTokens: undefined, outputTokens: undefined}` would put a `usage` key
+ * on `turn-finished` that means "zero", and DESIGN.md §4 requires unknown to
+ * stay unknown.
+ */
+function readUsage(raw: UsageWire | undefined): StreamUsage | undefined {
+  if (!raw) return undefined;
+  if (raw.prompt_tokens === undefined && raw.completion_tokens === undefined) return undefined;
+  return { inputTokens: raw.prompt_tokens, outputTokens: raw.completion_tokens };
+}
+
 /**
  * Parse an SSE data payload into one or more chunks, preserving order.
  *
@@ -252,13 +355,24 @@ function readContextSize(body: unknown): number | undefined {
  * This fixes the bug where one overwrote the other: when both fields are present,
  * we now return both, in order, rather than letting the second assignment overwrite
  * the first.
+ *
+ * Usage (stage 1.5 item 6) is recognised in three shapes, because servers
+ * disagree about where it goes:
+ * - on a chunk with `choices: []` just before `[DONE]` (OpenAI, vLLM);
+ * - appended to the `[DONE]` marker itself (`[DONE] {"usage":{...}}`);
+ * - on the last content chunk, alongside a delta.
  */
 function parseChunk(payload: string): { chunks: StreamChunk[]; usage?: StreamUsage } {
-  if (payload === '[DONE]') return { chunks: [] };
+  if (isDonePayload(payload)) {
+    // `[DONE]` alone carries nothing; `[DONE] {json}` may carry the usage.
+    const rest = payload.slice(DONE_MARKER.length).trim();
+    const usage = rest.length > 0 ? readUsage(asUsageWire(tryJson(rest))) : undefined;
+    return usage ? { chunks: [], usage } : { chunks: [] };
+  }
   const parsed = chatChunkSchema.safeParse(tryJson(payload));
   if (!parsed.success) return { chunks: [] };
 
-  const choice = parsed.data.choices[0];
+  const choice = parsed.data.choices?.[0];
   const chunks: StreamChunk[] = [];
 
   if (choice) {
@@ -272,15 +386,8 @@ function parseChunk(payload: string): { chunks: StreamChunk[]; usage?: StreamUsa
     }
   }
 
-  const rawUsage = parsed.data.usage;
-  if (rawUsage) {
-    const usage: StreamUsage = {
-      inputTokens: rawUsage.prompt_tokens,
-      outputTokens: rawUsage.completion_tokens,
-    };
-    return { chunks, usage };
-  }
-  return { chunks };
+  const usage = readUsage(parsed.data.usage);
+  return usage ? { chunks, usage } : { chunks };
 }
 
 /**
@@ -297,9 +404,11 @@ function consumeLine(
 
   const payload = line.slice(5).trim();
   const parsed = parseChunk(payload);
-  if (parsed.chunks.length > 0) return { chunks: parsed.chunks, done: false };
+  // Record usage BEFORE the chunk early-return: a server may attach the usage
+  // to the last content chunk, and dropping it there would lose the count.
   if (parsed.usage) state.usage = parsed.usage;
-  return { chunks: [], done: payload === '[DONE]' };
+  if (parsed.chunks.length > 0) return { chunks: parsed.chunks, done: false };
+  return { chunks: [], done: isDonePayload(payload) };
 }
 
 /**
@@ -425,6 +534,12 @@ function tryJson(payload: string): unknown {
   }
 }
 
+/** The request body with `stream_options` removed — the retry shape. */
+function withoutStreamOptions(body: Record<string, unknown>): Record<string, unknown> {
+  const { stream_options: _streamOptions, ...rest } = body;
+  return rest;
+}
+
 export function createOpenAiClient(options: OpenAiClientOptions): ModelClient {
   const doFetch = options.fetchImpl ?? fetch;
   const transport = createTransport(options, doFetch);
@@ -432,16 +547,38 @@ export function createOpenAiClient(options: OpenAiClientOptions): ModelClient {
   const idleTimeoutMs = (options.idleTimeoutSeconds ?? IDLE_TIMEOUT_DEFAULT_SECONDS) * 1000;
   const probeTimeoutMs = options.probeTimeoutMs ?? PROBE_TIMEOUT_SECONDS * 1000;
 
+  /**
+   * One POST to /chat/completions. Each call goes through `transport.request`
+   * from a fresh state, so the second attempt re-arms both the response-start
+   * wait and the idle timer exactly as the first one did — a retry is a new
+   * request, not a continuation, and nothing about the previous attempt's
+   * timers survives into it.
+   */
+  const postChat = (
+    body: Record<string, unknown>,
+    signal: AbortSignal,
+  ): Promise<{ response: Response; status: number }> =>
+    transport.request(
+      '/chat/completions',
+      { method: 'POST', headers: transport.headers(), body: JSON.stringify(body) },
+      signal,
+      // The response-START wait for a chat request is the IDLE timeout, not
+      // the short probe timeout: llama.cpp withholds headers until the first
+      // token on a long prompt, which can legitimately take minutes.
+      { timeoutMs: idleTimeoutMs, idleTimeoutMs },
+    );
+
   return {
     async listModels(signal: AbortSignal): Promise<string[]> {
       // Probes get the SHORT timeout: /models answers near-instantly on a
       // reachable server, so a slow answer means the server is busy, not down.
-      const response = await transport.request(
+      const { response } = await transport.request(
         '/models',
         { method: 'GET', headers: transport.headers() },
         signal,
         { timeoutMs: probeTimeoutMs },
       );
+      if (!response.ok) throw await transport.toError(response);
       const parsed = modelsResponseSchema.safeParse(await response.json());
       if (!parsed.success) {
         throw new ModelError('bad-request', 'Server returned an unexpected /models response');
@@ -469,12 +606,13 @@ export function createOpenAiClient(options: OpenAiClientOptions): ModelClient {
 
       for (const candidate of candidates) {
         try {
-          const response = await transport.request(
+          const { response } = await transport.request(
             candidate,
             { method: 'GET', headers: transport.headers() },
             signal,
             { timeoutMs: probeTimeoutMs },
           );
+          if (!response.ok) throw await transport.toError(response);
           const size = readContextSize(await response.json());
           if (size !== undefined) return size;
         } catch (error) {
@@ -502,6 +640,7 @@ export function createOpenAiClient(options: OpenAiClientOptions): ModelClient {
         model: req.model,
         messages: req.messages,
         stream: true,
+        stream_options: INCLUDE_USAGE_STREAM_OPTIONS,
       };
       if (req.temperature !== undefined) body.temperature = req.temperature;
 
@@ -509,12 +648,29 @@ export function createOpenAiClient(options: OpenAiClientOptions): ModelClient {
       // short probe timeout: with a very long prompt llama.cpp withholds the
       // response headers until the first token, which can legitimately take
       // minutes. Aborting that at 10 s would report a working server as broken.
-      const response = await transport.request(
-        '/chat/completions',
-        { method: 'POST', headers: transport.headers(), body: JSON.stringify(body) },
-        signal,
-        { timeoutMs: idleTimeoutMs, idleTimeoutMs },
-      );
+      const attempt = await postChat(body, signal);
+
+      // A server that refuses `stream_options` answers 400 BEFORE generating
+      // anything, so retrying once without the field cannot duplicate output
+      // (nothing has been yielded yet — the yield loop is below and only runs
+      // for a response we accepted). Exactly one retry, and only for the narrow
+      // set of statuses `isUsageRejection` accepts, so an auth failure, a
+      // missing route, a busy server, a 5xx, a caller abort or a timeout is
+      // never retried and the idle timer is never re-armed for free.
+      let { response } = attempt;
+      if (response.ok) {
+        // Accepted. If the server silently ignored `stream_options` there is
+        // simply no usage in the stream, and usage stays ABSENT — never zero
+        // (DESIGN.md §4: unknown is shown as unknown, not zero).
+      } else if (isUsageRejection(attempt.status)) {
+        const retry = await postChat(withoutStreamOptions(body), signal);
+        if (!retry.response.ok) throw await transport.toError(retry.response);
+        response = retry.response;
+      } else {
+        // Everything else keeps its existing error mapping and `retryable`
+        // flag; the second attempt above is the only retry this client makes.
+        throw await transport.toError(response);
+      }
 
       const usage = yield* readSseStream(response, signal, idleTimeoutMs);
       return usage;

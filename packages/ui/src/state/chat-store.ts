@@ -39,6 +39,21 @@ export interface ChatStoreState {
   config: ConnectionConfig | undefined;
   connectionState: ConnectionState | undefined;
   models: string[];
+  /**
+   * Token counts for the most recent reply that reported any, kept for the
+   * later milestone that shows tokens and cost. ABSENT when no reply has
+   * reported usage: DESIGN.md §4 requires unknown to stay unknown, so this is
+   * never filled with zeros. Each field may itself be absent when the server
+   * reported only one of the two counters. Not rendered yet — the event
+   * carries data the UI does not show (docs/decisions/003-usage-reporting.md).
+   */
+  lastUsage:
+    | {
+        messageId: string;
+        inputTokens?: number;
+        outputTokens?: number;
+      }
+    | undefined;
 }
 
 /**
@@ -54,6 +69,7 @@ export class ChatStore {
     config: undefined,
     connectionState: undefined,
     models: [],
+    lastUsage: undefined,
   };
 
   private readonly listeners = new Set<(state: ChatStoreState) => void>();
@@ -130,7 +146,14 @@ export class ChatStore {
         break;
 
       case 'turn-finished':
-        this.set({ running: false, status: event.reason === 'stopped' ? 'stopped' : 'idle' });
+        // Usage is recorded for the finished message when the server reported
+        // any. A turn with no usage records nothing — absent stays absent,
+        // never zero (DESIGN.md §4). Not rendered yet (decision 003).
+        this.set({
+          running: false,
+          status: event.reason === 'stopped' ? 'stopped' : 'idle',
+          ...(event.usage ? { lastUsage: { messageId: event.messageId, ...event.usage } } : {}),
+        });
         break;
 
       case 'status':
