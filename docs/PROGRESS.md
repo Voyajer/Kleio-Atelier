@@ -447,3 +447,30 @@ Record every ambiguity resolution here.
     remains (run-turn.ts cognitive complexity 30 — item 7, untouched). The
     untracked `Kleio.code-workspace` was NOT committed and NOT touched
     (autofix was scoped to the changed files). Nothing pushed (AGENTS.md).
+- Step 1.5-5 (2026-12-18): reasoning and content in one chunk — preserve both, in order.
+  One commit on `main` (see `git log` for the hash).
+  - **The bug:** `parseChunk()` assigned `result.chunk` once for reasoning, then
+    OVERWROTE it when reading content — a delta carrying both fields lost the
+    reasoning. A reasoning model emits thinking before the answer; rendering them
+    in the wrong order or dropping one is a visible bug.
+  - **New return shape:** `parseChunk()` now returns
+    `{ chunks: StreamChunk[]; usage?: StreamUsage }`. An array because a single
+    delta can carry both reasoning and content, and they must be emitted in
+    order (reasoning first, then text). Empty array means the payload carried
+    neither (e.g. `[DONE]` or a role-only delta).
+  - **Caller updates:** `consumeLine()` returns `{ chunks: StreamChunk[]; done: boolean }`
+    instead of `{ chunk?: StreamChunk; done: boolean }`; `readSseStream()` yields
+    each chunk in the array in order rather than yielding one. The idle timer is
+    reset after every read that produced bytes, regardless of how many chunks
+    came out of one line — one SSE line yielding two deltas still counts as traffic.
+  - **Tests:** +4 (145 total in 11 files, baseline was 141).
+    - openai-client.test.ts (20→24): a single delta with both reasoning and content
+      must emit both in order (the test that would have caught the original bug);
+      a delta with only reasoning; a delta with only content; a delta with neither
+      (role-only) produces no chunks.
+    - The existing "streams text and reasoning deltas from SSE" test continues to
+      pass unchanged: it verifies separate deltas still work.
+  - **Not verified in this environment:** real Unsloth Studio behaviour when a
+    delta carries both fields. The fixture proves the parsing logic is correct.
+  - `pnpm check` passes (145 tests, ~0.9 s); the one pre-existing warning remains
+    (run-turn.ts cognitive complexity 30 — item 7, untouched). Nothing pushed (AGENTS.md).

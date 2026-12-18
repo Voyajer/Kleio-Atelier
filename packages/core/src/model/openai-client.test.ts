@@ -84,6 +84,25 @@ describe('createOpenAiClient', () => {
     ]);
   });
 
+  it('returns both reasoning and content when a single delta carries both, in order', async () => {
+    // This is the test that would have caught the original bug: when one delta has both fields,
+    // they must be emitted in order (reasoning first, then text), not overwritten.
+    const sse = [
+      'data: {"choices":[{"delta":{"reasoning":"thinking","content":"answer"}}]}',
+      '',
+      'data: [DONE]',
+      '',
+    ].join('\n');
+
+    const { impl } = stubFetch({ '/v1/chat/completions': { sse } });
+    const client = createOpenAiClient({ baseUrl: 'http://x/v1', fetchImpl: impl });
+
+    await expect(collect(client, new AbortController().signal)).resolves.toEqual([
+      'reasoning:thinking',
+      'text:answer',
+    ]);
+  });
+
   it('does not send temperature when it is undefined', async () => {
     const { impl, calls } = stubFetch({
       '/v1/chat/completions': { sse: 'data: [DONE]\n\n' },
@@ -94,6 +113,49 @@ describe('createOpenAiClient', () => {
     const body = JSON.parse(String(calls[0]?.init.body)) as Record<string, unknown>;
     expect(body).not.toHaveProperty('temperature');
     expect(body.stream).toBe(true);
+  });
+
+  it('handles a delta with only reasoning', async () => {
+    const sse = [
+      'data: {"choices":[{"delta":{"reasoning":"only thinking"}}]}',
+      '',
+      'data: [DONE]',
+      '',
+    ].join('\n');
+
+    const { impl } = stubFetch({ '/v1/chat/completions': { sse } });
+    const client = createOpenAiClient({ baseUrl: 'http://x/v1', fetchImpl: impl });
+
+    await expect(collect(client, new AbortController().signal)).resolves.toEqual([
+      'reasoning:only thinking',
+    ]);
+  });
+
+  it('handles a delta with only content', async () => {
+    const sse = [
+      'data: {"choices":[{"delta":{"content":"only text"}}]}',
+      '',
+      'data: [DONE]',
+      '',
+    ].join('\n');
+
+    const { impl } = stubFetch({ '/v1/chat/completions': { sse } });
+    const client = createOpenAiClient({ baseUrl: 'http://x/v1', fetchImpl: impl });
+
+    await expect(collect(client, new AbortController().signal)).resolves.toEqual([
+      'text:only text',
+    ]);
+  });
+
+  it('handles a delta with neither reasoning nor content', async () => {
+    const sse = ['data: {"choices":[{"delta":{"role":"assistant"}}]}', '', 'data: [DONE]', ''].join(
+      '\n',
+    );
+
+    const { impl } = stubFetch({ '/v1/chat/completions': { sse } });
+    const client = createOpenAiClient({ baseUrl: 'http://x/v1', fetchImpl: impl });
+
+    await expect(collect(client, new AbortController().signal)).resolves.toEqual([]);
   });
 
   it('sends temperature when set', async () => {

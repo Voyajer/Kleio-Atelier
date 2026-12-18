@@ -242,53 +242,64 @@ function readContextSize(body: unknown): number | undefined {
   return undefined;
 }
 
-/** Pull one chunk of interest out of an SSE data payload. */
-function parseChunk(payload: string): { chunk?: StreamChunk; usage?: StreamUsage } {
-  if (payload === '[DONE]') return {};
+/**
+ * Parse an SSE data payload into one or more chunks, preserving order.
+ *
+ * Returns an array because a single delta can carry both reasoning and content,
+ * and they must be emitted in that order (reasoning first, then text). An empty
+ * array means the payload carried neither (e.g. `[DONE]` or a role-only delta).
+ *
+ * This fixes the bug where one overwrote the other: when both fields are present,
+ * we now return both, in order, rather than letting the second assignment overwrite
+ * the first.
+ */
+function parseChunk(payload: string): { chunks: StreamChunk[]; usage?: StreamUsage } {
+  if (payload === '[DONE]') return { chunks: [] };
   const parsed = chatChunkSchema.safeParse(tryJson(payload));
-  if (!parsed.success) return {};
+  if (!parsed.success) return { chunks: [] };
 
   const choice = parsed.data.choices[0];
-  const result: { chunk?: StreamChunk; usage?: StreamUsage } = {};
+  const chunks: StreamChunk[] = [];
 
   if (choice) {
     const reasoning = choice.delta.reasoning ?? choice.delta.reasoning_content ?? undefined;
     if (reasoning !== undefined && reasoning.length > 0) {
-      result.chunk = { kind: 'reasoning', text: reasoning };
+      chunks.push({ kind: 'reasoning', text: reasoning });
     }
     const text = choice.delta.content ?? undefined;
     if (text !== undefined && text.length > 0) {
-      result.chunk = { kind: 'text', text };
+      chunks.push({ kind: 'text', text });
     }
   }
 
   const rawUsage = parsed.data.usage;
   if (rawUsage) {
-    result.usage = {
+    const usage: StreamUsage = {
       inputTokens: rawUsage.prompt_tokens,
       outputTokens: rawUsage.completion_tokens,
     };
+    return { chunks, usage };
   }
-  return result;
+  return { chunks };
 }
 
 /**
- * One complete SSE line's worth of work: parse it, collect any chunk or usage,
+ * One complete SSE line's worth of work: parse it, collect any chunks or usage,
  * and report whether the stream is over (`[DONE]`). Extracted from
  * `readSseStream` to keep that function's complexity down.
  */
 function consumeLine(
   line: string,
   state: { usage: StreamUsage | undefined },
-): { chunk?: StreamChunk; done: boolean } {
-  if (line.length === 0 || line.startsWith(':')) return { done: false };
-  if (!line.startsWith('data:')) return { done: false };
+): { chunks: StreamChunk[]; done: boolean } {
+  if (line.length === 0 || line.startsWith(':')) return { chunks: [], done: false };
+  if (!line.startsWith('data:')) return { chunks: [], done: false };
 
   const payload = line.slice(5).trim();
   const parsed = parseChunk(payload);
-  if (parsed.chunk) return { chunk: parsed.chunk, done: false };
+  if (parsed.chunks.length > 0) return { chunks: parsed.chunks, done: false };
   if (parsed.usage) state.usage = parsed.usage;
-  return { done: payload === '[DONE]' };
+  return { chunks: [], done: payload === '[DONE]' };
 }
 
 /**
@@ -355,7 +366,9 @@ async function* readSseStream(
         newlineIndex = buffer.indexOf('\n');
 
         const consumed = consumeLine(line, state);
-        if (consumed.chunk) yield consumed.chunk;
+        for (const chunk of consumed.chunks) {
+          yield chunk;
+        }
         if (consumed.done) return state.usage;
       }
     }
