@@ -237,3 +237,61 @@ Record every ambiguity resolution here.
     is not committed and its content is otherwise unchanged.
   - Tests: +27 (106 total in 11 files). `pnpm check` passes; `pnpm run build`
     succeeds. Nothing pushed (AGENTS.md); stage 1.5 items 2–7 not started.
+- Step 1.5-2 (2026-12-18): API key moved to the system keyring, end to end.
+  Commit `d780fc7` on `main`.
+  - **Protocol:** `apiKey` REMOVED from `providerSettingsSchema`
+    (`packages/protocol/src/connection.ts`) — the live connection config can
+    no longer carry a key, so it cannot ride the `set-connection` command
+    channel. Zod strips a smuggled `apiKey` (tested). New out-of-band command
+    `set-api-key` (`{type, agentId, chatId, value}`) in
+    `packages/protocol/src/commands.ts`: main→core only, result is always the
+    plain `{ok: true}` and is never awaited by the renderer.
+  - **Key path:** renderer → `kleio.setSecret('apiKey', value)` → main
+    (`secrets.ts`, Electron safeStorage) → main reads it back with
+    `getSecret` → `CoreProcess.notify()` posts `set-api-key` fire-and-forget
+    (validated against `commandSchema`, id namespace 2_000_000+, response
+    dropped). Pushed at startup, on every renderer change, and on every core
+    (re)start via the new `CoreProcessOptions.onStarted` hook — so the key
+    survives a core-host restart instead of the user seeing a confusing 401.
+  - **Core:** `AgentService` holds the key in memory only
+    (`setApiKey`/`hasApiKey`; also settable at construction via
+    `AgentServiceOptions.apiKey`). `clientFor()` builds the Authorization
+    header from it. The key never appears in an event, a command result, a log
+    line or the persisted file.
+  - **Renderer:** new IPC channel `kleio:has-api-key` → preload
+    `kleio.hasApiKey(): Promise<boolean>` — a boolean, never the key.
+    `ChatStore` gained an optional `SecretsBridge` (hasApiKey/setApiKey/
+    clearApiKey/secretBackend). `SettingsForm` shows "Key set in the system
+    keyring." / "No key set.", a disabled-until-typed "Set key" button (an
+    empty field means leave unchanged and can never send), an explicit
+    "Clear key" button (sends empty value, which deletes), and an amber
+    warning when `secretBackend()` reports a non-keyring backend (basic_text
+    = plain text on disk), matching the DESIGN.md §4 non-local-provider tone.
+  - **Decision write-up:** `docs/decisions/001-api-key-keyring.md` records
+    that removing `apiKey` from the protocol schema changes existing shapes
+    (a design-adjacent change), and why it is required by DESIGN.md §4.
+  - **Tests:** +16 (122 total in 11 files, baseline was 106). Leak tests:
+    the persisted settings file contains no key and no `apiKey` string even
+    when a key-shaped value is smuggled into the config object; the serialised
+    JSON of every emitted event and every command result in a full
+    set-connection + send-message + get-state + get-connection flow with a key
+    set contains neither the key value nor a key fragment; the `set-api-key`
+    command shape is tested (parses, requires value); `notify()` posts the
+    command whole and refuses malformed ones. Empty-field/Clear-key semantics
+    and the basic_text warning are tested in the settings form suite. The
+    startup push is tested at the service level (post `set-api-key`, then
+    `hasApiKey()` is true).
+  - **Electron under Vitest:** no `vi.mock('electron')` was needed for the
+    new tests — the leak tests run entirely in `packages/core` and
+    `packages/protocol` (no Electron import); the main-process tests stub
+    `utilityProcess` exactly as the existing `core-process.test.ts` already
+    did. `secrets.ts` keeps its module-scope electron import and is only
+    exercised in the real app (noted as unverifiable here).
+  - **Not verified in this environment:** the real GUI (keyring write through
+    kwallet6, the warning banner rendering, a live 401 vs. key-set
+    difference). `ELECTRON_RUN_AS_NODE=1` in the sandbox means the electron
+    binary is not a usable test runner.
+  - `pnpm check` passes (122 tests); one pre-existing warning remains
+    (run-turn.ts cognitive complexity 30 — item 7, untouched). The untracked
+    `Kleio.code-workspace` was NOT committed and NOT touched this time.
+    Nothing pushed (AGENTS.md).
