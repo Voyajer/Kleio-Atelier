@@ -145,4 +145,29 @@ describe('SettingsForm', () => {
     const field = screen.getByLabelText(/Context size/i) as HTMLInputElement;
     expect(field.value).toBe('2048');
   });
+
+  it('renders the form card inside a single overlay wrapper', () => {
+    // Structural regression for the settings CSS bug: styles.css positions
+    // .settings-overlay as the full-screen backdrop and styles .settings-form
+    // as ONE card. Without the wrapper the overlay rules used to make every
+    // child a separate card. jsdom cannot check pixels, so assert the DOM
+    // structure the CSS depends on.
+    render(<SettingsForm {...baseProps} />);
+
+    const form = document.querySelector('.settings-form');
+    expect(form).not.toBeNull();
+
+    const overlay = form?.parentElement;
+    expect(overlay?.classList.contains('settings-overlay')).toBe(true);
+    // Exactly one overlay wraps the form.
+    expect(document.querySelectorAll('.settings-overlay')).toHaveLength(1);
+
+    // The header, fields and actions are direct children of the form card,
+    // not each wrapped in their own card-like element.
+    const childClasses = Array.from(form?.children ?? []).map((child) => child.className);
+    expect(childClasses).toContain('');
+    expect(form?.querySelector('header')).not.toBeNull();
+    expect(form?.querySelectorAll('label').length).toBeGreaterThan(0);
+    expect(form?.querySelector('footer')).not.toBeNull();
+  });
 });

@@ -106,85 +106,87 @@ export function SettingsForm({
   };
 
   return (
-    <section className="settings-form" aria-label="Connection settings">
-      <header>
-        <h2>Settings</h2>
-        <span className={`probe ${reachable ? 'probe-ok' : 'probe-bad'}`}>
-          {reachable ? 'Server reachable' : 'Server not reached yet'}
-        </span>
-      </header>
+    <div className="settings-overlay">
+      <section className="settings-form" aria-label="Connection settings">
+        <header>
+          <h2>Settings</h2>
+          <span className={`probe ${reachable ? 'probe-ok' : 'probe-bad'}`}>
+            {reachable ? 'Server reachable' : 'Server not reached yet'}
+          </span>
+        </header>
 
-      <label>
-        Base URL
-        <input
-          value={draft.baseUrl}
-          onChange={(event) => set('baseUrl', event.target.value)}
-          placeholder="http://localhost:8888/v1"
-        />
-      </label>
+        <label>
+          Base URL
+          <input
+            value={draft.baseUrl}
+            onChange={(event) => set('baseUrl', event.target.value)}
+            placeholder="http://localhost:8888/v1"
+          />
+        </label>
 
-      <label>
-        API key
-        <input
-          type="password"
-          value={draft.apiKey}
-          onChange={(event) => set('apiKey', event.target.value)}
-          placeholder="leave blank for a local server"
-        />
-      </label>
+        <label>
+          API key
+          <input
+            type="password"
+            value={draft.apiKey}
+            onChange={(event) => set('apiKey', event.target.value)}
+            placeholder="leave blank for a local server"
+          />
+        </label>
 
-      <label>
-        Model
-        <select value={draft.model} onChange={(event) => set('model', event.target.value)}>
-          <option value="">(pick a model)</option>
-          {models.map((model) => (
-            <option key={model} value={model}>
-              {model}
-            </option>
-          ))}
-        </select>
-        <button type="button" onClick={onRefreshModels}>
-          Refresh models
-        </button>
-      </label>
+        <label>
+          Model
+          <select value={draft.model} onChange={(event) => set('model', event.target.value)}>
+            <option value="">(pick a model)</option>
+            {models.map((model) => (
+              <option key={model} value={model}>
+                {model}
+              </option>
+            ))}
+          </select>
+          <button type="button" onClick={onRefreshModels}>
+            Refresh models
+          </button>
+        </label>
 
-      <label>
-        Temperature
-        <input
-          value={draft.temperature}
-          onChange={(event) => set('temperature', event.target.value)}
-          placeholder="server default"
-          inputMode="decimal"
-        />
-      </label>
+        <label>
+          Temperature
+          <input
+            value={draft.temperature}
+            onChange={(event) => set('temperature', event.target.value)}
+            placeholder="server default"
+            inputMode="decimal"
+          />
+        </label>
 
-      <label>
-        Context size
-        <input
-          value={draft.contextSize}
-          onChange={(event) => set('contextSize', event.target.value)}
-          placeholder={
-            detectedContextSize === undefined
-              ? 'not detected, type it'
-              : `detected: ${detectedContextSize}`
-          }
-          inputMode="numeric"
-        />
-      </label>
+        <label>
+          Context size
+          <input
+            value={draft.contextSize}
+            onChange={(event) => set('contextSize', event.target.value)}
+            placeholder={
+              detectedContextSize === undefined
+                ? 'not detected, type it'
+                : `detected: ${detectedContextSize}`
+            }
+            inputMode="numeric"
+          />
+        </label>
 
-      {message && <p className="settings-message">{message}</p>}
+        {message && <p className="settings-message">{message}</p>}
 
-      <footer>
-        <button type="button" onClick={onTest}>
-          Test connection
-        </button>
-        <button type="button" className="primary" onClick={save}>
-          Save
-        </button>
-        <button type="button" onClick={onClose}>
-          Close
-        </button>
-      </footer>
-    </section>
+        <footer>
+          <button type="button" onClick={onTest}>
+            Test connection
+          </button>
+          <button type="button" className="primary" onClick={save}>
+            Save
+          </button>
+          <button type="button" onClick={onClose}>
+            Close
+          </button>
+        </footer>
+      </section>
+    </div>
   );
 }
