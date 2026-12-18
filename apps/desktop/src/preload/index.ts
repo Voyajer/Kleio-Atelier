@@ -21,6 +21,8 @@ export interface KleioApi {
   secretBackend(): Promise<string>;
   /** Store an API key under `key` through the system keyring. */
   setSecret(key: string, value: string): Promise<boolean>;
+  /** Whether an API key is currently stored in the keyring. Never the key itself. */
+  hasApiKey(): Promise<boolean>;
 }
 
 let nextId = 0;
@@ -63,6 +65,10 @@ const api: KleioApi = {
 
   async setSecret(key: string, value: string): Promise<boolean> {
     return ipcRenderer.invoke(IPC.setSecret, key, value) as Promise<boolean>;
+  },
+
+  async hasApiKey(): Promise<boolean> {
+    return ipcRenderer.invoke(IPC.hasApiKey) as Promise<boolean>;
   },
 };
 

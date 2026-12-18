@@ -152,4 +152,42 @@ describe('CoreProcess', () => {
     const parsed = coreEventSchema.safeParse(event);
     expect(parsed.success).toBe(true);
   });
+
+  it('notify() posts a validated set-api-key command without waiting for a reply', () => {
+    core.start();
+
+    const posted = core.notify({
+      type: 'set-api-key',
+      agentId: 'main',
+      chatId: 'main',
+      value: 'sk-fake-test-key-12345',
+    });
+
+    expect(posted).toBe(true);
+    expect(mockStub.current.posted).toHaveLength(1);
+    const [message] = mockStub.current.posted as Array<{ id: number; command: unknown }>;
+    // The command is posted whole; the response (if any) is simply dropped
+    // because no promise is pending under the notify id.
+    expect(message?.command).toMatchObject({ type: 'set-api-key' });
+  });
+
+  it('notify() refuses a malformed command without posting', () => {
+    core.start();
+
+    const posted = core.notify({ type: 'not-a-command' });
+
+    expect(posted).toBe(false);
+    expect(mockStub.current.posted).toHaveLength(0);
+  });
+
+  it('notify() fails silently when the core is not running', () => {
+    const posted = core.notify({
+      type: 'set-api-key',
+      agentId: 'main',
+      chatId: 'main',
+      value: 'sk-fake-test-key-12345',
+    });
+
+    expect(posted).toBe(false);
+  });
 });

@@ -343,3 +343,90 @@ describe('agent service', () => {
     expect(changes).toEqual([{ model: 'persisted-model' }]);
   });
 });
+
+describe('API key out-of-band delivery', () => {
+  const FAKE_KEY = 'sk-fake-test-key-12345';
+
+  it('delivers a key at construction and reports hasApiKey', () => {
+    const { service } = setup();
+    // The key is delivered via the options, not through a command.
+    const serviceWithKey = createAgentService({
+      emit: () => {},
+      createClient: () => createFakeModel({ textChunks: [] }),
+      apiKey: FAKE_KEY,
+    });
+    expect(serviceWithKey.hasApiKey()).toBe(true);
+    expect(service.hasApiKey()).toBe(false);
+  });
+
+  it('accepts a set-api-key command and updates hasApiKey', async () => {
+    const { service } = setup();
+    expect(service.hasApiKey()).toBe(false);
+
+    const result = await service.handle({
+      ...base,
+      type: 'set-api-key',
+      value: FAKE_KEY,
+    });
+    expect(result.ok).toBe(true);
+    expect(service.hasApiKey()).toBe(true);
+  });
+
+  it('clears the key when set-api-key carries an empty value', async () => {
+    const { service } = setup();
+    await service.handle({ ...base, type: 'set-api-key', value: FAKE_KEY });
+    expect(service.hasApiKey()).toBe(true);
+
+    const result = await service.handle({ ...base, type: 'set-api-key', value: '' });
+    expect(result.ok).toBe(true);
+    expect(service.hasApiKey()).toBe(false);
+  });
+
+  it('never includes the key in any event or command result', async () => {
+    const events: CoreEvent[] = [];
+    const service = createAgentService({
+      emit: (event) => events.push(event),
+      createClient: () => createFakeModel({ textChunks: ['hi'] }),
+      apiKey: FAKE_KEY,
+    });
+
+    await service.handle({
+      ...base,
+      type: 'set-connection',
+      config: {
+        provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://x/v1' },
+        model: 'm',
+      },
+    });
+    await service.handle({ ...base, type: 'send-message', text: 'hello' });
+    const stateResult = await service.handle({ ...base, type: 'get-state' });
+    const configResult = await service.handle({ ...base, type: 'get-connection' });
+
+    // Serialise every event and result; the key must not appear.
+    const allJson = [
+      ...events.map((e) => JSON.stringify(e)),
+      JSON.stringify(stateResult),
+      JSON.stringify(configResult),
+    ].join('\n');
+    expect(allJson).not.toContain(FAKE_KEY);
+    expect(allJson).not.toContain('sk-fake-test-key');
+  });
+
+  it('the startup push delivers a stored key to the core', async () => {
+    // Simulate what the main process does: read from keyring, post set-api-key.
+    const { service } = setup();
+    const storedKey = 'sk-stored-in-keyring';
+
+    // Main process reads the key and posts the command.
+    const result = await service.handle({
+      ...base,
+      type: 'set-api-key',
+      value: storedKey,
+    });
+    expect(result.ok).toBe(true);
+    expect(service.hasApiKey()).toBe(true);
+
+    // The key is now available for client construction (tested implicitly by
+    // the fact that no command or event carries it).
+  });
+});

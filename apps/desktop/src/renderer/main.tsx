@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client';
 
 import { App, ChatStore } from '@kleio/ui';
 
-import { createIpcConnection, requireKleioApi } from './ipc-connection.js';
+import { createIpcConnection, createSecretsBridge, requireKleioApi } from './ipc-connection.js';
 import './styles.css';
 
 /**
@@ -14,8 +14,10 @@ function main(): void {
   const container = document.getElementById('root');
   if (!container) throw new Error('Missing #root element');
 
-  const connection = createIpcConnection(requireKleioApi());
-  const store = new ChatStore(connection, { agentId: 'main', chatId: 'main' });
+  const api = requireKleioApi();
+  const connection = createIpcConnection(api);
+  const secrets = createSecretsBridge(api);
+  const store = new ChatStore(connection, { agentId: 'main', chatId: 'main' }, secrets);
 
   createRoot(container).render(
     <StrictMode>

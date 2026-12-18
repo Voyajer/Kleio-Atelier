@@ -5,17 +5,15 @@ import { z } from 'zod';
 import { providerIdSchema, providerTypeSchema } from './ids.js';
 
 /**
- * Provider settings. `apiKey` is optional and may be empty; blank values are
- * never sent to the server (see DESIGN.md section 4 and STAGE-1.md "Blank settings
- * are not sent").
+ * Provider settings. The API key is NOT here: it lives in the system keyring
+ * (DESIGN.md section 4) and is delivered to the core out-of-band by the main
+ * process. The persisted shape (below) also has no key field.
  */
 export const providerSettingsSchema = z.object({
   id: providerIdSchema,
   name: z.string(),
   type: providerTypeSchema,
   baseUrl: z.string(),
-  /** Present only when the user has set one. Never an empty string. */
-  apiKey: z.string().optional(),
 });
 
 export const connectionConfigSchema = z.object({

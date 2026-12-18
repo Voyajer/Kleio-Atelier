@@ -23,6 +23,22 @@ export function createIpcConnection(api: KleioApi): Connection {
   };
 }
 
+/**
+ * The renderer's secret surface: write through the keyring, read back only a
+ * boolean. The key itself never crosses into the renderer.
+ */
+export function createSecretsBridge(api: KleioApi): {
+  hasApiKey(): Promise<boolean>;
+  setSecret(key: string, value: string): Promise<boolean>;
+  secretBackend(): Promise<string>;
+} {
+  return {
+    hasApiKey: () => api.hasApiKey(),
+    setSecret: (key, value) => api.setSecret(key, value),
+    secretBackend: () => api.secretBackend(),
+  };
+}
+
 /** The API the preload script exposes. Typed here so a missing bridge is caught. */
 export function requireKleioApi(): KleioApi {
   const candidate = (globalThis as { kleio?: Partial<KleioApi> }).kleio;

@@ -8,13 +8,12 @@ describe('draftToConfig', () => {
   it('drops blank fields so the server default applies', () => {
     const config = draftToConfig({
       baseUrl: 'http://localhost:8888/v1',
-      apiKey: '',
       model: 'qwen3',
       temperature: '',
       contextSize: '  ',
     });
 
-    expect(config.provider.apiKey).toBeUndefined();
+    expect('apiKey' in config.provider).toBe(false);
     expect(config.temperature).toBeUndefined();
     expect(config.contextSize).toBeUndefined();
     expect(config.model).toBe('qwen3');
@@ -23,13 +22,12 @@ describe('draftToConfig', () => {
   it('keeps values that were typed', () => {
     const config = draftToConfig({
       baseUrl: 'http://localhost:8888/v1',
-      apiKey: 'secret',
       model: 'qwen3',
       temperature: '0.7',
       contextSize: '8192',
     });
 
-    expect(config.provider.apiKey).toBe('secret');
+    expect('apiKey' in config.provider).toBe(false);
     expect(config.temperature).toBe(0.7);
     expect(config.contextSize).toBe(8192);
   });
@@ -37,7 +35,6 @@ describe('draftToConfig', () => {
   it('ignores a non-numeric temperature', () => {
     const config = draftToConfig({
       baseUrl: 'http://x/v1',
-      apiKey: '',
       model: 'm',
       temperature: 'abc',
       contextSize: '',
@@ -48,7 +45,6 @@ describe('draftToConfig', () => {
   it('always sends the provider id and type', () => {
     const config = draftToConfig({
       baseUrl: 'http://x/v1',
-      apiKey: '',
       model: 'm',
       temperature: '',
       contextSize: '',
@@ -67,9 +63,13 @@ describe('SettingsForm', () => {
     models: ['qwen3', 'llama'],
     detectedContextSize: undefined,
     reachable: false,
+    hasApiKey: false,
+    warning: undefined,
     onSave: vi.fn(),
     onTest: vi.fn(),
     onRefreshModels: vi.fn(),
+    onSetApiKey: vi.fn(),
+    onClearApiKey: vi.fn(),
     onClose: vi.fn(),
   };
 
@@ -93,7 +93,7 @@ describe('SettingsForm', () => {
     const saved = onSave.mock.calls[0]?.[0];
     expect(saved.provider.baseUrl).toBe('http://localhost:9999/v1');
     expect(saved.model).toBe('llama');
-    expect(saved.provider.apiKey).toBeUndefined();
+    expect('apiKey' in saved.provider).toBe(false);
   });
 
   it('refuses to save without a base URL', () => {
@@ -169,5 +169,56 @@ describe('SettingsForm', () => {
     expect(form?.querySelector('header')).not.toBeNull();
     expect(form?.querySelectorAll('label').length).toBeGreaterThan(0);
     expect(form?.querySelector('footer')).not.toBeNull();
+  });
+
+  it('shows "No key set." when no key is stored and never a key value', () => {
+    render(<SettingsForm {...baseProps} hasApiKey={false} />);
+    expect(screen.getByText('No key set.')).toBeTruthy();
+    // The Clear key button only appears when a key is stored.
+    expect(screen.queryByRole('button', { name: 'Clear key' })).toBeNull();
+  });
+
+  it('shows "Key set in the system keyring." and the Clear key button when a key is stored', () => {
+    render(<SettingsForm {...baseProps} hasApiKey={true} />);
+    expect(screen.getByText('Key set in the system keyring.')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Clear key' })).toBeTruthy();
+  });
+
+  it('an empty field never sends a key; only a typed value does', () => {
+    const onSetApiKey = vi.fn();
+    render(<SettingsForm {...baseProps} onSetApiKey={onSetApiKey} />);
+
+    // Leave the field empty and click Set key: nothing is sent (the button is
+    // disabled, and even a direct click would be a no-op).
+    const setButton = screen.getByRole('button', { name: 'Set key' });
+    expect((setButton as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(setButton);
+    expect(onSetApiKey).not.toHaveBeenCalled();
+
+    // Type a value: now it is sent, and the field is cleared afterwards.
+    fireEvent.change(screen.getByLabelText(/API key/i), { target: { value: 'sk-typed' } });
+    expect((setButton as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(setButton);
+    expect(onSetApiKey).toHaveBeenCalledOnce();
+    expect(onSetApiKey).toHaveBeenCalledWith('sk-typed');
+    expect((screen.getByLabelText(/API key/i) as HTMLInputElement).value).toBe('');
+  });
+
+  it('Clear key calls onClearApiKey, distinct from the empty-field rule', () => {
+    const onClearApiKey = vi.fn();
+    render(<SettingsForm {...baseProps} hasApiKey={true} onClearApiKey={onClearApiKey} />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Clear key' }));
+    expect(onClearApiKey).toHaveBeenCalledOnce();
+  });
+
+  it('shows the plain-text-storage warning when the backend is not a keyring', () => {
+    render(
+      <SettingsForm
+        {...baseProps}
+        warning='Warning: the storage backend is "basic_text", not a real keyring. The key is stored in plain text on disk.'
+      />,
+    );
+    expect(screen.getByText(/not a real keyring.*plain text on disk/i)).toBeTruthy();
   });
 });

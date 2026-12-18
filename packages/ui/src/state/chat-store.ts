@@ -8,6 +8,16 @@ import type {
 
 import type { Connection } from '../connection/connection.js';
 
+/**
+ * The renderer's secret surface. The key itself never crosses into the UI —
+ * only the boolean "is a key set?" and the two write operations.
+ */
+export interface SecretsBridge {
+  hasApiKey(): Promise<boolean>;
+  setSecret(key: string, value: string): Promise<boolean>;
+  secretBackend(): Promise<string>;
+}
+
 /** One message as the chat view shows it. */
 export interface UiMessage {
   id: string;
@@ -54,9 +64,30 @@ export class ChatStore {
   constructor(
     private readonly connection: Connection,
     ids: { agentId: string; chatId: string },
+    private readonly secrets?: SecretsBridge,
   ) {
     this.agentId = ids.agentId;
     this.chatId = ids.chatId;
+  }
+
+  /** Whether an API key is currently stored in the keyring. */
+  async hasApiKey(): Promise<boolean> {
+    return this.secrets ? this.secrets.hasApiKey() : false;
+  }
+
+  /** Store a key in the keyring. An empty value clears it. */
+  async setApiKey(value: string): Promise<boolean> {
+    return this.secrets ? this.secrets.setSecret('apiKey', value) : false;
+  }
+
+  /** Clear the key from the keyring. */
+  async clearApiKey(): Promise<boolean> {
+    return this.secrets ? this.secrets.setSecret('apiKey', '') : false;
+  }
+
+  /** Which secret-storage backend Electron is using. */
+  async secretBackend(): Promise<string> {
+    return this.secrets ? this.secrets.secretBackend() : 'basic_text';
   }
 
   /** Start listening for core events. */

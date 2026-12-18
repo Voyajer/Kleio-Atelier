@@ -17,11 +17,22 @@ export interface AppProps {
 export function App({ store }: AppProps): React.ReactNode {
   const [state, setState] = useState<ChatStoreState>(() => store.getState());
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [hasApiKey, setHasApiKey] = useState(false);
+  const [secretWarning, setSecretWarning] = useState<string | undefined>(undefined);
 
   useEffect(() => {
     store.attach();
     const unsubscribe = store.subscribe(setState);
     void store.load();
+    void store.hasApiKey().then(setHasApiKey);
+    void store.secretBackend().then((backend) => {
+      const parsed = JSON.parse(backend) as { backend: string; keyring: boolean };
+      if (!parsed.keyring) {
+        setSecretWarning(
+          `Warning: the storage backend is "${parsed.backend}", not a real keyring. The key is stored in plain text on disk.`,
+        );
+      }
+    });
     return () => {
       unsubscribe();
       store.detach();
@@ -30,6 +41,14 @@ export function App({ store }: AppProps): React.ReactNode {
 
   const saveConfig = (config: ConnectionConfig): void => {
     void store.saveConfig(config);
+  };
+
+  const setApiKey = (value: string): void => {
+    void store.setApiKey(value).then(setHasApiKey);
+  };
+
+  const clearApiKey = (): void => {
+    void store.clearApiKey().then(setHasApiKey);
   };
 
   return (
@@ -46,9 +65,13 @@ export function App({ store }: AppProps): React.ReactNode {
           models={state.models}
           detectedContextSize={state.connectionState?.detectedContextSize}
           reachable={state.connectionState?.reachable ?? false}
+          hasApiKey={hasApiKey}
+          warning={secretWarning}
           onSave={saveConfig}
           onTest={() => void store.testConnection()}
           onRefreshModels={() => void store.listModels()}
+          onSetApiKey={setApiKey}
+          onClearApiKey={clearApiKey}
           onClose={() => setSettingsOpen(false)}
         />
       )}

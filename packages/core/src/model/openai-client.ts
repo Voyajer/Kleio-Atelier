@@ -40,6 +40,12 @@ const chatChunkSchema = z.object({
 
 export interface OpenAiClientOptions {
   baseUrl: string;
+  /**
+   * The API key, delivered out-of-band by the main process (from the system
+   * keyring) — never through the command channel, the persisted config, an
+   * event or a result (DESIGN.md section 4; stage 1.5 item 2). An empty value
+   * means no key. Held in memory only.
+   */
   apiKey?: string;
   /** Extra headers, e.g. for a server that wants a specific user agent. */
   headers?: Record<string, string>;

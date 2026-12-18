@@ -11,4 +11,6 @@ export const IPC = {
   secretBackend: 'kleio:secret-backend',
   /** Renderer -> main: store an API key in the system keyring. */
   setSecret: 'kleio:set-secret',
+  /** Renderer -> main: is a key currently stored? Returns a boolean, never the key. */
+  hasApiKey: 'kleio:has-api-key',
 } as const;

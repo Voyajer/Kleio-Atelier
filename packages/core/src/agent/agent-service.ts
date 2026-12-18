@@ -35,6 +35,14 @@ export interface AgentServiceOptions {
    * new config; the core itself never touches the file.
    */
   onConfigChange?: (config: ConnectionConfig) => void;
+  /**
+   * The API key, delivered out-of-band by the main process (from the system
+   * keyring) over a dedicated `set-api-key` instruction — never through the
+   * command channel, the persisted config, an event or a result (DESIGN.md
+   * section 4; stage 1.5 item 2). `undefined` means no key is set. Held in
+   * memory only; the core never persists it.
+   */
+  apiKey?: string;
 }
 
 export interface AgentService {
@@ -42,6 +50,15 @@ export interface AgentService {
   handle(raw: unknown): Promise<CommandResult>;
   /** Current connection settings, or undefined before the first save. */
   getConfig(): ConnectionConfig | undefined;
+  /**
+   * Deliver the API key out-of-band (the main process posts a `set-api-key`
+   * instruction at startup and whenever the keyring value changes). An empty
+   * value clears it. The key is never returned by any method and never
+   * appears in an event or a command result.
+   */
+  setApiKey(value: string | undefined): void;
+  /** Whether a key is currently held. Exposed as a boolean only — never the key. */
+  hasApiKey(): boolean;
   stop(chatId: string): void;
 }
 
@@ -66,6 +83,10 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
   const chats = new Map<string, ChatState>();
   let config: ConnectionConfig = DEFAULT_CONFIG;
   let state: ConnectionState = { reachable: false, models: [] };
+  // In-memory only. Set by the main process at startup and on keyring change;
+  // never persisted, never emitted, never in a result.
+  let apiKey: string | undefined = options.apiKey;
+  if (apiKey !== undefined && apiKey.length === 0) apiKey = undefined;
 
   const applyConfig = (next: ConnectionConfig): void => {
     config = next;
@@ -108,7 +129,7 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     if (options.createClient) return options.createClient(cfg);
     return createOpenAiClient({
       baseUrl: cfg.provider.baseUrl,
-      ...(cfg.provider.apiKey ? { apiKey: cfg.provider.apiKey } : {}),
+      ...(apiKey ? { apiKey } : {}),
     });
   };
 
@@ -259,6 +280,12 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       case 'apply-settings':
         return applySettings(chatId, command.result);
 
+      case 'set-api-key':
+        // Out-of-band key delivery from the main process (never in a result
+        // or event). Empty value clears it; the result is the plain {ok: true}.
+        apiKey = command.value.length > 0 ? command.value : undefined;
+        return { ok: true };
+
       case 'test-connection': {
         const nextState = await probe(chatId, config);
         return { ok: true, config, state: nextState };
@@ -310,6 +337,12 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
   return {
     handle,
     getConfig: (): ConnectionConfig | undefined => config,
+    setApiKey(value: string | undefined): void {
+      apiKey = value !== undefined && value.length > 0 ? value : undefined;
+    },
+    hasApiKey(): boolean {
+      return apiKey !== undefined;
+    },
     stop(chatId: string): void {
       chatState(chatId).controller?.abort();
     },

@@ -34,6 +34,17 @@ describe('commands', () => {
     expect(parsed.type).toBe('send-message');
   });
 
+  it('parses the out-of-band set-api-key command', () => {
+    // The key rides this dedicated instruction, never the config channel.
+    const parsed = commandSchema.parse({ ...base, type: 'set-api-key', value: 'sk-fake' });
+    expect(parsed.type).toBe('set-api-key');
+    if (parsed.type === 'set-api-key') expect(parsed.value).toBe('sk-fake');
+  });
+
+  it('rejects a set-api-key command without a value', () => {
+    expect(() => commandSchema.parse({ ...base, type: 'set-api-key' })).toThrow();
+  });
+
   it('parses stop, get-connection, set-connection, list-models and get-state', () => {
     expect(commandSchema.parse({ ...base, type: 'stop' }).type).toBe('stop');
     expect(commandSchema.parse({ ...base, type: 'get-connection' }).type).toBe('get-connection');
@@ -68,7 +79,25 @@ describe('connection config', () => {
     });
     expect(config.temperature).toBeUndefined();
     expect(config.contextSize).toBeUndefined();
-    expect(config.provider.apiKey).toBeUndefined();
+    // The live config schema carries NO apiKey field either (stage 1.5 item 2):
+    // the key lives in the keyring and reaches the core out-of-band.
+    expect('apiKey' in config.provider).toBe(false);
+  });
+
+  it('strips an apiKey that a hand-sent command smuggles into the provider', () => {
+    // Zod objects strip unknown keys, so a key riding the set-connection
+    // command is dropped before it can reach the persisted config or a log.
+    const config = connectionConfigSchema.parse({
+      provider: {
+        id: 'unsloth',
+        name: 'Unsloth',
+        type: 'openai-compatible',
+        baseUrl: 'http://localhost:8888/v1',
+        apiKey: 'sk-smuggled',
+      },
+      model: 'qwen3',
+    });
+    expect('apiKey' in config.provider).toBe(false);
   });
 
   it('accepts temperature and context size when set', () => {
@@ -78,7 +107,6 @@ describe('connection config', () => {
         name: 'Unsloth',
         type: 'openai-compatible',
         baseUrl: 'http://localhost:8888/v1',
-        apiKey: 'k',
       },
       model: 'qwen3',
       temperature: 0.7,

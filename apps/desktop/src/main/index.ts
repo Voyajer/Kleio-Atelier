@@ -4,9 +4,18 @@ import { join } from 'node:path';
 import type { Command, ConnectionConfig } from '@kleio/protocol';
 
 import { CoreProcess } from './core-process.js';
-import { backendName, isEncryptionAvailable, isKeyringBackend, setSecret } from './secrets.js';
+import {
+  backendName,
+  getSecret,
+  isEncryptionAvailable,
+  isKeyringBackend,
+  setSecret,
+} from './secrets.js';
 import { loadSettings, saveSettings } from './settings-store.js';
 import { IPC } from '../shared/ipc.js';
+
+/** The keyring key under which the API key is stored. */
+const API_KEY_SECRET = 'apiKey';
 
 /**
  * Electron main process. It owns the window, the core utility process, the
@@ -137,7 +146,36 @@ function registerIpc(): void {
   ipcMain.handle(IPC.setSecret, async (_event, key: unknown, value: unknown) => {
     if (typeof key !== 'string') return false;
     await setSecret(key, typeof value === 'string' ? value : '');
+    // Push the new value to the core so it takes effect without a restart.
+    if (key === API_KEY_SECRET) {
+      await pushApiKeyToCore();
+    }
     return true;
+  });
+
+  ipcMain.handle(IPC.hasApiKey, async () => {
+    const value = await getSecret(API_KEY_SECRET);
+    return value !== undefined && value.length > 0;
+  });
+}
+
+/**
+ * Read the API key from the keyring and post a `set-api-key` instruction to
+ * the core, fire-and-forget (the result is always {ok: true} and is dropped;
+ * it must never carry the key). Called at startup, whenever the renderer
+ * stores a new key, and whenever the core process restarts — so the key
+ * survives a core-host restart instead of the user getting a confusing 401.
+ * The key is never returned to the renderer, never persisted to the settings
+ * file, and never appears in an event or a command result.
+ */
+async function pushApiKeyToCore(): Promise<void> {
+  if (!core) return;
+  const value = await getSecret(API_KEY_SECRET);
+  core.notify({
+    type: 'set-api-key',
+    agentId: 'main',
+    chatId: 'main',
+    value: value ?? '',
   });
 }
 
@@ -164,6 +202,9 @@ void app.whenReady().then(() => {
       // UI command can act on it. A missing file sends no command at all.
       initialCommands:
         loadSettings(settingsPath()).kind === 'missing' ? [] : [startupSettingsCommand()],
+      // Re-push the API key every time the core (re)starts, so the key
+      // survives a core-host restart instead of the user seeing a 401.
+      onStarted: () => void pushApiKeyToCore(),
     },
   );
   core.start();

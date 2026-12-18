@@ -13,13 +13,15 @@ import { loadSettings, saveSettings } from './settings-store.js';
  * exercised exactly as it is in the app.
  */
 
+// The live config schema carries NO apiKey field (stage 1.5 item 2 moved the
+// key to the keyring). The "persists no API key" test below simulates a key
+// riding a raw object so the persisted output can be checked for its absence.
 const CONFIG: ConnectionConfig = {
   provider: {
     id: 'unsloth',
     name: 'Unsloth Studio',
     type: 'openai-compatible',
     baseUrl: 'http://saved:9999/v1',
-    apiKey: 'sk-must-not-be-persisted',
   },
   model: 'qwen3',
   temperature: 0.7,
@@ -52,9 +54,16 @@ describe('settings-store (main process)', () => {
     }
   });
 
-  it('persists no API key even when one is set on the config', () => {
+  it('persists no API key even when one is smuggled into the config object', () => {
     const path = join(freshDir(), 'settings.json');
-    saveSettings(path, CONFIG);
+    // A key can no longer ride the typed config (the schema dropped it), so
+    // simulate the old shape: a plain object with an extra apiKey field. The
+    // persisted file must still contain no trace of it.
+    const smuggled = {
+      ...CONFIG,
+      provider: { ...CONFIG.provider, apiKey: 'sk-must-not-be-persisted' },
+    } as unknown as ConnectionConfig;
+    saveSettings(path, smuggled);
 
     const raw = readFileSync(path, 'utf8');
     expect(raw).not.toContain('apiKey');
@@ -64,7 +73,7 @@ describe('settings-store (main process)', () => {
     const loaded = loadSettings(path);
     expect(loaded.kind).toBe('loaded');
     if (loaded.kind === 'loaded') {
-      expect(loaded.config.provider.apiKey).toBeUndefined();
+      expect('apiKey' in loaded.config.provider).toBe(false);
     }
   });
 

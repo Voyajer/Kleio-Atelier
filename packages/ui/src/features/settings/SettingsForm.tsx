@@ -6,17 +6,27 @@ export interface SettingsFormProps {
   models: string[];
   detectedContextSize: number | undefined;
   reachable: boolean;
+  /**
+   * Whether an API key is currently stored in the system keyring. The UI never
+   * receives the key itself, only this boolean (DESIGN.md section 4).
+   */
+  hasApiKey: boolean;
+  /** True when the storage backend is not a real keyring (basic_text). */
+  warning?: string;
   /** Called with the config; blank fields are already removed. */
   onSave: (config: ConnectionConfig) => void;
   onTest: () => void;
   onRefreshModels: () => void;
+  /** Called with the key value to store in the keyring. Empty string clears it. */
+  onSetApiKey: (value: string) => void;
+  /** Called to clear the key from the keyring. */
+  onClearApiKey: () => void;
   onClose: () => void;
 }
 
 /** What the form holds while the user is typing. Empty string means "not set". */
 interface Draft {
   baseUrl: string;
-  apiKey: string;
   model: string;
   temperature: string;
   contextSize: string;
@@ -24,7 +34,6 @@ interface Draft {
 
 const EMPTY_DRAFT: Draft = {
   baseUrl: 'http://localhost:8888/v1',
-  apiKey: '',
   model: '',
   temperature: '',
   contextSize: '',
@@ -34,7 +43,6 @@ function toDraft(config: ConnectionConfig | undefined): Draft {
   if (!config) return EMPTY_DRAFT;
   return {
     baseUrl: config.provider.baseUrl,
-    apiKey: config.provider.apiKey ?? '',
     model: config.model,
     temperature: config.temperature === undefined ? '' : String(config.temperature),
     contextSize: config.contextSize === undefined ? '' : String(config.contextSize),
@@ -43,7 +51,8 @@ function toDraft(config: ConnectionConfig | undefined): Draft {
 
 /**
  * Build a config from the draft, dropping anything left blank so the server
- * default applies (STAGE-1.md: "Blank settings are not sent").
+ * default applies (STAGE-1.md: "Blank settings are not sent"). The API key is
+ * NOT here — it lives in the keyring and is delivered out-of-band.
  */
 export function draftToConfig(draft: Draft): ConnectionConfig {
   const provider: ConnectionConfig['provider'] = {
@@ -52,8 +61,6 @@ export function draftToConfig(draft: Draft): ConnectionConfig {
     type: 'openai-compatible',
     baseUrl: draft.baseUrl.trim(),
   };
-  const key = draft.apiKey.trim();
-  if (key.length > 0) provider.apiKey = key;
 
   const config: ConnectionConfig = { provider, model: draft.model.trim() };
 
@@ -75,11 +82,16 @@ export function SettingsForm({
   models,
   detectedContextSize,
   reachable,
+  hasApiKey,
+  warning,
   onSave,
   onTest,
   onRefreshModels,
+  onSetApiKey,
+  onClearApiKey,
   onClose,
 }: SettingsFormProps): React.ReactNode {
+  const [keyDraft, setKeyDraft] = useState('');
   const [draft, setDraft] = useState<Draft>(() => toDraft(config));
   const [message, setMessage] = useState<string | undefined>(undefined);
 
@@ -124,15 +136,41 @@ export function SettingsForm({
           />
         </label>
 
+        {warning && <p className="settings-warning">{warning}</p>}
+
         <label>
           API key
           <input
             type="password"
-            value={draft.apiKey}
-            onChange={(event) => set('apiKey', event.target.value)}
-            placeholder="leave blank for a local server"
+            value={keyDraft}
+            onChange={(event) => setKeyDraft(event.target.value)}
+            placeholder={
+              hasApiKey ? 'key set, leave blank to keep' : 'leave blank for a local server'
+            }
           />
+          <button
+            type="button"
+            disabled={keyDraft.trim().length === 0}
+            onClick={() => {
+              // An empty field means "leave unchanged" — only a non-empty
+              // value is ever sent. Clearing is the explicit Clear key button.
+              const value = keyDraft.trim();
+              if (value.length === 0) return;
+              onSetApiKey(value);
+              setKeyDraft('');
+            }}
+          >
+            Set key
+          </button>
+          {hasApiKey && (
+            <button type="button" onClick={onClearApiKey}>
+              Clear key
+            </button>
+          )}
         </label>
+        <p className="settings-hint">
+          {hasApiKey ? 'Key set in the system keyring.' : 'No key set.'}
+        </p>
 
         <label>
           Model

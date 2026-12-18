@@ -78,6 +78,22 @@ export const applySettingsCommandSchema = commandBaseSchema.extend({
   ]),
 });
 
+/**
+ * Out-of-band delivery of the API key from the main process to the core.
+ * The key never travels in a command result, event or the persisted config
+ * (DESIGN.md section 4; stage 1.5 item 2). The main process reads it from
+ * the system keyring and posts this instruction at startup and whenever
+ * the key changes. An empty value clears the key.
+ *
+ * It is NOT part of the command-result union: it is a core-to-main
+ * instruction, not a query, so its result is always the plain `{ok: true}`.
+ */
+export const setApiKeyCommandSchema = commandBaseSchema.extend({
+  type: z.literal('set-api-key'),
+  /** The key value, or empty string to clear it. Never persisted or emitted. */
+  value: z.string(),
+});
+
 export const commandSchema = z.discriminatedUnion('type', [
   sendMessageCommandSchema,
   stopCommandSchema,
@@ -88,6 +104,7 @@ export const commandSchema = z.discriminatedUnion('type', [
   testConnectionCommandSchema,
   resetHistoryCommandSchema,
   applySettingsCommandSchema,
+  setApiKeyCommandSchema,
 ]);
 
 export type Command = z.infer<typeof commandSchema>;
@@ -100,3 +117,4 @@ export type GetStateCommand = z.infer<typeof getStateCommandSchema>;
 export type TestConnectionCommand = z.infer<typeof testConnectionCommandSchema>;
 export type ResetHistoryCommand = z.infer<typeof resetHistoryCommandSchema>;
 export type ApplySettingsCommand = z.infer<typeof applySettingsCommandSchema>;
+export type SetApiKeyCommand = z.infer<typeof setApiKeyCommandSchema>;

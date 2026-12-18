@@ -3,14 +3,18 @@ import { describe, expect, it } from 'vitest';
 import { serialiseSettings, toConnectionConfig, toPersistedConfig } from './settings-store.js';
 import type { ConnectionConfig } from '@kleio/protocol';
 
-/** A config with every persistable field set, plus an API key that must not survive. */
+/**
+ * A config with every persistable field set. The live config schema carries
+ * NO apiKey field (stage 1.5 item 2 moved the key to the keyring), so a "key
+ * that must not survive" is simulated by a raw object with an extra key, and
+ * the persisted output is checked for its absence.
+ */
 const FULL_CONFIG: ConnectionConfig = {
   provider: {
     id: 'unsloth',
     name: 'Unsloth Studio',
     type: 'openai-compatible',
     baseUrl: 'http://localhost:8888/v1',
-    apiKey: 'sk-secret-123',
   },
   model: 'qwen3',
   temperature: 0.7,

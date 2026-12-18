@@ -1,6 +1,11 @@
 import { utilityProcess, type UtilityProcess } from 'electron';
 
-import { connectionConfigSchema, eventEnvelopeSchema, rpcRequestSchema } from '@kleio/protocol';
+import {
+  commandSchema,
+  connectionConfigSchema,
+  eventEnvelopeSchema,
+  rpcRequestSchema,
+} from '@kleio/protocol';
 import type { Command, CommandResult, ConnectionConfig, CoreEvent } from '@kleio/protocol';
 
 interface HostResponse {
@@ -29,6 +34,13 @@ export interface CoreProcessOptions {
    * the startup apply), so the main process can persist it.
    */
   onConfigChanged?: (config: ConnectionConfig) => void;
+  /**
+   * Called every time the core process is (re)started, after the initial
+   * commands are posted. The main process uses this to re-push the API key
+   * from the keyring so it survives a core-host restart instead of the user
+   * getting a confusing 401.
+   */
+  onStarted?: () => void;
 }
 
 export class CoreProcess {
@@ -39,6 +51,7 @@ export class CoreProcess {
   /** Commands posted to the core immediately after it is forked, in order. */
   private readonly initialCommands: Command[];
   private readonly onConfigChanged: ((config: ConnectionConfig) => void) | undefined;
+  private readonly onStarted: (() => void) | undefined;
 
   constructor(
     private readonly hostPath: string,
@@ -47,6 +60,7 @@ export class CoreProcess {
   ) {
     this.initialCommands = options.initialCommands ? [...options.initialCommands] : [];
     this.onConfigChanged = options.onConfigChanged;
+    this.onStarted = options.onStarted;
   }
 
   /** Fork the core. Must be called after app is ready. */
@@ -59,6 +73,10 @@ export class CoreProcess {
     for (const command of this.initialCommands) {
       this.process.postMessage({ id: nextInitialId(), command });
     }
+    // Let the main process re-push out-of-band state (the API key) now that
+    // the core is running again. Without this a core restart would leave the
+    // core without a key and the user would see a confusing 401.
+    this.onStarted?.();
 
     this.process.on('message', (message: unknown) => this.handleMessage(message));
     this.process.on('exit', (code) => {
@@ -108,6 +126,21 @@ export class CoreProcess {
       const parsed = connectionConfigSchema.safeParse((message as { config?: unknown }).config);
       if (parsed.success) this.onConfigChanged?.(parsed.data);
     }
+  }
+
+  /**
+   * Post one validated command WITHOUT waiting for its answer. Used for the
+   * out-of-band `set-api-key` delivery: the main process never needs the
+   * result (it is always `{ok: true}` and must never carry the key), and the
+   * id namespace stays far away from the renderer's so a late response can
+   * never resolve a renderer promise.
+   */
+  notify(command: unknown): boolean {
+    const parsed = commandSchema.safeParse(command);
+    if (!parsed.success) return false;
+    if (!this.process) return false;
+    this.process.postMessage({ id: nextNotifyId(), command: parsed.data });
+    return true;
   }
 
   /** Send one command to the core and wait for its answer. */
@@ -160,4 +193,15 @@ let initialCommandId = -1_000_000;
 function nextInitialId(): number {
   initialCommandId += 1;
   return initialCommandId;
+}
+
+/**
+ * Ids for fire-and-forget notifications (the `set-api-key` push). Positive
+ * and far above the renderer's small counter; the core's response to one is
+ * simply dropped because no promise is pending under it.
+ */
+let notifyId = 2_000_000;
+function nextNotifyId(): number {
+  notifyId += 1;
+  return notifyId;
 }
