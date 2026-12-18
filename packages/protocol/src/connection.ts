@@ -53,6 +53,13 @@ export const connectionStateSchema = z.object({
   models: z.array(z.string()),
   /** Context size reported by the server, if any. */
   detectedContextSize: z.number().int().positive().optional(),
+  /**
+   * True when the probe reached the server but it reported no usable context
+   * size (llama.cpp's /props may not be passed through, DESIGN.md section 4).
+   * The UI shows "couldn't detect — enter it manually" when this is set and
+   * `detectedContextSize` is absent. Set even when `error` is set.
+   */
+  contextSizeDetectionFailed: z.boolean().optional(),
   /** Set when the probe failed. */
   error: z.string().optional(),
 });

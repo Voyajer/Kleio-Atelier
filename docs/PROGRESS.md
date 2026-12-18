@@ -295,3 +295,66 @@ Record every ambiguity resolution here.
     (run-turn.ts cognitive complexity 30 — item 7, untouched). The untracked
     `Kleio.code-workspace` was NOT committed and NOT touched this time.
     Nothing pushed (AGENTS.md).
+- Step 1.5-3 (2026-12-18): context size detection against real llama.cpp,
+  end to end. One commit on `main` (see `git log` for the hash).
+  - **The bug:** `detectContextSize()` did `GET <baseUrl>/props` — with the
+    default base URL that is `http://localhost:8888/v1/props`, but llama.cpp
+    serves `/props` at the **server root**, not under `/v1`. Detection always
+    404'd, returned `undefined`, and the settings form showed an empty context
+    size field with no explanation.
+  - **Root derivation:** strip trailing slashes, then a trailing `/v1`
+    (`rootOf()` in `packages/core/src/model/openai-client.ts`); bases that
+    already lack `/v1` are left alone. The probe tries candidates in order:
+    `<root>/props` FIRST (llama.cpp), then `<baseUrl>/props` as a fallback for
+    servers that do serve it under `/v1`; duplicates (bases without `/v1`) are
+    probed once. Chosen over "root only" so a proxy that passes `/v1/props`
+    through keeps working.
+  - **Key lookup order:** `default_generation_settings.n_ctx` first — the real
+    llama.cpp location — then top-level `n_ctx`, `context_size`,
+    `contextLength`, `n_context` as fallbacks (documented in
+    `readContextSize()`). A non-positive or non-finite value is rejected; the
+    value is floored to an integer.
+  - **Timeout readiness (item 4):** both candidates go through the same
+    `transport.request()` path, so a short per-request timeout can be applied
+    later without restructuring the probe. Not implemented here (item 4).
+  - **Failure reaches the UI:** new optional boolean `contextSizeDetectionFailed`
+    on `connectionStateSchema` (`packages/protocol/src/connection.ts`). The
+    core sets it when the probe reaches the server but detection returned
+    nothing, and also when the probe failed entirely. The UI renders
+    "Couldn't detect the context size. Enter it manually." below the field
+    (`SettingsForm.tsx`) only when no size was detected — the message says
+    detection failed and manual entry is the way forward; it does not imply the
+    field is broken, matching DESIGN.md §4 ("may not be passed through. Always
+    allow a manual context size"). Chosen over reusing `ConnectionState.error`
+    because `error` means "the probe failed", which would confuse the
+    reachable-but-no-props case; a dedicated boolean keeps the existing
+    command-result union ordering untouched (no new result branch).
+  - **Fixtures:** `packages/core/src/model/fixtures/props.ts` — a realistic
+    llama.cpp `/props` body (`llamaCppProps`: model_path, chat_template,
+    n_ctx_train/n_ctx_max/n_parallel/n_gpu_layers decoys, slot list, timing
+    stats, `default_generation_settings` with n_ctx 8192 and sampling noise,
+    vocab/n_vocab, modalities) and `llamaCppPropsWithoutContext` (nested n_ctx
+    0, no top-level key) for the failure path. The noise is deliberate: a
+    top-level-only reader would find nothing useful.
+  - **Tests:** +10 (132 total in 11 files, baseline was 122).
+    - openai-client.test.ts (10→15): realistic fixture at the ROOT works and
+      root `/props` is tried first (call-order assertion); fallback to
+      `<baseUrl>/props` when root 404s (both URLs asserted in order); trailing
+      slash and no-`/v1` bases tolerated (no double probe); top-level `n_ctx`
+      fallback; undefined when no location reports a size (the fixture with
+      n_ctx 0); non-positive/non-finite values rejected.
+    - agent-service.test.ts (19→22): `contextSizeDetectionFailed` is set when
+      the server is reachable but reports no size (the regression the original
+      bug missed), when the probe fails entirely, and NOT when a size was
+      detected.
+    - settings.test.tsx (16→18): the failure message renders when detection
+      failed and the field stays editable; it does NOT render when a size was
+      detected.
+  - **Not verified in this environment:** the real llama.cpp `/props` response
+    shape beyond the documented fixture (no Unsloth Studio server running
+    here); whether a proxy passes root `/props` through. Both are listed in
+    the report.
+  - `pnpm check` passes (132 tests); the one pre-existing warning remains
+    (run-turn.ts cognitive complexity 30 — item 7, untouched). The untracked
+    `Kleio.code-workspace` was NOT committed and NOT touched (autofix was
+    scoped to the nine changed files). Nothing pushed (AGENTS.md).

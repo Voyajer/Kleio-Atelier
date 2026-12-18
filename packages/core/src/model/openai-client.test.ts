@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { ModelError, type ModelClient } from './client.js';
+import { llamaCppProps, llamaCppPropsWithoutContext } from './fixtures/props.js';
 import { createOpenAiClient } from './openai-client.js';
 
 /** A fetch stub that answers from a table of paths. */
@@ -158,17 +159,82 @@ describe('createOpenAiClient', () => {
       .catch((cause: unknown) => cause);
     expect((error as ModelError).kind).toBe('bad-request');
   });
-  it('detects context size from /v1/props and returns undefined when absent', async () => {
-    // The client appends its paths to the base URL, so /props lands on /v1/props.
-    const withCtx = stubFetch({ '/v1/props': { body: { n_ctx: 8192 } } });
-    const client = createOpenAiClient({ baseUrl: 'http://x/v1', fetchImpl: withCtx.impl });
-    await expect(client.detectContextSize('m', new AbortController().signal)).resolves.toBe(8192);
+  it('detects the context size from a realistic llama.cpp /props body at the server root', async () => {
+    // llama.cpp serves /props at the SERVER ROOT, so for baseUrl http://x/v1 the
+    // probe must try http://x/props (root) — not /v1/props. The realistic
+    // fixture nests n_ctx under default_generation_settings among much noise;
+    // a top-level-only reader would find nothing (or the wrong n_ctx_train).
+    const { impl, calls } = stubFetch({ '/props': { body: llamaCppProps } });
+    const client = createOpenAiClient({ baseUrl: 'http://x/v1', fetchImpl: impl });
 
-    const noCtx = stubFetch({ '/v1/props': { status: 404, body: {} } });
-    const client2 = createOpenAiClient({ baseUrl: 'http://x/v1', fetchImpl: noCtx.impl });
+    await expect(client.detectContextSize('m', new AbortController().signal)).resolves.toBe(8192);
+    // The root /props is tried FIRST.
+    expect(calls[0]?.url).toBe('http://x/props');
+    // The decoy top-level route must never be consulted when root succeeds.
+    expect(calls.map((call) => call.url)).toEqual(['http://x/props']);
+  });
+
+  it('falls back to <baseUrl>/props for servers that serve it under /v1', async () => {
+    // When the root has no /props (404), the client falls back to the full
+    // base URL. Both locations are tried, root first.
+    const { impl, calls } = stubFetch({
+      '/v1/props': { body: { n_ctx: 4096 } },
+    });
+    const client = createOpenAiClient({ baseUrl: 'http://x/v1', fetchImpl: impl });
+
+    await expect(client.detectContextSize('m', new AbortController().signal)).resolves.toBe(4096);
+    expect(calls.map((call) => call.url)).toEqual([
+      'http://x/props', // tried first, gets 404
+      'http://x/v1/props', // fallback, succeeds
+    ]);
+  });
+
+  it('tolerates trailing slashes and bases that already lack /v1', async () => {
+    // Root derivation must strip trailing slashes and only strip /v1 when
+    // present. A base without /v1 keeps its own root and does not probe twice.
+    const withSlash = stubFetch({ '/props': { body: llamaCppProps } });
+    const client1 = createOpenAiClient({ baseUrl: 'http://x/v1/', fetchImpl: withSlash.impl });
+    await expect(client1.detectContextSize('m', new AbortController().signal)).resolves.toBe(8192);
+    expect(withSlash.calls.map((call) => call.url)).toEqual(['http://x/props']);
+
+    const noV1 = stubFetch({ '/props': { body: llamaCppProps } });
+    const client2 = createOpenAiClient({ baseUrl: 'http://x:8888', fetchImpl: noV1.impl });
+    await expect(client2.detectContextSize('m', new AbortController().signal)).resolves.toBe(8192);
+    // No /v1 to strip, so root and baseUrl coincide — probed exactly once.
+    expect(noV1.calls.map((call) => call.url)).toEqual(['http://x:8888/props']);
+  });
+
+  it('uses top-level n_ctx as a fallback when the nested block is missing', async () => {
+    // Older or non-llama.cpp servers may report the window only at the top
+    // level. That remains a valid fallback, documented in readContextSize().
+    const { impl } = stubFetch({ '/props': { body: { n_ctx: 2048 } } });
+    const client = createOpenAiClient({ baseUrl: 'http://x/v1', fetchImpl: impl });
+    await expect(client.detectContextSize('m', new AbortController().signal)).resolves.toBe(2048);
+  });
+
+  it('returns undefined when no /props location reports a context size', async () => {
+    // The fixture's nested n_ctx is 0 (llama.cpp before a model is loaded) and
+    // no top-level key exists. Detection fails silently (undefined); the core
+    // turns that into a user-visible message via contextSizeDetectionFailed.
+    const { impl } = stubFetch({
+      '/props': { status: 404, body: {} },
+      '/v1/props': { body: llamaCppPropsWithoutContext },
+    });
+    const client = createOpenAiClient({ baseUrl: 'http://x/v1', fetchImpl: impl });
     await expect(
-      client2.detectContextSize('m', new AbortController().signal),
+      client.detectContextSize('m', new AbortController().signal),
     ).resolves.toBeUndefined();
+  });
+
+  it('rejects a non-positive or non-finite context size', async () => {
+    // n_ctx: 0, -1, NaN and Infinity are not context sizes.
+    for (const bad of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const { impl } = stubFetch({ '/props': { body: { n_ctx: bad } } });
+      const client = createOpenAiClient({ baseUrl: 'http://x/v1', fetchImpl: impl });
+      await expect(
+        client.detectContextSize('m', new AbortController().signal),
+      ).resolves.toBeUndefined();
+    }
   });
 
   it('stops streaming when the signal aborts mid-body', async () => {

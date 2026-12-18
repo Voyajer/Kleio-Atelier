@@ -62,6 +62,7 @@ describe('SettingsForm', () => {
     config: undefined,
     models: ['qwen3', 'llama'],
     detectedContextSize: undefined,
+    contextSizeDetectionFailed: undefined,
     reachable: false,
     hasApiKey: false,
     warning: undefined,
@@ -123,6 +124,27 @@ describe('SettingsForm', () => {
     render(<SettingsForm {...baseProps} detectedContextSize={4096} />);
     const field = screen.getByLabelText(/Context size/i) as HTMLInputElement;
     expect(field.value).toBe('4096');
+  });
+
+  it('says detection failed and manual entry is needed when the probe found no size', () => {
+    // The regression this guards: a failed probe used to show an empty field
+    // with no explanation. The message must not imply the field is broken —
+    // manual entry stays the normal path (DESIGN.md section 4).
+    render(<SettingsForm {...baseProps} contextSizeDetectionFailed={true} />);
+    expect(screen.getByText("Couldn't detect the context size. Enter it manually.")).toBeTruthy();
+
+    // The field is still there and still editable.
+    const field = screen.getByLabelText(/Context size/i) as HTMLInputElement;
+    expect(field.value).toBe('');
+    fireEvent.change(field, { target: { value: '4096' } });
+    expect(field.value).toBe('4096');
+  });
+
+  it('does not show the failure message when a size was detected', () => {
+    render(
+      <SettingsForm {...baseProps} detectedContextSize={4096} contextSizeDetectionFailed={true} />,
+    );
+    expect(screen.queryByText("Couldn't detect the context size. Enter it manually.")).toBeNull();
   });
 
   it('does not overwrite a context size the user typed', () => {

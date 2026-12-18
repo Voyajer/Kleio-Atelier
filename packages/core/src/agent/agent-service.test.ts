@@ -430,3 +430,97 @@ describe('API key out-of-band delivery', () => {
     // the fact that no command or event carries it).
   });
 });
+
+describe('context size detection failure reporting', () => {
+  it('sets contextSizeDetectionFailed when the probe reaches the server but detects no size', async () => {
+    // This is the test that would have caught the original bug: before stage
+    // 1.5 item 3, a server that listed models but reported no /props produced
+    // a state with reachable=true and NOTHING to tell the UI the detection
+    // failed, leaving the user staring at an empty field with no explanation.
+    const events: CoreEvent[] = [];
+    const service = createAgentService({
+      emit: (event) => events.push(event),
+      createClient: () =>
+        createFakeModel({
+          models: ['fake-model'],
+          // No contextSize option — detectContextSize returns undefined.
+        }),
+    });
+
+    const result = await service.handle({
+      ...base,
+      type: 'set-connection',
+      config: {
+        provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://x/v1' },
+        model: 'm',
+      },
+    });
+
+    expect(result.ok).toBe(true);
+    const state = asSettings(result).state;
+    expect(state.reachable).toBe(true);
+    expect(state.models).toEqual(['fake-model']);
+    expect(state.detectedContextSize).toBeUndefined();
+    // The user-visible flag the UI reads to show "enter it manually".
+    expect(state.contextSizeDetectionFailed).toBe(true);
+    // No error event: the probe itself succeeded; only detection failed.
+    expect(events.some((event) => event.type === 'error')).toBe(false);
+  });
+
+  it('sets contextSizeDetectionFailed when the probe fails entirely', async () => {
+    const events: CoreEvent[] = [];
+    const service = createAgentService({
+      emit: (event) => events.push(event),
+      createClient: () =>
+        createFakeModel({
+          failWith: new ModelError('server-unreachable', 'Cannot reach the server', true),
+        }),
+    });
+
+    const result = await service.handle({
+      ...base,
+      type: 'set-connection',
+      config: {
+        provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://x/v1' },
+        model: 'm',
+      },
+    });
+
+    expect(result.ok).toBe(true);
+    const state = asSettings(result).state;
+    expect(state.reachable).toBe(false);
+    expect(state.detectedContextSize).toBeUndefined();
+    // Detection failed too (the server never answered), and the user also
+    // gets an error event for the unreachable server itself.
+    expect(state.contextSizeDetectionFailed).toBe(true);
+    expect(events.some((event) => event.type === 'error')).toBe(true);
+  });
+
+  it('does NOT set contextSizeDetectionFailed when a size was detected', async () => {
+    const events: CoreEvent[] = [];
+    const service = createAgentService({
+      emit: (event) => events.push(event),
+      createClient: () =>
+        createFakeModel({
+          models: ['fake-model'],
+          contextSize: 8192,
+        }),
+    });
+
+    const result = await service.handle({
+      ...base,
+      type: 'set-connection',
+      config: {
+        provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://x/v1' },
+        model: 'm',
+      },
+    });
+
+    expect(result.ok).toBe(true);
+    const state = asSettings(result).state;
+    expect(state.reachable).toBe(true);
+    expect(state.detectedContextSize).toBe(8192);
+    // Success path: no failure flag, so the UI shows the detected value.
+    expect(state.contextSizeDetectionFailed).toBeUndefined();
+  });
+});

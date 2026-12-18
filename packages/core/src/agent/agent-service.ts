@@ -145,6 +145,7 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         reachable: true,
         models,
         ...(detectedContextSize ? { detectedContextSize } : {}),
+        ...(detectedContextSize === undefined ? { contextSizeDetectionFailed: true } : {}),
       };
       state = next;
       return next;
@@ -155,6 +156,7 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         reachable: false,
         models: [],
         error: message,
+        contextSizeDetectionFailed: true,
       };
       state = next;
       emitFor(chatId, {

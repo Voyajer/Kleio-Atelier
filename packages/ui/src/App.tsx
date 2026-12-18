@@ -64,6 +64,7 @@ export function App({ store }: AppProps): React.ReactNode {
           config={state.config}
           models={state.models}
           detectedContextSize={state.connectionState?.detectedContextSize}
+          contextSizeDetectionFailed={state.connectionState?.contextSizeDetectionFailed}
           reachable={state.connectionState?.reachable ?? false}
           hasApiKey={hasApiKey}
           warning={secretWarning}

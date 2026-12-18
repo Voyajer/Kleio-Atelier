@@ -5,6 +5,12 @@ export interface SettingsFormProps {
   config: ConnectionConfig | undefined;
   models: string[];
   detectedContextSize: number | undefined;
+  /**
+   * True when the probe reached the server but no context size could be read
+   * (llama.cpp's /props may not be passed through — DESIGN.md section 4). The
+   * form then says detection failed and manual entry is the way forward.
+   */
+  contextSizeDetectionFailed: boolean | undefined;
   reachable: boolean;
   /**
    * Whether an API key is currently stored in the system keyring. The UI never
@@ -81,6 +87,7 @@ export function SettingsForm({
   config,
   models,
   detectedContextSize,
+  contextSizeDetectionFailed,
   reachable,
   hasApiKey,
   warning,
@@ -210,6 +217,9 @@ export function SettingsForm({
             inputMode="numeric"
           />
         </label>
+        {detectedContextSize === undefined && contextSizeDetectionFailed === true && (
+          <p className="settings-hint">Couldn't detect the context size. Enter it manually.</p>
+        )}
 
         {message && <p className="settings-message">{message}</p>}
 

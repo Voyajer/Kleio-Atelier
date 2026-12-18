@@ -66,10 +66,21 @@ interface Transport {
   headers(): Record<string, string>;
 }
 
+/**
+ * The server root for a base URL: drop trailing slashes, then a trailing
+ * `/v1`. Bases that already lack `/v1` (or end in something else) are left
+ * alone, so the result is a valid fallback for any base URL.
+ */
+function rootOf(baseUrl: string): string {
+  return baseUrl.replace(/\/+$/, '').replace(/\/v1$/, '');
+}
+
 function createTransport(options: OpenAiClientOptions, doFetch: typeof fetch): Transport {
   const timeoutMs = options.timeoutMs ?? 120_000;
 
   const url = (path: string): string => {
+    // Absolute URLs (used for the root /props probe) pass through unchanged.
+    if (/^https?:\/\//i.test(path)) return path;
     const base = options.baseUrl.replace(/\/+$/, '');
     return `${base}${path}`;
   };
@@ -153,10 +164,30 @@ function createTransport(options: OpenAiClientOptions, doFetch: typeof fetch): T
   return { request, headers };
 }
 
-/** Read the context window a server reports, if it reports one at all. */
+/**
+ * Read the context window a server reports, if it reports one at all.
+ *
+ * Order of preference:
+ * 1. `default_generation_settings.n_ctx` — the llama.cpp /props location
+ * 2. Top-level keys as fallbacks: `n_ctx`, `context_size`, `contextLength`, `n_context`
+ *
+ * A non-positive or non-finite value is not a context size.
+ */
 function readContextSize(body: unknown): number | undefined {
   if (typeof body !== 'object' || body === null) return undefined;
   const record = body as Record<string, unknown>;
+
+  // Try the llama.cpp nested location first.
+  const dgs = record.default_generation_settings;
+  if (typeof dgs === 'object' && dgs !== null) {
+    const dgsRecord = dgs as Record<string, unknown>;
+    const nCtx = dgsRecord.n_ctx;
+    if (typeof nCtx === 'number' && Number.isFinite(nCtx) && nCtx > 0) {
+      return Math.floor(nCtx);
+    }
+  }
+
+  // Fall back to top-level keys.
   for (const key of ['n_ctx', 'context_size', 'contextLength', 'n_context']) {
     const value = record[key];
     if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
@@ -268,21 +299,39 @@ export function createOpenAiClient(options: OpenAiClientOptions): ModelClient {
     },
 
     async detectContextSize(model: string, signal: AbortSignal): Promise<number | undefined> {
-      // llama.cpp exposes the window on /props, but proxy servers often do not pass
-      // it through (DESIGN.md section 4), so this is best effort. The UI always
-      // allows a manual context size.
+      // llama.cpp serves /props at the SERVER ROOT, not under /v1, so derive the
+      // root from the base URL (drop a trailing /v1) and try <root>/props first.
+      // Servers that do serve /props under the base URL keep working through the
+      // fallback. Best effort overall: proxies may not pass /props through at all
+      // (DESIGN.md section 4), and the UI always allows a manual context size.
+      //
+      // Each candidate goes through the same transport.request path, so a short
+      // per-request timeout can be applied here later (stage 1.5 item 4) without
+      // restructuring this probe.
       void model;
-      try {
-        const response = await transport.request(
-          '/props',
-          { method: 'GET', headers: transport.headers() },
-          signal,
-        );
-        return readContextSize(await response.json());
-      } catch (error) {
-        if (error instanceof ModelError && error.kind === 'server-unreachable') throw error;
-        return undefined;
+      const candidates: string[] = [];
+      for (const base of [rootOf(options.baseUrl), options.baseUrl.replace(/\/+$/, '')]) {
+        const candidate = `${base}/props`;
+        if (!candidates.includes(candidate)) candidates.push(candidate);
       }
+
+      for (const candidate of candidates) {
+        try {
+          const response = await transport.request(
+            candidate,
+            { method: 'GET', headers: transport.headers() },
+            signal,
+          );
+          const size = readContextSize(await response.json());
+          if (size !== undefined) return size;
+        } catch (error) {
+          // An unreachable server cannot answer at either location — rethrow.
+          if (error instanceof ModelError && error.kind === 'server-unreachable') throw error;
+          // Otherwise (404, bad JSON, no context size in the body) try the next
+          // location; after all candidates fail the caller sees undefined.
+        }
+      }
+      return undefined;
     },
 
     async *stream(
