@@ -114,4 +114,42 @@ describe('CoreProcess', () => {
     expect(result).toEqual({ ok: false, code: 'invalid-command', message: 'Malformed request' });
     expect(mockStub.current.posted).toHaveLength(0);
   });
+
+  it('emits a valid error CoreEvent when the process exits unexpectedly', async () => {
+    core.start();
+
+    const promise = core.send(getConnectionRequest);
+    await vi.waitFor(() => expect(mockStub.current.posted).toHaveLength(1));
+
+    mockStub.current.emit('exit', 1);
+
+    // The pending request still resolves with a failure result.
+    const result = await promise;
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.code).toBe('unknown');
+
+    // And the renderer hears about it through onEvent.
+    expect(events).toHaveLength(1);
+    const [event] = events;
+    expect(event?.type).toBe('error');
+    if (event?.type === 'error') {
+      expect(event.message).toContain('stopped unexpectedly');
+      expect(event.retryable).toBe(false);
+    }
+    // The synthetic event must satisfy the protocol schema.
+    const parsed = coreEventSchema.safeParse(event);
+    expect(parsed.success).toBe(true);
+  });
+
+  it('resolves send() with a failure and emits an error event when not running', async () => {
+    // Deliberately not calling start().
+    const result = await core.send(getConnectionRequest);
+
+    expect(result).toEqual({ ok: false, code: 'unknown', message: 'The core is not running' });
+    expect(events).toHaveLength(1);
+    const [event] = events;
+    expect(event?.type).toBe('error');
+    const parsed = coreEventSchema.safeParse(event);
+    expect(parsed.success).toBe(true);
+  });
 });

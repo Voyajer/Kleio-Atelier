@@ -138,4 +138,51 @@ describe('ChatStore', () => {
     expect(store.getState().messages).toHaveLength(1);
     expect(connection.sent).toHaveLength(1);
   });
+
+  it('surfaces a failed saveConfig result in state.error', async () => {
+    // A dead core makes every command fail with a failure result; App.tsx does
+    // `void store.saveConfig(...)`, so the store itself must record it.
+    const failingConnection = {
+      ...createFakeConnection(),
+      send: async () => ({
+        ok: false as const,
+        code: 'unknown' as const,
+        message: 'The core is not running',
+      }),
+    };
+    const failingStore = new ChatStore(failingConnection, ids);
+    failingStore.attach();
+
+    const result = await failingStore.saveConfig({
+      provider: {
+        id: 'unsloth',
+        name: 'Unsloth',
+        type: 'openai-compatible',
+        baseUrl: 'http://localhost:8888/v1',
+      },
+      model: 'm',
+    });
+
+    expect(result.ok).toBe(false);
+    const state = failingStore.getState();
+    expect(state.error?.code).toBe('unknown');
+    expect(state.error?.message).toBe('The core is not running');
+  });
+
+  it('surfaces a failed send result and clears running', async () => {
+    const failingConnection = {
+      ...createFakeConnection(),
+      send: async () => ({ ok: false as const, code: 'bad-request' as const, message: 'Nope' }),
+    };
+    const store = new ChatStore(failingConnection, ids);
+    store.attach();
+
+    const result = await store.send('hi');
+
+    expect(result.ok).toBe(false);
+    const state = store.getState();
+    expect(state.error?.code).toBe('bad-request');
+    // send() set running: true before dispatching; the failure must clear it.
+    expect(state.running).toBe(false);
+  });
 });

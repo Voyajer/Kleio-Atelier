@@ -179,17 +179,30 @@ export class ChatStore {
       status: 'connecting',
     });
 
-    return this.connection.send({
+    const result = await this.connection.send({
       type: 'send-message',
       agentId: this.agentId,
       chatId: this.chatId,
       text: trimmed,
     });
+    // Surface a failed result in the UI instead of returning it silently.
+    if (!result.ok) {
+      this.recordFailure(result);
+    }
+    return result;
   }
 
   /** Stop the running reply. */
   async stop(): Promise<CommandResult> {
-    return this.connection.send({ type: 'stop', agentId: this.agentId, chatId: this.chatId });
+    const result = await this.connection.send({
+      type: 'stop',
+      agentId: this.agentId,
+      chatId: this.chatId,
+    });
+    if (!result.ok) {
+      this.recordFailure(result);
+    }
+    return result;
   }
 
   /** Load settings and current state from the core. */
@@ -207,6 +220,8 @@ export class ChatStore {
         models: result.state.models,
         running: result.running,
       });
+    } else if (!result.ok) {
+      this.recordFailure(result);
     }
     return result;
   }
@@ -225,6 +240,8 @@ export class ChatStore {
         connectionState: result.state,
         models: result.state.models,
       });
+    } else if (!result.ok) {
+      this.recordFailure(result);
     }
     return result;
   }
@@ -237,6 +254,8 @@ export class ChatStore {
     });
     if (result.ok && 'state' in result) {
       this.set({ connectionState: result.state, models: result.state.models });
+    } else if (!result.ok) {
+      this.recordFailure(result);
     }
     return result;
   }
@@ -251,7 +270,23 @@ export class ChatStore {
       this.set({ models: result.models });
       return result.models;
     }
+    if (!result.ok) {
+      this.recordFailure(result);
+    }
     return [];
+  }
+
+  /**
+   * Record a failed CommandResult the same way an 'error' event is applied, so
+   * ChatView's error banner shows it (App.tsx discards the returned results).
+   */
+  private recordFailure(result: { code: string; message: string }): void {
+    this.set({
+      error: { code: result.code, message: result.message, retryable: false },
+      // Only clear `running` when a turn was in flight; a failed settings
+      // command must not fake an idle turn state.
+      ...(this.state.running ? { running: false } : {}),
+    });
   }
 
   clearError(): void {

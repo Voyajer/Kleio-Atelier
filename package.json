@@ -15,7 +15,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "check": "pnpm run typecheck && pnpm run lint && pnpm run test",
-    "dev": "electron-vite dev apps/desktop",
+    "dev": "pnpm run build:core-host && electron-vite dev apps/desktop",
     "build": "pnpm run typecheck && pnpm run build:core-host && electron-vite build apps/desktop",
     "build:core-host": "vite build --config apps/desktop/vite.config.core-host.ts",
     "preview": "electron-vite preview apps/desktop",

@@ -9,6 +9,10 @@ interface HostResponse {
   result: CommandResult;
 }
 
+/** Synthetic events are addressed to the main chat, as the task specified. */
+const MAIN_AGENT_ID = 'main';
+const MAIN_CHAT_ID = 'main';
+
 /**
  * Owns the core `utilityProcess`. The renderer never talks to the core directly;
  * it sends a command here and receives events on the IPC channel.
@@ -16,6 +20,8 @@ interface HostResponse {
 export class CoreProcess {
   private process: UtilityProcess | null = null;
   private readonly pending = new Map<number, (result: CommandResult) => void>();
+  /** Monotonic counter for synthetic events emitted by the main process itself. */
+  private syntheticSeq = 0;
 
   constructor(
     private readonly hostPath: string,
@@ -33,6 +39,8 @@ export class CoreProcess {
     this.process.on('message', (message: unknown) => this.handleMessage(message));
     this.process.on('exit', (code) => {
       this.process = null;
+      // Surface the death in the UI instead of failing silently.
+      this.emitSyntheticError(`The core stopped unexpectedly (exit code ${String(code)})`);
       for (const [id, resolve] of this.pending) {
         resolve({
           ok: false,
@@ -77,6 +85,8 @@ export class CoreProcess {
       return { ok: false, code: 'invalid-command', message: 'Malformed request' };
     }
     if (!this.process) {
+      // Surface the failure in the UI instead of failing silently.
+      this.emitSyntheticError('The core is not running');
       return { ok: false, code: 'unknown', message: 'The core is not running' };
     }
 
@@ -84,6 +94,23 @@ export class CoreProcess {
       this.pending.set(parsed.data.id, resolve);
       this.process?.postMessage(parsed.data);
     });
+  }
+
+  /**
+   * Emit a synthetic error CoreEvent so the renderer's error banner shows it.
+   * Uses a monotonic counter for seq to satisfy the schema.
+   */
+  private emitSyntheticError(message: string): void {
+    const errorEvent: CoreEvent = {
+      type: 'error',
+      agentId: MAIN_AGENT_ID,
+      chatId: MAIN_CHAT_ID,
+      seq: ++this.syntheticSeq,
+      code: 'unknown',
+      message,
+      retryable: false,
+    };
+    this.onEvent(errorEvent);
   }
 
   stop(): void {
