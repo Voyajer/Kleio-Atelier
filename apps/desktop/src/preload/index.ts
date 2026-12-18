@@ -1,0 +1,84 @@
+import { contextBridge, ipcRenderer } from 'electron';
+
+import {
+  commandSchema,
+  eventEnvelopeSchema,
+  rpcRequestSchema,
+  rpcResponseSchema,
+} from '@kleio/protocol';
+import type { Command, CommandResult, CoreEvent } from '@kleio/protocol';
+
+import { IPC } from '../shared/ipc.js';
+
+/**
+ * The only surface the renderer sees. Context isolation is on and Node
+ * integration is off, so nothing else can reach Electron or the core.
+ */
+export interface KleioApi {
+  send(command: Command): Promise<CommandResult>;
+  onEvent(listener: (event: CoreEvent) => void): () => void;
+  /** Which secret-storage backend Electron is actually using. */
+  secretBackend(): Promise<string>;
+  /** Store an API key under `key` through the system keyring. */
+  setSecret(key: string, value: string): Promise<boolean>;
+}
+
+let nextId = 0;
+
+const listeners = new Set<(event: CoreEvent) => void>();
+
+ipcRenderer.on(IPC.event, (_event, payload: unknown) => {
+  const parsed = eventEnvelopeSchema.safeParse(payload);
+  if (!parsed.success) return;
+  for (const listener of listeners) listener(parsed.data.event);
+});
+
+const api: KleioApi = {
+  async send(command: Command): Promise<CommandResult> {
+    const id = nextId++;
+    const request = rpcRequestSchema.parse({ id, command });
+
+    const response: unknown = await ipcRenderer.invoke(IPC.command, request);
+    const parsed = rpcResponseSchema.safeParse(response);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        code: 'unknown',
+        message: 'The core returned a malformed response',
+      };
+    }
+    return parsed.data.result;
+  },
+
+  onEvent(listener: (event: CoreEvent) => void): () => void {
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+    };
+  },
+
+  async secretBackend(): Promise<string> {
+    return ipcRenderer.invoke(IPC.secretBackend) as Promise<string>;
+  },
+
+  async setSecret(key: string, value: string): Promise<boolean> {
+    return ipcRenderer.invoke(IPC.setSecret, key, value) as Promise<boolean>;
+  },
+};
+
+// Re-validate what the renderer sends so a bug there fails as a rejected
+// promise instead of a crashed core.
+contextBridge.exposeInMainWorld('kleio', {
+  ...api,
+  send: (command: Command): Promise<CommandResult> => {
+    const parsed = commandSchema.safeParse(command);
+    if (!parsed.success) {
+      return Promise.resolve({
+        ok: false,
+        code: 'invalid-command' as const,
+        message: 'Malformed command sent to the core',
+      });
+    }
+    return api.send(parsed.data);
+  },
+});

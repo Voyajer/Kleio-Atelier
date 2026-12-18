@@ -7,3 +7,6 @@ sharedWorkspaceLockfile: true
 onlyBuiltDependencies:
   - electron
   - esbuild
+
+minimumReleaseAgeExclude:
+  - electron@45.8.1

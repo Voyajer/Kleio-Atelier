@@ -7,17 +7,19 @@
   "engines": {
     "node": ">=22"
   },
+  "main": "./apps/desktop/out/main/index.cjs",
   "scripts": {
-    "typecheck": "tsc -b",
+    "typecheck": "tsc -b && tsc -p tsconfig.tools.json",
     "lint": "biome check .",
     "lint:fix": "biome check --write .",
     "test": "vitest run",
     "test:watch": "vitest",
     "check": "pnpm run typecheck && pnpm run lint && pnpm run test",
-    "dev": "electron-vite dev",
-    "build": "pnpm run typecheck && electron-vite build",
-    "preview": "electron-vite preview",
-    "start": "electron-vite preview"
+    "dev": "electron-vite dev apps/desktop",
+    "build": "pnpm run typecheck && pnpm run build:core-host && electron-vite build apps/desktop",
+    "build:core-host": "vite build --config apps/desktop/vite.config.core-host.ts",
+    "preview": "electron-vite preview apps/desktop",
+    "start": "electron-vite preview apps/desktop"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.11",
@@ -26,10 +28,14 @@
     "@types/node": "^24.10.1",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "electron": "^45.8.1",
+    "electron-vite": "^6.0.0",
     "jsdom": "^31.3.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "typescript": "^5.9.3",
+    "vite": "^8.4.4",
     "vitest": "^5.1.2"
   }
 }

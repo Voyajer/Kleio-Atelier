@@ -19,9 +19,9 @@ working remote, so commits stay local unless told otherwise). **Check with the u
 | 2   | `packages/protocol`: Zod command + event shapes, tests                                                                 | done (12 tests) |
 | 3   | `packages/core`: model client, minimal `runTurn` with AbortSignal, in-memory history, tests with a fake model          | done (27 tests) |
 | 4   | `packages/ui`: chat view (streaming, collapsed reasoning, stop) + settings form, only through a `Connection` interface | done (26 tests) |
-| 5   | `apps/desktop`: Electron main, preload, core in `utilityProcess`, renderer with IPC `Connection`                       | pending         |
-| 6   | API key in `safeStorage`, record which backend is really used                                                          | pending         |
-| 7   | `pnpm check`, app build, README                                                                                        | pending         |
+| 5   | `apps/desktop`: Electron main, preload, core in `utilityProcess`, renderer with IPC `Connection`                       | done            |
+| 6   | API key in `safeStorage`, record which backend is really used                                                          | done (kwallet6) |
+| 7   | `pnpm check`, app build, README                                                                                        | in progress     |
 | 8   | `docs/STAGE-1-REPORT.md`                                                                                               | pending         |
 
 ## Decisions taken (so far)
@@ -52,6 +52,21 @@ Record every ambiguity resolution here.
    as STAGE-1.md suggests, overridable in settings.
 8. **One chat at a time.** A second `send-message` while a reply is running is refused with a
    `bad-request` result rather than queued. Queueing is stage 2 behaviour (DESIGN.md section 4).
+9. **electron-vite root.** The config lives at `apps/desktop/electron.vite.config.ts` and the
+   scripts pass `apps/desktop` as the root argument (`electron-vite build apps/desktop`). The
+   core utility-process entry is not one of electron-vite's three bundles, so it has its own
+   `vite.config.core-host.ts` built by `pnpm run build:core-host` before the electron-vite build.
+10. **CommonJS output with `.cjs` extension.** The root package is ESM, so electron-vite defaults
+    main/preload output to ESM, but Electron 45 loads main and preload as CommonJS (and forks the
+    core host with `require`). All three Node-side bundles are therefore built as `cjs` with a
+    `.cjs` extension so the nearest `package.json` cannot flip them back to ESM. The renderer
+    stays a normal browser bundle.
+11. **Async safeStorage.** Electron 45 deprecates `encryptString`/`decryptString`/
+    `isEncryptionAvailable`; `secrets.ts` uses the async variants and caches decrypted keys.
+12. **Backend probe script.** `apps/desktop/scripts/backend-probe.cjs` prints the real
+    `safeStorage` backend. Run it with `env -u ELECTRON_RUN_AS_NODE pnpm exec electron
+    apps/desktop/scripts/backend-probe.cjs` (the sandbox sets `ELECTRON_RUN_AS_NODE=1`, which
+    makes the binary behave like plain node and `require('electron')` return a string).
 
 ## Step log
 
@@ -82,4 +97,17 @@ Record every ambiguity resolution here.
   size, test connection; blank fields dropped by `draftToConfig`), `App.tsx`. 26 tests pass
   (10 store, 10 settings, 6 chat view). Installed react 19.3.1, @testing-library/react 16.3.3,
   jsdom 31.3.0. UI imports only `@kleio/protocol` and React — no core, Node or Electron.
-- Next: `apps/desktop` (step 5), then safeStorage check, README and the report.
+- Step 5: `apps/desktop` — Electron main (window with context isolation on, node integration
+  off, navigation blocked), preload exposing a validated `kleio` bridge, core running in a
+  `utilityProcess` (`src/core-host`), renderer entry (`main.tsx` + `styles.css`) wiring
+  `App` + `ChatStore` + `createIpcConnection`. `electron.vite.config.ts` (main/preload/renderer)
+  plus `vite.config.core-host.ts` for the core host. `pnpm run build` produces
+  `out/{main,preload,core-host,renderer}`; the app launches and the window renders.
+- Step 6: safeStorage verified for real with `apps/desktop/scripts/backend-probe.cjs`:
+  backend `kwallet6`, encryption available, encrypt/decrypt round trip ok. `secrets.ts` now uses
+  the async API (Electron 45 deprecates the sync one) and stores to `<userData>/secrets.enc`
+  (mode 0600). Note: the shell exports `ELECTRON_RUN_AS_NODE=1`; without unsetting it the
+  Electron binary runs as plain node and `require('electron')` returns a path string.
+- Step 7 (in progress): `pnpm check` passes (typecheck incl. `tsconfig.tools.json`, biome,
+  65 tests). README and the stage report remain.
+- Next: README.md, then `docs/STAGE-1-REPORT.md`, then stop. No push (AGENTS.md).
