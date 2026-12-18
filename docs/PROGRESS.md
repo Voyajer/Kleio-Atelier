@@ -21,8 +21,8 @@ working remote, so commits stay local unless told otherwise). **Check with the u
 | 4   | `packages/ui`: chat view (streaming, collapsed reasoning, stop) + settings form, only through a `Connection` interface | done (26 tests) |
 | 5   | `apps/desktop`: Electron main, preload, core in `utilityProcess`, renderer with IPC `Connection`                       | done            |
 | 6   | API key in `safeStorage`, record which backend is really used                                                          | done (kwallet6) |
-| 7   | `pnpm check`, app build, README                                                                                        | in progress     |
-| 8   | `docs/STAGE-1-REPORT.md`                                                                                               | pending         |
+| 7   | `pnpm check`, app build, README                                                                                        | done            |
+| 8   | `docs/STAGE-1-REPORT.md`                                                                                               | done            |
 
 ## Decisions taken (so far)
 
@@ -108,6 +108,7 @@ Record every ambiguity resolution here.
   the async API (Electron 45 deprecates the sync one) and stores to `<userData>/secrets.enc`
   (mode 0600). Note: the shell exports `ELECTRON_RUN_AS_NODE=1`; without unsetting it the
   Electron binary runs as plain node and `require('electron')` returns a path string.
-- Step 7 (in progress): `pnpm check` passes (typecheck incl. `tsconfig.tools.json`, biome,
-  65 tests). README and the stage report remain.
-- Next: README.md, then `docs/STAGE-1-REPORT.md`, then stop. No push (AGENTS.md).
+- Step 7: README.md written (how to run, configure, check, layout). `pnpm check`
+  and `pnpm run build` both pass; the app launches and renders.
+- Step 8: `docs/STAGE-1-REPORT.md` written. Stage 1 complete. Stopping here;
+  nothing pushed (AGENTS.md), stage 2 not started.
