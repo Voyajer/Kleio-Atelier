@@ -89,6 +89,43 @@ function MessageBubble({
   );
 }
 
+/**
+ * The last turn's token counts, or nothing at all (stage 1.6 item 8).
+ *
+ * DESIGN.md §4: "Unknown is shown as unknown, not zero." Decision 003 records
+ * that the wire reports usage in three shapes and that "absent stays absent,
+ * never zero". So this component has exactly three behaviours and each is
+ * tested:
+ *
+ *  - both counters present  → "12 in / 34 out tokens";
+ *  - one counter present    → show ONLY that one, never inventing the other;
+ *  - neither present        → render NOTHING: no element, no "0 tokens", no
+ *                             placeholder, no empty box taking up space.
+ *
+ * The counters are never summed and never defaulted to 0. A total would be a
+ * number the server did not report, which is the exact failure mode this line
+ * must not have.
+ */
+function UsageLine({ usage }: { usage: ChatStoreState['lastUsage'] }): React.ReactNode {
+  if (!usage) return null;
+  const { inputTokens, outputTokens } = usage;
+  // Belt-and-braces: the store already refuses to record an empty report, so
+  // this guard should be unreachable. It stays because the failure it prevents
+  // — an empty line that looks like a placeholder — is the one this item exists
+  // to prevent, and a view should not depend on a store invariant it cannot see.
+  if (inputTokens === undefined && outputTokens === undefined) return null;
+
+  const parts: string[] = [];
+  if (inputTokens !== undefined) parts.push(`${inputTokens} in`);
+  if (outputTokens !== undefined) parts.push(`${outputTokens} out`);
+
+  return (
+    <span className="usage" data-testid="last-usage">
+      {parts.join(' / ')} tokens
+    </span>
+  );
+}
+
 /** Clear states for server down, model loading and other errors. */
 function ErrorBanner({
   error,
@@ -162,6 +199,11 @@ export function ChatView({
                 ? 'Stopped'
                 : 'Ready'}
         </span>
+        {/* Small and unobtrusive, in the header rather than on the bubble: the
+            counts describe the LAST turn, not this message, and a per-message
+            footer would imply a per-message accuracy the event does not carry.
+            Renders nothing when the server reported no usage. */}
+        <UsageLine usage={state.lastUsage} />
         <button type="button" onClick={onOpenSettings}>
           Settings
         </button>

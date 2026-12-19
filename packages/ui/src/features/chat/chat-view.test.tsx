@@ -322,3 +322,111 @@ describe('ChatView failed turn (item 6)', () => {
     unsubscribe();
   });
 });
+
+/**
+ * Stage 1.6 item 8 — the last turn's token counts, in the view.
+ *
+ * DESIGN.md §4: "Unknown is shown as unknown, not zero." Decision 003 records
+ * that the wire reports usage in three shapes and that absent stays absent. The
+ * failure mode this pins is the tempting one: rendering `0` for a counter the
+ * server never sent, or an empty box that looks like a placeholder.
+ *
+ * Each of the three cases gets a test, and the "nothing" case asserts the
+ * ABSENCE of any usage text anywhere in the document — not merely that one
+ * element is missing.
+ */
+describe('ChatView last-turn usage (item 8)', () => {
+  afterEach(cleanup);
+
+  /** Any node in the document whose text mentions tokens. */
+  function usageNodes(): Element[] {
+    return [...document.body.querySelectorAll('*')].filter((node) =>
+      /tokens?\b/i.test(node.textContent ?? ''),
+    );
+  }
+
+  it('shows both counters when the server reported both', async () => {
+    const { store } = setup({
+      replyChunks: ['hi'],
+      usage: { inputTokens: 11, outputTokens: 7 },
+    });
+    const { unsubscribe } = renderChat(store);
+
+    await store.send('go');
+    await waitFor(() => {
+      expect(screen.getByText('11 in / 7 out tokens')).toBeTruthy();
+    });
+
+    const line = screen.getByTestId('last-usage');
+    expect(line.className).toBe('usage');
+    // Small secondary text in the header, not on the bubble: the counts describe
+    // the turn, not one message.
+    expect(line.closest('.chat-header')).toBeTruthy();
+    unsubscribe();
+  });
+
+  it('shows ONLY the counter that was reported, and invents neither other', async () => {
+    // A server that reports one counter must not get a zero for the other.
+    const { store } = setup({ replyChunks: ['hi'], usage: { inputTokens: 4 } });
+    const { unsubscribe } = renderChat(store);
+
+    await store.send('go');
+    await waitFor(() => {
+      expect(screen.getByText('4 in tokens')).toBeTruthy();
+    });
+
+    expect(screen.queryByText(/out/)).toBeNull();
+    expect(screen.queryByText('0 in tokens')).toBeNull();
+    expect(screen.queryByText('0 out tokens')).toBeNull();
+    unsubscribe();
+  });
+
+  it('renders NOTHING when the server reported no usage — no zero, no box', async () => {
+    // The fake omits `usage` entirely, exactly as a server that ignores
+    // `stream_options` does. The store records nothing (chat-store.test.ts), so
+    // the view must render nothing either.
+    const { store } = setup({ replyChunks: ['hi'] });
+    const { unsubscribe } = renderChat(store);
+
+    await store.send('go');
+    await waitFor(() => {
+      expect(screen.getByText('hi')).toBeTruthy();
+    });
+    // Let any late render land before asserting the absence.
+    await new Promise((resolve) => setTimeout(resolve, 5));
+
+    expect(store.getState().lastUsage).toBeUndefined();
+    expect(screen.queryByTestId('last-usage')).toBeNull();
+    // No "0 tokens", no "tokens" at all, and no empty `.usage` box left behind.
+    expect(usageNodes()).toHaveLength(0);
+    expect(document.querySelectorAll('.usage')).toHaveLength(0);
+    expect(document.body.textContent).not.toMatch(/tokens?/i);
+    unsubscribe();
+  });
+
+  it('renders nothing before any turn has run', () => {
+    const { store } = setup();
+    renderChat(store);
+    expect(screen.queryByTestId('last-usage')).toBeNull();
+    expect(document.querySelectorAll('.usage')).toHaveLength(0);
+  });
+
+  it('renders nothing when the event carries an EMPTY usage object', async () => {
+    // The third "no numbers" shape: the wire sent `usage: {}`. That is a server
+    // with nothing to say, the same as omitting the field, so the store records
+    // nothing and the view renders nothing — not "0 in / 0 out".
+    const { store } = setup({ replyChunks: ['hi'], emptyUsage: true });
+    const { unsubscribe } = renderChat(store);
+
+    await store.send('go');
+    await waitFor(() => {
+      expect(screen.getByText('hi')).toBeTruthy();
+    });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+
+    expect(store.getState().lastUsage).toBeUndefined();
+    expect(screen.queryByTestId('last-usage')).toBeNull();
+    expect(document.body.textContent).not.toMatch(/tokens?/i);
+    unsubscribe();
+  });
+});

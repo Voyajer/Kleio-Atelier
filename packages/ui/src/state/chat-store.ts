@@ -37,6 +37,24 @@ export interface MessageFailure {
   retryable: boolean;
 }
 
+/** The two counters a `turn-finished` may carry, as the wire sends them. */
+type WireUsage = { inputTokens?: number; outputTokens?: number };
+
+/**
+ * The usage worth recording, or `undefined` when the server reported nothing.
+ *
+ * A `usage` object with NEITHER counter is no report at all: the view must then
+ * render NOTHING rather than an empty line or "0 in / 0 out" (DESIGN.md §4,
+ * decision 003). A module-level function rather than a `const` inside the
+ * switch clause, so no other clause can see it.
+ */
+function readUsage(usage: WireUsage | undefined): WireUsage | undefined {
+  if (!usage) return undefined;
+  const { inputTokens, outputTokens } = usage;
+  if (inputTokens === undefined && outputTokens === undefined) return undefined;
+  return { inputTokens, outputTokens };
+}
+
 /** One message as the chat view shows it. */
 export interface UiMessage {
   id: string;
@@ -185,16 +203,24 @@ export class ChatStore {
         this.finishMessage(event);
         break;
 
-      case 'turn-finished':
+      case 'turn-finished': {
         // Usage is recorded for the finished message when the server reported
         // any. A turn with no usage records nothing — absent stays absent,
-        // never zero (DESIGN.md §4). Not rendered yet (decision 003).
+        // never zero (DESIGN.md §4). Rendered by ChatView's usage line, which
+        // shows only what was reported (stage 1.6 item 8).
+        //
+        // A `usage` object with NEITHER counter is treated as no report at all,
+        // so the view renders nothing rather than an empty line: an empty
+        // `usage: {}` from a server means "I have nothing to say", which is the
+        // same as the field being absent.
+        const reported = readUsage(event.usage);
         this.set({
           running: false,
           status: event.reason === 'stopped' ? 'stopped' : 'idle',
-          ...(event.usage ? { lastUsage: { messageId: event.messageId, ...event.usage } } : {}),
+          ...(reported ? { lastUsage: { messageId: event.messageId, ...reported } } : {}),
         });
         break;
+      }
 
       case 'status':
         this.set({

@@ -122,6 +122,11 @@ const CHAT_SELECTORS = [
   '.error-banner button',
   '.error-hint',
   '.status',
+  // Stage 1.6 item 8: the last turn's token counts, in the header. It renders
+  // NOTHING when the server reported no usage, so it has no empty or placeholder
+  // state to style — but when it does render it must be styled like the other
+  // secondary text rather than arriving unstyled.
+  '.usage',
   '.cursor',
 ];
 

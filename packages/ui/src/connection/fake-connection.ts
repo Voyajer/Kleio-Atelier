@@ -34,8 +34,18 @@ export interface FakeConnectionOptions {
    * Usage the scripted `turn-finished` carries (stage 1.5 item 6). Absent by
    * default, mirroring a server that reports nothing — the store must then
    * record no usage rather than zeros.
+   *
+   * An EMPTY object is a third shape a real server produces: the field is sent
+   * but carries no counters (stage 1.6 item 8). That must behave exactly like
+   * omitting it.
    */
   usage?: { inputTokens?: number; outputTokens?: number };
+  /**
+   * Send `usage: {}` on `turn-finished` — the field present, the counters not.
+   * Separate from `usage` so a test can ask for this shape explicitly instead of
+   * relying on `usage: {}` being truthy-checked the same way as a real report.
+   */
+  emptyUsage?: boolean;
 }
 
 export interface FakeConnection {
@@ -131,6 +141,21 @@ export function createFakeConnection(options: FakeConnectionOptions = {}): FakeC
     return { text, stopped: stopped() };
   };
 
+  /**
+   * The `usage` field of `turn-finished`, in one of its three honest shapes
+   * (stage 1.5 item 6, stage 1.6 item 8):
+   *  - absent entirely, the default, which is what a server that ignores
+   *    `stream_options` produces — the "absent stays absent" path;
+   *  - present with counters, from `options.usage`;
+   *  - present but EMPTY, from `options.emptyUsage`, which a server that sends
+   *    the field with no counters produces. That must read as no report at all.
+   * Extracted so `runReply` stays under the complexity limit.
+   */
+  const usagePayload = (): { usage?: { inputTokens?: number; outputTokens?: number } } => {
+    if (options.emptyUsage) return { usage: {} };
+    return options.usage ? { usage: options.usage } : {};
+  };
+
   const runReply = async (): Promise<void> => {
     running = true;
     let stopped = false;
@@ -170,9 +195,7 @@ export function createFakeConnection(options: FakeConnectionOptions = {}): FakeC
       type: 'turn-finished',
       messageId,
       reason: reply.stopped ? 'stopped' : 'done',
-      // Omitted entirely when the fake has no usage, so the "absent stays
-      // absent" path is exercised by default.
-      ...(options.usage ? { usage: options.usage } : {}),
+      ...usagePayload(),
     });
     emitFor({ type: 'status', status: reply.stopped ? 'stopped' : 'idle' });
 

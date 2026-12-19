@@ -362,12 +362,17 @@ button.danger {
 }
 
 /*
- * The status line in the header, and the retry hint under the banner. Both are
- * secondary text: small and muted. The `status-<state>` modifier the component
- * also emits carries no styling of its own — that is deliberate, not an
- * oversight — so it is not listed here.
+ * The status line in the header, the last turn's token counts beside it, and the
+ * retry hint under the banner. All three are secondary text: small and muted.
+ * The `status-<state>` modifier the component also emits carries no styling of
+ * its own — that is deliberate, not an oversight — so it is not listed here.
+ *
+ * `.usage` renders NOTHING when the server reported no usage (stage 1.6 item 8,
+ * DESIGN.md §4 "unknown is shown as unknown, not zero"), so there is no empty
+ * box to style and no placeholder state.
  */
 .status,
+.usage,
 .error-hint {
   font-size: 12px;
   color: var(--muted);
@@ -491,12 +496,6 @@ button.danger {
      this the buttons would sit flush against the last scrolled field. */
   padding-top: 12px;
   border-top: 1px solid var(--border);
-}
-
-.settings-actions {
-  display: flex;
-  gap: 8px;
-  justify-content: flex-end;
 }
 
 .probe {
