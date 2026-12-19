@@ -1193,3 +1193,115 @@ for one error path, which is now fixed.
     or that a raw click now fires. The arrangement is correct by construction and
     pinned structurally; the geometry is for item 9 to drive in the real window.
     The live Unsloth Studio server was also not probed.
+
+- Step 1.6-5 (2026-12-19, commits `b1ffc66` code + this docs commit): stage 1.6
+  item 5 — a long reasoning
+  line wraps inside the bubble, scrolls vertically inside a max height, and no
+  longer widens the window. One code commit; this log entry is a second,
+  docs-only commit, as the definition of done requires. Nothing else in stage 1.6
+  or stage 2 was touched, and no DESIGN.md decision was changed — wrapping and
+  scrolling are layout inside the existing bubble, not a new design decision, so
+  no `docs/decisions/` file was needed and none was written.
+  - **The root cause, and it is NOT "a wrapping rule is missing".** The class
+    names `ChatView.tsx` emits and the class names `styles.css` defines had
+    diverged, so most of the chat side of the stylesheet matched nothing:
+    `.messages` vs `.chat-messages` (the ONLY `overflow-y: auto` on the chat
+    side), `.empty` vs `.chat-empty`, `.composer` vs `.chat-composer`,
+    `.error-banner` vs `.banner`, and **nothing at all** for `.reasoning-text`,
+    `.message-content`, `.cursor`, `.stop`, `.send`, `.status-*` or `.error-*`.
+    Consequences, each read off the two files rather than assumed: the element
+    that actually carries the reasoning text (`.reasoning-text`, a `<pre>`) had
+    no `max-height`, no `overflow` and no wrapping declaration of its own; the
+    conversation scroller had no `flex: 1` / `min-height: 0`, so it was not a
+    shrinkable flex child; and `.message`'s `white-space: pre-wrap` /
+    `overflow-wrap: anywhere` were inherited by the bubble's children but never
+    reasserted on the `<pre>`, whose UA `white-space: pre` wins over an
+    inherited value. That is the horizontal scroll: an unbroken line had no
+    break opportunity and no box to wrap or scroll inside.
+  - **The divergence was resolved, and the COMPONENT's names won.** `.messages`,
+    `.empty`, `.composer`, `.error-banner`, `.reasoning-text`, `.message-content`,
+    `.cursor`, `.stop`, `.send` are now the single naming; the stale `.chat-messages`,
+    `.chat-empty`, `.chat-composer` and `.banner` rules are DELETED rather than
+    kept as aliases, because two competing namings is exactly the condition that
+    caused the bug and an alias would leave it in place. Why the component's side
+    and not the stylesheet's: those are the names the rendered tree and the DOM
+    tests already assert, and renaming the component would have churned the file
+    items 6 and 8 also touch for no behavioural gain. `chat-layout.test.ts` now
+    asserts BOTH directions — every class the component renders has a rule, and
+    no rule exists for a name nothing renders — so the divergence cannot come back
+    silently.
+  - **Which selector carries which declaration** (all read back out of the built
+    bundle, not just the source): `.reasoning-text` gets `max-height: 12em`,
+    `overflow-y: auto`, `overflow-x: hidden`, `white-space: pre-wrap`,
+    `overflow-wrap: anywhere`, `min-width: 0`, `min-height: 0`, `margin: 0`;
+    `.message` gets `white-space: pre-wrap`, `overflow-wrap: anywhere`,
+    `min-width: 0`, `max-width: 80%`; `.message-content` restates
+    `pre-wrap`/`anywhere`/`min-width: 0` so it does not depend on inheritance;
+    `.messages` gets `flex: 1`, `min-height: 0`, `overflow-y: auto`,
+    `overflow-x: hidden`; `.composer` gets `flex-shrink: 0` and its textarea
+    `min-width: 0`. `overflow-wrap: anywhere`, NOT `break-word`: an unbroken token
+    run has no break opportunity, and `anywhere` is the value that also
+    contributes to intrinsic (min-content) sizing, so the box refuses to grow to
+    the run's width; `break-word` alone leaves the min-content width unchanged.
+    The reasoning BODY is the scroller; `.message` and `.reasoning` deliberately
+    do not scroll, so the toggle button stays visible — the item-4 failure mode,
+    avoided in a second place.
+  - **The new fake-server flag.** `--long-line <n>` / `KLEIO_E2E_LONG_LINE`
+    streams ONE reasoning delta of `n` characters built by `unbrokenRun()`: a
+    repeating `Qwen3TokenRun` pattern truncated to `n`, with NO whitespace
+    anywhere in it, emitted FIRST so the failure is visible immediately rather
+    than after a screen of ordinary text. Default `0` (off), so every existing
+    end-to-end run is byte-identical. An unusable value is an ERROR, not a silent
+    default, for the same reason `--routes` is: a run that meant
+    `--long-line 5000` and typo'd it must not quietly stream short reasoning,
+    where the behaviour under test is invisible. **Item 9 should run
+    `pnpm e2e:server -- --long-line 5000 --delay 50`** and watch the window with
+    the reasoning expanded.
+  - **The regression tests bite, nine mutations, each reverted.** (1) Dropping
+    `white-space`/`overflow-wrap` from `.reasoning-text` failed "gives the
+    reasoning body its own wrapping and scrolling declarations". (2) Dropping
+    `max-height`/`overflow-y` failed that test AND "makes the reasoning body the
+    scrolling element". (3) Dropping `min-width: 0` from `.message` failed "lets
+    the bubble shrink instead of growing to its content". (4) Dropping
+    `min-height: 0` from `.messages` failed "keeps the conversation a flex child
+    that can give up space". (5) Renaming `.messages` back to `.chat-messages`
+    failed BOTH "keeps the conversation a flex child…" and "styles every class
+    ChatView renders, and no class it does not". (6) Renaming the component's
+    `reasoning-text` to `reasoning-body` failed all three new chat-view tests.
+    (7) Slicing the reasoning to 100 characters failed "renders a long reasoning
+    line in full, with nothing truncated". (8) Putting a space in the fake
+    server's run failed both long-line tests. (9) Moving the long line to the END
+    of the reasoning failed "streams the unbroken run as the FIRST reasoning
+    delta". Every mutation reverted, `diff` against the pre-mutation copies clean,
+    `pnpm check` re-run green afterwards.
+  - **Tests:** +13 (338 total in 17 files; the baseline was 325 in 16).
+    chat-view.test.tsx +3 (the wrapping class on the text element, the full
+    5000-character unbroken run in the DOM, one scrolling box per reasoning
+    block inside the conversation scroller), new chat-layout.test.ts +7 (the
+    stylesheet's declarations, read from the real file, in both directions of the
+    divergence check), e2e-fake-server.test.ts +3 (`unbrokenRun`, the flag's
+    ordering, and the control that proves the flag is what changed). No test was
+    weakened or skipped, no assertion changed to pass, no `it.skip`, no lint rule
+    disabled, no `any`.
+  - **The stylesheet is tested by reading it, for the same reason as item 4.**
+    DESIGN.md §3 forbids `ui` from importing the desktop renderer, so the CSS
+    assertions live in `apps/desktop/src/renderer/chat-layout.test.ts`. It parses
+    the file into rules rather than searching for `selector {`, because a selector
+    can be one member of a list and a naive search reports a false failure. It is
+    a declaration check, NOT a geometry check.
+  - `pnpm check` passes: typecheck clean, `biome check .` "Checked 86 files",
+    **zero warnings**, **338 tests in 17 files** in ~0.9 s.
+    `pnpm run build` succeeds and the built renderer CSS was checked to contain
+    the declarations above. `Kleio.code-workspace` was NOT committed and NOT
+    touched. **Nothing pushed.**
+  - **Not verified in this environment:** ANY geometry. jsdom 31.3.0 computes no
+    layout and has no hit testing, so nothing in this commit proves that a long
+    line actually wraps, that the reasoning box actually scrolls at 12em, or that
+    the window has no horizontal scrollbar — those are the user's report and they
+    can only be checked by driving the real window (item 9). What IS verified:
+    the declarations exist on the right selectors (read from `styles.css` and
+    from the built bundle), the text element carries the class they are written
+    against, and the whole 5000-character unbroken run reaches the DOM intact.
+    The `--long-line` flag was also not exercised from a real command line, only
+    through `createFakeServer` in tests, and the live Unsloth Studio server was
+    not probed.
