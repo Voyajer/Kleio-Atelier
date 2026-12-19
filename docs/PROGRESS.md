@@ -643,3 +643,104 @@ Record every ambiguity resolution here.
     warnings** (the repo is now warning-free for the first time). The untracked
     `Kleio.code-workspace` was NOT committed; autofix was scoped to the two
     changed files, never `biome check --write .`. Nothing pushed (AGENTS.md).
+- Step 1.5-8 (2026-12-18): end-to-end verification against a fake server —
+  three real bugs found by driving the actual window.
+  Three commits on `main` (see `git log` for the hashes). This is the first
+  step where the evidence is the REAL app against a REAL socket, not a
+  scripted `fetch`, and it found three bugs no unit test could see.
+
+  - **Why this step existed.** Unit tests drive `openai-client` against a
+    scripted `fetch`, which proves the parsing but nothing about a real
+    socket, a real SSE body, a real disconnect or a real 400. So I built
+    `scripts/e2e-fake-server.ts` — dependency-free (`node:http` only),
+    shaped like what llama.cpp / Unsloth Studio actually serve — and drove
+    the built window against it with a CDP driver (real mouse/keyboard
+    events, real screenshots, because the renderer CSP blocks injected
+    code). `pnpm e2e:server` runs it; point the app's Base URL at
+    `http://127.0.0.1:<port>/v1`.
+
+  - **The fake server is itself tested** (10 tests, `scripts/**/*.test.ts`
+    now in `vitest.config.ts`, the script in `tsconfig.tools.json`): the
+    `/props` nesting, the model list, the 404, the reasoning-before-content
+    order, the BOTH-fields-in-one-delta frame, the usage-only final chunk,
+    the client-disconnect path, the 400-then-retry path, `--reject-once`,
+    and the auth mode. If the stream shape silently changed, the end-to-end
+    check would be proving nothing, so it gets tests like everything else.
+
+  - **Bug 1 — startup commands raced the core's listener** (commit
+    `205dc20`). `utilityProcess.fork` returns before the child module has
+    run, so the persisted `apply-settings` posted synchronously after the
+    fork could reach a child with no `message` listener and was dropped:
+    saved settings vanished on every start. Fix: the core host posts
+    `{type: 'ready'}` AFTER registering its listener, and `CoreProcess`
+    queues its initial commands and flushes them (plus the API-key
+    re-push) when that arrives. A second `ready` does not replay them.
+
+  - **Bug 2 — a negative command id failed validation** (same commit). The
+    startup id namespace started at `-1_000_000`, but `rpcRequestSchema`
+    declares `id` as `z.number().int().nonnegative()`, so every startup
+    command failed validation in the core and the config was discarded with
+    "Malformed request sent to the core". The namespace now sits at
+    `1_000_000`, between the renderer's (from 0) and the notifications'
+    (from 2_000_000). The test that was missing asserted this directly:
+    whatever id is posted must survive `rpcRequestSchema`.
+
+  - **Bug 3 — EVERY core event was silently dropped** (commit `d6cdf44`).
+    The one that mattered most, and the one the unit tests structurally
+    could not catch. The core host posts `{type: 'event', envelope: {event}}`;
+    the main process validated the WHOLE message against
+    `eventEnvelopeSchema`, which is `{event}`. The two never match, so
+    `safeParse` failed and every event was discarded without a word — the
+    chat sat on "Connecting…" forever while the fake server logged 38
+    frames sent. The preload hop was already correct (main sends `{event}`,
+    preload parses it as the envelope), so exactly one site was wrong.
+    - **The test that should have caught it did not**, because it posted
+      `{type: 'event', event}` — the bare shape, which nothing sends. It now
+      posts the real wire shape, and also asserts that a bare event and a
+      malformed envelope are BOTH dropped, so the next wire-shape mistake
+      fails loudly instead of hiding.
+    - **How it was found:** not by reading code. The server log said
+      "stream finished: sent=38 frames" while the window showed no reply, so
+      I probed the schema directly (`coreEventSchema.safeParse({event})` →
+      false, bare → true) and read the three validation sites against the
+      two producers.
+
+  - **Verified against the real app, not just the tests.** Rebuilt, started
+    the window against the fake server, sent a message through real input
+    events. The reply streamed ("Replying…" with a live cursor), completed
+    with all 30 content deltas, status returned to "Ready", and the
+    reasoning read `Thinking about the question first.Now the answer:` —
+    the "Now the answer:" half comes from the single delta that carries
+    BOTH fields, which is the item-5 regression this stream exists to catch.
+    A reader that let one field overwrite the other would have lost it.
+    Screenshots: `/tmp/kleio-fixed-02-streaming.png`,
+    `/tmp/kleio-fixed-03-complete.png`, `/tmp/kleio-fixed-04-reasoning.png`.
+    Settings also verified end to end: Base URL and model persisted across a
+    restart, "Refresh models" listed the fake server's three models,
+    "Test connection" reported "Server reachable", and the detected context
+    size filled in as **16384** — read from `default_generation_settings.n_ctx`
+    at the SERVER ROOT, not `n_ctx_train` (32768), so the item-3 reader is
+    proven against a realistic body rather than a fixture.
+
+  - **One thing the e2e run exposed that I did NOT fix** (scope: this item is
+    verification, and a fix here would be a behaviour change): the settings
+    overlay's footer buttons sit at the very bottom of a scrollable card, so
+    on a short window they fall outside the visible area and a click misses.
+    Reproduced with real mouse events at 1100×734 (Close at y=738, viewport
+    height 734). It is a layout issue, not a logic one, and the form itself
+    works — I scrolled the card to click. Worth a decision in a later step
+    (sticky footer, or a max-height that keeps the footer in view).
+
+  - **Tests:** +15 across the three commits (195 total in 12 files, baseline
+    was 180). +10 for the fake server, +3 for the startup-command hold and
+    id namespace, +2 for the envelope fix (real wire shape, and both
+    malformed shapes dropped). The pre-existing tests were not weakened: the
+    `core-process.test.ts` diff is additive except for the one test that was
+    posting the wrong shape, which now posts the shape the app really uses.
+  - `pnpm check` passes: 195 tests in 12 files, ~1 s, zero lint warnings.
+    The untracked `Kleio.code-workspace` was NOT committed and NOT touched.
+    Nothing pushed (AGENTS.md).
+  - **Not verified:** real llama.cpp / vLLM / Unsloth Studio behaviour. The
+    fake server reproduces the shapes and the failure modes I could read
+    about, but it is not a real engine, and `stream_options` acceptance is
+    still unconfirmed against any of them (decision 003).
