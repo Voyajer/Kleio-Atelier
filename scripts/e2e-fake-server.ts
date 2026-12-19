@@ -1,0 +1,384 @@
+/**
+ * A fake OpenAI-compatible server for driving the real built app end to end
+ * (stage 1.5 item 8).
+ *
+ * Why it exists: unit tests exercise the client against a scripted `fetch`,
+ * which proves the parsing logic but nothing about a real socket, a real SSE
+ * body, a real disconnect or a real 400. This server is the other half of that
+ * gap — run the actual app against it and watch the window.
+ *
+ * It is deliberately dependency-free (`node:http` only) and small. Everything
+ * it serves is shaped like what llama.cpp / Unsloth Studio serve:
+ *
+ *   GET  /props               llama.cpp serves this at the SERVER ROOT, not
+ *                             under /v1 (stage 1.5 item 3). `n_ctx` lives in
+ *                             `default_generation_settings`, surrounded by the
+ *                             same noise a real /props body carries, so a reader
+ *                             that scans top-level keys picks up nothing useful.
+ *                             Mirrors `packages/core/src/model/fixtures/props.ts`
+ *                             so the fixture and the server cannot drift apart.
+ *   GET  /v1/models           a small model list.
+ *   POST /v1/chat/completions SSE, streamed SLOWLY, with `reasoning` on some
+ *                             deltas — including one delta carrying BOTH
+ *                             reasoning and content, in that order (the item-5
+ *                             regression), and a final chunk with `usage`
+ *                             (item 6). Honours client disconnect so the Stop
+ *                             button is tested against a real socket.
+ *
+ * Flags (or the KLEIO_E2E_* env var of the same name):
+ *
+ *   --port <n>            listen port.            KLEIO_E2E_PORT          (default 8791)
+ *   --delay <ms>          pause between chunks.   KLEIO_E2E_DELAY_MS      (default 400)
+ *   --chunks <n>          content deltas.         KLEIO_E2E_CHUNKS        (default 24)
+ *   --reject-stream-options
+ *                         answer 400 to a request that carries `stream_options`
+ *                         so the client's exactly-once retry (item 6) runs
+ *                         against a real socket. With `--reject-once` only the
+ *                         FIRST such request is refused; the retry succeeds.
+ *                         KLEIO_E2E_REJECT_STREAM_OPTIONS=1|always
+ *   --auth                require a Bearer token and answer 401 without one,
+ *                         so the key path (item 2) is observable end to end.
+ *                         KLEIO_E2E_AUTH=1
+ *   --quiet               do not log requests.    KLEIO_E2E_QUIET=1
+ *
+ * Run it with `pnpm e2e:server` and point the app's Base URL at
+ * `http://127.0.0.1:<port>/v1`.
+ *
+ * NOT part of the app: nothing in `packages/` or `apps/` imports this file, and
+ * the app never starts it. It exists so a human (or an agent) can reproduce the
+ * end-to-end check described in the stage report.
+ */
+
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+
+/** The knobs, all of them settable from the command line or the environment. */
+interface Options {
+  port: number;
+  /** Pause between streamed chunks, in milliseconds. */
+  delayMs: number;
+  /** How many content deltas to stream. */
+  chunks: number;
+  /** Refuse `stream_options` on every request, or only the first. */
+  rejectStreamOptions: 'off' | 'once' | 'always';
+  /** Require a Bearer token on every route. */
+  requireAuth: boolean;
+  quiet: boolean;
+}
+
+/** The Bearer token `--auth` expects. Not a secret: it is a test server. */
+const TEST_TOKEN = 'e2e-test-token';
+
+/** A small, obviously-fake model list. */
+const MODELS = ['kleio-e2e-reasoning-8b', 'kleio-e2e-plain-8b', 'kleio-e2e-slow-8b'] as const;
+
+/**
+ * A realistic llama.cpp `/props` body. Kept in step with
+ * `packages/core/src/model/fixtures/props.ts`: the same nesting, the same
+ * misleading top-level numbers, the same noise. `n_ctx` here is deliberately
+ * DIFFERENT from `n_ctx_train` (16384 vs 32768) so a wrong reader is visible
+ * in the report rather than looking correct.
+ */
+const PROPS_BODY: Record<string, unknown> = {
+  build_info: 'b4580-e2efake',
+  model_path: '/home/user/.config/unsloth/models/kleio-e2e-8b-q4_k_m.gguf',
+  model_alias: 'kleio-e2e',
+  chat_template: 'qwen3',
+  n_ctx_train: 32768,
+  n_ctx_max: 32768,
+  n_parallel: 1,
+  n_gpu_layers: 99,
+  n_threads: 8,
+  total_slots: 1,
+  slot: [{ id: 0, n_ctx: 0, n_sequences: 1, is_processing: false, prompt: 'hi' }],
+  timing_stats: { prompt_n: 4, prompt_ms: 12.5, prompt_per_token_ms: 3.125 },
+  // The real location of the context window (stage 1.5 item 3).
+  default_generation_settings: {
+    n_ctx: 16384,
+    n_gpu_layers: 99,
+    seed: -1,
+    params: { temperature: 0.7, top_k: 40, top_p: 0.95, min_p: 0.0 },
+    antiprompt: ['<|user|>'],
+    samplers: ['min_p', 'temperature', 'top_k', 'top_p'],
+  },
+  vocab: { type: 'bpe' },
+  n_vocab: 151936,
+  modalities: { vision: false, audio: false },
+};
+
+/** Read one flag, falling back to the environment. */
+function flag(argv: string[], name: string, env: string): string | undefined {
+  const index = argv.indexOf(name);
+  if (index !== -1) return argv[index + 1];
+  const fromEnv = process.env[env];
+  return fromEnv === undefined || fromEnv.length === 0 ? undefined : fromEnv;
+}
+
+/** Read a boolean flag, falling back to the environment. */
+function boolFlag(argv: string[], name: string, env: string): boolean {
+  if (argv.includes(name)) return true;
+  const fromEnv = process.env[env];
+  return fromEnv === '1' || fromEnv === 'true';
+}
+
+function parseOptions(argv: string[]): Options {
+  const portRaw = flag(argv, '--port', 'KLEIO_E2E_PORT');
+  const delayRaw = flag(argv, '--delay', 'KLEIO_E2E_DELAY_MS');
+  const chunksRaw = flag(argv, '--chunks', 'KLEIO_E2E_CHUNKS');
+  const rejectOnce = boolFlag(argv, '--reject-once', 'KLEIO_E2E_REJECT_ONCE');
+
+  let rejectStreamOptions: Options['rejectStreamOptions'] = 'off';
+  if (boolFlag(argv, '--reject-stream-options', 'KLEIO_E2E_REJECT_STREAM_OPTIONS')) {
+    rejectStreamOptions = rejectOnce ? 'once' : 'always';
+  }
+
+  return {
+    port: portRaw === undefined ? 8791 : Number.parseInt(portRaw, 10),
+    delayMs: delayRaw === undefined ? 400 : Number.parseInt(delayRaw, 10),
+    chunks: chunksRaw === undefined ? 24 : Number.parseInt(chunksRaw, 10),
+    rejectStreamOptions,
+    requireAuth: boolFlag(argv, '--auth', 'KLEIO_E2E_AUTH'),
+    quiet: boolFlag(argv, '--quiet', 'KLEIO_E2E_QUIET'),
+  };
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function json(response: ServerResponse, status: number, body: unknown): void {
+  const payload = JSON.stringify(body);
+  response.writeHead(status, {
+    'content-type': 'application/json',
+    'content-length': Buffer.byteLength(payload),
+  });
+  response.end(payload);
+}
+
+function readBody(request: IncomingMessage): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    request.on('data', (chunk: Buffer) => chunks.push(chunk));
+    request.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    request.on('error', reject);
+  });
+}
+
+/** True when the request carries a Bearer token that matches {@link TEST_TOKEN}. */
+function authorised(request: IncomingMessage, options: Options): boolean {
+  if (!options.requireAuth) return true;
+  return request.headers.authorization === `Bearer ${TEST_TOKEN}`;
+}
+
+/**
+ * Build the SSE frames for one reply.
+ *
+ * Order matters and is the point of the whole stream:
+ * 1. reasoning-only deltas,
+ * 2. ONE delta carrying BOTH `reasoning` and `content` — reasoning first —
+ *    which is the item-5 regression: a reader that assigns one field over the
+ *    other loses half of it,
+ * 3. content-only deltas,
+ * 4. a chunk with `choices: []` and `usage` (OpenAI / vLLM shape, item 6),
+ * 5. `[DONE]`.
+ */
+function buildFrames(options: Options): string[] {
+  const frames: string[] = [];
+  const push = (delta: Record<string, unknown>, finishReason?: string): void => {
+    frames.push(
+      `data: ${JSON.stringify({
+        id: 'chatcmpl-e2e',
+        object: 'chat.completion.chunk',
+        model: MODELS[0],
+        choices: [{ index: 0, delta, ...(finishReason ? { finish_reason: finishReason } : {}) }],
+      })}`,
+    );
+  };
+
+  // 1. Reasoning only.
+  for (const word of ['Thinking about', ' the', ' question', ' first.']) {
+    push({ role: 'assistant', content: null, reasoning: word });
+  }
+  // 2. BOTH fields in one delta, in order. This is the frame that catches the
+  //    item-5 regression for real.
+  push({ content: 'Here ', reasoning: 'Now the answer:' });
+  // 3. Content only.
+  for (let index = 0; index < options.chunks; index += 1) {
+    push({ content: `token-${index} ` });
+  }
+  push({}, 'stop');
+  // 4. Usage, on a chunk with no choices (the shape `stream_options` buys).
+  frames.push(
+    `data: ${JSON.stringify({
+      id: 'chatcmpl-e2e',
+      object: 'chat.completion.chunk',
+      model: MODELS[0],
+      choices: [],
+      usage: { prompt_tokens: 42, completion_tokens: options.chunks + 6 },
+    })}`,
+  );
+  // 5. Done.
+  frames.push('data: [DONE]');
+  return frames;
+}
+
+/**
+ * Stream the frames, stopping the moment the client goes away. Returns how many
+ * frames were actually written, so the log can prove the disconnect was seen.
+ */
+async function streamReply(
+  response: ServerResponse,
+  options: Options,
+): Promise<{ sent: number; disconnected: boolean }> {
+  response.writeHead(200, {
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-cache, no-transform',
+    connection: 'keep-alive',
+    'x-accel-buffering': 'no',
+  });
+
+  let disconnected = false;
+  // A real client that presses Stop closes the socket. Node reports that as
+  // `close` (and `aborted` on older versions); writing afterwards throws.
+  response.on('close', () => {
+    disconnected = true;
+  });
+
+  let sent = 0;
+  for (const frame of buildFrames(options)) {
+    if (disconnected || response.writableEnded || response.destroyed) break;
+    try {
+      const ok = response.write(`${frame}\n\n`);
+      sent += 1;
+      if (!ok) {
+        // Backpressure: wait for the socket to drain rather than buffer forever.
+        await new Promise<void>((resolve) => response.once('drain', resolve));
+      }
+    } catch {
+      disconnected = true;
+      break;
+    }
+    await sleep(options.delayMs);
+  }
+
+  if (!response.writableEnded && !response.destroyed) {
+    response.end();
+  }
+  return { sent, disconnected };
+}
+
+/** Create the server. Exported so it can be started from a test or a driver. */
+export function createFakeServer(options: Options) {
+  let streamOptionsRequests = 0;
+
+  return createServer((request, response) => {
+    const url = request.url ?? '/';
+    const method = request.method ?? 'GET';
+    const log = (line: string): void => {
+      if (!options.quiet) console.log(`[fake] ${line}`);
+    };
+    log(`${method} ${url}`);
+
+    if (!authorised(request, options)) {
+      json(response, 401, {
+        error: { message: 'Invalid API key (fake server)', type: 'invalid_request_error' },
+      });
+      return;
+    }
+
+    if (method === 'GET' && (url === '/props' || url === '/v1/props')) {
+      json(response, 200, PROPS_BODY);
+      return;
+    }
+
+    if (method === 'GET' && (url === '/v1/models' || url === '/models')) {
+      json(response, 200, {
+        object: 'list',
+        data: MODELS.map((id) => ({
+          id,
+          object: 'model',
+          created: 1700000000,
+          owned_by: 'kleio-e2e',
+        })),
+      });
+      return;
+    }
+
+    if (method === 'POST' && (url === '/v1/chat/completions' || url === '/chat/completions')) {
+      void readBody(request)
+        .then(async (raw) => {
+          let body: Record<string, unknown> = {};
+          try {
+            body = JSON.parse(raw) as Record<string, unknown>;
+          } catch {
+            body = {};
+          }
+
+          // The item-6 retry path, over a real socket. A 400 BEFORE any body
+          // byte is the only situation in which the client's single retry is
+          // safe, so that is exactly what this sends.
+          if (body.stream_options !== undefined && options.rejectStreamOptions !== 'off') {
+            streamOptionsRequests += 1;
+            const refuse = options.rejectStreamOptions === 'always' || streamOptionsRequests === 1;
+            if (refuse) {
+              log('refused stream_options with 400 (exercises the client retry)');
+              json(response, 400, {
+                error: {
+                  message: 'Unknown parameter: stream_options (fake server)',
+                  type: 'invalid_request_error',
+                },
+              });
+              return;
+            }
+            log('accepted stream_options on the retry');
+          }
+
+          const outcome = await streamReply(response, options);
+          log(
+            `stream finished: sent=${outcome.sent} frames, ` +
+              `clientDisconnected=${String(outcome.disconnected)}`,
+          );
+        })
+        .catch((error: unknown) => {
+          log(`chat request failed: ${error instanceof Error ? error.message : String(error)}`);
+          if (!response.headersSent) {
+            json(response, 500, { error: { message: 'fake server error' } });
+          }
+        });
+      return;
+    }
+
+    json(response, 404, { error: { message: `no route for ${method} ${url}` } });
+  });
+}
+
+function main(): void {
+  const options = parseOptions(process.argv.slice(2));
+  const server = createFakeServer(options);
+
+  server.listen(options.port, '127.0.0.1', () => {
+    console.log(`[fake] Kleio e2e fake server on http://127.0.0.1:${options.port}`);
+    console.log(`[fake]   base URL for the app:  http://127.0.0.1:${options.port}/v1`);
+    console.log(`[fake]   /props at the server root (llama.cpp style), n_ctx=16384`);
+    console.log(`[fake]   ${options.chunks} content deltas, ${options.delayMs}ms apart`);
+    console.log(`[fake]   reject stream_options: ${options.rejectStreamOptions}`);
+    console.log(`[fake]   require auth: ${String(options.requireAuth)}`);
+  });
+
+  server.on('error', (error: Error) => {
+    console.error(`[fake] failed to listen: ${error.message}`);
+    process.exitCode = 1;
+  });
+
+  const shutdown = (): void => {
+    server.close(() => process.exit(0));
+    // Do not hang on a client that is mid-stream when asked to stop.
+    setTimeout(() => process.exit(0), 200).unref();
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}
+
+// Only run as a program, so importing `createFakeServer` stays side-effect free.
+if (process.argv[1] !== undefined && import.meta.url === `file://${process.argv[1]}`) {
+  main();
+}
