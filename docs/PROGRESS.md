@@ -1615,3 +1615,150 @@ for one error path, which is now fixed.
     above is reasoned and unit-demonstrated, not observed in a running app;
     (c) nothing here drives an Electron window, so no one has clicked Stop in the
     real UI and watched the partial stay and no marker appear.
+
+- Step 1.6-8 (2026-12-19, commits `43579cd` protocol, `3e0c3b4` secret-backend
+  guard, `e3dc828` usage line + dead CSS, `e2b10b6` a formatting fix-up; this log
+  entry is a fifth, docs-only commit): stage 1.6 item 8 — four small cleanups.
+  FOUR code commits rather than one, because the four jobs are unrelated: a dead
+  protocol field, an unguarded `JSON.parse`, a new render, and dead CSS. Splitting
+  them keeps each revertable on its own and keeps a `git log` reader from having
+  to guess which of four unrelated changes a bisect landed on. The fifth is a
+  one-line biome formatting fix to the new test file that I missed when I ran the
+  linter on a subset of files rather than on the tree; it is recorded here rather
+  than amended away, because the hashes above are already cited. No other
+  stage-1.6 item and no stage-2 work was touched, and no DESIGN.md decision was
+  changed — so no `docs/decisions/` file was needed and none was written.
+  - **8a — the dead `modelsResultSchema.detectedContextSize` is gone.** Re-verified
+    with a real grep across `packages/` and `apps/` (excluding `dist/` and `out/`)
+    before deleting, because items 1-7 had moved the tree: the ONLY occurrence in
+    `packages/protocol/src` is the declaration itself at `rpc.ts:25`. Every other
+    hit is `connectionStateSchema.detectedContextSize` — a DIFFERENT field on a
+    DIFFERENT schema — read by `App.tsx` as `state.connectionState?.detectedContextSize`
+    and written by `agent-service`'s `reachableState`. The only producer of a
+    list-models result is still `agent-service`'s `list-models` handler, which
+    returns `{ok: true, models}` and nothing else. Nothing reads the field off a
+    `ModelsResult`, and `ModelsResult` is exported but imported nowhere.
+    - The strip-bug comment at `rpc.ts:53-59` is UNCHANGED and still true: the
+      union is still ordered most-specific-first and each branch still matches
+      exactly one shape. Removing an OPTIONAL field from one branch cannot create
+      a strip, because no branch declares the key any more.
+    - **The test bites, and I proved it by breaking the code.** Re-adding the field
+      to `modelsResultSchema` failed the new protocol test on the key-list
+      assertion (`["detectedContextSize", "models", "ok"]` vs `["models", "ok"]`),
+      then reverted; `pnpm check` green afterwards. The test asserts the schema's
+      declared keys, that a well-formed result round-trips without the key, and
+      that a STRAY `detectedContextSize` on the wire is stripped by the union —
+      so the shape cannot widen silently. It also re-asserts that the state schema
+      still carries the field, so the test cannot be read as "the protocol lost
+      the detected size".
+    - **Honest limit:** the test cannot prove a runtime absence no producer can
+      create. It pins the SHAPE and the union's stripping behaviour, which is the
+      most a schema test can do; the comment in the test says so rather than
+      overclaiming.
+  - **8b — `secretBackend()` is no longer parsed unguarded.** The old code was
+    `JSON.parse(backend) as {backend, keyring}` inside a `.then`, with no
+    try/catch, no shape check and no narrowing. `ChatStore.secretBackend()` still
+    defaults to the PLAIN STRING `'basic_text'` when no bridge is injected
+    (`chat-store.ts:146`) — confirmed still true — so that case threw on every
+    test and headless run and became an unhandled rejection, and the Settings
+    warning never appeared.
+    - The parse now lives in `packages/ui/src/features/settings/secret-backend.ts`:
+      `readSecretBackend(raw)` parses into `unknown` and narrows with `in` plus
+      `typeof` tests — NO cast to `Record<string, unknown>`, no `any` — and
+      `secretBackendWarning(reading)` maps the reading to a string or `undefined`.
+      `App.tsx` is two lines and cannot throw.
+    - **The three cases, and the decision about the default.**
+      1. a well-formed reply → warn iff `keyring` is not true, with the SAME text
+         as before, so decision 001's visible warning is unchanged;
+      2. JSON of the wrong shape (wrong keys, wrong types, an array, a bare JSON
+         string) → a DIFFERENT warning that says the backend could not be read and
+         so cannot be confirmed as a real keyring. It deliberately does NOT fall
+         back to "keyring: true": guessing safe would hide the very problem the
+         warning exists for. It also does not throw;
+      3. the no-bridge default `'basic_text'` → NO warning. **This is a decision,
+         not an oversight.** A store with no bridge is a test or a headless host,
+         not a desktop session storing keys in plain text; warning there would be
+         noise about a configuration the user cannot change, and — worse — it
+         would have masked the real defect (the throw) behind a message that looks
+         like it belongs. The producer's shape in `apps/desktop/src/main/index.ts`
+         was NOT changed.
+    - **The test bites.** Reverting `App.tsx` to the old unguarded `JSON.parse`
+      failed "NEVER throws on a malformed reply" (the malformed reply threw and no
+      warning appeared) while the other eight still passed, which is the evidence
+      that the guard is what fixes it. Reverted; green afterwards. Nine tests: five
+      unit (the three readings plus the two happy shapes) and four through `App`,
+      which is the end the user actually sees.
+  - **8c — the last turn's token counts are now rendered, and never as zero.**
+    `ChatStore` already recorded `lastUsage`; `ChatView` now shows it in a small
+    muted line in the HEADER (`.usage`, next to the status), not on the bubble:
+    the counts describe the LAST TURN, and a per-message footer would imply a
+    per-message accuracy the event does not carry.
+    - **Exact format:** `"{in} in / {out} out tokens"`, e.g. `11 in / 7 out
+      tokens`. With only one counter reported: `"4 in tokens"` or `"7 out tokens"`
+      — the other is simply absent, never `0`. With neither: NOTHING renders.
+    - "Unknown" is represented by ABSENCE, exactly as decision 003 requires: no
+      element, no text node, no empty box, no placeholder. The test asserts the
+      absence four ways — no `last-usage` test id, no `.usage` node, no node whose
+      text matches `/tokens?/i`, and no match in `document.body.textContent` —
+      because "assert one element is missing" is weaker than "assert nothing about
+      tokens is on screen".
+    - **A third shape I found and handled:** a server may send `usage: {}` — the
+      field present, no counters. `ChatStore.readUsage` now treats that as no
+      report at all, so it behaves exactly like an absent field. Without this the
+      view would have rendered an empty line. `fake-connection` grew an `emptyUsage`
+      option to exercise it; the usage payload was extracted into a helper because
+      inlining it pushed `runReply` to a cognitive complexity of 26 against the
+      limit of 25. **`biome.json` was NOT touched and no threshold was raised.**
+    - Nothing was summed. A total would be a number the server did not report.
+    - **The tests bite, two mutations, each reverted.** (1) Defaulting the missing
+      counter to `0` (`${inputTokens ?? 0} in`) failed "shows ONLY the counter that
+      was reported" and nothing else — the evidence that the zero-failure mode is
+      pinned by exactly one test and no more. (2) Removing the "neither counter"
+      guard from `UsageLine` was caught by the empty-`usage` test. Both reverted;
+      green afterwards. Four new view tests (both counters, one counter, no usage,
+      empty usage object) plus a "renders nothing before any turn" test.
+    - `chat-layout.test.ts` gained `.usage` in `CHAT_SELECTORS`, so the divergence
+      check item 5 built now covers the new class in BOTH directions: the
+      component emits it and the stylesheet styles it. `styles.css` and
+      `settings-layout.test.ts` were checked: neither asserted on anything removed.
+  - **8d — the dead `.settings-actions` rule is deleted.** Verified with a grep
+    across `packages/`, `apps/`, `scripts/` and the docs: the only remaining
+    mention is this log's own note from item 4 (`PROGRESS.md:1159`) and the
+    built bundle under `apps/desktop/out/`, which is generated and not a
+    reference. No component, no test and no other stylesheet names it. Item 4's
+    two stylesheet tests read `styles.css` from disk and assert on declarations
+    for `.settings-form`, `.settings-form-fields` and `.settings-form footer`;
+    neither asserts on `.settings-actions`, and both still pass.
+  - **The regression tests bite, five mutations across the item, each reverted.**
+    (1) Re-adding `detectedContextSize` to `modelsResultSchema` failed the new
+    protocol test. (2) Reverting `App.tsx` to the unguarded `JSON.parse` failed
+    the malformed-reply test only. (3) Defaulting a missing token counter to `0`
+    failed the one-counter test only. (4) Removing the neither-counter guard in
+    `UsageLine` failed the empty-`usage` test. (5) Every mutation reverted and
+    `pnpm check` re-run green. No `it.skip`, no `biome-ignore`, no disabled rule,
+    no `any`; the diff was grepped clean for all of them.
+  - **Tests:** +15 (**391 total in 19 files**; the baseline was 376 in 18).
+    protocol 35→36 (the list-models result shape), new secret-backend.test.tsx +9
+    (five unit, four through `App`), chat-view 14→18 (both counters, one counter,
+    no usage, empty usage object, plus the pre-turn case folded into the fourth),
+    chat-layout 8 (unchanged count; `CHAT_SELECTORS` extended). No test was
+    weakened or skipped, and no existing assertion was changed to pass — the
+    pre-existing "records usage / records NO usage / keeps a partial report
+    partial" tests in `chat-store.test.ts` are untouched and still pass against
+    the new `readUsage`.
+  - `pnpm check` passes: typecheck clean, `biome check .` "Checked 90 files",
+    **zero warnings**, **391 tests in 19 files** in ~1.0 s.
+    `Kleio.code-workspace` remains untracked and was NOT committed. **Nothing
+    pushed.**
+  - **Not verified in this environment:** (a) no real Electron window was driven,
+    so nobody has SEEN the usage line in the header or the malformed-backend
+    warning in a real Settings panel — both are proven in jsdom and by the
+    stylesheet's declaration tests, and the pixel arrangement is item 9's;
+    (b) the real keyring was not exercised, so the `keyring: true` path is proven
+    against the shape the main process sends, not against a live KWallet;
+    (c) no live Unsloth Studio server was probed, so which of the three usage
+    shapes a real engine actually sends is still unobserved — the tests cover all
+    three shapes, not the one a real server uses;
+    (d) the `usage: {}` shape is reasoned from the parser in `openai-client.ts`
+    and from decision 003's account of server disagreement, not from a captured
+    response.
