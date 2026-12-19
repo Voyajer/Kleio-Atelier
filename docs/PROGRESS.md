@@ -1831,3 +1831,89 @@ for one error path, which is now fixed.
     `Using http://127.0.0.1:8793/v1` appeared, and the verdict was PASS.
   - `pnpm check` passes: 401 tests in 19 files (up from 400).
   - Updated `docs/STAGE-1.6-REPORT.md` §2.2 and §3 to reflect the resolution.
+- Step 1.6-11 (2026-12-19, commits `5359a14`, `ed9260f`, `bf259b5`): close the
+  two gaps stage 1.6 item 9 reported — the real-server chat 404 and the
+  successful Retry replay. Baseline was 401 tests in 19 files; this step ends at
+  410 in 19 files.
+  - **The route asymmetry, probed live against `127.0.0.1:8888`** (the fact the
+    whole diagnosis turns on):
+
+    | Request                     | Status               |
+    | --------------------------- | -------------------- |
+    | `GET /models`               | 200                  |
+    | `GET /v1/models`            | 200 (identical body) |
+    | `GET /props`                | 200                  |
+    | `GET /v1/props`             | 200                  |
+    | `POST /chat/completions`    | **404**              |
+    | `POST /v1/chat/completions` | **200** (SSE)        |
+    | `POST /v1/models`, `/props` | 405                  |
+
+    `/models` answers at BOTH aliases, so the root is a legitimate answer to the
+    probe and says nothing about where chat lives. Chat exists only under `/v1`.
+  - **Defect 1 — the chat was never sent to the resolved address** (`5359a14`).
+    `postChat` built a RELATIVE path and `createTransport`'s `url()` joined it
+    with `options.baseUrl`, the TYPED address. The probe's resolution was recorded
+    in a slot the chat never read, so a server whose chat route is not at the
+    typed address 404'd every completion even though the probe had already found
+    the right address and reported it in the UI. Fixed by building an absolute
+    URL from `chatBaseUrl()` — the address that answered the probe when one has,
+    the typed address otherwise. **Not a retry**: the address is chosen ONCE,
+    before the request is sent, from a probe that already succeeded, so decision
+    003 is untouched. Recorded in
+    `docs/decisions/007-chat-uses-the-resolved-address.md`.
+  - **The first fix was not enough, and the test that proved it is the one that
+    matters.** `completes a chat against a server that serves /models at BOTH but
+    chat only under /v1` FAILED. Instrumenting the compiled artifact showed why:
+
+    ```
+    [DBG] after listModels resolved= http://127.0.0.1:8801/v1
+    [DBG] runProbe resolved=        http://127.0.0.1:8801     <- overwritten
+    ```
+
+  - **Defect 2 — the resolution was clobbered on the SUCCESS path** (`ed9260f`).
+    `detectContextSize` restored `resolved.baseUrl` only AFTER the candidate
+    loop, so the `return size` path — the one that SUCCEEDS — skipped the restore
+    and left the slot holding the `/props` location. On a server that answers
+    `/props` at the root and chat only under `/v1`, that sent the chat to the
+    root, where it 404s. Fixed by wrapping the loop in `try { … } finally {
+    restore }`. After a rebuild the instrumented core host logged
+    `POST /v1/chat/completions` with no errors and a `resolvedBaseUrl` present.
+  - **Defect 3 — a 400 that does not name `stream_options` was retried anyway**
+    (`bf259b5`). The retry predicate accepted every 4xx except 401/403/404/429,
+    so ANY bad request was read as "the field is the problem". The client then
+    silently resent the whole conversation without `stream_options`; when the
+    second attempt succeeded the turn COMPLETED, so a real failure produced no
+    error banner, no failed marker and no Retry button, and was recorded as a
+    success. That is also why "fail a reply and Retry it" could never be observed
+    end to end. The refusal must now NAME the field; `transport.request` returns
+    the redacted body detail for a rejection so the decision can look at what the
+    server said and not only at its status. The detail is read only for a
+    rejection, because a response body can be read once.
+  - **Verification in the real window** (`49cd94b`, `66be432`, `df940e8`): the
+    driver gained `real-chat` and `retry-success` checks, and three driver bugs
+    that had kept a passing run from being observed were fixed — the check never
+    configured the server; the replay was read mid-stream; and the user-message
+    count was compared against the count BEFORE the send, which demands a second
+    user message and calls the correct replay a duplicate.
+    - `real-chat` against `127.0.0.1:8888`, base typed WITHOUT `/v1`, model
+      `Qwen4-35B-A3B`: hint `Using http://127.0.0.1:8888/v1`, `Detected: 352000`,
+      5 models offered, banner null, status `Ready`,
+      reply `"Sure — what would you like to talk about?"` (41 chars),
+      `reasoningLength: 0`, usage `183 in / 110 out tokens`, no failed marker.
+    - `retry-success` against the fake with `--fail-next 1`: failed marker
+      rendered, 1 Retry button, banner `Problem. Request failed (400)×`, user
+      messages 0 → 1 → 1 (no duplicate), 1 assistant message,
+      replayed reply `"Here token-0 token-1 token-2 token-3 token-4 token-5 "`.
+      The fake's log confirms `refused the chat request with 400: 1` followed by
+      a second `POST` that streamed.
+  - **Still not observed, stated plainly**: the live keyring; reasoning text from
+    the real server (this prompt produces none); and the `usage: {}` branch of
+    decision 003 (this server sends a populated usage object).
+  - `pnpm check` at `df940e8`: typecheck clean, `biome check` 93 files clean,
+    **410 tests in 19 files** (up from 401). Nine tests added, none skipped, no
+    lint rule disabled, no `any`.
+  - `docs/STAGE-1.6-REPORT.md` rewritten to match the standard of the stage 1.5
+    report, including the route table, all three defects, and the honest list.
+  - `Kleio.code-workspace` left untracked. **Pushed to `origin/main`** under an
+    explicit user override of the AGENTS.md no-push rule, for this task only; no
+    force-push, no other branch. Stage 2 not started.
