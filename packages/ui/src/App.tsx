@@ -4,6 +4,7 @@ import type { ConnectionConfig } from '@kleio/protocol';
 
 import { ChatView } from './features/chat/ChatView.js';
 import { SettingsForm } from './features/settings/SettingsForm.js';
+import { readSecretBackend, secretBackendWarning } from './features/settings/secret-backend.js';
 import type { ChatStore, ChatStoreState } from './state/chat-store.js';
 
 export interface AppProps {
@@ -25,13 +26,13 @@ export function App({ store }: AppProps): React.ReactNode {
     const unsubscribe = store.subscribe(setState);
     void store.load();
     void store.hasApiKey().then(setHasApiKey);
+    // The bridge reply is UNTRUSTED input (stage 1.6 item 8): the desktop shell
+    // sends JSON, but a store with no bridge returns the plain string
+    // `'basic_text'`, and a malformed reply used to throw inside this `.then` as
+    // an unhandled rejection — so the warning never appeared. `readSecretBackend`
+    // never throws; `secretBackendWarning` decides what, if anything, to show.
     void store.secretBackend().then((backend) => {
-      const parsed = JSON.parse(backend) as { backend: string; keyring: boolean };
-      if (!parsed.keyring) {
-        setSecretWarning(
-          `Warning: the storage backend is "${parsed.backend}", not a real keyring. The key is stored in plain text on disk.`,
-        );
-      }
+      setSecretWarning(secretBackendWarning(readSecretBackend(backend)));
     });
     return () => {
       unsubscribe();
