@@ -943,3 +943,57 @@ for one error path, which is now fixed.
     the fake connection and unit tests, and `apps/desktop/src/main/secrets.ts` is
     only exercised by the live app as before. No live server was probed either;
     the draft probe was exercised against the in-repo fake server shapes.
+- Step 1.6-2 (2026-12-18, commit `dba97d4`): stage 1.6 item 2 — a detected context
+  size is no longer the same thing as a manual one. One code commit; this log entry
+  and the new decision file are a second, docs-only commit, as the definition of
+  done requires. Nothing else in stage 1.6 (item 3, the base-URL `/v1` retry) or
+  stage 2 was touched.
+  - **Where the change lives.** Protocol: `contextSizeOverrideSchema` and
+    `LEGACY_CONTEXT_SIZE_KEY` in `packages/protocol/src/connection.ts`, the rename
+    of `contextSize` to `contextSizeOverride` on `connectionConfigSchema` and
+    `persistedConfigSchema`, `effectiveContextSize(config, detected)` and
+    `migrateLegacyContextSize()`. Core: `toConnectionConfig()` runs the migration
+    after the `containsApiKey` guard (which is unchanged and still runs first),
+    `toPersistedConfig()` writes the override key only and never a detected size.
+    Desktop: `loadSettings()` delegates migration to core's `toConnectionConfig()`
+    and `saveSettings()` rebuilds the payload from the override. UI: the detection
+    `useEffect` that filled an empty field is gone; `contextSizePresentation()`
+    renders "Detected: N", "Using N (manual)" or the unchanged "couldn't detect"
+    line, and a "Use detected" button clears the override.
+  - **Persisted shape.** `contextSizeOverride` is a positive integer, present only
+    when the user typed one, so the field is absent rather than 0 when the server
+    should decide. The legacy `contextSize` key is still accepted on read and
+    reinterpreted as an override; a file carrying both keys is refused rather than
+    guessed at. Existing settings files therefore still load — verified by writing
+    a real pre-item-2 file to a temp dir in both stores' tests.
+  - **The consumer routing.** Every place that needs a size now goes through
+    `effectiveContextSize()`: `run-turn` (via the client's own detection path),
+    `openai-client.detectContextSize`, the agent service's probe report, the
+    settings form's label and the fake connection. `grep` over
+    `contextSize` finds no consumer reading the raw field.
+  - **The regression test bites.** Re-adding the detection fill-in `useEffect`
+    failed exactly two form tests; skipping the migration in either store failed
+    six tests across both stores and `agent-service.test.ts` ("lets a detected size
+    win once a stale manual override is cleared" loads an old file through
+    `toConnectionConfig`, applies it, probes against a fake model reporting 8192,
+    then clears the override); writing a `contextSize` key in `toPersistedConfig`
+    failed three. All mutations reverted, `grep` for the markers clean, `pnpm check`
+    re-run green afterwards.
+  - **Decision 005 records the flat-vs-per-model divergence** from DESIGN.md §4
+    (lines 58-59, which put settings per model) without amending DESIGN.md: the
+    override stays flat, one value per connection, because the detection that the
+    override competes with is itself flat. The rejected alternatives (persist the
+    detected size, keep one ambiguous field, store the detection separately and
+    diff them) and the "not verified: a real Unsloth Studio server" caveat are in
+    `docs/decisions/005-context-size-override.md`.
+  - **Tests:** +37 (283 total in 13 files; the baseline was 246). Protocol +9,
+    core settings store +7, desktop main store +7, agent-service +1, leak audit
+    +2 (a new "AUDIT 5: the legacy context-size migration" block), settings form
+    +11. No test was weakened or skipped.
+  - `pnpm check` passes: typecheck clean, `biome check .` "Checked 80 files",
+    **zero warnings**, **283 tests in 13 files** in ~0.9 s.
+    `Kleio.code-workspace` was NOT committed and NOT touched. **Nothing pushed.**
+  - **Not verified in this environment:** the real GUI and the real keyring, for
+    the same sandbox reason as step 1.6-1, and no live Unsloth Studio server was
+    probed — the migration is exercised against real files written to a temp dir
+    and against the in-repo fake server's shapes.
