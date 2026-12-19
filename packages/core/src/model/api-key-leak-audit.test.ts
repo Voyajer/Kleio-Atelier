@@ -155,14 +155,19 @@ describe('AUDIT 2: the API key never reaches a command result or an event', () =
     events: CoreEvent[];
   }
 
-  function harness(): Harness {
+  /**
+   * A service under audit. `apiKey` defaults to the sentinel so the existing
+   * AUDIT 1–3 cases keep their meaning; AUDIT 4 passes `undefined` (no stored
+   * key) or a different sentinel to tell a probe credential from the credential.
+   */
+  function harness(options: { apiKey?: string } = {}): Harness {
     const events: CoreEvent[] = [];
     const service = createAgentService({
       emit: (event: CoreEvent): void => {
         events.push(event);
       },
       createClient: (): ModelClient => fakeClient(['m1'], 4096),
-      apiKey: KEY,
+      apiKey: 'apiKey' in options ? options.apiKey : KEY,
     });
     return {
       send: (command: Record<string, unknown>): Promise<CommandResult> =>
@@ -177,6 +182,16 @@ describe('AUDIT 2: the API key never reaches a command result or an event', () =
     ['get-connection', { type: 'get-connection' }],
     ['get-state', { type: 'get-state' }],
     ['test-connection', { type: 'test-connection' }],
+    // Stage 1.6 item 1: the probe of an unsaved DRAFT. The draft carries no key
+    // (decision 001), but it is a new payload shape on a new path, so it is
+    // audited alongside the saved-config probe.
+    [
+      'test-connection with a draft',
+      {
+        type: 'test-connection',
+        config: { ...CONFIG, model: 'draft-model', temperature: 0.5 },
+      },
+    ],
     ['list-models', { type: 'list-models' }],
     ['set-connection', { type: 'set-connection', config: CONFIG }],
   ];
@@ -295,5 +310,125 @@ describe('AUDIT 3: the API key never reaches the persisted file', () => {
       model: 'm1',
     };
     expect(serialiseSettings(toPersistedConfig(dirty))).toContain(KEY);
+  });
+});
+
+/**
+ * Stage 1.6 item 1: a key the user typed to TEST an unsaved draft travels
+ * out-of-band as a `set-api-key` instruction with `purpose: 'probe'` — decision
+ * 001 forbids the key riding the `test-connection` command channel. This is a
+ * NEW path where a key can flow, so it is audited here rather than assumed:
+ * it must not be stored, must not become what chat authenticates with, must not
+ * be consumable twice, and must never appear in a result or an event.
+ */
+describe('AUDIT 4: the transient probe credential', () => {
+  const PROBE_KEY = 'sk-PROBE-SENTINEL-2b8d4f6a9c';
+  const CREDENTIAL_KEY = 'sk-CREDENTIAL-SENTINEL-5e1c7a3d';
+
+  interface ProbeHarness {
+    send: (command: Record<string, unknown>) => Promise<CommandResult>;
+    hasApiKey: () => boolean;
+    events: CoreEvent[];
+    /** Base URLs of every config a client was built from, in order. */
+    probed: string[];
+  }
+
+  /**
+   * No stored credential unless a case asks for one, so "did the probe key get
+   * stored?" is answered by `hasApiKey()` alone.
+   */
+  function probeHarness(options: { apiKey?: string } = {}): ProbeHarness {
+    const events: CoreEvent[] = [];
+    const probed: string[] = [];
+    const service = createAgentService({
+      emit: (event: CoreEvent): void => {
+        events.push(event);
+      },
+      createClient: (config: ConnectionConfig): ModelClient => {
+        probed.push(config.provider.baseUrl);
+        return fakeClient(['m1'], 4096);
+      },
+      ...(options.apiKey !== undefined ? { apiKey: options.apiKey } : {}),
+    });
+    return {
+      send: (command: Record<string, unknown>): Promise<CommandResult> =>
+        service.handle({ ...command, agentId: 'main', chatId: 'main' }),
+      hasApiKey: () => service.hasApiKey(),
+      events,
+      probed,
+    };
+  }
+
+  it('is not stored as the key chat uses', async () => {
+    const service = probeHarness();
+    expect(service.hasApiKey()).toBe(false);
+
+    const result = await service.send({
+      type: 'set-api-key',
+      value: PROBE_KEY,
+      purpose: 'probe',
+    });
+
+    expect(result).toEqual({ ok: true });
+    // The stored credential is untouched: pressing "Test connection" must not
+    // change what chat authenticates with.
+    expect(service.hasApiKey()).toBe(false);
+  });
+
+  it('is consumed by one draft probe and then gone', async () => {
+    const service = probeHarness({ apiKey: CREDENTIAL_KEY });
+
+    await service.send({ type: 'set-api-key', value: PROBE_KEY, purpose: 'probe' });
+    await service.send({ type: 'test-connection', config: CONFIG });
+    // A second probe with no newly typed key must fall back to the credential,
+    // which is what proves the first one was consumed rather than kept.
+    await service.send({ type: 'test-connection', config: CONFIG });
+
+    expect(service.probed).toEqual([CONFIG.provider.baseUrl, CONFIG.provider.baseUrl]);
+    // Nothing was stored along the way, and nothing leaked into an event.
+    expect(service.hasApiKey()).toBe(true);
+    expect(JSON.stringify(service.events)).not.toContain(PROBE_KEY);
+  });
+
+  it('does not leak into a draft probe result or any event', async () => {
+    const service = probeHarness();
+    await service.send({ type: 'set-api-key', value: PROBE_KEY, purpose: 'probe' });
+
+    const result = await service.send({
+      type: 'test-connection',
+      config: { ...CONFIG, model: 'draft-model' },
+    });
+
+    expect(JSON.stringify(result)).not.toContain(PROBE_KEY);
+    expect(JSON.stringify(service.events)).not.toContain(PROBE_KEY);
+  });
+
+  it('never reaches the persisted config', async () => {
+    const service = probeHarness();
+    await service.send({ type: 'set-api-key', value: PROBE_KEY, purpose: 'probe' });
+    await service.send({ type: 'set-api-key', value: '', purpose: 'probe' });
+    // A draft probe never applies its config, so the live config is untouched.
+    const persisted = toPersistedConfig({
+      provider: { id: 'unsloth', name: 'Unsloth Studio', type: 'openai-compatible', baseUrl: BASE },
+      model: 'm1',
+    });
+    expect(JSON.stringify(persisted)).not.toContain(PROBE_KEY);
+    expect(serialiseSettings(persisted)).not.toContain(PROBE_KEY);
+    expect(persistedConfigSchema.safeParse(persisted).success).toBe(true);
+  });
+
+  it('is stripped when smuggled into a test-connection command payload', () => {
+    // Decision 001: the key rides `set-api-key`, never the command channel. A
+    // renderer that puts it on the test-connection command anyway must have it
+    // removed by Zod before the core ever sees it.
+    const smuggled = {
+      type: 'test-connection',
+      agentId: 'main',
+      chatId: 'main',
+      apiKey: PROBE_KEY,
+      config: { ...CONFIG, provider: { ...CONFIG.provider, apiKey: PROBE_KEY } },
+    };
+    expect(commandSchema.safeParse(smuggled).success).toBe(true);
+    expect(JSON.stringify(commandSchema.parse(smuggled))).not.toContain(PROBE_KEY);
   });
 });

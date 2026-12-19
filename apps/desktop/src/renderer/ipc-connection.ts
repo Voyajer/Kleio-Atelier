@@ -31,11 +31,14 @@ export function createSecretsBridge(api: KleioApi): {
   hasApiKey(): Promise<boolean>;
   setSecret(key: string, value: string): Promise<boolean>;
   secretBackend(): Promise<string>;
+  /** A key for ONE draft probe; not written to the keyring (stage 1.6 item 1). */
+  setProbeSecret(value: string): Promise<boolean>;
 } {
   return {
     hasApiKey: () => api.hasApiKey(),
     setSecret: (key, value) => api.setSecret(key, value),
     secretBackend: () => api.secretBackend(),
+    setProbeSecret: (value) => api.setProbeSecret(value),
   };
 }
 

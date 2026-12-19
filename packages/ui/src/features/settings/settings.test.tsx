@@ -125,16 +125,141 @@ describe('SettingsForm', () => {
     expect(screen.getByText('Base URL is required.')).toBeTruthy();
   });
 
-  it('calls test connection and refresh models', () => {
+  /**
+   * Stage 1.6 item 1. The old test only asserted that the callbacks FIRED, so
+   * it passed while the button sent no config and the core re-probed the saved
+   * settings. These assert what is SENT.
+   */
+  it('sends the DRAFT the form holds when Test connection is clicked', () => {
     const onTest = vi.fn();
     const onRefreshModels = vi.fn();
-    render(<SettingsForm {...baseProps} onTest={onTest} onRefreshModels={onRefreshModels} />);
+    render(
+      <SettingsForm
+        {...baseProps}
+        onTest={onTest}
+        onRefreshModels={onRefreshModels}
+        config={{
+          provider: {
+            id: 'unsloth',
+            name: 'Unsloth Studio',
+            type: 'openai-compatible',
+            baseUrl: 'http://saved:8888/v1',
+          },
+          model: 'saved-model',
+        }}
+      />,
+    );
+
+    // Type settings that differ from the saved ones. The model picker is a
+    // <select> of models the probe listed, so it is set to one of THOSE.
+    fireEvent.change(screen.getByLabelText(/Base URL/i), {
+      target: { value: 'http://typed:9999/v1' },
+    });
+    fireEvent.change(screen.getByLabelText(/Model/i), { target: { value: 'qwen3' } });
+    fireEvent.change(screen.getByLabelText(/Temperature/i), { target: { value: '0.7' } });
+    fireEvent.change(screen.getByLabelText(/Idle timeout/i), { target: { value: '45' } });
 
     fireEvent.click(screen.getByRole('button', { name: 'Test connection' }));
     fireEvent.click(screen.getByRole('button', { name: 'Refresh models' }));
 
     expect(onTest).toHaveBeenCalledOnce();
+    const sent = onTest.mock.calls[0]?.[0];
+    // THE regression: the draft, not the saved config.
+    expect(sent.provider.baseUrl).toBe('http://typed:9999/v1');
+    expect(sent.model).toBe('qwen3');
+    expect(sent.temperature).toBe(0.7);
+    expect(sent.idleTimeoutSeconds).toBe(45);
+    // And no key rides the config (decision 001).
+    expect('apiKey' in sent.provider).toBe(false);
+
     expect(onRefreshModels).toHaveBeenCalledOnce();
+  });
+
+  it('passes a typed API key for the probe only, then clears the field', () => {
+    const onTest = vi.fn();
+    render(<SettingsForm {...baseProps} onTest={onTest} hasApiKey={false} />);
+
+    fireEvent.change(screen.getByLabelText(/API key/i), { target: { value: 'sk-typed' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Test connection' }));
+
+    expect(onTest).toHaveBeenCalledOnce();
+    expect(onTest.mock.calls[0]?.[1]).toBe('sk-typed');
+    // The field empties itself, exactly as "Set key" does — a key is not left
+    // sitting in the form after a test.
+    expect((screen.getByLabelText(/API key/i) as HTMLInputElement).value).toBe('');
+  });
+
+  it('sends no key when the field is blank', () => {
+    const onTest = vi.fn();
+    render(<SettingsForm {...baseProps} onTest={onTest} hasApiKey={true} />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Test connection' }));
+
+    // Undefined means "probe with whatever is stored"; nothing is persisted.
+    expect(onTest.mock.calls[0]?.[1]).toBeUndefined();
+  });
+
+  it('refuses to test without a base URL', () => {
+    const onTest = vi.fn();
+    render(<SettingsForm {...baseProps} onTest={onTest} />);
+
+    fireEvent.change(screen.getByLabelText(/Base URL/i), { target: { value: '   ' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Test connection' }));
+
+    expect(onTest).not.toHaveBeenCalled();
+    expect(screen.getByText('Base URL is required.')).toBeTruthy();
+  });
+
+  it('reports what the draft probe found: reachable, models, context size', () => {
+    // The existing probe / probe-ok / probe-bad presentation and the
+    // connection-state fields carry all of it; nothing parallel is invented.
+    render(
+      <SettingsForm
+        {...baseProps}
+        reachable={true}
+        connectionState={{ reachable: true, models: ['a', 'b', 'c'], detectedContextSize: 8192 }}
+        detectedContextSize={8192}
+        contextSizeDetectionFailed={false}
+      />,
+    );
+
+    expect(screen.getByText('Server reachable')).toBeTruthy();
+    expect(document.querySelector('.probe')?.className).toContain('probe-ok');
+    expect(screen.getByText('The server listed 3 models.')).toBeTruthy();
+  });
+
+  it("says 'couldn't detect' when the draft probe found no context size", () => {
+    render(
+      <SettingsForm
+        {...baseProps}
+        reachable={true}
+        connectionState={{ reachable: true, models: [], contextSizeDetectionFailed: true }}
+        detectedContextSize={undefined}
+        contextSizeDetectionFailed={true}
+      />,
+    );
+
+    expect(screen.getByText('Server reachable')).toBeTruthy();
+    expect(screen.getByText("Couldn't detect the context size. Enter it manually.")).toBeTruthy();
+    expect(screen.getByText('The server listed 0 models.')).toBeTruthy();
+  });
+
+  it('tells a probe of the draft apart from a timeout on a busy server', () => {
+    render(
+      <SettingsForm
+        {...baseProps}
+        reachable={false}
+        connectionState={{
+          reachable: false,
+          models: [],
+          probeTimedOut: true,
+          contextSizeDetectionFailed: true,
+        }}
+      />,
+    );
+
+    expect(screen.getByText('Server is still processing a request')).toBeTruthy();
+    expect(document.querySelector('.probe')?.className).toContain('probe-bad');
   });
 
   it('fills in a detected context size the user has not typed', () => {

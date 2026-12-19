@@ -286,6 +286,35 @@ describe('CoreProcess', () => {
     expect(message?.command).toMatchObject({ type: 'set-api-key' });
   });
 
+  /**
+   * Stage 1.6 item 1: a key the user typed for ONE probe of an unsaved settings
+   * draft must travel as a `set-api-key` instruction with `purpose: 'probe'`,
+   * not through the `test-connection` command (decision 001) and not into the
+   * keyring. `notify()` validates against `commandSchema`, so this also proves
+   * the new `purpose` field survives that schema.
+   */
+  it('notify() posts a probe-purpose set-api-key command carrying the purpose', () => {
+    core.start();
+
+    const posted = core.notify({
+      type: 'set-api-key',
+      agentId: 'main',
+      chatId: 'main',
+      value: 'sk-typed-for-one-probe',
+      purpose: 'probe',
+    });
+
+    expect(posted).toBe(true);
+    const [message] = mockStub.current.posted as Array<{ id: number; command: unknown }>;
+    // The purpose is what tells the core "consume this for one probe and drop
+    // it" instead of "store it as the key chat uses".
+    expect(message?.command).toMatchObject({ type: 'set-api-key', purpose: 'probe' });
+    // And it must survive the schema the core host parses with.
+    expect(rpcRequestSchema.safeParse({ id: message?.id, command: message?.command }).success).toBe(
+      true,
+    );
+  });
+
   it('notify() refuses a malformed command without posting', () => {
     core.start();
 

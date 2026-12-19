@@ -208,6 +208,9 @@ export function createFakeConnection(options: FakeConnectionOptions = {}): FakeC
           return { ok: true, config, state };
         }
         case 'test-connection':
+          // The fake mirrors the core (stage 1.6 item 1): a DRAFT is probed and
+          // returned WITHOUT becoming the fake's config, so a UI test can assert
+          // that testing does not save. `config` in the result stays the saved one.
           state = { reachable: true, models: options.models ?? ['fake-model'] };
           return { ok: true, config, state };
         case 'list-models':

@@ -10,12 +10,19 @@ import type { Connection } from '../connection/connection.js';
 
 /**
  * The renderer's secret surface. The key itself never crosses into the UI —
- * only the boolean "is a key set?" and the two write operations.
+ * only the boolean "is a key set?" and the write operations.
  */
 export interface SecretsBridge {
   hasApiKey(): Promise<boolean>;
   setSecret(key: string, value: string): Promise<boolean>;
   secretBackend(): Promise<string>;
+  /**
+   * Hand a key typed for ONE probe of an unsaved settings draft to the core,
+   * WITHOUT storing it in the keyring (stage 1.6 item 1). Optional so a
+   * connection without this path (tests, a headless host) can still probe; the
+   * probe then simply authenticates with whatever key is already stored.
+   */
+  setProbeSecret?(value: string): Promise<boolean>;
 }
 
 /** One message as the chat view shows it. */
@@ -89,6 +96,20 @@ export class ChatStore {
   /** Whether an API key is currently stored in the keyring. */
   async hasApiKey(): Promise<boolean> {
     return this.secrets ? this.secrets.hasApiKey() : false;
+  }
+
+  /**
+   * Hand a key the user typed to the core for ONE probe, out-of-band
+   * (stage 1.6 item 1). It is NOT written to the keyring: `setSecret` persists,
+   * and pressing "Test connection" must not persist anything. The key reaches
+   * the core as a `set-api-key` instruction with `purpose: 'probe'`, which the
+   * core consumes for the next draft probe and drops — decision 001 keeps the
+   * key out of `test-connection`'s payload.
+   */
+  async setProbeApiKey(value: string | undefined): Promise<void> {
+    if (this.secrets?.setProbeSecret) {
+      await this.secrets.setProbeSecret(value ?? '');
+    }
   }
 
   /** Store a key in the keyring. An empty value clears it. */
@@ -313,11 +334,21 @@ export class ChatStore {
     return result;
   }
 
-  async testConnection(): Promise<CommandResult> {
+  /**
+   * Probe a connection. `config` is the DRAFT the settings form holds, so the
+   * probe describes what the user typed rather than what was saved (stage 1.6
+   * item 1). Omit it to probe the saved settings.
+   *
+   * The store's own `config` is deliberately NOT updated here: only Save
+   * changes what chat uses. `connectionState` and `models` do move, because
+   * they describe the last probe.
+   */
+  async testConnection(config?: ConnectionConfig): Promise<CommandResult> {
     const result = await this.connection.send({
       type: 'test-connection',
       agentId: this.agentId,
       chatId: this.chatId,
+      ...(config ? { config } : {}),
     });
     if (result.ok && 'state' in result) {
       this.set({ connectionState: result.state, models: result.state.models });

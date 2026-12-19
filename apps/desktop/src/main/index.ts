@@ -156,6 +156,27 @@ function registerIpc(): void {
     return true;
   });
 
+  /**
+   * A key the user typed in the settings form for ONE connection probe of an
+   * unsaved draft (stage 1.6 item 1). It is forwarded to the core out-of-band
+   * as a `set-api-key` instruction with `purpose: 'probe'` and is deliberately
+   * NOT written to the keyring: testing a draft must not store anything. The
+   * core consumes it for that probe and drops it. The key never comes back to
+   * the renderer and never reaches the settings file (decision 001).
+   */
+  ipcMain.handle(IPC.setProbeSecret, async (_event, value: unknown) => {
+    if (!core) return false;
+    const typed = typeof value === 'string' ? value : '';
+    core.notify({
+      type: 'set-api-key',
+      agentId: 'main',
+      chatId: 'main',
+      value: typed,
+      purpose: 'probe',
+    });
+    return true;
+  });
+
   ipcMain.handle(IPC.hasApiKey, async () => {
     const value = await getSecret(API_KEY_SECRET);
     return value !== undefined && value.length > 0;

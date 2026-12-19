@@ -41,6 +41,83 @@ describe('commands', () => {
     if (parsed.type === 'set-api-key') expect(parsed.value).toBe('sk-fake');
   });
 
+  /** Stage 1.6 item 1: a typed key for one draft probe, and the draft itself. */
+  describe('test-connection carries a draft (stage 1.6 item 1)', () => {
+    const DRAFT = {
+      provider: {
+        id: 'unsloth',
+        name: 'Unsloth Studio',
+        type: 'openai-compatible' as const,
+        baseUrl: 'http://typed:9999/v1',
+      },
+      model: 'typed-model',
+      temperature: 0.7,
+      idleTimeoutSeconds: 45,
+    };
+
+    it('parses a test-connection command carrying the draft config', () => {
+      const parsed = commandSchema.parse({ ...base, type: 'test-connection', config: DRAFT });
+      expect(parsed.type).toBe('test-connection');
+      if (parsed.type !== 'test-connection') throw new Error('unreachable');
+      // The draft is what the probe must use, so every field must survive.
+      expect(parsed.config).toMatchObject({
+        provider: { baseUrl: 'http://typed:9999/v1' },
+        model: 'typed-model',
+        temperature: 0.7,
+        idleTimeoutSeconds: 45,
+      });
+    });
+
+    it('still parses a test-connection command with no draft', () => {
+      const parsed = commandSchema.parse({ ...base, type: 'test-connection' });
+      expect(parsed.type).toBe('test-connection');
+      if (parsed.type !== 'test-connection') throw new Error('unreachable');
+      expect(parsed.config).toBeUndefined();
+    });
+
+    it('carries NO apiKey, wherever one is smuggled (decision 001)', () => {
+      const SMUGGLE = 'sk-smuggled-into-the-probe';
+      const parsed = commandSchema.parse({
+        ...base,
+        type: 'test-connection',
+        apiKey: SMUGGLE,
+        config: { ...DRAFT, provider: { ...DRAFT.provider, apiKey: SMUGGLE } },
+      });
+      expect(JSON.stringify(parsed)).not.toContain(SMUGGLE);
+    });
+
+    it('rejects an out-of-range idle timeout in the draft', () => {
+      // The draft is validated by the same schema as a saved config, so a bad
+      // value is refused rather than silently defaulted.
+      expect(() =>
+        commandSchema.parse({
+          ...base,
+          type: 'test-connection',
+          config: { ...DRAFT, idleTimeoutSeconds: 1 },
+        }),
+      ).toThrow();
+    });
+  });
+
+  it('defaults a set-api-key command to the stored credential purpose', () => {
+    // An existing sender that omits `purpose` must keep its meaning.
+    const parsed = commandSchema.parse({ ...base, type: 'set-api-key', value: 'sk-fake' });
+    if (parsed.type !== 'set-api-key') throw new Error('unreachable');
+    expect(parsed.purpose).toBe('credential');
+  });
+
+  it('parses a probe-purpose set-api-key command', () => {
+    const parsed = commandSchema.parse({
+      ...base,
+      type: 'set-api-key',
+      value: 'sk-typed',
+      purpose: 'probe',
+    });
+    if (parsed.type !== 'set-api-key') throw new Error('unreachable');
+    expect(parsed.purpose).toBe('probe');
+    expect(parsed.value).toBe('sk-typed');
+  });
+
   it('rejects a set-api-key command without a value', () => {
     expect(() => commandSchema.parse({ ...base, type: 'set-api-key' })).toThrow();
   });

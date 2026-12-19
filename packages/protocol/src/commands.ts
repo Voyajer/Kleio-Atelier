@@ -45,9 +45,33 @@ export const getStateCommandSchema = commandBaseSchema.extend({
   type: z.literal('get-state'),
 });
 
-/** Test the connection without sending a message. */
+/**
+ * Draft connection settings the user has typed into the settings form.
+ *
+ * Deliberately the SAME shape as `connectionConfigSchema` so a draft is a config
+ * and can be threaded through everything a config is threaded through
+ * (`createClient`, the probe, later items' base-URL resolution). It carries what
+ * the form holds today — base URL, model, temperature, idle timeout and the
+ * context-size fields. No API key: decision 001 forbids the key riding the
+ * command channel, so a typed key travels out-of-band on `set-api-key`
+ * (see docs/decisions/004-probe-credential.md).
+ */
+export const draftConfigSchema = connectionConfigSchema;
+export type DraftConnectionConfig = z.infer<typeof draftConfigSchema>;
+
+/**
+ * Test the connection WITHOUT sending a message.
+ *
+ * `config` is the DRAFT the form currently holds, not the saved settings. The
+ * core probes exactly these values and does NOT apply them: nothing is persisted
+ * and the config used for chat is untouched until the user presses Save
+ * (stage 1.6 item 1 — the button used to carry no config, so the probe described
+ * settings the user had not typed). Optional so a caller that means "test what
+ * is saved" can still say so; the settings form always sends a draft.
+ */
 export const testConnectionCommandSchema = commandBaseSchema.extend({
   type: z.literal('test-connection'),
+  config: draftConfigSchema.optional(),
 });
 
 /** Replace the in-memory history, e.g. when the user clears the chat. */
@@ -79,11 +103,22 @@ export const applySettingsCommandSchema = commandBaseSchema.extend({
 });
 
 /**
- * Out-of-band delivery of the API key from the main process to the core.
- * The key never travels in a command result, event or the persisted config
- * (DESIGN.md section 4; stage 1.5 item 2). The main process reads it from
- * the system keyring and posts this instruction at startup and whenever
- * the key changes. An empty value clears the key.
+ * Out-of-band delivery of an API key to the core. The key never travels in a
+ * command result, an event or the persisted config (DESIGN.md section 4; stage
+ * 1.5 item 2; decision 001). Two kinds:
+ *
+ * - `purpose: 'credential'` (default) — the key from the system keyring. The
+ *   core stores it and uses it for chat and for probes until it changes.
+ * - `purpose: 'probe'` — a key the user typed in the settings form, used ONLY
+ *   for the connection probe of the form's draft and discarded immediately
+ *   afterwards. It is never stored, never persisted and never used for chat
+ *   (stage 1.6 item 1; docs/decisions/004-probe-credential.md). This is how
+ *   "test the settings I just typed" authenticates without the key riding the
+ *   `test-connection` command channel, which decision 001 forbids.
+ *
+ * The main process reads the credential key from the system keyring and posts
+ * this instruction at startup, whenever the key changes, and after a core
+ * restart. An empty value clears it.
  *
  * It is NOT part of the command-result union: it is a core-to-main
  * instruction, not a query, so its result is always the plain `{ok: true}`.
@@ -92,6 +127,12 @@ export const setApiKeyCommandSchema = commandBaseSchema.extend({
   type: z.literal('set-api-key'),
   /** The key value, or empty string to clear it. Never persisted or emitted. */
   value: z.string(),
+  /**
+   * Which key this is (stage 1.6 item 1). `'credential'` is the stored keyring
+   * key; `'probe'` is a transient key for one draft probe, discarded after use.
+   * Defaults to `'credential'` so an existing sender keeps its meaning.
+   */
+  purpose: z.enum(['credential', 'probe']).default('credential'),
 });
 
 export const commandSchema = z.discriminatedUnion('type', [

@@ -277,3 +277,110 @@ describe('ChatStore', () => {
     });
   });
 });
+
+/**
+ * Stage 1.6 item 1: "Test connection" must carry the DRAFT the settings form
+ * holds. Before this, `testConnection()` sent no config at all and the core
+ * re-probed the last saved settings, so the result described something the user
+ * had not typed.
+ */
+describe('ChatStore testConnection', () => {
+  const TYPED = {
+    provider: {
+      id: 'unsloth',
+      name: 'Unsloth Studio',
+      type: 'openai-compatible' as const,
+      baseUrl: 'http://typed:9999/v1',
+    },
+    model: 'typed-model',
+    temperature: 0.7,
+    idleTimeoutSeconds: 45,
+  };
+
+  it('sends the draft config on the test-connection command', async () => {
+    const { connection, store } = setup();
+
+    await store.testConnection(TYPED);
+
+    const sent = connection.sent.at(-1);
+    expect(sent?.type).toBe('test-connection');
+    if (sent?.type !== 'test-connection') throw new Error('expected a test-connection command');
+    // THE regression: the old command carried no `config` key at all.
+    expect(sent.config).toMatchObject({
+      provider: { baseUrl: 'http://typed:9999/v1' },
+      model: 'typed-model',
+      temperature: 0.7,
+      idleTimeoutSeconds: 45,
+    });
+    // And the key is NOT in it (decision 001).
+    expect(JSON.stringify(sent)).not.toContain('sk-');
+  });
+
+  it('omits the config key when probing the saved settings', async () => {
+    const { connection, store } = setup();
+
+    await store.testConnection();
+
+    const sent = connection.sent.at(-1);
+    expect(sent?.type).toBe('test-connection');
+    expect(sent && 'config' in sent ? sent.config : undefined).toBeUndefined();
+  });
+
+  it('updates the probe result but NOT the store config', async () => {
+    const { store } = setup({ models: ['m'] });
+    await store.load();
+    const before = store.getState().config;
+
+    await store.testConnection(TYPED);
+
+    const state = store.getState();
+    // The probe result moved…
+    expect(state.connectionState?.reachable).toBe(true);
+    expect(state.models).toEqual(['m']);
+    // …but the config the store believes is saved did NOT.
+    expect(state.config).toEqual(before);
+  });
+
+  it('hands a typed key to the probe bridge, never to setSecret', async () => {
+    const calls: string[] = [];
+    const secrets = {
+      hasApiKey: async (): Promise<boolean> => false,
+      setSecret: async (): Promise<boolean> => {
+        calls.push('setSecret');
+        return true;
+      },
+      secretBackend: async (): Promise<string> => 'kwallet6',
+      setProbeSecret: async (): Promise<boolean> => {
+        calls.push('setProbeSecret');
+        return true;
+      },
+    };
+    const connection = createFakeConnection();
+    const store = new ChatStore(connection, ids, secrets);
+
+    await store.setProbeApiKey('sk-typed-for-one-probe');
+
+    // The transient path was used and the PERSISTENT one was not: a test must
+    // not write the key to the keyring.
+    expect(calls).toEqual(['setProbeSecret']);
+  });
+
+  it('does nothing for a probe key when the bridge has no probe path', async () => {
+    const calls: string[] = [];
+    const secrets = {
+      hasApiKey: async (): Promise<boolean> => false,
+      setSecret: async (): Promise<boolean> => {
+        calls.push('setSecret');
+        return true;
+      },
+      secretBackend: async (): Promise<string> => 'kwallet6',
+    };
+    const connection = createFakeConnection();
+    const store = new ChatStore(connection, ids, secrets);
+
+    await store.setProbeApiKey('sk-typed-for-one-probe');
+
+    // Silently probing with the stored credential beats persisting a key.
+    expect(calls).toEqual([]);
+  });
+});

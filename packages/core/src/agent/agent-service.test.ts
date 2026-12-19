@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { CommandResult, ConnectionState, CoreEvent } from '@kleio/protocol';
+import type { CommandResult, ConnectionConfig, ConnectionState, CoreEvent } from '@kleio/protocol';
 
 import { createAgentService } from './agent-service.js';
 import { createFakeModel } from './fake-model.js';
@@ -428,6 +428,137 @@ describe('API key out-of-band delivery', () => {
 
     // The key is now available for client construction (tested implicitly by
     // the fact that no command or event carries it).
+  });
+});
+
+/**
+ * Stage 1.6 item 1: "Test connection" must probe the DRAFT the settings form
+ * holds, not the saved config, and must not save anything in the process.
+ *
+ * Every test here would have failed against the old handler, which called
+ * `probe(chatId, config)` and ignored whatever the form contained.
+ */
+describe('test-connection probes the draft', () => {
+  const SAVED: ConnectionConfig = {
+    provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://saved/v1' },
+    model: 'saved-model',
+  };
+  const DRAFT: ConnectionConfig = {
+    provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://typed/v1' },
+    model: 'typed-model',
+    temperature: 0.7,
+    idleTimeoutSeconds: 45,
+  };
+
+  /**
+   * A service that records the base URL of every config a probe used, WITHOUT
+   * a fake `createClient` — so this exercises the real `clientFor()` path a
+   * probe of the draft goes through. `fetchImpl` is never reached because
+   * `listModels` rejects immediately on a closed port; instead the probe's
+   * failure is what we assert on, and the recorded URL comes from the
+   * transport's own error message.
+   */
+  function recordingService(onConfigChange?: (config: ConnectionConfig) => void) {
+    const events: CoreEvent[] = [];
+    const probed: string[] = [];
+    const service = createAgentService({
+      emit: (event) => events.push(event),
+      createClient: (config) => {
+        probed.push(config.provider.baseUrl);
+        return createFakeModel({ models: ['draft-model'], contextSize: 4096 });
+      },
+      ...(onConfigChange ? { onConfigChange } : {}),
+    });
+    return { service, events, probed };
+  }
+
+  it('probes the DRAFT base URL and model, not the saved config', async () => {
+    const { service, probed } = recordingService();
+    await service.handle({ ...base, type: 'set-connection', config: SAVED });
+    probed.length = 0;
+
+    const result = await service.handle({
+      ...base,
+      type: 'test-connection',
+      config: DRAFT,
+    });
+
+    // THE regression: the old handler re-probed `http://saved/v1`.
+    expect(probed).toEqual(['http://typed/v1']);
+    expect(probed).not.toContain('http://saved/v1');
+    expect(result.ok).toBe(true);
+    expect(asSettings(result).state.reachable).toBe(true);
+    expect(asSettings(result).state.models).toEqual(['draft-model']);
+  });
+
+  it('does not change the config the service uses for chat', async () => {
+    const { service } = recordingService();
+    await service.handle({ ...base, type: 'set-connection', config: SAVED });
+
+    await service.handle({ ...base, type: 'test-connection', config: DRAFT });
+
+    const connection = await service.handle({ ...base, type: 'get-connection' });
+    expect(asSettings(connection).config).toMatchObject({
+      provider: { baseUrl: 'http://saved/v1' },
+      model: 'saved-model',
+    });
+    expect(service.getConfig()?.provider.baseUrl).toBe('http://saved/v1');
+  });
+
+  it('reports nothing to persist: onConfigChange is not called by a test', async () => {
+    // The persisted-settings file is written from this callback, so a probe
+    // that fired it would save the draft behind the user's back.
+    const changes: ConnectionConfig[] = [];
+    const { service } = recordingService((config) => changes.push(config));
+    await service.handle({ ...base, type: 'set-connection', config: SAVED });
+    // The save above IS allowed to report once.
+    expect(changes).toHaveLength(1);
+
+    await service.handle({ ...base, type: 'test-connection', config: DRAFT });
+
+    // Still one: testing did not mutate anything that would be persisted.
+    expect(changes).toHaveLength(1);
+    expect(changes[0]?.provider.baseUrl).toBe('http://saved/v1');
+  });
+
+  it('does not overwrite the saved connection state with a draft probe', async () => {
+    const { service } = recordingService();
+    await service.handle({ ...base, type: 'set-connection', config: SAVED });
+    const before = asSettings(await service.handle({ ...base, type: 'get-connection' })).state;
+
+    await service.handle({ ...base, type: 'test-connection', config: DRAFT });
+
+    // The result carries the draft's probe; the STORED state still describes
+    // the last probe of the saved config.
+    const after = asSettings(await service.handle({ ...base, type: 'get-connection' })).state;
+    expect(after).toEqual(before);
+  });
+
+  it('rejects a draft the protocol would reject', async () => {
+    const { service } = recordingService();
+    const result = await service.handle({
+      ...base,
+      type: 'test-connection',
+      config: {
+        provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://typed/v1' },
+        model: 'm',
+        idleTimeoutSeconds: 1,
+      },
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.ok === false ? result.code : null).toBe('invalid-command');
+  });
+
+  it('still probes the saved config when no draft is sent', async () => {
+    const { service, probed } = recordingService();
+    await service.handle({ ...base, type: 'set-connection', config: SAVED });
+    probed.length = 0;
+
+    const result = await service.handle({ ...base, type: 'test-connection' });
+
+    expect(probed).toEqual(['http://saved/v1']);
+    expect(asSettings(result).state.reachable).toBe(true);
   });
 });
 

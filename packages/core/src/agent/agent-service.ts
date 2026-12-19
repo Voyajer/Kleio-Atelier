@@ -87,6 +87,13 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
   // never persisted, never emitted, never in a result.
   let apiKey: string | undefined = options.apiKey;
   if (apiKey !== undefined && apiKey.length === 0) apiKey = undefined;
+  /**
+   * A transient key for ONE probe of an unsaved draft (stage 1.6 item 1),
+   * delivered out-of-band as a `set-api-key` instruction with
+   * `purpose: 'probe'`. Held in memory, consumed by the next draft probe and
+   * dropped — never stored as `apiKey`, never persisted, never used for chat.
+   */
+  let probeApiKey: string | undefined;
 
   const applyConfig = (next: ConnectionConfig): void => {
     config = next;
@@ -125,58 +132,97 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     emit(coreEventSchema.parse(full));
   };
 
-  const clientFor = (cfg: ConnectionConfig): ModelClient => {
+  const clientFor = (cfg: ConnectionConfig, key?: string): ModelClient => {
+    // `key` overrides the stored credential for ONE client (stage 1.6 item 1):
+    // a probe of a draft the user has typed may authenticate with a key that was
+    // never saved. It is a parameter, never assigned to `apiKey`, so it cannot
+    // leak into chat requests or into the persisted config.
     if (options.createClient) return options.createClient(cfg);
+    const effectiveKey = key ?? apiKey;
     return createOpenAiClient({
       baseUrl: cfg.provider.baseUrl,
-      ...(apiKey ? { apiKey } : {}),
+      ...(effectiveKey ? { apiKey: effectiveKey } : {}),
       ...(cfg.idleTimeoutSeconds !== undefined
         ? { idleTimeoutSeconds: cfg.idleTimeoutSeconds }
         : {}),
     });
   };
 
-  const probe = async (chatId: string, cfg: ConnectionConfig): Promise<ConnectionState> => {
+  /**
+   * Describe a probe that reached the server. `detectedContextSize` absent means
+   * the server listed models but reported no usable context size, which the UI
+   * renders as "couldn't detect — enter it manually" (DESIGN.md section 4).
+   */
+  const reachableState = (
+    models: string[],
+    detectedContextSize: number | undefined,
+  ): ConnectionState => ({
+    reachable: true,
+    models,
+    ...(detectedContextSize ? { detectedContextSize } : {}),
+    ...(detectedContextSize === undefined ? { contextSizeDetectionFailed: true } : {}),
+  });
+
+  /**
+   * Describe a probe that failed. A probe that TIMED OUT means the server is
+   * reachable but busy (it may be processing a long prompt), which is a
+   * different story for the user than a refused connection, so it is flagged
+   * separately (stage 1.5 item 4).
+   */
+  const failedState = (error: unknown, message: string): ConnectionState => {
+    const kind = error instanceof ModelError ? error.kind : 'unknown';
+    return {
+      reachable: false,
+      models: [],
+      error: message,
+      contextSizeDetectionFailed: true,
+      ...(kind === 'server-slow' ? { probeTimedOut: true } : {}),
+    };
+  };
+
+  /**
+   * Run one probe and describe it. Pure with respect to service state: it neither
+   * applies `cfg` nor writes `state`, so probing a draft cannot change what chat
+   * uses (stage 1.6 item 1). `publish` decides whether the result becomes the
+   * service's current connection state — true for a probe of the SAVED config,
+   * false for a probe of an unsaved draft.
+   */
+  const runProbe = async (
+    chatId: string,
+    cfg: ConnectionConfig,
+    publish: boolean,
+    key?: string,
+  ): Promise<ConnectionState> => {
     const controller = new AbortController();
     try {
-      const client = clientFor(cfg);
+      const client = clientFor(cfg, key);
       const models = await client.listModels(controller.signal);
       const detectedContextSize = await client
         .detectContextSize(cfg.model, controller.signal)
         .catch(() => undefined);
-      const next: ConnectionState = {
-        reachable: true,
-        models,
-        ...(detectedContextSize ? { detectedContextSize } : {}),
-        ...(detectedContextSize === undefined ? { contextSizeDetectionFailed: true } : {}),
-      };
-      state = next;
+      const next = reachableState(models, detectedContextSize);
+      if (publish) state = next;
       return next;
     } catch (error) {
-      const kind = error instanceof ModelError ? error.kind : 'unknown';
       const message = error instanceof Error ? error.message : String(error);
-      // A probe that TIMED OUT means the server is reachable but busy (it may
-      // be processing a long prompt), which is a different story for the user
-      // than a refused connection. Flagged separately so the UI can say so
-      // (stage 1.5 item 4).
-      const timedOut = kind === 'server-slow';
-      const next: ConnectionState = {
-        reachable: false,
-        models: [],
-        error: message,
-        contextSizeDetectionFailed: true,
-        ...(timedOut ? { probeTimedOut: true } : {}),
-      };
-      state = next;
+      const next = failedState(error, message);
+      if (publish) state = next;
       emitFor(chatId, {
         type: 'error',
-        code: kind === 'unknown' ? 'unknown' : kind,
+        code: error instanceof ModelError ? error.kind : 'unknown',
         message,
         retryable: error instanceof ModelError ? error.retryable : false,
       });
       return next;
     }
   };
+
+  /**
+   * Probe a connection that IS the service's current config, and record the
+   * result as the current state (the saved-settings case: `set-connection`).
+   */
+  const probe = async (chatId: string, cfg: ConnectionConfig): Promise<ConnectionState> =>
+    runProbe(chatId, cfg, true);
 
   const runChat = async (chatId: string, text: string): Promise<CommandResult> => {
     const chat = chatState(chatId);
@@ -248,6 +294,50 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     return { ok: true };
   };
 
+  /**
+   * Store or clear a key the main process delivered out-of-band. Empty clears.
+   *
+   * `purpose: 'probe'` (stage 1.6 item 1) is NOT stored: it is consumed by the
+   * next draft probe and dropped, so a key the user typed to test a draft never
+   * becomes the key chat uses and never reaches the persisted config. Decision
+   * 001 keeps the key off the command channel.
+   */
+  const storeApiKey = (value: string, purpose: 'credential' | 'probe'): void => {
+    const next = value.length > 0 ? value : undefined;
+    if (purpose === 'probe') {
+      probeApiKey = next;
+      return;
+    }
+    apiKey = next;
+  };
+
+  /**
+   * Probe the settings the form holds. Stage 1.6 item 1: the DRAFT is validated
+   * but NEVER applied — the result carries the SAVED config and `applyConfig` is
+   * not called, so nothing is persisted and chat keeps using the saved settings
+   * until the user presses Save. With no draft the saved config is probed.
+   */
+  const testConnection = async (chatId: string, draft: unknown): Promise<CommandResult> => {
+    if (draft === undefined) {
+      const nextState = await probe(chatId, config);
+      return { ok: true, config, state: nextState };
+    }
+    const parsed = connectionConfigSchema.safeParse(draft);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        code: 'invalid-command',
+        message: 'Connection settings to test are invalid',
+      };
+    }
+    // The typed key, if the form sent one out-of-band just before this.
+    // Consumed here: a probe is the only thing it is for.
+    const typedKey = probeApiKey;
+    probeApiKey = undefined;
+    const draftState = await runProbe(chatId, parsed.data, false, typedKey);
+    return { ok: true, config, state: draftState };
+  };
+
   const handle = async (raw: unknown): Promise<CommandResult> => {
     const parsed = commandSchema.safeParse(raw);
     if (!parsed.success) {
@@ -295,15 +385,13 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         return applySettings(chatId, command.result);
 
       case 'set-api-key':
-        // Out-of-band key delivery from the main process (never in a result
-        // or event). Empty value clears it; the result is the plain {ok: true}.
-        apiKey = command.value.length > 0 ? command.value : undefined;
+        // Out-of-band key delivery from the main process (never in a result or
+        // event). Empty value clears it; the result is the plain {ok: true}.
+        storeApiKey(command.value, command.purpose);
         return { ok: true };
 
-      case 'test-connection': {
-        const nextState = await probe(chatId, config);
-        return { ok: true, config, state: nextState };
-      }
+      case 'test-connection':
+        return testConnection(chatId, command.config);
 
       case 'list-models': {
         const controller = new AbortController();

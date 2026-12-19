@@ -32,7 +32,13 @@ export interface SettingsFormProps {
   warning?: string;
   /** Called with the config; blank fields are already removed. */
   onSave: (config: ConnectionConfig) => void;
-  onTest: () => void;
+  /**
+   * Probe the settings the form currently holds (stage 1.6 item 1). Called with
+   * the DRAFT as a config, so the probe describes what the user typed rather
+   * than what was saved. Any key typed in the field is passed alongside it and
+   * is used for this probe only — it is never saved (DESIGN.md section 4).
+   */
+  onTest: (config: ConnectionConfig, apiKey?: string) => void;
   onRefreshModels: () => void;
   /** Called with the key value to store in the keyring. Empty string clears it. */
   onSetApiKey: (value: string) => void;
@@ -144,6 +150,31 @@ export function SettingsForm({
   const set = (field: keyof Draft, value: string): void =>
     setDraft((previous) => ({ ...previous, [field]: value }));
 
+  /**
+   * What the last probe of the form's settings found (stage 1.6 item 1). The
+   * existing `probe` / `probe-ok` / `probe-bad` presentation and the
+   * `connectionState` fields carry all of it — `reachable`, `models`,
+   * `detectedContextSize`, `contextSizeDetectionFailed`, `probeTimedOut`,
+   * `error` — so nothing new is invented here.
+   */
+  const probedModels = connectionState?.models ?? [];
+  const probedModelCount = connectionState ? probedModels.length : undefined;
+  const contextSizePlaceholder =
+    detectedContextSize === undefined
+      ? 'not detected, type it'
+      : `detected: ${detectedContextSize}`;
+
+  /**
+   * One line describing the context size the probe found, or a clear
+   * "couldn't detect" state when it did not.
+   */
+  const detectionHint =
+    detectedContextSize !== undefined
+      ? undefined
+      : contextSizeDetectionFailed === true
+        ? "Couldn't detect the context size. Enter it manually."
+        : undefined;
+
   const save = (): void => {
     if (draft.baseUrl.trim().length === 0) {
       setMessage('Base URL is required.');
@@ -151,6 +182,22 @@ export function SettingsForm({
     }
     onSave(draftToConfig(draft));
     setMessage('Saved.');
+  };
+
+  /**
+   * Test the connection against WHAT THE FORM HOLDS, not the saved settings
+   * (stage 1.6 item 1). A typed key rides along for this probe only and is
+   * cleared from the field afterwards, exactly as "Set key" does.
+   */
+  const test = (): void => {
+    if (draft.baseUrl.trim().length === 0) {
+      setMessage('Base URL is required.');
+      return;
+    }
+    const typedKey = keyDraft.trim();
+    onTest(draftToConfig(draft), typedKey.length > 0 ? typedKey : undefined);
+    if (typedKey.length > 0) setKeyDraft('');
+    setMessage('Testing…');
   };
 
   return (
@@ -242,16 +289,15 @@ export function SettingsForm({
           <input
             value={draft.contextSize}
             onChange={(event) => set('contextSize', event.target.value)}
-            placeholder={
-              detectedContextSize === undefined
-                ? 'not detected, type it'
-                : `detected: ${detectedContextSize}`
-            }
+            placeholder={contextSizePlaceholder}
             inputMode="numeric"
           />
         </label>
-        {detectedContextSize === undefined && contextSizeDetectionFailed === true && (
-          <p className="settings-hint">Couldn't detect the context size. Enter it manually.</p>
+        {detectionHint && <p className="settings-hint">{detectionHint}</p>}
+        {probedModelCount !== undefined && (
+          <p className="settings-hint">{`The server listed ${probedModelCount} model${
+            probedModelCount === 1 ? '' : 's'
+          }.`}</p>
         )}
 
         <label>
@@ -272,7 +318,7 @@ export function SettingsForm({
         {message && <p className="settings-message">{message}</p>}
 
         <footer>
-          <button type="button" onClick={onTest}>
+          <button type="button" onClick={test}>
             Test connection
           </button>
           <button type="button" className="primary" onClick={save}>

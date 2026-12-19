@@ -43,6 +43,16 @@ export function App({ store }: AppProps): React.ReactNode {
     void store.saveConfig(config);
   };
 
+  /**
+   * Probe the settings the form holds (stage 1.6 item 1). A key typed for the
+   * test is handed to the core out-of-band for that probe only — it is not
+   * written to the keyring and not saved, so `hasApiKey` is left alone.
+   */
+  const testConnection = async (config: ConnectionConfig, apiKey?: string): Promise<void> => {
+    await store.setProbeApiKey(apiKey);
+    await store.testConnection(config);
+  };
+
   const setApiKey = (value: string): void => {
     void store.setApiKey(value).then(setHasApiKey);
   };
@@ -70,7 +80,7 @@ export function App({ store }: AppProps): React.ReactNode {
           hasApiKey={hasApiKey}
           warning={secretWarning}
           onSave={saveConfig}
-          onTest={() => void store.testConnection()}
+          onTest={(config, apiKey) => void testConnection(config, apiKey)}
           onRefreshModels={() => void store.listModels()}
           onSetApiKey={setApiKey}
           onClearApiKey={clearApiKey}

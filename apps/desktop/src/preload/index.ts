@@ -23,6 +23,12 @@ export interface KleioApi {
   setSecret(key: string, value: string): Promise<boolean>;
   /** Whether an API key is currently stored in the keyring. Never the key itself. */
   hasApiKey(): Promise<boolean>;
+  /**
+   * Hand a key typed for ONE connection probe of an unsaved settings draft to the
+   * core (stage 1.6 item 1). NOT written to the keyring. Returns a boolean,
+   * never the key.
+   */
+  setProbeSecret(value: string): Promise<boolean>;
 }
 
 let nextId = 0;
@@ -69,6 +75,10 @@ const api: KleioApi = {
 
   async hasApiKey(): Promise<boolean> {
     return ipcRenderer.invoke(IPC.hasApiKey) as Promise<boolean>;
+  },
+
+  async setProbeSecret(value: string): Promise<boolean> {
+    return ipcRenderer.invoke(IPC.setProbeSecret, value) as Promise<boolean>;
   },
 };
 
