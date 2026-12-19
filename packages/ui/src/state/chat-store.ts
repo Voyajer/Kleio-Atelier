@@ -84,6 +84,12 @@ export interface ChatStoreState {
   connectionState: ConnectionState | undefined;
   models: string[];
   /**
+   * Pre-Part-2a fix: the four honest connection states. `'unchecked'` means no
+   * probe has run since the store was created; `'checking'` means one is in
+   * flight. A status line must never say "not reached yet" for `'unchecked'`.
+   */
+  probeStatus: 'unchecked' | 'checking' | 'reachable' | 'unreachable';
+  /**
    * Token counts for the most recent reply that reported any, kept for the
    * later milestone that shows tokens and cost. ABSENT when no reply has
    * reported usage: DESIGN.md §4 requires unknown to stay unknown, so this is
@@ -113,6 +119,9 @@ export class ChatStore {
     config: undefined,
     connectionState: undefined,
     models: [],
+    // Pre-Part-2a fix: nothing has probed yet, and the status line must say
+    // exactly that — never "not reached".
+    probeStatus: 'unchecked',
     lastUsage: undefined,
   };
 
@@ -429,11 +438,18 @@ export class ChatStore {
     });
     // Only the get-state result carries `history` and `running`.
     if (result.ok && 'history' in result) {
+      // Pre-Part-2a fix: the saved model must stay selected and visible even
+      // when the server's list is empty or does not contain it. The store's
+      // `models` is the server's list; the form adds the saved model to the
+      // dropdown when it is missing (marked "not in the server's list"). The
+      // probe status is derived from what the last probe actually found — a
+      // get-state with no probe yet stays 'unchecked'.
       this.set({
         config: result.config,
         connectionState: result.state,
         models: result.state.models,
         running: result.running,
+        ...(result.state.reachable ? { probeStatus: 'reachable' as const } : {}),
       });
     } else if (!result.ok) {
       this.recordFailure(result);
@@ -471,6 +487,10 @@ export class ChatStore {
    * they describe the last probe.
    */
   async testConnection(config?: ConnectionConfig): Promise<CommandResult> {
+    // Pre-Part-2a fix: a probe in flight is a visible state, and the probe must
+    // never clear the saved model (that is the form's job — the draft is what
+    // the select holds; nothing here touches `config` or `models` on failure).
+    this.set({ probeStatus: 'checking' });
     const result = await this.connection.send({
       type: 'test-connection',
       agentId: this.agentId,
@@ -478,9 +498,14 @@ export class ChatStore {
       ...(config ? { config } : {}),
     });
     if (result.ok && 'state' in result) {
-      this.set({ connectionState: result.state, models: result.state.models });
+      this.set({
+        connectionState: result.state,
+        models: result.state.models,
+        probeStatus: result.state.reachable ? 'reachable' : 'unreachable',
+      });
     } else if (!result.ok) {
       this.recordFailure(result);
+      this.set({ probeStatus: 'unreachable' });
     }
     return result;
   }

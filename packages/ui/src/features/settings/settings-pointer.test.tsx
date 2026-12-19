@@ -29,7 +29,8 @@ const baseProps = {
   detectedContextSize: undefined,
   connectionState: undefined,
   contextSizeDetectionFailed: undefined,
-  reachable: false,
+  // Pre-Part-2a fix: the four honest probe states replace the boolean.
+  probeStatus: 'unchecked' as const,
   hasApiKey: false,
   warning: undefined,
   onSave: vi.fn(),
@@ -232,7 +233,7 @@ describe('settings footer, raw pointer path (item 4)', () => {
       <SettingsForm
         {...baseProps}
         onTest={onTest}
-        reachable={true}
+        probeStatus="reachable"
         connectionState={{ reachable: true, models: ['qwen3'] }}
       />,
     );

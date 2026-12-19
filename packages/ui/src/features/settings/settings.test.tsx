@@ -185,7 +185,8 @@ describe('SettingsForm', () => {
     detectedContextSize: undefined,
     connectionState: undefined,
     contextSizeDetectionFailed: undefined,
-    reachable: false,
+    // Pre-Part-2a fix: the four honest probe states replace the boolean.
+    probeStatus: 'unchecked' as const,
     hasApiKey: false,
     warning: undefined,
     onSave: vi.fn(),
@@ -196,10 +197,108 @@ describe('SettingsForm', () => {
     onClose: vi.fn(),
   };
 
-  it('shows the server state and the model list', () => {
+  it('says the connection was not checked when no probe has run', () => {
     render(<SettingsForm {...baseProps} />);
-    expect(screen.getByText('Server not reached yet')).toBeTruthy();
+    expect(screen.getByText('Connection not checked yet')).toBeTruthy();
     expect(screen.getByRole('option', { name: 'qwen3' })).toBeTruthy();
+  });
+
+  it('never says "not reached yet" for an unchecked connection', () => {
+    render(<SettingsForm {...baseProps} />);
+    expect(screen.queryByText('Server not reached yet')).toBeNull();
+  });
+
+  it('says checking while a probe is in flight', () => {
+    render(<SettingsForm {...baseProps} probeStatus="checking" />);
+    expect(screen.getByText('Checking…')).toBeTruthy();
+  });
+
+  it('says reachable when the last probe reached the server', () => {
+    render(<SettingsForm {...baseProps} probeStatus="reachable" />);
+    expect(screen.getByText('Server reachable')).toBeTruthy();
+  });
+
+  it('says unreachable with the reason when the last probe failed', () => {
+    render(
+      <SettingsForm
+        {...baseProps}
+        probeStatus="unreachable"
+        connectionState={{ reachable: false, models: [], error: 'connection refused' }}
+      />,
+    );
+    expect(screen.getByText('Server not reached: connection refused')).toBeTruthy();
+  });
+
+  it('distinguishes a timed-out probe from a refused one', () => {
+    render(
+      <SettingsForm
+        {...baseProps}
+        probeStatus="unreachable"
+        connectionState={{ reachable: false, models: [], probeTimedOut: true }}
+      />,
+    );
+    expect(screen.getByText('Server is still processing a request')).toBeTruthy();
+  });
+
+  it('keeps the saved model selected when the server list does not contain it', () => {
+    render(
+      <SettingsForm
+        {...baseProps}
+        probeStatus="reachable"
+        config={{
+          provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://x/v1' },
+          model: 'mysterio',
+        }}
+        models={['qwen3', 'llama']}
+      />,
+    );
+    const select = screen.getByLabelText(/Model/i) as HTMLSelectElement;
+    expect(select.value).toBe('mysterio');
+    expect(
+      screen.getByRole('option', { name: "mysterio (not in the server's list)" }),
+    ).toBeTruthy();
+  });
+
+  it('keeps the saved model selected when the server list is empty', () => {
+    render(
+      <SettingsForm
+        {...baseProps}
+        probeStatus="unreachable"
+        config={{
+          provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://x/v1' },
+          model: 'saved-model',
+        }}
+        models={[]}
+      />,
+    );
+    const select = screen.getByLabelText(/Model/i) as HTMLSelectElement;
+    expect(select.value).toBe('saved-model');
+    expect(
+      screen.getByRole('option', { name: "saved-model (not in the server's list)" }),
+    ).toBeTruthy();
+  });
+
+  it('does not duplicate the saved model when the list does contain it', () => {
+    render(
+      <SettingsForm
+        {...baseProps}
+        probeStatus="reachable"
+        config={{
+          provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://x/v1' },
+          model: 'qwen3',
+        }}
+        models={['qwen3', 'llama']}
+      />,
+    );
+    const select = screen.getByLabelText(/Model/i) as HTMLSelectElement;
+    expect(select.value).toBe('qwen3');
+    expect(screen.queryByText("qwen3 (not in the server's list)")).toBeNull();
+  });
+
+  it('probes the saved connection when the form opens', () => {
+    const onProbeSaved = vi.fn();
+    render(<SettingsForm {...baseProps} onProbeSaved={onProbeSaved} />);
+    expect(onProbeSaved).toHaveBeenCalledTimes(1);
   });
 
   it('saves a typed config without blank fields', () => {
@@ -321,7 +420,7 @@ describe('SettingsForm', () => {
     render(
       <SettingsForm
         {...baseProps}
-        reachable={true}
+        probeStatus="reachable"
         connectionState={{ reachable: true, models: ['a', 'b', 'c'], detectedContextSize: 8192 }}
         detectedContextSize={8192}
         contextSizeDetectionFailed={false}
@@ -337,7 +436,7 @@ describe('SettingsForm', () => {
     render(
       <SettingsForm
         {...baseProps}
-        reachable={true}
+        probeStatus="reachable"
         connectionState={{ reachable: true, models: [], contextSizeDetectionFailed: true }}
         detectedContextSize={undefined}
         contextSizeDetectionFailed={true}
@@ -353,7 +452,7 @@ describe('SettingsForm', () => {
     render(
       <SettingsForm
         {...baseProps}
-        reachable={false}
+        probeStatus="unreachable"
         connectionState={{
           reachable: false,
           models: [],
@@ -682,7 +781,8 @@ describe('base URL resolution presentation (item 3)', () => {
     detectedContextSize: undefined,
     connectionState: undefined,
     contextSizeDetectionFailed: undefined,
-    reachable: false,
+    // Pre-Part-2a fix: the four honest probe states replace the boolean.
+    probeStatus: 'unchecked' as const,
     hasApiKey: false,
     warning: undefined,
     onSave: vi.fn(),
@@ -730,7 +830,13 @@ describe('base URL resolution presentation (item 3)', () => {
   ) {
     const config = configWith(baseUrl);
     const view = render(
-      <SettingsForm {...baseProps} onSave={onSave} onTest={vi.fn()} config={config} />,
+      <SettingsForm
+        {...baseProps}
+        probeStatus="unchecked"
+        onSave={onSave}
+        onTest={vi.fn()}
+        config={config}
+      />,
     );
     // Press Test: that is what stamps which address the result belongs to.
     // Without it the form has no reason to show a resolution.
@@ -739,9 +845,9 @@ describe('base URL resolution presentation (item 3)', () => {
     view.rerender(
       <SettingsForm
         {...baseProps}
+        probeStatus="reachable"
         onSave={onSave}
         config={config}
-        reachable={true}
         connectionState={stateWith(resolvedBaseUrl)}
       />,
     );
@@ -770,7 +876,9 @@ describe('base URL resolution presentation (item 3)', () => {
   it('adopts the resolved address into the field so Save sends what worked', () => {
     const onSave = vi.fn();
     const config = configWith('http://localhost:8888');
-    const { rerender } = render(<SettingsForm {...baseProps} onSave={onSave} config={config} />);
+    const { rerender } = render(
+      <SettingsForm {...baseProps} probeStatus="unchecked" onSave={onSave} config={config} />,
+    );
 
     fireEvent.click(screen.getByRole('button', { name: 'Test connection' }));
     // The core's answer arrives as a new connectionState prop, exactly as the
@@ -778,9 +886,9 @@ describe('base URL resolution presentation (item 3)', () => {
     rerender(
       <SettingsForm
         {...baseProps}
+        probeStatus="reachable"
         onSave={onSave}
         config={config}
-        reachable={true}
         connectionState={stateWith('http://localhost:8888/v1')}
       />,
     );
@@ -803,7 +911,7 @@ describe('base URL resolution presentation (item 3)', () => {
     // A stale resolution must never overwrite what is typed now: the field is
     // corrected only while it still holds the address the probe was sent.
     const config = configWith('http://localhost:8888');
-    render(<SettingsForm {...baseProps} config={config} />);
+    render(<SettingsForm {...baseProps} probeStatus="unchecked" config={config} />);
     fireEvent.click(screen.getByRole('button', { name: 'Test connection' }));
 
     fireEvent.change(screen.getByLabelText(/Base URL/i), {
@@ -827,10 +935,10 @@ describe('base URL resolution presentation (item 3)', () => {
     render(
       <SettingsForm
         {...baseProps}
+        probeStatus="reachable"
         onSave={onSave}
         detectedContextSize={4096}
         config={configWith('http://localhost:8888')}
-        reachable={true}
         connectionState={stateWith('http://localhost:8888/v1')}
       />,
     );

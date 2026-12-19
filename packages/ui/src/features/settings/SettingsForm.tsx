@@ -23,7 +23,24 @@ export interface SettingsFormProps {
    * form then says detection failed and manual entry is the way forward.
    */
   contextSizeDetectionFailed: boolean | undefined;
-  reachable: boolean;
+  /**
+   * What the connection status actually is, so the status line never claims
+   * "not reached" for a probe that was never sent (pre-Part-2a fix):
+   *
+   * - `'unchecked'` — no probe has run yet (startup has not probed, or the
+   *   saved config was just applied).
+   * - `'checking'` — a probe is in flight right now.
+   * - `'reachable'` — the last probe reached the server.
+   * - `'unreachable'` — the last probe failed; `connectionState.error` and
+   *   `connectionState.probeTimedOut` carry the reason.
+   */
+  probeStatus: 'unchecked' | 'checking' | 'reachable' | 'unreachable';
+  /**
+   * Called when the form opens so the caller can probe the SAVED connection
+   * automatically (pre-Part-2a fix). Called on mount only — typing in the form
+   * must never trigger a probe of its own.
+   */
+  onProbeSaved?: () => void;
   /**
    * Whether an API key is currently stored in the system keyring. The UI never
    * receives the key itself, only this boolean (DESIGN.md section 4).
@@ -114,6 +131,51 @@ export const BASE_URL_EXAMPLE = 'Example: http://localhost:8888/v1';
 export interface BaseUrlPresentation {
   /** "Using <url>", or undefined while the typed address is the one in use. */
   status: string | undefined;
+}
+
+/**
+ * The four honest connection states (pre-Part-2a fix). Extracted so the status
+ * line's wording is testable without mounting the form, and so the component's
+ * complexity stays inside the lint budget.
+ */
+export type ProbeStatus = 'unchecked' | 'checking' | 'reachable' | 'unreachable';
+
+/** What the status line says, for each probe state. */
+export interface ProbeLine {
+  /** The text shown in the header's probe span. */
+  text: string;
+  /** The CSS class: ok (green), bad (red), or unknown (neutral). */
+  className: 'probe-ok' | 'probe-bad' | 'probe-unknown';
+}
+
+/**
+ * Describe the connection in words, distinguishing "not checked yet" from
+ * "unreachable (reason)" — the bug this fix exists for was a status line that
+ * claimed "not reached" for a connection nobody had ever probed.
+ */
+export function probePresentation(
+  status: ProbeStatus,
+  connectionState: ConnectionState | undefined,
+): ProbeLine {
+  switch (status) {
+    case 'reachable':
+      return { text: 'Server reachable', className: 'probe-ok' };
+    case 'checking':
+      return { text: 'Checking…', className: 'probe-unknown' };
+    case 'unreachable':
+      return connectionState?.probeTimedOut
+        ? { text: 'Server is still processing a request', className: 'probe-bad' }
+        : {
+            text: `Server not reached: ${connectionState?.error ?? 'unknown reason'}`,
+            className: 'probe-bad',
+          };
+    case 'unchecked':
+      return { text: 'Connection not checked yet', className: 'probe-unknown' };
+    default: {
+      const exhaustive: never = status;
+      return { text: `unknown probe status ${String(exhaustive)}`, className: 'probe-unknown' };
+    }
+  }
 }
 
 /**
@@ -235,7 +297,8 @@ export function SettingsForm({
   detectedContextSize,
   connectionState,
   contextSizeDetectionFailed,
-  reachable,
+  probeStatus,
+  onProbeSaved,
   hasApiKey,
   warning,
   onSave,
@@ -281,6 +344,17 @@ export function SettingsForm({
   // a stale persisted value counted as "typed" and beat the real server for
   // ever. The field holds ONLY what the user typed, and the detected value is
   // shown beside it (below) through `effectiveContextSize`.
+
+  // Pre-Part-2a fix: probe the SAVED connection automatically whenever the
+  // settings open. Held in a ref so the mount effect fires exactly once and
+  // never re-fires when the caller passes a new callback identity, while
+  // still calling the LATEST callback — the probe belongs to "the form
+  // opened", not to every render.
+  const probeSavedRef = useRef(onProbeSaved);
+  probeSavedRef.current = onProbeSaved;
+  useEffect(() => {
+    probeSavedRef.current?.();
+  }, []);
 
   const set = (field: keyof Draft, value: string): void => {
     // Typing a new address retires any earlier probe result: it described the
@@ -361,6 +435,20 @@ export function SettingsForm({
     detectionFailed: contextSizeDetectionFailed,
   });
 
+  /** Pre-Part-2a fix: the honest status line, worded outside the component. */
+  const probeLine = probePresentation(probeStatus, connectionState);
+
+  /**
+   * Pre-Part-2a fix: the saved model when the server's list does not contain
+   * it (or the list is empty), so the dropdown can keep it selected and
+   * visible instead of silently dropping what the user saved. `undefined`
+   * means the list already contains it, or nothing is saved.
+   */
+  const missingSavedModel =
+    draft.model.trim().length > 0 && !models.includes(draft.model.trim())
+      ? draft.model.trim()
+      : undefined;
+
   const save = (): void => {
     if (draft.baseUrl.trim().length === 0) {
       setMessage('Base URL is required.');
@@ -405,13 +493,9 @@ export function SettingsForm({
       <section className="settings-form" aria-label="Connection settings">
         <header>
           <h2>Settings</h2>
-          <span className={`probe ${reachable ? 'probe-ok' : 'probe-bad'}`}>
-            {reachable
-              ? 'Server reachable'
-              : connectionState?.probeTimedOut
-                ? 'Server is still processing a request'
-                : 'Server not reached yet'}
-          </span>
+          {/* Pre-Part-2a fix: four honest states, worded by probePresentation
+            so "not checked yet" can never masquerade as "not reached". */}
+          <span className={`probe ${probeLine.className}`}>{probeLine.text}</span>
         </header>
 
         {/*
@@ -482,6 +566,10 @@ export function SettingsForm({
 
           <label>
             Model
+            {/* Pre-Part-2a fix: the saved model stays selected and visible even
+              when the server's list is empty or does not contain it. An option
+              is added for it, marked "not in the server's list", so nothing the
+              user saved is silently dropped from the dropdown. */}
             <select value={draft.model} onChange={(event) => set('model', event.target.value)}>
               <option value="">(pick a model)</option>
               {models.map((model) => (
@@ -489,6 +577,11 @@ export function SettingsForm({
                   {model}
                 </option>
               ))}
+              {missingSavedModel !== undefined && (
+                <option value={missingSavedModel}>
+                  {`${missingSavedModel} (not in the server's list)`}
+                </option>
+              )}
             </select>
             <button type="button" onClick={onRefreshModels}>
               Refresh models

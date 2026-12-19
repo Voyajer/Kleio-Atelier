@@ -78,7 +78,10 @@ export function App({ store }: AppProps): React.ReactNode {
           detectedContextSize={state.connectionState?.detectedContextSize}
           connectionState={state.connectionState}
           contextSizeDetectionFailed={state.connectionState?.contextSizeDetectionFailed}
-          reachable={state.connectionState?.reachable ?? false}
+          probeStatus={state.probeStatus}
+          // Pre-Part-2a fix: probing the SAVED connection whenever the settings
+          // open. The form calls this on mount; typing never triggers it.
+          onProbeSaved={() => void store.testConnection()}
           hasApiKey={hasApiKey}
           warning={secretWarning}
           onSave={saveConfig}
