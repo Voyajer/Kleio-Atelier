@@ -385,6 +385,23 @@ export class ChatStore {
         this.set({ pendingApprovals: updated });
         break;
       }
+
+      case 'approval-cancelled': {
+        // Stage 2a defect 1: the CORE cancelled this request under an emergency
+        // stop. The core resolved the waiting caller as denied at the same
+        // instant it emitted this, so the banner MUST go: keeping it would be a
+        // zombie the user can click, and clicking it answers "already resolved"
+        // for a request the core no longer holds.
+        //
+        // Reconciled through the event rather than by clearing the whole list
+        // on Stop: a Stop that cancels nothing (or a request from another chat
+        // that is still pending) must not wipe a banner that is still real.
+        const updated = this.state.pendingApprovals.filter(
+          (approval) => approval.requestId !== event.requestId,
+        );
+        this.set({ pendingApprovals: updated });
+        break;
+      }
     }
   }
 

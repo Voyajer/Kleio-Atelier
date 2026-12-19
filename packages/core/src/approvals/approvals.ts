@@ -27,6 +27,11 @@ import type { ApprovalRequestedEvent, CoreEvent } from '@kleio/protocol';
  *   passes, the request is deferred by the core itself and an
  *   `approval-expired` event makes it visible to clients. A deferred request
  *   leaves the pending list and the waiting caller resolves with `defer`.
+ * - **Cancellation is announced too** (stage 2a defect 1). `cancelAll()`
+ *   resolves every waiting caller as denied AND emits one `approval-cancelled`
+ *   event per request, so no client can keep a banner on screen for a request
+ *   the core no longer holds. Without it the emergency stop left a zombie
+ *   banner: the core was correct and the UI simply never heard.
  * - **Indefinite requests never expire.** `expiresAt: null` means no deadline,
  *   no timer is armed, and such a request is never treated as expired.
  */
@@ -317,6 +322,31 @@ export function createApprovals(options: ApprovalsOptions): Approvals {
     entry.resolve(decision);
   };
 
+  /**
+   * Announce that a request the core no longer holds is gone from ITS point of
+   * view, so a client cannot keep showing a banner for it. Used by
+   * `cancelAll()`: the emergency stop resolves every waiting caller as denied,
+   * and this is the matching event on the same validated channel every other
+   * approval state change travels (see `approvalCancelledEventSchema`).
+   *
+   * Emitted per request, BEFORE its promise resolves, so a client that receives
+   * the event and then answers cannot answer a request the core still holds.
+   */
+  const emitCancelled = (request: PendingApproval): void => {
+    const event: CoreEvent = {
+      type: 'approval-cancelled',
+      agentId: request.agentId,
+      chatId: request.chatId,
+      seq: 0,
+      requestId: request.requestId,
+      tool: request.tool,
+      summary: request.summary,
+      exactAction: request.exactAction,
+      ...(request.justification !== undefined ? { justification: request.justification } : {}),
+    };
+    options.emit(event);
+  };
+
   const resolveAndForget = (requestId: string, decision: ApprovalDecision): void => {
     const entry = pending.get(requestId);
     if (entry) disarm(entry);
@@ -451,7 +481,13 @@ export function createApprovals(options: ApprovalsOptions): Approvals {
     cancelAll() {
       const requests: PendingApproval[] = [];
       for (const entry of pending.values()) {
-        requests.push({ ...entry.request });
+        const snapshot = { ...entry.request };
+        requests.push(snapshot);
+        // Announce the cancellation FIRST, then resolve the caller. A client
+        // that sees the event and answers in the same tick therefore gets the
+        // honest "already resolved" refusal for a request that is genuinely
+        // gone, rather than resolving a request twice.
+        emitCancelled(snapshot);
         resolveAndForget(entry.request.requestId, {
           requestId: entry.request.requestId,
           decision: 'deny',

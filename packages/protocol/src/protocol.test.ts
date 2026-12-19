@@ -442,6 +442,45 @@ describe('events', () => {
   it('rejects an event without an agentId', () => {
     expect(() => coreEventSchema.parse({ seq: 0, type: 'status', status: 'idle' })).toThrow();
   });
+
+  /**
+   * Stage 2a defect 1: the emergency-stop announcement. Without this event a
+   * cancelled approval had no wire representation at all, so the UI could not
+   * know the banner it was showing no longer corresponded to anything.
+   */
+  it('parses the approval-cancelled event and requires its request fields', () => {
+    const parsed = coreEventSchema.parse({
+      ...base,
+      seq: 5,
+      type: 'approval-cancelled',
+      requestId: 'approval-1',
+      tool: 'echo',
+      summary: 'Echo the text',
+      exactAction: 'echo hi',
+    });
+    expect(parsed.type).toBe('approval-cancelled');
+    if (parsed.type === 'approval-cancelled') {
+      expect(parsed.requestId).toBe('approval-1');
+      expect(parsed.justification).toBeUndefined();
+    }
+
+    // The optional claim travels too, and stays optional.
+    const withClaim = coreEventSchema.parse({
+      ...base,
+      seq: 6,
+      type: 'approval-cancelled',
+      requestId: 'approval-2',
+      tool: 'echo',
+      summary: 'Echo the text',
+      exactAction: 'echo hi',
+      justification: 'the user asked',
+    });
+    expect(withClaim.type).toBe('approval-cancelled');
+
+    // A cancellation with no request id is not an event: there would be nothing
+    // for a client to reconcile its banner against.
+    expect(() => coreEventSchema.parse({ ...base, seq: 7, type: 'approval-cancelled' })).toThrow();
+  });
 });
 
 describe('rpc envelope', () => {

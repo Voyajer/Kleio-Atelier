@@ -142,6 +142,41 @@ export const approvalRequestedEventSchema = eventBaseSchema.extend({
 });
 
 /**
+ * Stage 2a defect 1 fix: a pending approval request was CANCELLED by an
+ * emergency stop, so the core resolved it as a deny marked
+ * `cancelled: emergency stop` and no longer holds it.
+ *
+ * This exists because `cancelAll()` used to emit NOTHING: the core behaved
+ * correctly (the waiting caller resolved as denied) but the UI had no way to
+ * learn the request was gone, so the banner lingered on screen — a zombie that
+ * a later scenario rendered next to the new request, and whose Approve button
+ * answered "already resolved". `approval-expired` cannot cover this case: it
+ * means "the core DEFERRED it", which is the opposite of what an emergency
+ * stop does (an emergency stop cancels; it never defers, and a deferral never
+ * cancels).
+ *
+ * The event is emitted on the SAME channel as every other state change, so no
+ * client can hold a banner across an emergency stop: the request leaves the
+ * core's pending list at the same instant this fires, and a client that drops
+ * the banner on it stays consistent with the core by construction, not by
+ * luck. Like every approval event it carries no `seq` of its own — the chat's
+ * sink stamps that downstream.
+ */
+export const approvalCancelledEventSchema = eventBaseSchema.extend({
+  type: z.literal('approval-cancelled'),
+  /** The `requestId` of the request the emergency stop cancelled. */
+  requestId: z.string().min(1),
+  /** The tool that was asking for approval. */
+  tool: z.string().min(1),
+  /** Short human-readable description of what the tool wanted to do. */
+  summary: z.string(),
+  /** The literal text that would have run, kept for the record. */
+  exactAction: z.string(),
+  /** The agent's claim, labelled as such in the UI. Never read by rules. */
+  justification: z.string().optional(),
+});
+
+/**
  * Stage 2a gap fix: a pending approval request's deadline passed, and the CORE
  * deferred it (STAGE-2.md item 6; DESIGN.md §7: expiry defers, never denies).
  *
@@ -178,6 +213,7 @@ export const coreEventSchema = z.discriminatedUnion('type', [
   settingsLoadFailedEventSchema,
   approvalRequestedEventSchema,
   approvalExpiredEventSchema,
+  approvalCancelledEventSchema,
 ]);
 
 export type CoreEvent = z.infer<typeof coreEventSchema>;
@@ -190,3 +226,4 @@ export type MessageCompletedEvent = z.infer<typeof messageCompletedEventSchema>;
 export type SettingsLoadFailedEvent = z.infer<typeof settingsLoadFailedEventSchema>;
 export type ApprovalRequestedEvent = z.infer<typeof approvalRequestedEventSchema>;
 export type ApprovalExpiredEvent = z.infer<typeof approvalExpiredEventSchema>;
+export type ApprovalCancelledEvent = z.infer<typeof approvalCancelledEventSchema>;

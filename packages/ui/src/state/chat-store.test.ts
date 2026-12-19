@@ -796,7 +796,16 @@ describe('ChatStore approvals (stage 2a gap fix)', () => {
     expect(store.getState().pendingApprovals).toHaveLength(1);
   });
 
-  it('approval-expired drops the banner without sending anything or denying', () => {
+  /**
+   * A store over a connection the test can push raw core events through. The
+   * fake connection only emits scripted replies, so these approval tests need
+   * to inject the events the CORE would send.
+   */
+  function storeWithEventChannel(): {
+    store: ChatStore;
+    sent: Command[];
+    emit: (event: CoreEvent) => void;
+  } {
     const sent: Command[] = [];
     const listeners = new Set<(event: CoreEvent) => void>();
     const connection = {
@@ -815,37 +824,146 @@ describe('ChatStore approvals (stage 2a gap fix)', () => {
     };
     const store = new ChatStore(connection, ids);
     store.attach();
+    return {
+      store,
+      sent,
+      emit: (event: CoreEvent) => {
+        for (const listener of listeners) listener(event);
+      },
+    };
+  }
 
-    for (const listener of listeners)
-      listener({
-        type: 'approval-requested',
-        agentId: 'main',
-        chatId: 'chat-1',
-        seq: 0,
-        requestId: 'approval-1',
-        tool: 'echo',
-        summary: 'Echo the text',
-        exactAction: 'echo hi',
-        expiresAt: 1_500_000,
-      });
+  it('approval-expired drops the banner without sending anything or denying', () => {
+    const { store, sent, emit } = storeWithEventChannel();
+
+    emit({
+      type: 'approval-requested',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 0,
+      requestId: 'approval-1',
+      tool: 'echo',
+      summary: 'Echo the text',
+      exactAction: 'echo hi',
+      expiresAt: 1_500_000,
+    });
     expect(store.getState().pendingApprovals).toHaveLength(1);
 
     // The core deferred it on its own schedule and announces it.
-    for (const listener of listeners)
-      listener({
-        type: 'approval-expired',
-        agentId: 'main',
-        chatId: 'chat-1',
-        seq: 1,
-        requestId: 'approval-1',
-        tool: 'echo',
-        summary: 'Echo the text',
-        exactAction: 'echo hi',
-      });
+    emit({
+      type: 'approval-expired',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 1,
+      requestId: 'approval-1',
+      tool: 'echo',
+      summary: 'Echo the text',
+      exactAction: 'echo hi',
+    });
 
     // The banner is gone, and the UI sent NO command (no defer, no deny).
     expect(store.getState().pendingApprovals).toHaveLength(0);
     expect(sent).toHaveLength(0);
+  });
+
+  /**
+   * Stage 2a defect 1: the zombie banner. An emergency stop cancels pending
+   * approvals in the core; the core now says so with `approval-cancelled`, and
+   * the store must drop exactly that banner. A later scenario then renders the
+   * new request alone — never the zombie beside it.
+   */
+  it('approval-cancelled drops that banner and leaves a later request alone', () => {
+    const { store, sent, emit } = storeWithEventChannel();
+
+    emit({
+      type: 'approval-requested',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 0,
+      requestId: 'approval-1',
+      tool: 'echo',
+      summary: 'Echo the text',
+      exactAction: 'echo hi',
+      expiresAt: 1_500_000,
+    });
+    expect(store.getState().pendingApprovals).toHaveLength(1);
+
+    // The emergency stop: the core cancelled it and announces the cancellation.
+    emit({
+      type: 'approval-cancelled',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 1,
+      requestId: 'approval-1',
+      tool: 'echo',
+      summary: 'Echo the text',
+      exactAction: 'echo hi',
+    });
+
+    // No zombie left on screen, and nothing was sent to the core.
+    expect(store.getState().pendingApprovals).toHaveLength(0);
+    expect(sent).toHaveLength(0);
+
+    // A later scenario's request renders on its own, as the ONLY banner.
+    emit({
+      type: 'approval-requested',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 2,
+      requestId: 'approval-2',
+      tool: 'echo',
+      summary: 'Echo the other text',
+      exactAction: 'echo other',
+      expiresAt: 1_600_000,
+    });
+    const pending = store.getState().pendingApprovals;
+    expect(pending).toHaveLength(1);
+    expect(pending[0]?.requestId).toBe('approval-2');
+  });
+
+  it('approval-cancelled for one request leaves another pending request untouched', () => {
+    const { store, emit } = storeWithEventChannel();
+
+    emit({
+      type: 'approval-requested',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 0,
+      requestId: 'approval-1',
+      tool: 'echo',
+      summary: 'Echo the text',
+      exactAction: 'echo hi',
+      expiresAt: 1_500_000,
+    });
+    emit({
+      type: 'approval-requested',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 1,
+      requestId: 'approval-2',
+      tool: 'echo',
+      summary: 'Echo the other text',
+      exactAction: 'echo other',
+      expiresAt: 1_600_000,
+    });
+
+    // Only the first was cancelled by the core; the second is still pending
+    // there, so the store must still show it. Reconciling per request (rather
+    // than clearing the list on Stop) is what makes that true.
+    emit({
+      type: 'approval-cancelled',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 2,
+      requestId: 'approval-1',
+      tool: 'echo',
+      summary: 'Echo the text',
+      exactAction: 'echo hi',
+    });
+
+    const pending = store.getState().pendingApprovals;
+    expect(pending).toHaveLength(1);
+    expect(pending[0]?.requestId).toBe('approval-2');
   });
 
   it('pause and resume are commands sent to the core, not local state flips', async () => {

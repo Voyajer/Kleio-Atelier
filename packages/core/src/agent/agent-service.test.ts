@@ -1163,20 +1163,58 @@ describe('emergency stop (stage 2a item 2)', () => {
     expect(finished?.type === 'turn-finished' ? finished.reason : null).toBe('stopped');
   });
 
-  it('cancels pending approvals on emergencyStop()', async () => {
+  /**
+   * Stage 2a defect 1, at the SERVICE level: the emergency stop must be
+   * VISIBLE, not merely correct. The registry is internal, so the only honest
+   * way to get a real pending request out of the service is the dev scenario —
+   * which travels the same `approvals.request()` path a tool will travel in
+   * part 2b. The gate is opened for the test only (decision 008).
+   */
+  it('emits approval-cancelled for a live pending approval on emergencyStop()', async () => {
+    const events: CoreEvent[] = [];
+    const service = createAgentService({
+      emit: (event) => events.push(event),
+      createClient: () => createFakeModel(),
+      env: { KLEIO_DEV_TOOLS: '1' },
+      agentId: 'main',
+    });
+
+    // A real pending approval, registered through the real registry.
+    const requested = await service.runDevApprovalScenario('chat-1');
+    expect(requested.ok).toBe(true);
+    expect(events.some((event) => event.type === 'approval-requested')).toBe(true);
+
+    // The emergency stop: this is what `kleio --stop` and the Stop button do.
+    service.emergencyStop();
+
+    const cancelled = events.filter((event) => event.type === 'approval-cancelled');
+    expect(cancelled).toHaveLength(1);
+    expect(cancelled[0]).toMatchObject({
+      type: 'approval-cancelled',
+      chatId: 'chat-1',
+      tool: 'echo',
+    });
+    // A cancellation is NOT a deferral: the two mean opposite things and the
+    // UI must never confuse them.
+    expect(events.some((event) => event.type === 'approval-expired')).toBe(false);
+
+    // The service is still usable afterwards, as before.
+    const result = await service.handle({ ...base, type: 'get-state' });
+    expect(result.ok).toBe(true);
+  });
+
+  it('emits nothing extra when emergencyStop() finds no pending approval', () => {
     const events: CoreEvent[] = [];
     const service = createAgentService({
       emit: (event) => events.push(event),
       createClient: () => createFakeModel(),
     });
 
-    // The approvals registry is internal to the service. For this test we
-    // verify that emergencyStop does not throw and that subsequent commands
-    // still work, which proves the cancellation path is safe.
     service.emergencyStop();
 
-    const result = await service.handle({ ...base, type: 'get-state' });
-    expect(result.ok).toBe(true);
+    // Nothing was pending, so there is nothing to announce: no event for an
+    // approval that never existed.
+    expect(events.filter((event) => event.type === 'approval-cancelled')).toEqual([]);
   });
 
   it('stop-all command aborts every running turn', async () => {

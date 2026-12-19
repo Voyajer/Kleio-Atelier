@@ -188,6 +188,77 @@ describe('approvals registry', () => {
     expect(approvals.pending()).toEqual([]);
   });
 
+  /**
+   * Stage 2a defect 1: the emergency stop must be VISIBLE. `cancelAll()` used
+   * to emit nothing, so the UI kept a banner for a request the core had
+   * already resolved — a zombie the user could click, and which then answered
+   * "already resolved". The core now emits one `approval-cancelled` per request.
+   */
+  it('emits one approval-cancelled event per pending request on cancelAll', async () => {
+    const { approvals, events } = setup();
+    const settled = approvals.request({
+      chatId: 'chat-1',
+      tool: 'echo',
+      summary: 'Echo one',
+      exactAction: 'echo one',
+      justification: 'the user asked',
+    });
+    const other = approvals.request({
+      chatId: 'chat-2',
+      tool: 'echo',
+      summary: 'Echo two',
+      exactAction: 'echo two',
+    });
+
+    approvals.cancelAll();
+
+    const cancelled = events.filter((event) => event.type === 'approval-cancelled');
+    expect(cancelled).toHaveLength(2);
+    // Each event describes the request it cancelled, on that request's chat.
+    expect(cancelled[0]).toMatchObject({
+      type: 'approval-cancelled',
+      chatId: 'chat-1',
+      requestId: 'approval-1',
+      tool: 'echo',
+      summary: 'Echo one',
+      exactAction: 'echo one',
+      justification: 'the user asked',
+    });
+    expect(cancelled[1]).toMatchObject({ chatId: 'chat-2', requestId: 'approval-2' });
+    // The waiting callers still resolve as cancelled, exactly as before.
+    expect((await settled).note).toBe('cancelled: emergency stop');
+    expect((await other).note).toBe('cancelled: emergency stop');
+    // And no expiry event: an emergency stop CANCELS, it never defers.
+    expect(events.some((event) => event.type === 'approval-expired')).toBe(false);
+  });
+
+  it('emits no approval-cancelled event when nothing is pending', () => {
+    const { approvals, events } = setup();
+    const outcome = approvals.cancelAll();
+
+    expect(outcome.cancelled).toBe(false);
+    expect(events.filter((event) => event.type === 'approval-cancelled')).toEqual([]);
+  });
+
+  it('does not emit approval-cancelled for a request already answered', async () => {
+    const { approvals, events } = setup();
+    const settled = approvals.request({
+      chatId: 'chat-1',
+      tool: 'echo',
+      summary: 'Echo one',
+      exactAction: 'echo one',
+    });
+    approvals.answer('approval-1', 'user', 'approve');
+    await settled;
+
+    approvals.cancelAll();
+
+    // The request is gone, so there is nothing to announce; a second event for
+    // an already-resolved id would make the UI drop a banner that belongs to
+    // nothing and hide the fact that the answer already landed.
+    expect(events.filter((event) => event.type === 'approval-cancelled')).toEqual([]);
+  });
+
   it('stamps the default expiry five minutes out and honours an override', () => {
     const { approvals, now } = setup();
     const fixedNow = now();
