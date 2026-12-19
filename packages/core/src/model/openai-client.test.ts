@@ -1145,6 +1145,43 @@ describe('base URL tolerance (item 3)', () => {
   });
 
   /**
+   * The REAL remaining half of the chat 404 (stage 1.6).
+   *
+   * `detectContextSize` restores the address `listModels` resolved, but an
+   * earlier version restored it only AFTER the loop. The `return size` path —
+   * the one that SUCCEEDS — skipped the restore, so the shared slot was left
+   * holding the /props location. On a server that answers /props at the root and
+   * chat only under /v1, that sent the chat to the root, where it 404s.
+   *
+   * This is the test that would have caught it: /models resolves to /v1, /props
+   * answers at the ROOT with a real size, and the chat must still go to /v1.
+   */
+  it('keeps the resolved address when /props SUCCEEDS at a different location', async () => {
+    const { impl, calls } = stubFetch({
+      '/v1/models': { body: { data: [{ id: 'qwen3' }] } },
+      // /props answers at the ROOT, with a size — the early-return path.
+      '/props': { body: llamaCppProps },
+      '/v1/chat/completions': { sse: 'data: [DONE]\n\n' },
+    });
+    const client = createOpenAiClient({ baseUrl: 'http://x:8888', fetchImpl: impl });
+
+    await client.listModels(new AbortController().signal);
+    expect(client.resolvedBaseUrl()).toBe('http://x:8888/v1');
+
+    await client.detectContextSize('qwen3', new AbortController().signal);
+    // The context probe answered at the root, but the resolved address is still
+    // the one /models answered at.
+    expect(client.resolvedBaseUrl()).toBe('http://x:8888/v1');
+
+    await collect(client, new AbortController().signal);
+    expect(calls.map((call) => call.url)).toEqual([
+      'http://x:8888/v1/models',
+      'http://x:8888/props', // answered at the root
+      'http://x:8888/v1/chat/completions', // NOT the root, even though /props was
+    ]);
+  });
+
+  /**
    * The REAL Unsloth Studio route shape (stage 1.6, chat 404).
    *
    * Probed live: `GET /models` and `GET /v1/models` BOTH answer 200 with the

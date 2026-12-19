@@ -735,44 +735,56 @@ export function createOpenAiClient(options: OpenAiClientOptions): ModelClient {
         ...new Set([withoutV1(options.baseUrl), stripTrailingSlash(options.baseUrl)]),
       ];
 
-      // Remember what listModels resolved, so we do not overwrite it.
+      // Remember what listModels resolved, so we do not overwrite it. The /props
+      // probe is best-effort and answers at a DIFFERENT location than the model
+      // list on purpose (llama.cpp's layout), so it must not move the address the
+      // rest of the app uses: that address is where /models answered and where a
+      // completion has to be sent.
       const resolvedByModels = resolved.baseUrl;
 
-      for (const base of candidates) {
-        try {
-          const probed = await getWithTolerance(
-            transport,
-            '/props',
-            [base],
-            signal,
-            probeTimeoutMs,
-            resolved,
-          );
-          const { response } = probed;
-          if (!response.ok) throw await transport.toError(response);
-          const size = readContextSize(await response.json());
-          if (size !== undefined) return size;
-        } catch (error) {
-          // An unreachable OR busy server cannot answer at either location —
-          // rethrow so the caller can distinguish the two.
-          if (
-            error instanceof ModelError &&
-            (error.kind === 'server-unreachable' || error.kind === 'server-slow')
-          ) {
-            throw error;
+      // Restore on EVERY exit path. An earlier version restored only after the
+      // loop, so the `return size` path left the shared slot holding the /props
+      // location — which then sent the chat to a route that does not serve it.
+      // That is the real-server chat 404: /models resolved to /v1, /props answered
+      // at the root, and the chat was posted to the root.
+      try {
+        for (const base of candidates) {
+          try {
+            const probed = await getWithTolerance(
+              transport,
+              '/props',
+              [base],
+              signal,
+              probeTimeoutMs,
+              resolved,
+            );
+            const { response } = probed;
+            if (!response.ok) throw await transport.toError(response);
+            const size = readContextSize(await response.json());
+            if (size !== undefined) return size;
+          } catch (error) {
+            // An unreachable OR busy server cannot answer at either location —
+            // rethrow so the caller can distinguish the two.
+            if (
+              error instanceof ModelError &&
+              (error.kind === 'server-unreachable' || error.kind === 'server-slow')
+            ) {
+              throw error;
+            }
+            // Otherwise (404, bad JSON, no context size in the body) try the next
+            // location; after all candidates fail the caller sees undefined.
           }
-          // Otherwise (404, bad JSON, no context size in the body) try the next
-          // location; after all candidates fail the caller sees undefined.
+        }
+
+        return undefined;
+      } finally {
+        // Whatever happened above — a size found, no size found, or a rethrow —
+        // the address the settings form shows and the chat is sent to stays the
+        // one that answered /models.
+        if (resolvedByModels !== undefined) {
+          resolved.baseUrl = resolvedByModels;
         }
       }
-
-      // If listModels already resolved an address, restore it. The /props probe
-      // is best-effort and should not change the address the settings form shows.
-      if (resolvedByModels !== undefined) {
-        resolved.baseUrl = resolvedByModels;
-      }
-
-      return undefined;
     },
 
     async *stream(
