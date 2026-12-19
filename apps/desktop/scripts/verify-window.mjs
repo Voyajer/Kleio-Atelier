@@ -49,6 +49,8 @@ const ALL_CHECKS = [
   'persistence',
   'short-window',
   'long-line',
+  'real-chat',
+  'retry-success',
 ];
 
 // ---------------------------------------------------------------------------
@@ -158,8 +160,13 @@ const STATE_EXPRESSION = `JSON.stringify({
   }),
   banner: (document.querySelector('.error-banner') || {}).innerText || null,
   messages: Array.prototype.map.call(document.querySelectorAll('.message'), function (m) {
-    return { role: (m.querySelector('.message-role') || {}).textContent,
-             failed: m.getAttribute('data-failed'),
+    // The role is in the CLASS (message-user / message-assistant), not in the
+    // .message-role text, which is the display label ("You" / "Kleio"). Reading
+    // the label made every message look like neither, so a check that waited for
+    // an assistant reply timed out on a turn that had in fact completed.
+    return { role: m.classList.contains('message-user') ? 'user'
+               : m.classList.contains('message-assistant') ? 'assistant' : 'unknown',
+             failed: m.classList.contains('message-failed'),
              marker: (m.querySelector('.message-failed-marker') || {}).textContent || null,
              detail: (m.querySelector('.message-failure-detail') || {}).textContent || null,
              content: (m.querySelector('.message-content') || {}).textContent,
@@ -938,6 +945,185 @@ async function checkPersistence(send, mode) {
 // Entry point
 // ---------------------------------------------------------------------------
 
+/**
+ * Check 9 — a REAL chat turn against a real server, observed in the live DOM.
+ *
+ * This is the check stage 1.6 item 9 could not complete: every chat POST the
+ * app made answered 404 `{"detail":"API endpoint not found"}` while the same
+ * request from curl streamed fine. The cause was that the chat was built from
+ * the typed base URL rather than the one the probe resolved (decision 007), so
+ * this drives the whole path a user takes — type the base, Test, pick a model,
+ * Save, send a message — and reads the reply, the reasoning and the usage line
+ * back out of the DOM.
+ *
+ * `baseUrl` and `model` are required: a check that silently used the previous
+ * run's settings would report a pass for the wrong server.
+ */
+async function checkRealChat(send, baseUrl, model) {
+  await openSettings(send);
+
+  // The base URL, typed with real key events so React's controlled field sees it.
+  // Addressed by POSITION, exactly as `checkTypedNoV1` does: the caption search
+  // is ambiguous (the API-key label reads "API key\nSet key") and can land on the
+  // key field, which would type an address into a password box.
+  await typeInto(send, '.settings-form label:nth-of-type(1) input', null, baseUrl);
+  await sleep(150);
+
+  // Test, then Save: Test is what makes the core probe and resolve the address,
+  // and Save is what makes the resolved address the one chat uses. The settle
+  // wait is the same one `checkTypedNoV1` uses — the probe's model list arriving,
+  // not the message line, is the signal that it finished.
+  await rawClick(send, '.settings-form footer button', 'Test connection');
+  let afterTest = await state(send);
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    afterTest = await state(send);
+    if (afterTest.models.length > 0) break;
+    await sleep(250);
+  }
+  await sleep(400);
+  afterTest = await state(send);
+
+  // Pick the model, if the dropdown offers it.
+  if (model.length > 0 && afterTest.models.includes(model)) {
+    await evaluate(
+      send,
+      `(function () {
+         var select = document.querySelector('.settings-form select');
+         for (var i = 0; i < select.options.length; i++) {
+           if (select.options[i].value === ${JSON.stringify(model)}) {
+             select.value = select.options[i].value;
+             select.dispatchEvent(new Event('change', { bubbles: true }));
+             return select.value;
+           }
+         }
+         return null;
+       })()`,
+    );
+  }
+
+  await rawClick(send, '.settings-form footer button', 'Save');
+  await sleep(600);
+  await closeSettings(send);
+  // The composer is unreachable while the overlay is open, so a check that
+  // typed into it here would silently send nothing and then report a stale
+  // banner as its own result. Confirm the overlay is actually gone first.
+  const closed = await state(send);
+  if (closed.overlay !== 0) {
+    record('real-chat', 'NOT OBSERVED', {
+      reason: 'the Settings overlay did not close after Save, so the composer was never reachable',
+      overlay: closed.overlay,
+    });
+    return;
+  }
+  // Send a message with real key events and a real Enter.
+  await typeInto(send, 'textarea', null, 'Reply with one short sentence.');
+  await pressEnter(send);
+
+  // Wait for the turn to finish. A real server can take a while on a cold model,
+  // so this polls for a terminal state rather than sleeping a fixed time.
+  let current = await state(send);
+  for (let attempt = 0; attempt < 120; attempt += 1) {
+    const finished = current.messages.some(
+      (m) => m.role === 'assistant' && (m.content?.length ?? 0) > 0,
+    );
+    const failed = current.messages.some((m) => m.failed === 'true' || m.failed === true);
+    if (finished || failed) break;
+    await sleep(1000);
+    current = await state(send);
+  }
+
+  const assistant = current.messages.filter((m) => m.role === 'assistant');
+  const last = assistant[assistant.length - 1];
+  const shot = await screenshot(send, 'real-chat');
+
+  record('real-chat', last && (last.content?.length ?? 0) > 0 ? 'PASS' : 'FAIL', {
+    baseUrlTyped: baseUrl,
+    model,
+    probe: afterTest.probe,
+    hints: afterTest.hints,
+    modelsOffered: afterTest.models,
+    banner: current.banner,
+    status: current.status,
+    userMessages: current.messages.filter((m) => m.role === 'user').length,
+    assistantMessages: assistant.length,
+    reply: last?.content ?? null,
+    replyLength: last?.content?.length ?? 0,
+    reasoningLength: last?.reasoningLength ?? 0,
+    usage: current.usage,
+    failed: current.messages.some((m) => m.failed === 'true' || m.failed === true),
+    screenshot: shot,
+  });
+}
+
+/**
+ * Check 10 — a SUCCESSFUL Retry replay, the half of item 6 that was never
+ * observed: the failed marker and the Retry button render, but the replay itself
+ * was only ever clicked while the model was unset, so it re-failed.
+ *
+ * `failNext` is the fake server's `--fail-next`: the first chat is refused with
+ * a 400 before any body byte, so the app shows the failed turn, and the retry
+ * that follows must SUCCEED and append exactly one assistant message.
+ *
+ * This proves the replay is not a duplicate: the user message count must not
+ * move when Retry is pressed.
+ */
+async function checkRetrySuccess(send, text) {
+  const before = await state(send);
+  const userBefore = before.messages.filter((m) => m.role === 'user').length;
+
+  // Send into the failing server.
+  await typeInto(send, 'textarea', null, text);
+  await pressEnter(send);
+
+  let current = await state(send);
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    if (current.messages.some((m) => m.failed === 'true' || m.failed === true)) break;
+    await sleep(500);
+    current = await state(send);
+  }
+
+  const failedBefore = current.messages.some((m) => m.failed === 'true' || m.failed === true);
+  const retries = await evaluate(
+    send,
+    `document.querySelectorAll('.message-failed-retry, button.retry').length`,
+  );
+  const shotFailed = await screenshot(send, 'retry-failed');
+
+  // Now press Retry against a server that will answer.
+  await rawClick(send, '.message-failed-retry, button.retry', null);
+
+  let after = await state(send);
+  for (let attempt = 0; attempt < 60; attempt += 1) {
+    const answered = after.messages.filter((m) => m.role === 'assistant').length > 0;
+    if (answered) break;
+    await sleep(1000);
+    after = await state(send);
+  }
+
+  const userAfter = after.messages.filter((m) => m.role === 'user').length;
+  const assistant = after.messages.filter((m) => m.role === 'assistant');
+  const last = assistant[assistant.length - 1];
+  const shotAfter = await screenshot(send, 'retry-success');
+
+  const replayed = (last?.content?.length ?? 0) > 0;
+  record(
+    'retry-success',
+    failedBefore && retries > 0 && replayed && userAfter === userBefore ? 'PASS' : 'FAIL',
+    {
+      failedMarkerRendered: failedBefore,
+      retryButtons: retries,
+      userMessagesBefore: userBefore,
+      userMessagesAfter: userAfter,
+      userMessageDuplicated: userAfter !== userBefore,
+      assistantMessages: assistant.length,
+      replayedReply: last?.content ?? null,
+      stillFailed: after.messages.some((m) => m.failed === 'true' || m.failed === true),
+      screenshotFailed: shotFailed,
+      screenshotAfter: shotAfter,
+    },
+  );
+}
+
 const [, , command, ...rest] = process.argv;
 const arg = rest.join(' ');
 const connection = await connect();
@@ -976,7 +1162,14 @@ try {
       await checkStopMidReply(send, arg.split('\t')[1] ?? 'count slowly');
     } else if (name === 'long-line') await checkLongLine(send, arg.split('\t')[1] ?? 'think hard');
     else if (name === 'persistence') await checkPersistence(send, arg.split('\t')[1] ?? 'before');
-    else if (ALL_CHECKS.includes(name)) {
+    else if (name === 'real-chat') {
+      const [, baseUrl, model] = arg.split('\t');
+      if (!baseUrl)
+        throw new Error('check real-chat needs a baseUrl: check real-chat\t<baseUrl>\t<model>');
+      await checkRealChat(send, baseUrl, model ?? '');
+    } else if (name === 'retry-success') {
+      await checkRetrySuccess(send, arg.split('\t')[1] ?? 'hello');
+    } else if (ALL_CHECKS.includes(name)) {
       console.log(`check "${name}" is one of the seven; run it by name`);
     } else {
       console.log(`unknown check: ${name}. Known: ${ALL_CHECKS.join(', ')}`);
