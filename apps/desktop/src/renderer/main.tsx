@@ -3,7 +3,12 @@ import { createRoot } from 'react-dom/client';
 
 import { App, ChatStore } from '@kleio/ui';
 
-import { createIpcConnection, createSecretsBridge, requireKleioApi } from './ipc-connection.js';
+import {
+  createEmergencyStopBridge,
+  createIpcConnection,
+  createSecretsBridge,
+  requireKleioApi,
+} from './ipc-connection.js';
 import './styles.css';
 
 /**
@@ -17,7 +22,8 @@ function main(): void {
   const api = requireKleioApi();
   const connection = createIpcConnection(api);
   const secrets = createSecretsBridge(api);
-  const store = new ChatStore(connection, { agentId: 'main', chatId: 'main' }, secrets);
+  const emergency = createEmergencyStopBridge(api);
+  const store = new ChatStore(connection, { agentId: 'main', chatId: 'main' }, secrets, emergency);
 
   createRoot(container).render(
     <StrictMode>

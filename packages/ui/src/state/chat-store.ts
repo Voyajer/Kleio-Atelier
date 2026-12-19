@@ -26,6 +26,23 @@ export interface SecretsBridge {
 }
 
 /**
+ * Stage 2a item 3: the surface the Stop button needs beyond the per-chat
+ * `stop` command. The desktop shell supplies an `emergencyStop` that goes
+ * through the main process (the same `stop-all` path the control socket and
+ * the tray use), so the in-window Stop stops EVERY chat, not just this one.
+ * Optional so a connection without it (tests, a headless host) falls back to
+ * the per-chat `stop` command.
+ */
+export interface EmergencyStopBridge {
+  /**
+   * Trigger the emergency stop: abort every running turn in every chat and
+   * cancel every pending approval. Never throws — a failure is reported as
+   * `false` so the store can fall back to the per-chat `stop`.
+   */
+  emergencyStop(): Promise<boolean>;
+}
+
+/**
  * Why a turn failed, carried on the user message it belongs to (stage 1.6
  * item 6). The user message stays visible, marked failed, with a Retry button —
  * it is never silently replaced, and the text is never re-sent as a new
@@ -167,6 +184,12 @@ export class ChatStore {
     private readonly connection: Connection,
     ids: { agentId: string; chatId: string },
     private readonly secrets?: SecretsBridge,
+    /**
+     * Stage 2a item 3: the desktop shell's emergency-stop path. Optional so a
+     * connection without it (tests, a headless host) falls back to the per-chat
+     * `stop` command.
+     */
+    private readonly emergency?: EmergencyStopBridge,
   ) {
     this.agentId = ids.agentId;
     this.chatId = ids.chatId;
@@ -506,8 +529,31 @@ export class ChatStore {
     return result;
   }
 
-  /** Stop the running reply. */
+  /**
+   * Stop everything (stage 2a item 3).
+   *
+   * When the shell supplies an emergency-stop path (the desktop main process),
+   * this uses it: the main process posts `stop-all` to the core directly, so
+   * EVERY running turn in EVERY chat is aborted and every pending approval is
+   * cancelled — the same path the control socket (`kleio --stop`) and the tray
+   * Stop item use. It does not need approval from any other component.
+   *
+   * When no such path exists (tests, a headless host), it falls back to the
+   * per-chat `stop` command, which only stops this chat's reply.
+   */
   async stop(): Promise<CommandResult> {
+    if (this.emergency) {
+      const stopped = await this.emergency.emergencyStop();
+      if (stopped) {
+        // The core aborted every turn; the `turn-finished` (reason `stopped`)
+        // events will arrive and settle the state. Reflect the stop locally
+        // right away so the UI does not stay "running" while they travel.
+        this.set({ running: false, status: 'stopped' });
+        return { ok: true };
+      }
+      // The emergency path failed: fall through to the per-chat stop so the
+      // user still gets the old behaviour rather than a dead button.
+    }
     const result = await this.connection.send({
       type: 'stop',
       agentId: this.agentId,

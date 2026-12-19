@@ -29,6 +29,14 @@ export interface KleioApi {
    * never the key.
    */
   setProbeSecret(value: string): Promise<boolean>;
+  /**
+   * Trigger the emergency stop from the in-window Stop button (stage 2a item 3).
+   * The main process posts `stop-all` to the core directly — the same path the
+   * control socket uses — so it aborts every running turn in every chat and
+   * cancels every pending approval. It needs no approval from any other
+   * component and works while the UI is otherwise busy.
+   */
+  emergencyStop(): Promise<boolean>;
 }
 
 let nextId = 0;
@@ -79,6 +87,10 @@ const api: KleioApi = {
 
   async setProbeSecret(value: string): Promise<boolean> {
     return ipcRenderer.invoke(IPC.setProbeSecret, value) as Promise<boolean>;
+  },
+
+  async emergencyStop(): Promise<boolean> {
+    return ipcRenderer.invoke(IPC.emergencyStop) as Promise<boolean>;
   },
 };
 

@@ -5,6 +5,7 @@ import type { Command, ConnectionConfig } from '@kleio/protocol';
 
 import { CoreProcess } from './core-process.js';
 import { createControlSocket, type ControlSocket } from './control-socket.js';
+import { createTray, type TrayHandle } from './tray.js';
 import {
   backendName,
   getSecret,
@@ -27,6 +28,7 @@ const API_KEY_SECRET = 'apiKey';
 let mainWindow: BrowserWindow | null = null;
 let core: CoreProcess | null = null;
 let controlSocket: ControlSocket | null = null;
+let tray: TrayHandle | null = null;
 
 /**
  * The emergency stop (STAGE-2.md item 2), reachable from the control socket
@@ -160,6 +162,19 @@ function createWindow(): void {
 }
 
 function registerIpc(): void {
+  /**
+   * The in-window Stop button (stage 2a item 3). It calls the SAME
+   * `emergencyStop()` the control socket uses, so pressing Stop in the window
+   * aborts EVERY running turn in EVERY chat and cancels every pending approval
+   * — not just the current chat. The delivery path is main-process -> core
+   * utility-process port, so it needs no approval from any other component and
+   * works while the UI is otherwise busy.
+   */
+  ipcMain.handle(IPC.emergencyStop, () => {
+    emergencyStop();
+    return true;
+  });
+
   ipcMain.handle(IPC.command, (_event, request: unknown) => {
     if (!core) {
       return {
@@ -282,6 +297,12 @@ void app.whenReady().then(async () => {
     console.error('[main] failed to create control socket:', error);
   }
 
+  // Stage 2a item 3: the tray icon. Created after the core is up so the Stop
+  // Everything menu item can invoke emergencyStop(). If the tray cannot be
+  // created (no system tray support), we log and continue—the CLI and control
+  // socket remain available as backups.
+  tray = createTray(emergencyStop);
+
   registerIpc();
   createWindow();
 
@@ -292,6 +313,7 @@ void app.whenReady().then(async () => {
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') {
+    tray?.destroy();
     core?.stop();
     void controlSocket?.close();
     app.quit();
@@ -299,6 +321,7 @@ app.on('window-all-closed', () => {
 });
 
 app.on('before-quit', () => {
+  tray?.destroy();
   core?.stop();
   void controlSocket?.close();
 });

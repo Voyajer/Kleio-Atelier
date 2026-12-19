@@ -20,4 +20,13 @@ export const IPC = {
    * store anything. Returns a boolean, never the key.
    */
   setProbeSecret: 'kleio:set-probe-secret',
+  /**
+   * Renderer -> main: the in-window Stop button (stage 2a item 3). Triggers the
+   * SAME emergency stop as the control socket: the main process posts
+   * `stop-all` to the core directly, aborting every running turn and cancelling
+   * every pending approval. It does not need approval from any other component
+   * and it works while the UI is otherwise busy — the delivery path is
+   * main-process -> core port, which never touches the renderer.
+   */
+  emergencyStop: 'kleio:emergency-stop',
 } as const;

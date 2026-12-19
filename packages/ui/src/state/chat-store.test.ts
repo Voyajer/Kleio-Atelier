@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { Command, CommandResult, CoreEvent } from '@kleio/protocol';
 
 import { createFakeConnection } from '../connection/fake-connection.js';
@@ -276,6 +276,56 @@ describe('ChatStore', () => {
       inputTokens: 4,
       outputTokens: undefined,
     });
+  });
+});
+
+/**
+ * Stage 2a item 3: the in-window Stop button stops EVERYTHING. When the shell
+ * supplies the emergency-stop path (the desktop main process), `stop()` must
+ * use it — the same `stop-all` path the control socket and the tray use — and
+ * must NOT fall back to the per-chat `stop` command. When no such path exists
+ * it keeps the old per-chat behaviour.
+ */
+describe('ChatStore stop-all (stage 2a item 3)', () => {
+  it('uses the emergency path when the shell supplies one', async () => {
+    const connection = createFakeConnection({ replyChunks: ['a', 'b'], chunkDelayMs: 20 });
+    const emergency = { emergencyStop: vi.fn(async () => true) };
+    const store = new ChatStore(connection, ids, undefined, emergency);
+    store.attach();
+
+    await store.send('go');
+    const result = await store.stop();
+
+    expect(result.ok).toBe(true);
+    expect(emergency.emergencyStop).toHaveBeenCalledOnce();
+    // The per-chat `stop` command must NOT be sent: the emergency path covers
+    // every chat, and sending both would be a second, narrower stop.
+    expect(connection.sent.some((command) => command.type === 'stop')).toBe(false);
+    expect(store.getState().running).toBe(false);
+    expect(store.getState().status).toBe('stopped');
+  });
+
+  it('falls back to the per-chat stop when the emergency path fails', async () => {
+    const connection = createFakeConnection();
+    const emergency = { emergencyStop: vi.fn(async () => false) };
+    const store = new ChatStore(connection, ids, undefined, emergency);
+    store.attach();
+
+    const result = await store.stop();
+
+    expect(emergency.emergencyStop).toHaveBeenCalledOnce();
+    expect(result.ok).toBe(true);
+    // The fallback is the old per-chat command.
+    expect(connection.sent.some((command) => command.type === 'stop')).toBe(true);
+  });
+
+  it('keeps the per-chat stop when no emergency path exists', async () => {
+    const { connection, store } = setup();
+
+    const result = await store.stop();
+
+    expect(result.ok).toBe(true);
+    expect(connection.sent.some((command) => command.type === 'stop')).toBe(true);
   });
 });
 

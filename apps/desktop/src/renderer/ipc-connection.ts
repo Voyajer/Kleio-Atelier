@@ -42,6 +42,21 @@ export function createSecretsBridge(api: KleioApi): {
   };
 }
 
+/**
+ * Stage 2a item 3: the renderer's emergency-stop surface. It goes through the
+ * preload bridge to the main process, which posts `stop-all` to the core
+ * directly — the same path the control socket (`kleio --stop`) and the tray
+ * Stop item use. It never needs approval from any other component and works
+ * while the UI is otherwise busy.
+ */
+export function createEmergencyStopBridge(api: KleioApi): {
+  emergencyStop(): Promise<boolean>;
+} {
+  return {
+    emergencyStop: () => api.emergencyStop(),
+  };
+}
+
 /** The API the preload script exposes. Typed here so a missing bridge is caught. */
 export function requireKleioApi(): KleioApi {
   const candidate = (globalThis as { kleio?: Partial<KleioApi> }).kleio;

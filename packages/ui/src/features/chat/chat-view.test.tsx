@@ -115,6 +115,44 @@ describe('ChatView', () => {
     unsubscribe();
   });
 
+  /**
+   * Stage 2a item 3: the in-window Stop button stops EVERYTHING. The button
+   * calls `onStop`, which App.tsx wires to `store.stop()`; with the desktop
+   * shell's emergency bridge supplied, that store stop goes through the main
+   * process (`stop-all`), not the per-chat `stop` command. The click drives
+   * the real store, so the whole button -> store -> emergency path is proven.
+   */
+  it('Stop triggers the emergency stop-all path when the shell supplies one', async () => {
+    const connection = createFakeConnection({ replyChunks: ['a', 'b'], chunkDelayMs: 20 });
+    const emergency = { emergencyStop: vi.fn(async () => true) };
+    const store = new ChatStore(
+      connection,
+      { agentId: 'main', chatId: 'chat-1' },
+      undefined,
+      emergency,
+    );
+    store.attach();
+
+    // Wire the button to the REAL store stop, exactly as App.tsx does.
+    const { unsubscribe } = renderChat(store, { onStop: () => void store.stop() });
+
+    await store.send('go');
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(screen.getByRole('button', { name: 'Stop' })).toBeTruthy();
+
+    // Click the real button: it must reach the emergency path.
+    fireEvent.click(screen.getByRole('button', { name: 'Stop' }));
+    await waitFor(() => {
+      expect(emergency.emergencyStop).toHaveBeenCalledOnce();
+    });
+
+    // And it must NOT have sent the narrower per-chat stop command.
+    expect(connection.sent.some((command) => command.type === 'stop')).toBe(false);
+    expect(store.getState().running).toBe(false);
+    expect(store.getState().status).toBe('stopped');
+    unsubscribe();
+  });
+
   it('keeps reasoning collapsed until it is opened', async () => {
     const { store } = setup({ reasoningChunks: ['secret thought'], replyChunks: ['answer'] });
     const { unsubscribe } = renderChat(store);
