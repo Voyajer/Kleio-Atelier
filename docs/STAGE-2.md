@@ -5,6 +5,7 @@ Read AGENTS.md, docs/DESIGN.md and docs/DESIGN-ADDENDUM.md first. The addendum o
 This is the first stage where a bug can affect the user's real system. Work in four parts, in order. **After each part: run `pnpm check`, run the real app and watch it, write `docs/STAGE-2<letter>-REPORT.md` (what you ran and saw, what you could not verify, choices made), commit, and stop. Do not start the next part until the user says go.** If you cannot stop and wait, stop anyway and say so.
 
 Safety rules for this whole stage:
+
 - Nothing may run a command or edit a file without an approval that the user gave in the UI. No test or script may bypass this in the shipped code path; tests use a fake tool or an injected approver.
 - The agent can never approve its own request, and no tool output can look like a user message or approval.
 - Never run destructive commands while testing (no rm outside temp folders you created, no package installs, no sudo).
@@ -54,4 +55,5 @@ Done when: in the real window the agent (fake model first) opens a terminal, run
 4. Update README with the shortcut setup, terminal behaviour and doctor.
 
 ## Reporting
+
 After each part, `docs/STAGE-2<letter>-REPORT.md`: what you ran and saw (not what you expect), what you could not verify, choices made, open problems. Do not push unless the user explicitly asks. Do not start the next part.
