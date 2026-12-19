@@ -31,16 +31,16 @@ live DOM. The driver's header comment records this.
 
 ## 1. Verdict table
 
-| #   | Check (item)                                             | Verdict                                                           | Evidence                                                                                        |
-| --- | -------------------------------------------------------- | ----------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
-| 1   | Stale context size across servers (item 2)               | **PASS**                                                          | Detected 131072 used over a stale 16384 field; see §2.1                                         |
-| 2   | Typed base URL without `/v1` (item 3)                    | **PASS** (both fakes)                                              | See §2.2; resolved in commit 2cbea8c                                                           |
-| 3   | Failed turn + Retry (item 6)                             | **PASS**                                                          | Marker, detail and Retry rendered on a real 404; see §2.3                                       |
-| 4   | Stop mid-reply (item 6)                                  | **PASS**                                                          | `Replying…` → `Stopped`, partial kept, no failed marker                                         |
-| 5   | Settings persist across restart (item 5)                 | **PASS**                                                          | Values returned after a full quit/relaunch                                                      |
-| 6   | Short window + RAW click on covered button (item 4)      | **PASS**                                                          | Raw click at 463,355 worked in a 900×420 viewport                                               |
-| 7   | Long-line wrapping (item 5)                              | **PASS**                                                          | 5049-char unbroken run wraps inside the bubble, no page overflow                                |
-| 8   | Real server: models, detection, stream_options, one turn | **PARTIAL**                                                       | Models + 352000 detection + probe observed; chat turn got a 404 from the real server (see §2.8) |
+| #   | Check (item)                                             | Verdict               | Evidence                                                                                        |
+| --- | -------------------------------------------------------- | --------------------- | ----------------------------------------------------------------------------------------------- |
+| 1   | Stale context size across servers (item 2)               | **PASS**              | Detected 131072 used over a stale 16384 field; see §2.1                                         |
+| 2   | Typed base URL without `/v1` (item 3)                    | **PASS** (both fakes) | See §2.2; resolved in commit 2cbea8c                                                            |
+| 3   | Failed turn + Retry (item 6)                             | **PASS**              | Marker, detail and Retry rendered on a real 404; see §2.3                                       |
+| 4   | Stop mid-reply (item 6)                                  | **PASS**              | `Replying…` → `Stopped`, partial kept, no failed marker                                         |
+| 5   | Settings persist across restart (item 5)                 | **PASS**              | Values returned after a full quit/relaunch                                                      |
+| 6   | Short window + RAW click on covered button (item 4)      | **PASS**              | Raw click at 463,355 worked in a 900×420 viewport                                               |
+| 7   | Long-line wrapping (item 5)                              | **PASS**              | 5049-char unbroken run wraps inside the bubble, no page overflow                                |
+| 8   | Real server: models, detection, stream_options, one turn | **PARTIAL**           | Models + 352000 detection + probe observed; chat turn got a 404 from the real server (see §2.8) |
 
 ---
 

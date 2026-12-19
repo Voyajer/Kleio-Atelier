@@ -301,7 +301,12 @@ describe('runTurn usage passthrough', () => {
     const impl = (async (_input: string | URL | Request, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
       if (body.stream_options !== undefined) {
-        return new Response(JSON.stringify({ error: 'unknown field' }), { status: 400 });
+        // The refusal NAMES the field: a 400 that does not say what it rejects
+        // is a genuine failure, not a reason to resend the conversation.
+        return new Response(
+          JSON.stringify({ error: { message: 'Unknown parameter: stream_options' } }),
+          { status: 400 },
+        );
       }
       posts += 1;
       const stream = new ReadableStream<Uint8Array>({

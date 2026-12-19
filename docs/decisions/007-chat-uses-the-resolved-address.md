@@ -9,14 +9,14 @@ was showing `Using http://127.0.0.1:8888`, so the settings form looked healthy.
 
 The routes were probed directly and are asymmetric:
 
-| Request                             | Result                            |
-| ----------------------------------- | --------------------------------- |
-| `GET  /models`                      | 200                               |
-| `GET  /v1/models`                   | 200 (same body)                   |
-| `GET  /props`                       | 200                               |
-| `GET  /v1/props`                    | 200                               |
-| `POST /chat/completions`            | **404** `{"detail":"API endpoint not found"}` |
-| `POST /v1/chat/completions`         | **200**, SSE stream               |
+| Request                     | Result                                        |
+| --------------------------- | --------------------------------------------- |
+| `GET  /models`              | 200                                           |
+| `GET  /v1/models`           | 200 (same body)                               |
+| `GET  /props`               | 200                                           |
+| `GET  /v1/props`            | 200                                           |
+| `POST /chat/completions`    | **404** `{"detail":"API endpoint not found"}` |
+| `POST /v1/chat/completions` | **200**, SSE stream                           |
 
 `/models` is answered at BOTH aliases; chat is served ONLY under `/v1`. So the
 root is a legitimate answer for the model-list probe and says **nothing** about
@@ -45,7 +45,6 @@ Two separate defects followed from that, and both had to be fixed:
 
 1. **The chat request is built from the address that ANSWERED the probe, and the
    address is chosen ONCE, before the request is sent.**
-
    - `openai-client.ts`: `postChat` builds an absolute URL from
      `resolved.baseUrl ?? options.baseUrl`. `resolved` is the same slot
      `getWithTolerance` writes and `resolvedBaseUrl()` reads, so the chat, the
@@ -63,8 +62,8 @@ Two separate defects followed from that, and both had to be fixed:
    after a response; this chooses an address before any request is made, from a
    probe that already succeeded. A chat that 404s AT the resolved address is
    still never re-sent — pinned by
-   `openai-client.test.ts`: *"chooses the chat address ONCE and never re-sends
-   the chat at another"*, which asserts exactly one chat POST. The
+   `openai-client.test.ts`: _"chooses the chat address ONCE and never re-sends
+   the chat at another"_, which asserts exactly one chat POST. The
    `stream_options` retry remains the only re-send the client makes, and it still
    only fires before the first body byte.
 
@@ -72,8 +71,8 @@ Two separate defects followed from that, and both had to be fixed:
    returns `[alternative, typed]` instead of `[typed, alternative]` when the two
    differ. The typed address is still tried, and still wins when `/v1` 404s, so a
    root-only server (plain llama.cpp, the e2e fake's `--routes root`) keeps
-   working — pinned by *"still chats at the ROOT for a server that serves only
-   root routes"*. The list is still two long at most and still only ever contains
+   working — pinned by _"still chats at the ROOT for a server that serves only
+   root routes"_. The list is still two long at most and still only ever contains
    `/v1` and the typed address; no new paths are guessed.
 
    This changes decision 006's candidate ORDER, not its rule. Decision 006 §1's

@@ -48,6 +48,14 @@ async function collect(client: ModelClient, signal: AbortSignal): Promise<string
   return out;
 }
 
+/**
+ * The refusal a server that will not take `stream_options` sends: a 400 whose
+ * message NAMES the field. A 400 that does not name it is a genuine failure and
+ * is deliberately NOT retried, so every test that exercises the retry has to
+ * say what was refused.
+ */
+const STREAM_OPTIONS_REFUSAL = { error: { message: 'Unknown parameter: stream_options' } };
+
 describe('createOpenAiClient', () => {
   it('lists models from /v1/models', async () => {
     const { impl, calls } = stubFetch({
@@ -444,7 +452,7 @@ describe('usage reporting', () => {
         bodies.push(parsed);
         if (parsed.stream_options !== undefined) {
           res.writeHead(400, { 'content-type': 'application/json' });
-          res.end(JSON.stringify({ error: { message: 'unknown field: stream_options' } }));
+          res.end(JSON.stringify(STREAM_OPTIONS_REFUSAL));
           return;
         }
         res.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -486,7 +494,9 @@ describe('usage reporting', () => {
       req.on('end', () => {
         bodies.push(JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>);
         res.writeHead(400, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ error: { message: 'bad request' } }));
+        // Both refusals NAME the field, so the retry is exercised and the test
+        // is about the loop, not about the predicate.
+        res.end(JSON.stringify(STREAM_OPTIONS_REFUSAL));
       });
     });
     server.listen(0, '127.0.0.1');
@@ -539,6 +549,42 @@ describe('usage reporting', () => {
     expect((error as ModelError).kind).toBe('unknown');
     expect((error as ModelError).retryable).toBe(true);
     expect(calls).toHaveLength(1);
+  });
+
+  /**
+   * The defect the retry predicate had, and the reason a failed turn could never
+   * be observed (stage 1.6 item 6).
+   *
+   * A server that refuses a chat for a reason that has NOTHING to do with
+   * `stream_options` answers `400 {"error":{"message":"..."}}`. The old
+   * predicate accepted every 4xx except 401/403/404/429, so it read that as "the
+   * field is the problem", silently resent the whole conversation without
+   * `stream_options`, and — when the second attempt succeeded — the turn
+   * COMPLETED. The user saw a healthy reply where there had been a failure: no
+   * error banner, no failed marker, no Retry button, and the failure recorded as
+   * a success. That is also why "fail a reply and Retry it" could never be
+   * observed end to end.
+   *
+   * A refusal must NAME the field to be retried. This is the test that would
+   * have caught it.
+   */
+  it('does not retry a 400 that does not name stream_options — it is a real failure', async () => {
+    const { impl, calls } = stubFetch({
+      '/v1/chat/completions': {
+        status: 400,
+        body: { error: { message: 'upstream generation failed', type: 'server_error' } },
+      },
+    });
+    const client = createOpenAiClient({ baseUrl: 'http://x/v1', fetchImpl: impl });
+    const error = await collect(client, new AbortController().signal).catch(
+      (cause: unknown) => cause,
+    );
+    expect(error).toBeInstanceOf(ModelError);
+    expect((error as ModelError).kind).toBe('bad-request');
+    // Sent ONCE. A second POST would have been the silent resend that hid the
+    // failure from the user.
+    expect(calls).toHaveLength(1);
+    expect(bodyAt(calls, 0)).toHaveProperty('stream_options');
   });
 
   it('does not retry once the body has started streaming', async () => {
@@ -638,7 +684,8 @@ describe('usage reporting', () => {
     const impl = (async (_input: string | URL | Request, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
       if (body.stream_options !== undefined) {
-        return new Response(JSON.stringify({ error: 'unknown field' }), { status: 400 });
+        // The refusal NAMES the field, which is what makes the retry happen.
+        return new Response(JSON.stringify(STREAM_OPTIONS_REFUSAL), { status: 400 });
       }
       posts += 1;
       const stream = new ReadableStream<Uint8Array>({

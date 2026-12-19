@@ -112,13 +112,18 @@ interface Transport {
    * decision is only meaningful when the status is still available. Callers
    * that do not retry still turn a non-ok response into a `ModelError` through
    * `toError`.
+   *
+   * `detail` is the same redacted body snippet `toError` builds, so the retry
+   * decision can look at WHAT the server said and not only at its status. It is
+   * always present, even when the body could not be read (then it is empty), so
+   * a caller cannot forget to handle the unreadable case.
    */
   request(
     path: string,
     init: RequestInit,
     signal: AbortSignal,
     timeouts: { timeoutMs: number; idleTimeoutMs?: number },
-  ): Promise<{ response: Response; status: number }>;
+  ): Promise<{ response: Response; status: number; detail?: string }>;
   /** Turn a non-ok response into the `ModelError` the UI shows. */
   toError(response: Response): Promise<ModelError>;
   headers(): Record<string, string>;
@@ -226,19 +231,31 @@ function createTransport(options: OpenAiClientOptions, doFetch: typeof fetch): T
     return { ...result, ...options.headers };
   };
 
+  /**
+   * The redacted body snippet of a response, or '' when it cannot be read.
+   *
+   * Read BEFORE the body is consumed, and shared by the two places that need
+   * it: `toError` builds the user-facing message from it, and `request` returns
+   * it so the `stream_options` retry decision can look at WHAT a server said
+   * and not only at its status. A server that echoes the Authorization header
+   * back would otherwise reflect the key into the UI, so it is redacted here
+   * rather than trusted to be absent.
+   */
+  const bodyDetail = async (response: Response): Promise<string> => {
+    try {
+      const body = redactSecret((await response.text()).slice(0, 500), options.apiKey);
+      return body.length > 0 ? `: ${body}` : '';
+    } catch {
+      return '';
+    }
+  };
+
   /** Turn a failed response into a ModelError the UI can show meaningfully. */
   const toError = async (response: Response): Promise<ModelError> => {
     // Unchanged mapping: 401/403 unauthorized, 404 model-not-found,
     // 429 model-loading (retryable), 5xx unknown (retryable), anything else
-    // bad-request. The body snippet is redacted first: a server that echoes the
-    // Authorization header back would otherwise reflect the key to the UI.
-    let detail = '';
-    try {
-      const body = redactSecret((await response.text()).slice(0, 500), options.apiKey);
-      detail = body.length > 0 ? `: ${body}` : '';
-    } catch {
-      detail = '';
-    }
+    // bad-request.
+    const detail = await bodyDetail(response);
     if (response.status === 401 || response.status === 403) {
       return new ModelError(
         'unauthorized',
@@ -269,7 +286,7 @@ function createTransport(options: OpenAiClientOptions, doFetch: typeof fetch): T
     init: RequestInit,
     signal: AbortSignal,
     timeouts: { timeoutMs: number; idleTimeoutMs?: number },
-  ): Promise<{ response: Response; status: number }> => {
+  ): Promise<{ response: Response; status: number; detail?: string }> => {
     const controller = new AbortController();
     // Set when OUR timer fires, so a fetch rejection can be told apart from a
     // caller abort and from a genuine connection refusal.
@@ -310,47 +327,57 @@ function createTransport(options: OpenAiClientOptions, doFetch: typeof fetch): T
       signal.removeEventListener('abort', onAbort);
     }
 
-    // The caller may need the status code even for a non-ok response (it
-    // decides whether a rejection is worth retrying without `stream_options`),
-    // so a rejected response is returned with its status rather than thrown
-    // here. Everything that used to throw still does, at the call site.
-    return { response, status: response.status };
+    // The caller may need the status code AND what the server said even for a
+    // non-ok response (it decides whether a rejection is worth retrying without
+    // `stream_options`), so a rejected response is returned with both rather
+    // than thrown here. Everything that used to throw still does, at the call
+    // site.
+    //
+    // The body is read ONLY for a rejection: an accepted response must still
+    // have its body for the caller to parse, and a response body can be read
+    // once. `detail` is therefore optional and absent for every 2xx.
+    return response.ok
+      ? { response, status: response.status }
+      : { response, status: response.status, detail: await bodyDetail(response) };
   };
 
   return { request, toError, headers };
 }
 
 /**
- * True when a response that ASKED for usage was refused before any body byte
- * arrived — the only situation in which retrying without `stream_options`
- * cannot duplicate output (stage 1.5 item 6).
+ * True when a chat response says, in as many words, that `stream_options` is the
+ * part it will not accept — the only situation in which retrying without that
+ * field cannot duplicate output (stage 1.5 item 6).
  *
- * The signal is a 4xx: the request itself was rejected, so nothing was
- * generated and nothing was emitted. Every other outcome is left alone:
+ * The field is optional, so a refusal of it is a refusal of the FIELD, not of
+ * the conversation. Dropping it and sending the identical request again is safe
+ * precisely because nothing has been generated yet: the response is still a
+ * status line, before `readSseStream` has seen a single byte.
  *
- * - `2xx` — the server took the field (it may ignore it and simply send no
- *   usage). Retrying would regenerate the reply for no reason.
- * - `5xx` — a server failure, not a rejection of the field; a retry would very
- *   likely fail the same way and the UI already shows `retryable` for it.
- * - `401`/`403` — the key was refused. Dropping `stream_options` does not
- *   change that, so retrying would only double a request that must fail.
- * - `404`/`429` — a missing route or a busy server; the field is not the
- *   problem, and `429` must not be hammered.
+ * THE STATUS IS NOT ENOUGH, and this was a real defect. The predicate used to
+ * accept every 4xx except 401/403/404/429, so ANY bad request — an upstream
+ * failure, a schema rejection, a malformed payload — looked like "the field is
+ * the problem". The client then silently resent the whole conversation without
+ * `stream_options`; when the second attempt succeeded the turn completed, so the
+ * user never saw a failure, never saw the Retry affordance, and a failed request
+ * was recorded as a success. That also made stage 1.6 item 6 impossible to
+ * observe end to end: a server that refused a chat could not make the app show
+ * the failed turn at all.
  *
- * So the retry is deliberately narrow: 400 and other 4xx EXCEPT the ones
- * above. This is the boundary that keeps the retry safe against duplication,
- * aborts and timeouts: it can only fire while the response is still a status
- * line, before `readSseStream` has seen a single byte.
+ * So the refusal must NAME the field. `unknown parameter`, `unrecognized field`
+ * and `unsupported parameter` are the spellings seen in the wild — llama.cpp and
+ * the OpenAI-compatible servers say "Unknown parameter: stream_options", OpenAI
+ * says "Unrecognized request argument supplied: stream_options". A refusal that
+ * does not mention the field is a genuine failure and is reported as one.
+ *
+ * `404` is excluded twice over: the field is not the problem, and decision 003
+ * forbids re-sending a chat on a 404.
  */
-function isUsageRejection(status: number): boolean {
-  return (
-    status >= 400 &&
-    status < 500 &&
-    status !== 401 &&
-    status !== 403 &&
-    status !== 404 &&
-    status !== 429
-  );
+function isUsageRejection(status: number, detail: string): boolean {
+  if (status !== 400) return false;
+  const named = /stream[-_ ]?options/i.test(detail);
+  const refused = /unknown|unrecognized|unsupported|not supported|invalid|unexpected/i.test(detail);
+  return named && refused;
 }
 
 /**
@@ -669,7 +696,7 @@ export function createOpenAiClient(options: OpenAiClientOptions): ModelClient {
   const postChat = (
     body: Record<string, unknown>,
     signal: AbortSignal,
-  ): Promise<{ response: Response; status: number }> =>
+  ): Promise<{ response: Response; status: number; detail?: string }> =>
     transport.request(
       // Absolute, so `transport`'s own typed-base joining is bypassed.
       `${stripTrailingSlash(chatBaseUrl())}/chat/completions`,
@@ -809,16 +836,18 @@ export function createOpenAiClient(options: OpenAiClientOptions): ModelClient {
       // A server that refuses `stream_options` answers 400 BEFORE generating
       // anything, so retrying once without the field cannot duplicate output
       // (nothing has been yielded yet — the yield loop is below and only runs
-      // for a response we accepted). Exactly one retry, and only for the narrow
-      // set of statuses `isUsageRejection` accepts, so an auth failure, a
-      // missing route, a busy server, a 5xx, a caller abort or a timeout is
-      // never retried and the idle timer is never re-armed for free.
+      // for a response we accepted). Exactly one retry, and only for a refusal
+      // that NAMES the field (`isUsageRejection`), so an auth failure, a
+      // missing route, a busy server, a 5xx, a caller abort, a timeout AND any
+      // other bad request are never retried and the idle timer is never re-armed
+      // for free. A refusal that is not about the field is a real failure and
+      // must reach the user as one.
       let { response } = attempt;
       if (response.ok) {
         // Accepted. If the server silently ignored `stream_options` there is
         // simply no usage in the stream, and usage stays ABSENT — never zero
         // (DESIGN.md §4: unknown is shown as unknown, not zero).
-      } else if (isUsageRejection(attempt.status)) {
+      } else if (isUsageRejection(attempt.status, attempt.detail ?? '')) {
         const retry = await postChat(withoutStreamOptions(body), signal);
         if (!retry.response.ok) throw await transport.toError(retry.response);
         response = retry.response;
