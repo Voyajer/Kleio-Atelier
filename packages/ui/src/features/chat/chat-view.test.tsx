@@ -223,7 +223,11 @@ describe('ChatView approval banner (stage 2a gap fix)', () => {
    * (the fake connection only emits scripted replies), with one pending
    * approval already registered exactly as the core would report it.
    */
-  function storeWithApproval(expiresAt: number | null, timerPaused = false): ChatStore {
+  function storeWithApproval(
+    expiresAt: number | null,
+    timerPaused = false,
+    deferred = false,
+  ): ChatStore {
     const listeners = new Set<(event: CoreEvent) => void>();
     const connection = {
       ready: true,
@@ -250,9 +254,105 @@ describe('ChatView approval banner (stage 2a gap fix)', () => {
         exactAction: 'echo hi',
         expiresAt,
         timerPaused,
+        deferred,
       });
     return store;
   }
+
+  /**
+   * Stage 2a defect 2, at the VIEW level: a deferred request is still pending in
+   * the core, so its banner must stay on screen, say that it was deferred, and
+   * keep Approve and Deny reachable. A banner that vanishes on Defer makes a
+   * safety-relevant action the user cannot see.
+   */
+  it('keeps the banner visible and re-answerable after a defer', async () => {
+    // The store's defer path keeps the banner; the CORE is what marks the request
+    // deferred, so the event the core sends after a defer is what arrives here —
+    // the same re-emit `approval-requested` a pause/resume uses.
+    const sent: Command[] = [];
+    const listeners = new Set<(event: CoreEvent) => void>();
+    const connection = {
+      ready: true,
+      sent,
+      send: async (command: Command): Promise<CommandResult> => {
+        sent.push(command);
+        if (command.type === 'answer-approval' && command.decision === 'defer') {
+          // Exactly what the core does: the request stays pending and is
+          // re-announced with the deferral recorded.
+          for (const listener of listeners)
+            listener({
+              type: 'approval-requested',
+              agentId: 'main',
+              chatId: 'chat-1',
+              seq: 1,
+              requestId: command.requestId,
+              tool: 'echo',
+              summary: 'Echo the text',
+              exactAction: 'echo hi',
+              expiresAt: 1_500_000,
+              timerPaused: false,
+              deferred: true,
+            });
+        }
+        return { ok: true };
+      },
+      onEvent: (listener: (event: CoreEvent) => void): (() => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const liveStore = new ChatStore(connection, { agentId: 'main', chatId: 'chat-1' });
+    liveStore.attach();
+    for (const listener of listeners)
+      listener({
+        type: 'approval-requested',
+        agentId: 'main',
+        chatId: 'chat-1',
+        seq: 0,
+        requestId: 'approval-1',
+        tool: 'echo',
+        summary: 'Echo the text',
+        exactAction: 'echo hi',
+        expiresAt: 1_500_000,
+        timerPaused: false,
+      });
+
+    const onAnswer = vi.fn();
+    const { unsubscribe } = renderChat(liveStore, { onAnswerApproval: onAnswer });
+
+    // Defer it through the REAL store action, which sends the command.
+    await liveStore.answerApproval('approval-1', 'defer');
+    await waitFor(() => {
+      expect(liveStore.getState().pendingApprovals).toHaveLength(1);
+    });
+
+    // The banner is still there...
+    const banner = screen.getByRole('group', { name: 'Approval request for echo' });
+    expect(banner.getAttribute('data-deferred')).toBe('true');
+    // ...it says the deferral landed...
+    expect(screen.getByTestId('approval-deferred-note').textContent).toContain('Deferred');
+    // ...and the decision buttons are still reachable, so it is re-answerable.
+    expect(screen.getByRole('button', { name: 'Approve this action' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Deny this action' })).toBeTruthy();
+
+    // Clicking Approve now answers the SAME request, which is what "re-answerable"
+    // means: the id is still the one the core holds.
+    fireEvent.click(screen.getByRole('button', { name: 'Approve this action' }));
+    expect(onAnswer).toHaveBeenCalledWith('approval-1', 'approve', '');
+    unsubscribe();
+  });
+
+  it('shows no deferral note while the request is still being considered', () => {
+    const store = storeWithApproval(1_500_000);
+    const { unsubscribe } = renderChat(store);
+
+    expect(screen.queryByTestId('approval-deferred-note')).toBeNull();
+    const banner = screen.getByRole('group', { name: 'Approval request for echo' });
+    expect(banner.getAttribute('data-deferred')).toBe('false');
+    unsubscribe();
+  });
 
   it('focus on the note field sends a pause command, not local timer state', () => {
     const store = storeWithApproval(1_500_000);

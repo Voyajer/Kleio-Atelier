@@ -9,6 +9,10 @@
   --accent: #7aa2f7;
   --danger: #f7768e;
   --ok: #9ece6a;
+  /* Stage 2a defect 2: the colour of a request the user has DEFERRED. Defined
+     here with the other palette entries so no rule has to fall back to a
+     hard-coded colour. */
+  --deferred: #e0af68;
 }
 
 * {
@@ -650,4 +654,18 @@ button.danger {
 
 .approval-defer:hover {
   background: var(--border);
+}
+
+/* Stage 2a defect 2: a deferred request is still PENDING, so its banner stays
+   and stays re-answerable. The note says so, and the border marks it as held
+   rather than still being considered. Nothing here hides the buttons: Approve
+   and Deny must remain reachable on a deferred request. */
+.approval-deferred {
+  border-color: var(--deferred);
+}
+
+.approval-deferred-note {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
 }

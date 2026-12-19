@@ -139,6 +139,22 @@ export const approvalRequestedEventSchema = eventBaseSchema.extend({
    * sender that does not set it keeps its meaning.
    */
   timerPaused: z.boolean().optional(),
+  /**
+   * Stage 2a defect 2: whether the user has DEFERRED this request since it was
+   * registered. `defer` neither approves nor denies — the core keeps the request
+   * PENDING (DESIGN.md §7: "Expiry defers, never denies", and the defer path in
+   * `answer()` does the same) — so the banner must stay and stay re-answerable.
+   *
+   * The flag exists because the core RE-EMITS this event when the deferral
+   * happens, and a re-emit alone cannot tell a client "you deferred this": the
+   * payload would be identical to the registration one. Without it the UI has
+   * no way to say the deferral landed, which is what made a deferred approval
+   * look exactly like one still being considered.
+   *
+   * Absent means false. It is a DISPLAY fact about a request the core still
+   * holds; it never grants anything and never resolves a request.
+   */
+  deferred: z.boolean().optional(),
 });
 
 /**

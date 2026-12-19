@@ -111,6 +111,14 @@ export interface PendingApprovalUi {
   expiresAt: number | null;
   /** Whether the countdown is paused. Owned by the core. */
   timerPaused: boolean;
+  /**
+   * Stage 2a defect 2: whether the user has deferred this request. Owned by the
+   * CORE — a deferral leaves the request pending there (DESIGN.md §7), so the
+   * flag describes a request the core still holds. It never resolves anything
+   * and grants nothing; it only lets the banner say the deferral landed while
+   * the request stays visible and re-answerable.
+   */
+  deferred: boolean;
   /** The optional response note the user has typed. UI-owned draft only. */
   note: string;
 }
@@ -342,14 +350,16 @@ export class ChatStore {
           (approval) => approval.requestId === event.requestId,
         );
         if (existing) {
-          // A re-emit from the core (pause/resume): update the deadline and the
-          // pause state the core reports, preserving the user's note draft.
+          // A re-emit from the core (pause, resume, or a deferral): update the
+          // deadline, the pause state and the deferral flag the core reports,
+          // preserving the user's note draft.
           const updated = this.state.pendingApprovals.map((approval) =>
             approval.requestId === event.requestId
               ? {
                   ...approval,
                   expiresAt: event.expiresAt,
                   timerPaused: event.timerPaused ?? false,
+                  deferred: event.deferred ?? false,
                 }
               : approval,
           );
@@ -366,6 +376,7 @@ export class ChatStore {
           ...(event.justification !== undefined ? { justification: event.justification } : {}),
           expiresAt: event.expiresAt,
           timerPaused: event.timerPaused ?? false,
+          deferred: event.deferred ?? false,
           note: '',
         };
         this.set({
@@ -584,8 +595,19 @@ export class ChatStore {
 
   /**
    * Stage 2a: answer a pending approval request. Sends the `answer-approval`
-   * command with the decision and optional note. On success, removes the
-   * request from the pending list. On error, records the failure.
+   * command with the decision and optional note.
+   *
+   * Stage 2a defect 2: a DEFER does NOT remove the banner. Per DESIGN.md §7 and
+   * the core's `answer()`, `defer` leaves the request PENDING — it is neither
+   * approved nor denied, and the user must still be able to see and re-answer
+   * it. Dropping the banner on any `ok` result made a deferred request
+   * invisible forever, which is worse than one the user can see: a safety-
+   * relevant action the user cannot see.
+   *
+   * `approve` and `deny` DO remove it locally, because the core resolves and
+   * forgets those requests at that instant; the core's own events
+   * (`approval-cancelled`, `approval-expired`) remain the authoritative
+   * reconciliation if it ever disagrees.
    */
   async answerApproval(
     requestId: string,
@@ -601,15 +623,23 @@ export class ChatStore {
       ...(note !== undefined && note.length > 0 ? { note } : {}),
     });
 
-    // On success, remove from pending list. The core will emit further events
-    // (like message-completed) when the tool runs or is denied.
-    if (result.ok) {
-      const updated = this.state.pendingApprovals.filter((a) => a.requestId !== requestId);
-      this.set({ pendingApprovals: updated });
-    } else {
+    if (!result.ok) {
       this.recordFailure(result);
+      return result;
     }
 
+    // A defer keeps the request pending in the core, so the banner stays and
+    // remains re-answerable. The core re-emits `approval-requested` for it
+    // (see `approvals.ts`), which this store applies in place — the deadline and
+    // pause state stay the core's, and the note draft the user typed is kept.
+    if (decision === 'defer') {
+      return result;
+    }
+
+    const updated = this.state.pendingApprovals.filter(
+      (approval) => approval.requestId !== requestId,
+    );
+    this.set({ pendingApprovals: updated });
     return result;
   }
 

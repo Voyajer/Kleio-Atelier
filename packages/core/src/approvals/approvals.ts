@@ -61,6 +61,15 @@ export interface PendingApproval {
   expiresAt: number | null;
   /** Whether the countdown is currently paused. */
   timerPaused: boolean;
+  /**
+   * Stage 2a defect 2: whether the user has deferred this request since it was
+   * registered. A deferral leaves the request PENDING (DESIGN.md §7), so this is
+   * a fact about a request the core still holds — it never resolves anything and
+   * grants nothing. It is what lets a client say "you deferred this, it is still
+   * waiting" instead of showing a banner indistinguishable from one still being
+   * considered.
+   */
+  deferred: boolean;
 }
 
 /** What the user (or emergency stop) decided about a request. */
@@ -244,6 +253,10 @@ export function createApprovals(options: ApprovalsOptions): Approvals {
       // render it. The core re-emits this event on pause/resume, so the UI
       // never has to drive timer state itself.
       timerPaused: request.timerPaused,
+      // Stage 2a defect 2: whether the user deferred this request. The core
+      // re-emits on a deferral too, and without this flag the re-emit would be
+      // indistinguishable from the registration event.
+      deferred: request.deferred,
     };
     options.emit(event);
   };
@@ -399,6 +412,9 @@ export function createApprovals(options: ApprovalsOptions): Approvals {
           ...(input.justification !== undefined ? { justification: input.justification } : {}),
           expiresAt: effectiveExpiresAt,
           timerPaused: false,
+          // Never deferred at registration: a request that starts deferred would
+          // have been answered before it was ever shown.
+          deferred: false,
         },
         resolve: () => undefined,
       };
@@ -430,7 +446,25 @@ export function createApprovals(options: ApprovalsOptions): Approvals {
       }
       // `defer` leaves the request pending (DESIGN.md section 7: expiry and
       // defer both DEFER, never deny). The caller still learns the decision.
+      //
+      // Stage 2a defect 2: because the request STAYS pending, the deferral has
+      // to be announced on the same channel every other state change travels.
+      // Before this, the UI's only signal was the command result — and
+      // `answerApproval()` dropped the banner on any `ok` result, so a deferred
+      // request became invisible while still pending in the core: a deferred
+      // action the user cannot see or re-answer is worse than one they can.
+      //
+      // The core re-emits the request's own event (the existing pause/resume
+      // `announce` path, so no new event type and no new client contract), which
+      // is what tells a client "this is still pending, here is its current
+      // deadline". The banner stays; the note the user typed stays with it.
       if (decision === 'defer') {
+        // Record the deferral on the request the core still holds, then
+        // re-announce it so every client learns the request is still pending AND
+        // that the deferral landed. Idempotent: deferring twice changes nothing
+        // but the announcement, which is the same honest picture each time.
+        entry.request = { ...entry.request, deferred: true };
+        announce(entry);
         return {
           ok: true,
           resolution: {

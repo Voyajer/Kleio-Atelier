@@ -114,13 +114,14 @@ export function ApprovalBanner({
 
   return (
     <fieldset
-      className="approval-banner"
+      className={`approval-banner${approval.deferred ? ' approval-deferred' : ''}`}
       ref={bannerRef}
       aria-label={`Approval request for ${approval.tool}`}
       onMouseEnter={handleMouseEnter}
       onMouseLeave={handleMouseLeave}
       data-request-id={approval.requestId}
       data-timer-paused={approval.timerPaused ? 'true' : 'false'}
+      data-deferred={approval.deferred === true ? 'true' : 'false'}
     >
       <div className="approval-header">
         <span className="approval-tool">{approval.tool}</span>
@@ -128,6 +129,18 @@ export function ApprovalBanner({
           {formatRemaining(approval.expiresAt, approval.timerPaused, nowMs)}
         </span>
       </div>
+
+      {/* Stage 2a defect 2: a deferral is a STATE OF A PENDING REQUEST, not an
+          answer. DESIGN.md §7 says expiry defers and never denies, and the core's
+          `answer()` leaves a deferred request pending, so the banner stays and
+          stays re-answerable. Saying so on the banner is what makes that legible:
+          without it a deferred request looks exactly like one still being
+          considered, and the user cannot tell whether their Defer landed. */}
+      {approval.deferred && (
+        <p className="approval-deferred-note" data-testid="approval-deferred-note">
+          Deferred — still waiting for your decision. Approve or Deny whenever you are ready.
+        </p>
+      )}
 
       <div className="approval-exact-action">
         <strong>Exact action:</strong>

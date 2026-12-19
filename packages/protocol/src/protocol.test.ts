@@ -444,6 +444,41 @@ describe('events', () => {
   });
 
   /**
+   * Stage 2a defect 2: the deferral flag on a pending request. `defer` leaves
+   * the request PENDING, and the core re-emits `approval-requested` to say so —
+   * but a re-emit with an identical payload cannot tell a client the deferral
+   * landed, which is what made a deferred approval indistinguishable from one
+   * still being considered.
+   */
+  it('carries the optional deferred flag on approval-requested', () => {
+    const plain = coreEventSchema.parse({
+      ...base,
+      seq: 8,
+      type: 'approval-requested',
+      requestId: 'approval-1',
+      tool: 'echo',
+      summary: 'Echo the text',
+      exactAction: 'echo hi',
+      expiresAt: null,
+    });
+    // Absent means false: an older sender keeps its meaning.
+    expect(plain.type === 'approval-requested' ? plain.deferred : undefined).toBeUndefined();
+
+    const deferred = coreEventSchema.parse({
+      ...base,
+      seq: 9,
+      type: 'approval-requested',
+      requestId: 'approval-1',
+      tool: 'echo',
+      summary: 'Echo the text',
+      exactAction: 'echo hi',
+      expiresAt: null,
+      deferred: true,
+    });
+    expect(deferred.type === 'approval-requested' ? deferred.deferred : undefined).toBe(true);
+  });
+
+  /**
    * Stage 2a defect 1: the emergency-stop announcement. Without this event a
    * cancelled approval had no wire representation at all, so the UI could not
    * know the banner it was showing no longer corresponded to anything.

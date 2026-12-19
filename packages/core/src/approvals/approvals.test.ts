@@ -163,6 +163,75 @@ describe('approvals registry', () => {
     expect(decision.decision).toBe('deny');
   });
 
+  /**
+   * Stage 2a defect 2: a deferral has to be VISIBLE. The request stays pending
+   * (above), so the core re-emits the request's own event — the same channel a
+   * pause/resume announcement travels — which is what tells a client "still
+   * pending, here is the current deadline". Without it the UI had no signal
+   * except the command result, and it dropped the banner on any `ok`.
+   */
+  it('re-announces the request on defer so a deferred request stays visible', async () => {
+    const { approvals, events } = setup();
+    const settled = approvals.request({
+      chatId: 'chat-1',
+      tool: 'echo',
+      summary: 'Echo',
+      exactAction: 'echo hi',
+    });
+
+    const outcome = approvals.answer('approval-1', 'user', 'defer', 'later');
+    expect(outcome.ok).toBe(true);
+
+    const announced = events.filter((event) => event.type === 'approval-requested');
+    // The registration event plus the deferral announcement: one per state
+    // change, on the same event type, so no new client contract is needed.
+    expect(announced).toHaveLength(2);
+    expect(announced[1]).toMatchObject({
+      type: 'approval-requested',
+      chatId: 'chat-1',
+      requestId: 'approval-1',
+      tool: 'echo',
+      exactAction: 'echo hi',
+    });
+    // A deferral is NOT a resolution: nothing expired and nothing was cancelled.
+    expect(events.some((event) => event.type === 'approval-expired')).toBe(false);
+    expect(events.some((event) => event.type === 'approval-cancelled')).toBe(false);
+    // And the caller is still waiting: the promise has not settled. One microtask
+    // turn is enough to observe that — a promise resolved inside `answer()` (a
+    // synchronous call above) would already have run its `.then` by now, whereas
+    // a pending one has not. No timer is awaited, so the fake clock is untouched.
+    let settledYet = false;
+    void settled.then(() => {
+      settledYet = true;
+    });
+    await Promise.resolve();
+    expect(settledYet).toBe(false);
+    expect(approvals.isPending('approval-1')).toBe(true);
+
+    // The deferral did not stop a later real decision.
+    approvals.answer('approval-1', 'user', 'approve');
+    expect((await settled).decision).toBe('approve');
+  });
+
+  it('emits nothing extra for an answer that is refused', () => {
+    const { approvals, events } = setup();
+    const settled = approvals.request({
+      chatId: 'chat-1',
+      tool: 'echo',
+      summary: 'Echo',
+      exactAction: 'echo hi',
+      agentId: 'agent-x',
+    });
+    void settled.catch(() => undefined);
+
+    // The requesting agent cannot decide its own request, and a refusal must
+    // not look like a state change on the request.
+    approvals.answer('approval-1', 'agent-x', 'defer');
+
+    expect(events.filter((event) => event.type === 'approval-requested')).toHaveLength(1);
+    expect(approvals.isPending('approval-1')).toBe(true);
+  });
+
   it('cancels every pending request on cancelAll', async () => {
     const { approvals } = setup();
     const first = approvals.request({

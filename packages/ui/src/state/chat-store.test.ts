@@ -966,6 +966,119 @@ describe('ChatStore approvals (stage 2a gap fix)', () => {
     expect(pending[0]?.requestId).toBe('approval-2');
   });
 
+  /**
+   * Stage 2a defect 2: a DEFER must not hide the request. Per DESIGN.md §7 and
+   * the core's `answer()`, `defer` leaves the request PENDING, so the banner
+   * stays and remains re-answerable. Dropping it on any `ok` result made a
+   * deferred approval invisible forever.
+   */
+  it('keeps the banner after a defer and still sends the command', async () => {
+    const { store, sent, emit } = storeWithEventChannel();
+
+    emit({
+      type: 'approval-requested',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 0,
+      requestId: 'approval-1',
+      tool: 'echo',
+      summary: 'Echo the text',
+      exactAction: 'echo hi',
+      expiresAt: 1_500_000,
+    });
+    store.updateApprovalNote('approval-1', 'ask me later');
+
+    const result = await store.answerApproval('approval-1', 'defer');
+    expect(result.ok).toBe(true);
+
+    // The command went to the core...
+    expect(sent).toEqual([
+      {
+        type: 'answer-approval',
+        agentId: 'main',
+        chatId: 'chat-1',
+        requestId: 'approval-1',
+        decision: 'defer',
+      },
+    ]);
+    // ...and the banner is STILL there, with the note the user typed.
+    const pending = store.getState().pendingApprovals;
+    expect(pending).toHaveLength(1);
+    expect(pending[0]?.requestId).toBe('approval-1');
+    expect(pending[0]?.note).toBe('ask me later');
+
+    // It is re-answerable: a later approve resolves it and removes the banner.
+    const later = await store.answerApproval('approval-1', 'approve');
+    expect(later.ok).toBe(true);
+    expect(store.getState().pendingApprovals).toHaveLength(0);
+  });
+
+  it('drops the banner on approve and on deny, as before', async () => {
+    const { store, emit } = storeWithEventChannel();
+
+    for (const requestId of ['approval-1', 'approval-2']) {
+      emit({
+        type: 'approval-requested',
+        agentId: 'main',
+        chatId: 'chat-1',
+        seq: 0,
+        requestId,
+        tool: 'echo',
+        summary: 'Echo the text',
+        exactAction: 'echo hi',
+        expiresAt: 1_500_000,
+      });
+    }
+
+    await store.answerApproval('approval-1', 'approve');
+    expect(store.getState().pendingApprovals.map((a) => a.requestId)).toEqual(['approval-2']);
+
+    await store.answerApproval('approval-2', 'deny');
+    expect(store.getState().pendingApprovals).toHaveLength(0);
+  });
+
+  it('keeps the banner when the core refuses the answer', async () => {
+    // A connection that refuses, the way the core refuses an answer for an
+    // already-resolved id: the banner must stay, because the core still holds
+    // whatever request this id refers to, and the failure is surfaced.
+    const listeners = new Set<(event: CoreEvent) => void>();
+    const connection = {
+      ready: true,
+      sent: [] as Command[],
+      send: async (): Promise<CommandResult> => ({
+        ok: false,
+        code: 'bad-request',
+        message: 'Approval request approval-1 was already resolved',
+      }),
+      onEvent: (listener: (event: CoreEvent) => void): (() => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, ids);
+    store.attach();
+    for (const listener of listeners)
+      listener({
+        type: 'approval-requested',
+        agentId: 'main',
+        chatId: 'chat-1',
+        seq: 0,
+        requestId: 'approval-1',
+        tool: 'echo',
+        summary: 'Echo the text',
+        exactAction: 'echo hi',
+        expiresAt: 1_500_000,
+      });
+
+    const result = await store.answerApproval('approval-1', 'approve');
+
+    expect(result.ok).toBe(false);
+    expect(store.getState().pendingApprovals).toHaveLength(1);
+    expect(store.getState().error?.message).toContain('already resolved');
+  });
+
   it('pause and resume are commands sent to the core, not local state flips', async () => {
     const sent: Command[] = [];
     const connection = {
