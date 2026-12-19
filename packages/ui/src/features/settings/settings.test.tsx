@@ -2,6 +2,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import {
+  APPROVAL_TIMEOUT_MAX_SECONDS,
+  APPROVAL_TIMEOUT_MIN_SECONDS,
   IDLE_TIMEOUT_MAX_SECONDS,
   IDLE_TIMEOUT_MIN_SECONDS,
   type ConnectionConfig,
@@ -23,6 +25,7 @@ function draft(overrides: Partial<Draft> = {}): Draft {
     temperature: '',
     contextSizeOverride: '',
     idleTimeoutSeconds: '',
+    approvalTimeoutSeconds: '',
     ...overrides,
   };
 }
@@ -109,6 +112,41 @@ describe('draftToConfig', () => {
     expect(
       draftToConfig(draft({ idleTimeoutSeconds: String(IDLE_TIMEOUT_MIN_SECONDS - 1) }))
         .idleTimeoutSeconds,
+    ).toBeUndefined();
+  });
+
+  /**
+   * Stage 2a gap 4: the approval deadline is adjustable (DESIGN.md section 7),
+   * so the form has to carry it. The bounds are the protocol's, and the floor is
+   * the safety-relevant one: a value below it is dropped rather than sent, so a
+   * typo cannot install a deadline nobody can read.
+   */
+  it('keeps an approval deadline inside the allowed bounds', () => {
+    const config = draftToConfig(draft({ approvalTimeoutSeconds: '90' }));
+    expect(config.approvalTimeoutSeconds).toBe(90);
+  });
+
+  it('drops an approval deadline that is blank, fractional or out of bounds', () => {
+    expect(
+      draftToConfig(draft({ approvalTimeoutSeconds: '' })).approvalTimeoutSeconds,
+    ).toBeUndefined();
+    expect(
+      draftToConfig(draft({ approvalTimeoutSeconds: '0' })).approvalTimeoutSeconds,
+    ).toBeUndefined();
+    expect(
+      draftToConfig(draft({ approvalTimeoutSeconds: '-5' })).approvalTimeoutSeconds,
+    ).toBeUndefined();
+    expect(
+      draftToConfig(draft({ approvalTimeoutSeconds: '1.5' })).approvalTimeoutSeconds,
+    ).toBeUndefined();
+    expect(
+      draftToConfig(draft({ approvalTimeoutSeconds: String(APPROVAL_TIMEOUT_MAX_SECONDS + 1) }))
+        .approvalTimeoutSeconds,
+    ).toBeUndefined();
+    // Below the 30 s floor: dropped, not clamped and not sent.
+    expect(
+      draftToConfig(draft({ approvalTimeoutSeconds: String(APPROVAL_TIMEOUT_MIN_SECONDS - 1) }))
+        .approvalTimeoutSeconds,
     ).toBeUndefined();
   });
 });
@@ -639,6 +677,55 @@ describe('SettingsForm', () => {
     expect(
       screen.getByText(new RegExp(`${IDLE_TIMEOUT_MIN_SECONDS} and ${IDLE_TIMEOUT_MAX_SECONDS}`)),
     ).toBeTruthy();
+  });
+
+  /**
+   * Stage 2a gap 4: DESIGN.md section 7 makes the five-minute approval default
+   * adjustable, so the form has to carry the value through Save. The hint states
+   * the bounds AND the safety property — expiry defers, it never approves.
+   */
+  it('edits the approval deadline and shows its bounds', () => {
+    const onSave = vi.fn();
+    render(<SettingsForm {...baseProps} onSave={onSave} />);
+
+    const field = screen.getByLabelText(/Approval deadline/i) as HTMLInputElement;
+    fireEvent.change(field, { target: { value: '90' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    const saved = onSave.mock.calls[0]?.[0] as { approvalTimeoutSeconds?: number } | undefined;
+    expect(saved?.approvalTimeoutSeconds).toBe(90);
+    // The hint tells the user the default and the bounds.
+    expect(
+      screen.getByText(
+        new RegExp(`${APPROVAL_TIMEOUT_MIN_SECONDS} and ${APPROVAL_TIMEOUT_MAX_SECONDS}`),
+      ),
+    ).toBeTruthy();
+    // And it says what expiry does, so the field is not read as an approval.
+    expect(screen.getByText(/Expiry never approves and never denies anything/)).toBeTruthy();
+  });
+
+  /**
+   * The saved value comes back into the field, which is what makes the setting
+   * editable rather than write-once.
+   */
+  it('shows a saved approval deadline in the field', () => {
+    render(
+      <SettingsForm
+        {...baseProps}
+        config={{
+          provider: {
+            id: 'unsloth',
+            name: 'Unsloth',
+            type: 'openai-compatible',
+            baseUrl: 'http://x/v1',
+          },
+          model: 'm',
+          approvalTimeoutSeconds: 120,
+        }}
+      />,
+    );
+    const field = screen.getByLabelText(/Approval deadline/i) as HTMLInputElement;
+    expect(field.value).toBe('120');
   });
 
   it('renders the form card inside a single overlay wrapper', () => {

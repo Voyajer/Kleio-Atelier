@@ -73,6 +73,12 @@ export function loadSettings(filePath: string): SettingsFileResult {
     ...(persisted.idleTimeoutSeconds !== undefined
       ? { idleTimeoutSeconds: persisted.idleTimeoutSeconds }
       : {}),
+    // Stage 2a gap 4: the approval deadline survives the round trip through the
+    // file. This spread is explicit, so a field missing here is silently
+    // dropped on every startup — the same reason the others are written out.
+    ...(persisted.approvalTimeoutSeconds !== undefined
+      ? { approvalTimeoutSeconds: persisted.approvalTimeoutSeconds }
+      : {}),
   };
   return { kind: 'loaded', config };
 }

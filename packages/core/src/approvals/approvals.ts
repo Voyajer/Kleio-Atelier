@@ -113,6 +113,17 @@ export interface ApprovalsOptions {
   defaultTimeoutMs?: number;
   /** Floor for a finite timeout (DESIGN.md section 7: suggested 30 s). */
   minTimeoutMs?: number;
+  /**
+   * The deadline a request gets when the CALLER sets none, in milliseconds
+   * (stage 2a gap 4). Read at REGISTRATION time, so a setting changed after
+   * the registry was built takes effect on the next request without rebuilding
+   * anything. Omitted means `defaultTimeoutMs`, which is the five-minute
+   * DESIGN.md default.
+   *
+   * This is the only way a preference reaches the deadline. It never answers a
+   * request: expiry still defers, and nothing here can approve anything.
+   */
+  deadlineMs?: () => number;
   /** Clock for expiry stamps. Injected in tests; defaults to Date.now. */
   now?: () => number;
   /**
@@ -227,6 +238,12 @@ export function createApprovals(options: ApprovalsOptions): Approvals {
   const minTimeoutMs = options.minTimeoutMs ?? DEFAULT_MIN_TIMEOUT_MS;
   const now = options.now ?? (() => Date.now());
   const { scheduleTimer, cancelTimer } = options;
+  /**
+   * The deadline for a request whose caller set none (stage 2a gap 4). A thunk,
+   * not a number, so the agent service can hand over the live setting and have
+   * it read per request instead of frozen at construction.
+   */
+  const deadlineFor = options.deadlineMs ?? (() => defaultTimeoutMs);
 
   /** id -> pending entry. Insertion order is registration order. */
   const pending = new Map<string, PendingEntry>();
@@ -391,7 +408,7 @@ export function createApprovals(options: ApprovalsOptions): Approvals {
       nextId += 1;
       const requestId = input.requestId ?? `approval-${nextId}`;
       const agentId = input.agentId ?? options.agentId;
-      const expiresAt = input.indefinite ? null : (input.expiresAt ?? now() + defaultTimeoutMs);
+      const expiresAt = input.indefinite ? null : (input.expiresAt ?? now() + deadlineFor());
       // A finite timeout shorter than the floor is raised to the floor, never
       // honoured as given (DESIGN.md section 7: suggested floor 30 s). The
       // floor is measured from the REGISTRATION instant, which is also the

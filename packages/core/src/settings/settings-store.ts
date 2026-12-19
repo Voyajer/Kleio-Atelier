@@ -98,6 +98,12 @@ export function toConnectionConfig(raw: unknown): SettingsLoadResult {
       ...(persisted.idleTimeoutSeconds !== undefined
         ? { idleTimeoutSeconds: persisted.idleTimeoutSeconds }
         : {}),
+      // Stage 2a gap 4: the approval deadline is a user preference, so it is
+      // carried through like every other one. Omitted means the core's own
+      // five-minute default; the field never turns expiry into approval.
+      ...(persisted.approvalTimeoutSeconds !== undefined
+        ? { approvalTimeoutSeconds: persisted.approvalTimeoutSeconds }
+        : {}),
     },
   };
 }
@@ -138,6 +144,9 @@ export function toPersistedConfig(config: ConnectionConfig): PersistedConnection
   }
   if (config.idleTimeoutSeconds !== undefined) {
     persisted.idleTimeoutSeconds = config.idleTimeoutSeconds;
+  }
+  if (config.approvalTimeoutSeconds !== undefined) {
+    persisted.approvalTimeoutSeconds = config.approvalTimeoutSeconds;
   }
   return persisted;
 }

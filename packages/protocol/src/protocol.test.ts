@@ -4,6 +4,9 @@ import { z } from 'zod';
 // Import through the package index on purpose: it is the module that sets
 // zod's jitless config, and it is how the desktop app consumes the package.
 import {
+  APPROVAL_TIMEOUT_DEFAULT_SECONDS,
+  APPROVAL_TIMEOUT_MAX_SECONDS,
+  APPROVAL_TIMEOUT_MIN_SECONDS,
   commandSchema,
   connectionConfigSchema,
   connectionStateSchema,
@@ -196,6 +199,51 @@ describe('connection config', () => {
     });
     expect(config.temperature).toBe(0.7);
     expect(config.contextSizeOverride).toBe(8192);
+  });
+
+  /**
+   * Stage 2a gap 4: the approval deadline is a user preference (DESIGN.md §7:
+   * "Default 5 minutes, adjustable"). It is optional, so an absent value means
+   * the core's five-minute default and nothing is invented for it.
+   */
+  it('carries an approval deadline when set and none when it is not', () => {
+    const provider = {
+      id: 'unsloth',
+      name: 'Unsloth',
+      type: 'openai-compatible' as const,
+      baseUrl: 'http://localhost:8888/v1',
+    };
+    const withDeadline = connectionConfigSchema.parse({
+      provider,
+      model: 'qwen3',
+      approvalTimeoutSeconds: 90,
+    });
+    expect(withDeadline.approvalTimeoutSeconds).toBe(90);
+
+    const without = connectionConfigSchema.parse({ provider, model: 'qwen3' });
+    expect(without.approvalTimeoutSeconds).toBeUndefined();
+    // The default is the DESIGN.md one, and the floor is the safety-relevant end.
+    expect(APPROVAL_TIMEOUT_DEFAULT_SECONDS).toBe(300);
+    expect(APPROVAL_TIMEOUT_MIN_SECONDS).toBe(30);
+  });
+
+  /**
+   * The bounds are the protocol's, and the floor is not a preference: a request
+   * that expires before anyone can read it is worse than no deadline at all. A
+   * value outside them is refused, never clamped.
+   */
+  it('refuses an approval deadline outside the allowed bounds', () => {
+    const provider = {
+      id: 'unsloth',
+      name: 'Unsloth',
+      type: 'openai-compatible' as const,
+      baseUrl: 'http://localhost:8888/v1',
+    };
+    for (const bad of [0, -5, 1.5, 29, APPROVAL_TIMEOUT_MAX_SECONDS + 1]) {
+      expect(() =>
+        connectionConfigSchema.parse({ provider, model: 'qwen3', approvalTimeoutSeconds: bad }),
+      ).toThrow();
+    }
   });
 
   /**

@@ -226,6 +226,12 @@ export function createFakeConnection(options: FakeConnectionOptions = {}): FakeC
         ...(persisted.idleTimeoutSeconds !== undefined
           ? { idleTimeoutSeconds: persisted.idleTimeoutSeconds }
           : {}),
+        // Stage 2a gap 4: the approval deadline is a user preference, so the
+        // fake carries it too. A field missing from this explicit spread would
+        // be dropped in the fake only, which is worse than dropping it in both.
+        ...(persisted.approvalTimeoutSeconds !== undefined
+          ? { approvalTimeoutSeconds: persisted.approvalTimeoutSeconds }
+          : {}),
       };
     } else {
       emitFor({ type: 'settings-load-failed', problem: command.result.settingsProblem });

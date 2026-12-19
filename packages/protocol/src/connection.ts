@@ -30,6 +30,26 @@ export const IDLE_TIMEOUT_DEFAULT_SECONDS = 300;
 export const PROBE_TIMEOUT_SECONDS = 10;
 
 /**
+ * Bounds for the approval deadline, in seconds (stage 2a gap 4).
+ *
+ * DESIGN.md section 7: "Default 5 minutes, adjustable. The requesting agent can
+ * set longer, shorter or indefinite. Suggested floor: 30 s." The floor is the
+ * safety-relevant half of that: a request that expires in two seconds is
+ * indistinguishable from one that was never going to be read, so a finite
+ * duration below it is raised to it rather than honoured.
+ *
+ * These are the SAME numbers the core's approval registry uses
+ * (`DEFAULT_TIMEOUT_MS` / `DEFAULT_MIN_TIMEOUT_MS` in
+ * `packages/core/src/approvals/approvals.ts`). They are written here as well
+ * because the settings form has to validate what the user typed against them,
+ * and the form may not import the core (DESIGN.md section 3).
+ */
+export const APPROVAL_TIMEOUT_MIN_SECONDS = 30;
+export const APPROVAL_TIMEOUT_MAX_SECONDS = 86_400;
+/** Default approval deadline, in seconds: five minutes (DESIGN.md section 7). */
+export const APPROVAL_TIMEOUT_DEFAULT_SECONDS = 300;
+
+/**
  * A context window in tokens, as a user-typed override.
  *
  * Named so it cannot be confused with the probe's reading: this field exists
@@ -74,6 +94,23 @@ export const connectionConfigSchema = z.object({
     .min(IDLE_TIMEOUT_MIN_SECONDS)
     .max(IDLE_TIMEOUT_MAX_SECONDS)
     .optional(),
+  /**
+   * How long an approval request waits before it DEFERS (stage 2a gap 4), in
+   * seconds. DESIGN.md section 7 makes the five-minute default adjustable, and
+   * the adjustable part had no path from the settings file to the core's
+   * approval registry: `createAgentService` built the registry with the
+   * hard-coded default, so the only way to change it was to edit code.
+   *
+   * Omitted means the five-minute default. Expiry still DEFERS and never
+   * denies, and this field adds no way to approve anything automatically — it
+   * only changes how long the user gets to decide.
+   */
+  approvalTimeoutSeconds: z
+    .number()
+    .int()
+    .min(APPROVAL_TIMEOUT_MIN_SECONDS)
+    .max(APPROVAL_TIMEOUT_MAX_SECONDS)
+    .optional(),
 });
 
 /**
@@ -100,6 +137,13 @@ export const persistedConfigSchema = z.object({
     .int()
     .min(IDLE_TIMEOUT_MIN_SECONDS)
     .max(IDLE_TIMEOUT_MAX_SECONDS)
+    .optional(),
+  /** See `approvalTimeoutSeconds` on the live config. Persisted as typed. */
+  approvalTimeoutSeconds: z
+    .number()
+    .int()
+    .min(APPROVAL_TIMEOUT_MIN_SECONDS)
+    .max(APPROVAL_TIMEOUT_MAX_SECONDS)
     .optional(),
 });
 

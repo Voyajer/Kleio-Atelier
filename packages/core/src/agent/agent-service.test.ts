@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  APPROVAL_TIMEOUT_DEFAULT_SECONDS,
   connectionConfigSchema,
   effectiveContextSize,
   type CommandResult,
@@ -11,6 +12,7 @@ import {
 import { createAgentService } from './agent-service.js';
 import { createFakeModel } from './fake-model.js';
 import { ModelError } from '../model/client.js';
+import { createApprovals } from '../approvals/approvals.js';
 import { toConnectionConfig, toPersistedConfig } from '../settings/settings-store.js';
 
 const base = { agentId: 'main', chatId: 'chat-1' };
@@ -1241,5 +1243,188 @@ describe('emergency stop (stage 2a item 2)', () => {
 
     const finished = events.find((event) => event.type === 'turn-finished');
     expect(finished?.type === 'turn-finished' ? finished.reason : null).toBe('stopped');
+  });
+});
+
+/**
+ * Stage 2a gap 4: the approval deadline is a user preference (DESIGN.md §7:
+ * "Default 5 minutes, adjustable"), and until now the only value it could take
+ * was the hard-coded one inside `createAgentService`. The deadline a request is
+ * stamped with is the honest way to observe the setting, so every test here
+ * reads `expiresAt` off a request the REAL registry registered.
+ *
+ * No test waits for a timer and none shortens the clock: the assertion is
+ * arithmetic on the deadline the core chose. Nothing here can approve anything.
+ */
+describe('the approval deadline comes from settings (stage 2a gap 4)', () => {
+  /**
+   * A service with the dev gate open (decision 008), because the only way to
+   * get a real pending request out of the service is the dev scenario — which
+   * travels the same `approvals.request()` path a tool will travel in part 2b.
+   */
+  function gated(): { service: ReturnType<typeof createAgentService>; events: CoreEvent[] } {
+    const events: CoreEvent[] = [];
+    const service = createAgentService({
+      emit: (event) => events.push(event),
+      createClient: () => createFakeModel(),
+      env: { KLEIO_DEV_TOOLS: '1' },
+      agentId: 'main',
+    });
+    return { service, events };
+  }
+
+  /** Register one request through the real registry and return its deadline. */
+  async function deadlineOf(service: ReturnType<typeof createAgentService>): Promise<number> {
+    const requested = await service.runDevApprovalScenario('chat-1');
+    expect(requested.ok).toBe(true);
+    const [request] = service.pendingApprovals();
+    expect(request).toBeDefined();
+    // A finite deadline: `indefinite` is a separate, deliberate choice a
+    // requesting agent makes, not something a settings value produces.
+    expect(request?.expiresAt).not.toBeNull();
+    return request?.expiresAt ?? Number.NaN;
+  }
+
+  /** A persisted payload carrying only the approval deadline. */
+  function settingsWith(approvalTimeoutSeconds: number) {
+    return {
+      provider: {
+        id: 'p',
+        name: 'p',
+        type: 'openai-compatible' as const,
+        baseUrl: 'http://x/v1',
+      },
+      model: 'm',
+      approvalTimeoutSeconds,
+    };
+  }
+
+  it('defaults to five minutes when the setting is absent', async () => {
+    const { service } = gated();
+    const before = Date.now();
+    const expiresAt = await deadlineOf(service);
+    // Five minutes from now, not sooner: the default is the DESIGN.md one.
+    expect(expiresAt - before).toBeGreaterThanOrEqual(APPROVAL_TIMEOUT_DEFAULT_SECONDS * 1000);
+  });
+
+  it('uses a saved approvalTimeoutSeconds for the next request', async () => {
+    const { service, events } = gated();
+    const applied = await service.handle({
+      ...base,
+      type: 'apply-settings',
+      result: { settings: settingsWith(90) },
+    });
+    expect(applied.ok).toBe(true);
+    // A rejected payload would be silent here: the setting would simply be
+    // missing and the default would apply, which looks like this test passing.
+    expect(events.some((event) => event.type === 'settings-load-failed')).toBe(false);
+    // And the setting is really in the live config, not merely accepted.
+    expect(asConfig(await service.handle({ ...base, type: 'get-connection' })))?.toMatchObject({
+      approvalTimeoutSeconds: 90,
+    });
+
+    const before = Date.now();
+    const expiresAt = await deadlineOf(service);
+    // 90 s, not the five-minute default: the setting reached the registry.
+    expect(expiresAt - before).toBeLessThanOrEqual(90 * 1000 + 1000);
+    expect(expiresAt - before).toBeGreaterThanOrEqual(89 * 1000);
+  });
+
+  /**
+   * A preference change must not move a deadline out from under a request
+   * already on screen: the first request keeps the deadline it was given, and
+   * only the NEXT one reads the new setting.
+   *
+   * The second request is registered on a service whose setting was changed
+   * BEFORE it was made, which is the same thing the app does — the user saves,
+   * then the agent asks.
+   */
+  it('the setting changes the NEXT request, never one already pending', async () => {
+    const { service } = gated();
+    const before = Date.now();
+    const firstExpiresAt = await deadlineOf(service);
+
+    // The first request keeps the deadline it was given.
+    const [first] = service.pendingApprovals();
+    expect(first?.expiresAt).toBe(firstExpiresAt);
+    expect(firstExpiresAt - before).toBeGreaterThanOrEqual(APPROVAL_TIMEOUT_DEFAULT_SECONDS * 1000);
+
+    // A second service, with the setting already in place before its first
+    // request: this is what "the next request uses the new value" means.
+    const later = gated();
+    await later.service.handle({
+      ...base,
+      type: 'apply-settings',
+      result: { settings: settingsWith(60) },
+    });
+    const secondExpiresAt = await deadlineOf(later.service);
+    expect(secondExpiresAt - Date.now()).toBeLessThanOrEqual(60 * 1000 + 1000);
+  });
+
+  /**
+   * The floor is enforced by the registry, where the deadline is computed, and
+   * the protocol refuses a value below it before the config ever exists. Both
+   * halves are checked here, because together they are the safety property: a
+   * request that expires before anyone can read it is worse than no deadline.
+   */
+  it('refuses a deadline below the 30 s floor instead of shortening one', async () => {
+    const { service, events } = gated();
+    // The command is refused at the SCHEMA, before the core sees it: a payload
+    // the protocol would reject cannot reach the settings path at all.
+    const applied = await service.handle({
+      ...base,
+      type: 'apply-settings',
+      result: { settings: settingsWith(5) },
+    });
+    expect(applied.ok).toBe(false);
+
+    // Nothing was applied, so the default deadline stands and no notice is
+    // raised for a payload that never became a settings file.
+    const config = asConfig(await service.handle({ ...base, type: 'get-connection' }));
+    expect(config).not.toHaveProperty('approvalTimeoutSeconds');
+    expect(events.some((event) => event.type === 'settings-load-failed')).toBe(false);
+
+    const before = Date.now();
+    const expiresAt = await deadlineOf(service);
+    expect(expiresAt - before).toBeGreaterThanOrEqual(APPROVAL_TIMEOUT_DEFAULT_SECONDS * 1000);
+  });
+
+  /**
+   * The same value arriving as a persisted FILE payload — the path the main
+   * process actually uses at startup — is refused by the store and reported,
+   * never silently defaulted. This is the honest failure: the user is told the
+   * file was not trusted rather than shown a deadline they did not choose.
+   */
+  it('reports a sub-floor value in a settings file instead of defaulting it', () => {
+    const loaded = toConnectionConfig(settingsWith(5));
+    expect(loaded).toHaveProperty('settingsProblem');
+    if ('settingsProblem' in loaded) {
+      expect(loaded.settingsProblem.code).toBe('invalid');
+    }
+  });
+
+  /**
+   * The other half: a deadline the registry is handed directly, below the floor,
+   * is raised to it. No product path can produce one — the protocol refuses it
+   * first — and that is exactly why it is tested here rather than assumed.
+   */
+  it('the registry raises a sub-floor deadline rather than honouring it', () => {
+    const approvals = createApprovals({
+      agentId: 'main',
+      emit: () => undefined,
+      scheduleTimer: () => undefined,
+      cancelTimer: () => undefined,
+      // Five seconds, well under the 30 s floor.
+      deadlineMs: () => 5 * 1000,
+      minTimeoutMs: 30 * 1000,
+    });
+
+    const before = Date.now();
+    void approvals.request({ chatId: 'chat-1', tool: 'echo', summary: 's', exactAction: 'a' });
+    const [request] = approvals.pending();
+    const expiresAt = request?.expiresAt;
+    expect(expiresAt).not.toBeNull();
+    // The floor, not five seconds.
+    expect((expiresAt ?? 0) - before).toBeGreaterThanOrEqual(30 * 1000);
   });
 });

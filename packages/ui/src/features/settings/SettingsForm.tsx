@@ -1,5 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  APPROVAL_TIMEOUT_DEFAULT_SECONDS,
+  APPROVAL_TIMEOUT_MAX_SECONDS,
+  APPROVAL_TIMEOUT_MIN_SECONDS,
   IDLE_TIMEOUT_DEFAULT_SECONDS,
   IDLE_TIMEOUT_MAX_SECONDS,
   IDLE_TIMEOUT_MIN_SECONDS,
@@ -79,6 +82,13 @@ export interface Draft {
   temperature: string;
   contextSizeOverride: string;
   idleTimeoutSeconds: string;
+  /**
+   * How long an approval request waits before it DEFERS, in seconds
+   * (stage 2a gap 4). Blank means the five-minute DESIGN.md default. The floor
+   * is enforced by the core's registry, so a short value here cannot produce a
+   * deadline nobody can read.
+   */
+  approvalTimeoutSeconds: string;
 }
 
 const EMPTY_DRAFT: Draft = {
@@ -87,6 +97,7 @@ const EMPTY_DRAFT: Draft = {
   temperature: '',
   contextSizeOverride: '',
   idleTimeoutSeconds: '',
+  approvalTimeoutSeconds: '',
 };
 
 function toDraft(config: ConnectionConfig | undefined): Draft {
@@ -99,6 +110,8 @@ function toDraft(config: ConnectionConfig | undefined): Draft {
       config.contextSizeOverride === undefined ? '' : String(config.contextSizeOverride),
     idleTimeoutSeconds:
       config.idleTimeoutSeconds === undefined ? '' : String(config.idleTimeoutSeconds),
+    approvalTimeoutSeconds:
+      config.approvalTimeoutSeconds === undefined ? '' : String(config.approvalTimeoutSeconds),
   };
 }
 
@@ -286,6 +299,19 @@ export function draftToConfig(draft: Draft): ConnectionConfig {
     idleTimeoutSeconds <= IDLE_TIMEOUT_MAX_SECONDS
   ) {
     config.idleTimeoutSeconds = idleTimeoutSeconds;
+  }
+
+  // Approval deadline (stage 2a gap 4): the same rule. Blank means the
+  // five-minute default; a value outside the protocol's bounds is dropped rather
+  // than sent, so a typo cannot install a deadline the core would refuse.
+  const approvalTimeoutSeconds = Number(draft.approvalTimeoutSeconds);
+  if (
+    draft.approvalTimeoutSeconds.trim().length > 0 &&
+    Number.isInteger(approvalTimeoutSeconds) &&
+    approvalTimeoutSeconds >= APPROVAL_TIMEOUT_MIN_SECONDS &&
+    approvalTimeoutSeconds <= APPROVAL_TIMEOUT_MAX_SECONDS
+  ) {
+    config.approvalTimeoutSeconds = approvalTimeoutSeconds;
   }
 
   return config;
@@ -643,6 +669,24 @@ export function SettingsForm({
             How long the server may stay silent before a reply is treated as stalled. The timer
             resets on every chunk, so a slow reply is not cut off. Between{' '}
             {IDLE_TIMEOUT_MIN_SECONDS} and {IDLE_TIMEOUT_MAX_SECONDS} seconds.
+          </p>
+
+          <label>
+            Approval deadline (seconds)
+            {/* Stage 2a gap 4: DESIGN.md section 7 makes the five-minute default
+              adjustable. Expiry still DEFERS and never denies, and nothing here
+              can approve anything — this only changes how long the user gets. */}
+            <input
+              value={draft.approvalTimeoutSeconds}
+              onChange={(event) => set('approvalTimeoutSeconds', event.target.value)}
+              placeholder={`default: ${APPROVAL_TIMEOUT_DEFAULT_SECONDS}`}
+              inputMode="numeric"
+            />
+          </label>
+          <p className="settings-hint">
+            How long an approval request waits before it is deferred. Expiry never approves and
+            never denies anything — it only stops the request waiting. Between{' '}
+            {APPROVAL_TIMEOUT_MIN_SECONDS} and {APPROVAL_TIMEOUT_MAX_SECONDS} seconds.
           </p>
 
           {message && <p className="settings-message">{message}</p>}

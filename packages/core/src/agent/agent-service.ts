@@ -1,4 +1,5 @@
 import {
+  APPROVAL_TIMEOUT_DEFAULT_SECONDS,
   commandSchema,
   connectionConfigSchema,
   type CoreEvent,
@@ -12,7 +13,7 @@ import {
   type ResumeApprovalTimerCommand,
 } from '@kleio/protocol';
 
-import { createApprovals, type Approvals } from '../approvals/approvals.js';
+import { createApprovals, type Approvals, type PendingApproval } from '../approvals/approvals.js';
 import {
   createDevApprovalScenario,
   isDevToolsEnabled,
@@ -114,6 +115,15 @@ export interface AgentService {
    * There is no auto-approve shortcut anywhere on this path.
    */
   runDevApprovalScenario(chatId: string): Promise<CommandResult>;
+  /**
+   * Approval requests still pending, oldest first (stage 2a gap 4).
+   *
+   * A copy of the registry's own view, for the same reason the registry exposes
+   * `pending()`: the deadline a request was given is the only honest way to
+   * observe a deadline setting, and it is otherwise invisible from outside the
+   * service. Read-only — mutating the returned array changes nothing.
+   */
+  pendingApprovals(): PendingApproval[];
 }
 
 const DEFAULT_CONFIG: ConnectionConfig = {
@@ -145,6 +155,24 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
   // are injected here. `@kleio/core` compiles without a DOM lib, so it cannot
   // name `setTimeout` itself; the host supplies it. Expiry therefore happens on
   // the core's own schedule and never depends on a renderer being alive.
+  //
+  // Stage 2a gap 4: the deadline is a user preference (DESIGN.md section 7:
+  // "Default 5 minutes, adjustable"), so it is read from the current config at
+  // REGISTRATION time rather than frozen when the service was built. The
+  // settings file is the only path that can change it, and a request registered
+  // before a save uses the old value — which is the honest behaviour: the
+  // deadline a request was given is the one it keeps.
+  /**
+   * The deadline the NEXT request gets, in milliseconds.
+   *
+   * Reads the live config, so a saved `approvalTimeoutSeconds` takes effect on
+   * the next request without restarting the app. Absent means the five-minute
+   * default. The floor is applied by the registry itself, so this only has to
+   * keep the units straight.
+   */
+  const approvalDeadlineMs = (): number =>
+    (config.approvalTimeoutSeconds ?? APPROVAL_TIMEOUT_DEFAULT_SECONDS) * 1000;
+
   const approvals: Approvals = createApprovals({
     agentId,
     emit: (event) => {
@@ -158,6 +186,7 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     cancelTimer: (handle) => {
       clearTimeout(handle as ReturnType<typeof setTimeout>);
     },
+    deadlineMs: approvalDeadlineMs,
   });
   // In-memory only. Set by the main process at startup and on keyring change;
   // never persisted, never emitted, never in a result.
@@ -474,6 +503,13 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         ...(loaded.settings.idleTimeoutSeconds !== undefined
           ? { idleTimeoutSeconds: loaded.settings.idleTimeoutSeconds }
           : {}),
+        // Stage 2a gap 4: the approval deadline is a user preference, so it is
+        // carried into the live config like every other one. The registry reads
+        // it from here at registration time, which is what makes a saved
+        // setting take effect without a restart.
+        ...(loaded.settings.approvalTimeoutSeconds !== undefined
+          ? { approvalTimeoutSeconds: loaded.settings.approvalTimeoutSeconds }
+          : {}),
       }),
     );
     return { ok: true };
@@ -750,5 +786,6 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       emergencyStopImpl();
     },
     runDevApprovalScenario,
+    pendingApprovals: () => approvals.pending(),
   };
 }

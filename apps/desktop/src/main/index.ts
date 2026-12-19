@@ -99,6 +99,12 @@ function startupSettingsCommand(): Command {
           ...(loaded.config.idleTimeoutSeconds !== undefined
             ? { idleTimeoutSeconds: loaded.config.idleTimeoutSeconds }
             : {}),
+          // Stage 2a gap 4: the approval deadline reaches the core's approval
+          // registry through this command. Explicit spread, like the others:
+          // a field left out here never reaches the core at all.
+          ...(loaded.config.approvalTimeoutSeconds !== undefined
+            ? { approvalTimeoutSeconds: loaded.config.approvalTimeoutSeconds }
+            : {}),
         },
       },
     };

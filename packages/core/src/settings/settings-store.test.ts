@@ -20,6 +20,10 @@ const FULL_CONFIG: ConnectionConfig = {
   temperature: 0.7,
   contextSizeOverride: 8192,
   idleTimeoutSeconds: 300,
+  // Stage 2a gap 4: the approval deadline is a user preference like any other,
+  // so it is in the "every field set" fixture too. A field missing from one of
+  // the explicit spreads is dropped silently, which is exactly what this guards.
+  approvalTimeoutSeconds: 120,
 };
 
 describe('toConnectionConfig', () => {
@@ -35,6 +39,7 @@ describe('toConnectionConfig', () => {
       temperature: 0.7,
       contextSizeOverride: 8192,
       idleTimeoutSeconds: 300,
+      approvalTimeoutSeconds: 120,
     });
 
     expect('settings' in result).toBe(true);
@@ -44,6 +49,8 @@ describe('toConnectionConfig', () => {
       expect(result.settings.temperature).toBe(0.7);
       expect(result.settings.contextSizeOverride).toBe(8192);
       expect(result.settings.idleTimeoutSeconds).toBe(300);
+      // Stage 2a gap 4: the deadline is carried through, not dropped.
+      expect(result.settings.approvalTimeoutSeconds).toBe(120);
     }
   });
 
@@ -154,6 +161,7 @@ describe('toPersistedConfig', () => {
     expect(persisted.temperature).toBe(0.7);
     expect(persisted.contextSizeOverride).toBe(8192);
     expect(persisted.idleTimeoutSeconds).toBe(300);
+    expect(persisted.approvalTimeoutSeconds).toBe(120);
     // The whole point: no API key in the persisted shape.
     expect('apiKey' in persisted.provider).toBe(false);
   });
@@ -172,6 +180,44 @@ describe('toPersistedConfig', () => {
     expect(persisted.temperature).toBeUndefined();
     expect(persisted.contextSizeOverride).toBeUndefined();
     expect(persisted.idleTimeoutSeconds).toBeUndefined();
+    // Absent means "use the core's five-minute default", so nothing is written.
+    expect(persisted.approvalTimeoutSeconds).toBeUndefined();
+  });
+
+  /**
+   * Stage 2a gap 4: the deadline round-trips. A value the user typed must come
+   * back out of the file unchanged, because the only way to observe the setting
+   * is the deadline the core stamps on a request.
+   */
+  it('round-trips the approval deadline', () => {
+    const persisted = toPersistedConfig(FULL_CONFIG);
+    const loaded = toConnectionConfig(serialiseSettings(persisted));
+
+    expect('settings' in loaded).toBe(true);
+    if ('settings' in loaded) {
+      expect(loaded.settings.approvalTimeoutSeconds).toBe(120);
+    }
+  });
+
+  /**
+   * The floor is a safety property, not a preference: a request that expires
+   * before anyone can read it is worse than no deadline at all. A file carrying
+   * a sub-floor value is refused, never clamped and never defaulted.
+   */
+  it('rejects an approval deadline below the 30 s floor', () => {
+    for (const bad of [0, -5, 1.5, 29]) {
+      const result = toConnectionConfig({
+        provider: {
+          id: 'unsloth',
+          name: 'Unsloth Studio',
+          type: 'openai-compatible',
+          baseUrl: 'http://localhost:8888/v1',
+        },
+        model: 'qwen3',
+        approvalTimeoutSeconds: bad,
+      });
+      expect('settingsProblem' in result).toBe(true);
+    }
   });
 });
 

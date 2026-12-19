@@ -26,6 +26,11 @@ const CONFIG: ConnectionConfig = {
   model: 'qwen3',
   temperature: 0.7,
   contextSizeOverride: 8192,
+  // Stage 2a gap 4: the approval deadline. `loadSettings` rebuilds the live
+  // config with an EXPLICIT spread per field, so a field left out of that
+  // spread is dropped on every startup — silently, which is the failure this
+  // guards.
+  approvalTimeoutSeconds: 120,
 };
 
 let dir: string;
@@ -51,6 +56,9 @@ describe('settings-store (main process)', () => {
       expect(loaded.config.model).toBe('qwen3');
       expect(loaded.config.temperature).toBe(0.7);
       expect(loaded.config.contextSizeOverride).toBe(8192);
+      // Stage 2a gap 4: the deadline survives the round trip through the file,
+      // so the core can hand it to the approval registry at startup.
+      expect(loaded.config.approvalTimeoutSeconds).toBe(120);
     }
   });
 
