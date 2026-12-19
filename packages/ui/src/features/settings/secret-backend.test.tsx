@@ -90,7 +90,11 @@ function storeWithBackend(reply: string): ChatStore {
     setSecret: () => Promise.resolve(true),
     secretBackend: () => Promise.resolve(reply),
   };
-  const store = new ChatStore(createFakeConnection(), { agentId: 'main', chatId: 'chat-1' }, secrets);
+  const store = new ChatStore(
+    createFakeConnection(),
+    { agentId: 'main', chatId: 'chat-1' },
+    secrets,
+  );
   store.attach();
   return store;
 }
