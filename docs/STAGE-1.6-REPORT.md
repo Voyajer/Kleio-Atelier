@@ -322,14 +322,20 @@ by tests that would have caught the original failures, and the diagnosis that
 ruled out the tempting-but-forbidden retry-after-404 is recorded in
 `docs/decisions/007-chat-uses-the-resolved-address.md`.
 
-**Final state, verified by running `pnpm check` at `df940e8`:**
+**Final state, verified by running `pnpm check` at `e1ac0c6` (HEAD, pushed):**
 
 ```
 tsc -b && tsc -p tsconfig.tools.json     clean
-biome check .   Checked 93 files in 18ms. No fixes applied.
+biome check .   Checked 94 files in 19ms. No fixes applied.
 vitest run      Test Files  19 passed (19)
                         Tests  410 passed (410)
-                   Duration  1.03s
+                   Duration  ~0.9s
 ```
 
 Baseline for this pass was 401 tests in 19 files; nine tests were added.
+
+The 94th file is `docs/STAGE-2.md`, which arrived on the remote during this pass
+(the remote had two commits — a DESIGN.md addendum and STAGE-2.md — that were not
+in the local history). They were merged rather than force-pushed over, and their
+formatting was corrected in `e1ac0c6` because they were not biome-formatted and
+`pnpm check` failed after the merge. No word of either document was changed.

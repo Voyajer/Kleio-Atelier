@@ -1917,3 +1917,16 @@ for one error path, which is now fixed.
   - `Kleio.code-workspace` left untracked. **Pushed to `origin/main`** under an
     explicit user override of the AGENTS.md no-push rule, for this task only; no
     force-push, no other branch. Stage 2 not started.
+  - **One thing that happened during the push, reported because it is not what
+    the task assumed**: the remote had moved. Two commits were on `origin/main`
+    that were not in the local history — `38d4f93` (a DESIGN.md addendum) and
+    `63e2593` (`docs/STAGE-2.md`). The first push was therefore rejected as
+    non-fast-forward. They were **merged**, not overwritten: `3fe46a7` is the
+    merge, and neither document's words were changed.
+  - That merge broke `pnpm check`, because neither remote file was
+    biome-formatted. Fixed in `e1ac0c6` (formatting only — the diff against the
+    remote blobs is whitespace and blank lines). `pnpm check` is green again at
+    `e1ac0c6`, which is HEAD and is what was pushed: 410 tests in 19 files,
+    94 files checked.
+  - `docs/STAGE-2.md` is now in the tree. **Stage 2 was not started** — the file
+    is read as input for a future task, not worked on here.
