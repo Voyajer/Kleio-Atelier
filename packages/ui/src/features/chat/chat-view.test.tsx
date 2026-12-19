@@ -16,11 +16,27 @@ function setup(options: Parameters<typeof createFakeConnection>[0] = {}) {
 /** Render a ChatView wired to a store, re-rendering on every state change. */
 function renderChat(
   store: ChatStore,
-  handlers: { onSend?: (text: string) => void; onRetry?: () => void; onStop?: () => void } = {},
+  handlers: {
+    onSend?: (text: string) => void;
+    onRetry?: () => void;
+    onStop?: () => void;
+    onAnswerApproval?: (
+      requestId: string,
+      decision: 'approve' | 'deny' | 'defer',
+      note?: string,
+    ) => void;
+    onUpdateApprovalNote?: (requestId: string, note: string) => void;
+    onSetApprovalTimerPaused?: (requestId: string, paused: boolean) => void;
+    onUpdateApprovalRemaining?: (requestId: string, remainingMs: number) => void;
+  } = {},
 ) {
   const onSend = handlers.onSend ?? (() => undefined);
   const onRetry = handlers.onRetry ?? (() => undefined);
   const onStop = handlers.onStop ?? (() => undefined);
+  const onAnswerApproval = handlers.onAnswerApproval ?? (() => undefined);
+  const onUpdateApprovalNote = handlers.onUpdateApprovalNote ?? (() => undefined);
+  const onSetApprovalTimerPaused = handlers.onSetApprovalTimerPaused ?? (() => undefined);
+  const onUpdateApprovalRemaining = handlers.onUpdateApprovalRemaining ?? (() => undefined);
   const view = render(
     <ChatView
       state={store.getState()}
@@ -28,6 +44,10 @@ function renderChat(
       onRetry={onRetry}
       onStop={onStop}
       onOpenSettings={() => undefined}
+      onAnswerApproval={onAnswerApproval}
+      onUpdateApprovalNote={onUpdateApprovalNote}
+      onSetApprovalTimerPaused={onSetApprovalTimerPaused}
+      onUpdateApprovalRemaining={onUpdateApprovalRemaining}
     />,
   );
   const unsubscribe = store.subscribe((state) =>
@@ -38,6 +58,10 @@ function renderChat(
         onRetry={onRetry}
         onStop={onStop}
         onOpenSettings={() => undefined}
+        onAnswerApproval={onAnswerApproval}
+        onUpdateApprovalNote={onUpdateApprovalNote}
+        onSetApprovalTimerPaused={onSetApprovalTimerPaused}
+        onUpdateApprovalRemaining={onUpdateApprovalRemaining}
       />,
     ),
   );
@@ -127,6 +151,10 @@ describe('ChatView', () => {
         onRetry={() => undefined}
         onStop={() => undefined}
         onOpenSettings={onOpenSettings}
+        onAnswerApproval={() => undefined}
+        onUpdateApprovalNote={() => undefined}
+        onSetApprovalTimerPaused={() => undefined}
+        onUpdateApprovalRemaining={() => undefined}
       />,
     );
 

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 
 import type { ChatStoreState, UiMessage } from '../../state/chat-store.js';
+import { ApprovalBanner } from './ApprovalBanner.js';
 
 export interface ChatViewProps {
   state: ChatStoreState;
@@ -9,6 +10,18 @@ export interface ChatViewProps {
   onRetry: () => void;
   onStop: () => void;
   onOpenSettings: () => void;
+  /** Stage 2a: answer a pending approval request. */
+  onAnswerApproval: (
+    requestId: string,
+    decision: 'approve' | 'deny' | 'defer',
+    note?: string,
+  ) => void;
+  /** Stage 2a: update the note draft for a pending approval. */
+  onUpdateApprovalNote: (requestId: string, note: string) => void;
+  /** Stage 2a: pause or resume the countdown timer for a pending approval. */
+  onSetApprovalTimerPaused: (requestId: string, paused: boolean) => void;
+  /** Stage 2a: update the remaining time for a pending approval (called by countdown tick). */
+  onUpdateApprovalRemaining: (requestId: string, remainingMs: number) => void;
 }
 
 /**
@@ -164,6 +177,10 @@ export function ChatView({
   onRetry,
   onStop,
   onOpenSettings,
+  onAnswerApproval,
+  onUpdateApprovalNote,
+  onSetApprovalTimerPaused,
+  onUpdateApprovalRemaining,
 }: ChatViewProps): React.ReactNode {
   const [draft, setDraft] = useState('');
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -179,6 +196,28 @@ export function ChatView({
       node.scrollTop = node.scrollHeight;
     }
   }, [state.messages]);
+
+  // Stage 2a: countdown timer for pending approvals.
+  // Ticks every second, updates remaining time, and pauses when the timer is paused.
+  useEffect(() => {
+    if (state.pendingApprovals.length === 0) return;
+
+    const interval = setInterval(() => {
+      for (const approval of state.pendingApprovals) {
+        // Skip if the timer is paused for this approval.
+        if (approval.timerPaused) continue;
+
+        // Skip if there's no expiry (indefinite).
+        if (approval.expiresAt === null) continue;
+
+        // Compute remaining time.
+        const remaining = approval.expiresAt - Date.now();
+        onUpdateApprovalRemaining(approval.requestId, remaining);
+      }
+    }, 1000);
+
+    return () => clearInterval(interval);
+  }, [state.pendingApprovals, onUpdateApprovalRemaining]);
 
   const submit = (): void => {
     const text = draft.trim();
@@ -210,6 +249,21 @@ export function ChatView({
       </header>
 
       {state.error && <ErrorBanner error={state.error} onDismiss={() => undefined} />}
+
+      {/* Stage 2a: inline approval banners, shown above the messages. */}
+      {state.pendingApprovals.length > 0 && (
+        <div className="approval-banners" data-testid="approval-banners">
+          {state.pendingApprovals.map((approval) => (
+            <ApprovalBanner
+              key={approval.requestId}
+              approval={approval}
+              onAnswer={(decision) => onAnswerApproval(approval.requestId, decision, approval.note)}
+              onNoteChange={(note) => onUpdateApprovalNote(approval.requestId, note)}
+              onTimerPause={(paused) => onSetApprovalTimerPaused(approval.requestId, paused)}
+            />
+          ))}
+        </div>
+      )}
 
       <div className="messages" ref={scrollRef}>
         {state.messages.length === 0 && (

@@ -70,6 +70,16 @@ export function App({ store }: AppProps): React.ReactNode {
         onRetry={() => void store.retry()}
         onStop={() => void store.stop()}
         onOpenSettings={() => setSettingsOpen(true)}
+        onAnswerApproval={(requestId, decision, note) =>
+          void store.answerApproval(requestId, decision, note)
+        }
+        onUpdateApprovalNote={(requestId, note) => store.updateApprovalNote(requestId, note)}
+        onSetApprovalTimerPaused={(requestId, paused) =>
+          store.setApprovalTimerPaused(requestId, paused)
+        }
+        onUpdateApprovalRemaining={(requestId, remainingMs) =>
+          store.updateApprovalRemaining(requestId, remainingMs)
+        }
       />
       {settingsOpen && (
         <SettingsForm

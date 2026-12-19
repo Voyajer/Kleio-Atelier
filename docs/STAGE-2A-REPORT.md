@@ -105,7 +105,7 @@ the approval request model and echo tool already existed from earlier work.
 - **Stop during a pending approval** (STAGE-2.md's explicit test case): the
   cancellation path is covered by the registry tests (`cancelAll` → deny with
   `cancelled: emergency stop`, and the echo tool reporting `cancelled`), but no
-  test drives a *live* approval request through `emergencyStop()` because the
+  test drives a _live_ approval request through `emergencyStop()` because the
   service's approval registry is internal and no tool path is wired to it yet
   (that is part 2b). The unit-level coverage is honest about this gap.
 - **Ctrl-C to terminals**: not implemented, by design — the terminal manager
@@ -129,7 +129,7 @@ the approval request model and echo tool already existed from earlier work.
 ## Open problems
 
 - The stale-socket replacement unlinks any existing file at the path. If a
-  *second* Kleio instance were running, its live socket would be replaced and
+  _second_ Kleio instance were running, its live socket would be replaced and
   the first instance's socket would silently stop working. Stage 2 does not
   require multi-instance detection; noted for later (a lockfile or pid check
   would close it).

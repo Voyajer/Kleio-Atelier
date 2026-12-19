@@ -73,6 +73,29 @@ export interface UiMessage {
   failed?: MessageFailure;
 }
 
+/**
+ * Stage 2a: a pending approval request as shown in the UI.
+ * Mirrors the `approval-requested` event fields plus UI state (note draft,
+ * whether the timer is paused, and remaining time in milliseconds).
+ */
+export interface PendingApprovalUi {
+  requestId: string;
+  agentId: string;
+  chatId: string;
+  tool: string;
+  summary: string;
+  exactAction: string;
+  justification?: string;
+  /** Epoch milliseconds, or null for "no expiry". */
+  expiresAt: number | null;
+  /** Whether the timer is paused (user typing or hovering). */
+  timerPaused: boolean;
+  /** Remaining milliseconds at the last render; recomputed by the countdown. */
+  remainingMs: number | null;
+  /** The optional response note the user has typed. */
+  note: string;
+}
+
 export interface ChatStoreState {
   messages: UiMessage[];
   /** True between sending a message and the turn finishing. */
@@ -104,6 +127,12 @@ export interface ChatStoreState {
         outputTokens?: number;
       }
     | undefined;
+  /**
+   * Stage 2a: pending approval requests, oldest first. The UI renders these
+   * inline in the chat view with Approve/Deny/Defer buttons and a countdown.
+   * Empty when no approvals are waiting.
+   */
+  pendingApprovals: PendingApprovalUi[];
 }
 
 /**
@@ -123,6 +152,8 @@ export class ChatStore {
     // exactly that — never "not reached".
     probeStatus: 'unchecked',
     lastUsage: undefined,
+    // Stage 2a: no approvals pending yet.
+    pendingApprovals: [],
   };
 
   private readonly listeners = new Set<(state: ChatStoreState) => void>();
@@ -272,6 +303,28 @@ export class ChatStore {
           running: false,
         });
         break;
+
+      case 'approval-requested': {
+        // Stage 2a: a tool is asking for approval. Add it to the pending list
+        // so the UI can render the inline approval box with countdown.
+        const approval: PendingApprovalUi = {
+          requestId: event.requestId,
+          agentId: event.agentId,
+          chatId: event.chatId,
+          tool: event.tool,
+          summary: event.summary,
+          exactAction: event.exactAction,
+          ...(event.justification !== undefined ? { justification: event.justification } : {}),
+          expiresAt: event.expiresAt,
+          timerPaused: false,
+          remainingMs: event.expiresAt !== null ? event.expiresAt - Date.now() : null,
+          note: '',
+        };
+        this.set({
+          pendingApprovals: [...this.state.pendingApprovals, approval],
+        });
+        break;
+      }
     }
   }
 
@@ -427,6 +480,81 @@ export class ChatStore {
       this.recordFailure(result);
     }
     return result;
+  }
+
+  /**
+   * Stage 2a: answer a pending approval request. Sends the `answer-approval`
+   * command with the decision and optional note. On success, removes the
+   * request from the pending list. On error, records the failure.
+   */
+  async answerApproval(
+    requestId: string,
+    decision: 'approve' | 'deny' | 'defer',
+    note?: string,
+  ): Promise<CommandResult> {
+    const result = await this.connection.send({
+      type: 'answer-approval',
+      agentId: this.agentId,
+      chatId: this.chatId,
+      requestId,
+      decision,
+      ...(note !== undefined && note.length > 0 ? { note } : {}),
+    });
+
+    // On success, remove from pending list. The core will emit further events
+    // (like message-completed) when the tool runs or is denied.
+    if (result.ok) {
+      const updated = this.state.pendingApprovals.filter((a) => a.requestId !== requestId);
+      this.set({ pendingApprovals: updated });
+    } else {
+      this.recordFailure(result);
+    }
+
+    return result;
+  }
+
+  /**
+   * Stage 2a: update the note draft for a pending approval. Called by the UI
+   * as the user types in the response-note field.
+   */
+  updateApprovalNote(requestId: string, note: string): void {
+    const updated = this.state.pendingApprovals.map((approval) =>
+      approval.requestId === requestId ? { ...approval, note } : approval,
+    );
+    this.set({ pendingApprovals: updated });
+  }
+
+  /**
+   * Stage 2a: pause or resume the countdown timer for a pending approval.
+   * Paused when the user is typing in the note field or hovering over the banner.
+   */
+  setApprovalTimerPaused(requestId: string, paused: boolean): void {
+    const updated = this.state.pendingApprovals.map((approval) =>
+      approval.requestId === requestId ? { ...approval, timerPaused: paused } : approval,
+    );
+    this.set({ pendingApprovals: updated });
+  }
+
+  /**
+   * Stage 2a: update the remaining time for a pending approval. Called by the
+   * countdown tick. When the timer expires (remainingMs <= 0), the request is
+   * deferred automatically (never denied, per DESIGN.md §7).
+   */
+  updateApprovalRemaining(requestId: string, remainingMs: number): void {
+    const approval = this.state.pendingApprovals.find((a) => a.requestId === requestId);
+    if (!approval) return;
+
+    // Timer expired: defer, never deny (DESIGN.md §7).
+    if (remainingMs <= 0 && approval.expiresAt !== null) {
+      // Fire-and-forget the defer decision. The core will handle it.
+      void this.answerApproval(requestId, 'defer');
+      return;
+    }
+
+    const updated = this.state.pendingApprovals.map((a) =>
+      a.requestId === requestId ? { ...a, remainingMs } : a,
+    );
+    this.set({ pendingApprovals: updated });
   }
 
   /** Load settings and current state from the core. */

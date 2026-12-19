@@ -509,3 +509,145 @@ button.danger {
 .probe-bad {
   color: var(--muted);
 }
+
+/* Stage 2a: approval banners */
+.approval-banners {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 0 16px 12px;
+}
+
+.approval-banner {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.approval-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 13px;
+}
+
+.approval-tool {
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.approval-timer {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.approval-exact-action {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.approval-action-text {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 8px;
+  margin: 0;
+  font-family: monospace;
+  font-size: 13px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.approval-summary {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.approval-justification {
+  background: var(--panel-2);
+  border-left: 3px solid var(--accent);
+  padding: 8px 12px;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.approval-note-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.approval-note-field label {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.approval-note-field textarea {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 8px;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 13px;
+  resize: vertical;
+  min-height: 50px;
+}
+
+.approval-note-field textarea:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.approval-buttons {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
+.approval-buttons button {
+  padding: 8px 16px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--panel-2);
+  color: var(--text);
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.approval-buttons button:hover {
+  background: var(--border);
+}
+
+.approval-approve {
+  border-color: var(--ok);
+  color: var(--ok);
+}
+
+.approval-approve:hover {
+  background: rgba(158, 206, 106, 0.15);
+}
+
+.approval-deny {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.approval-deny:hover {
+  background: rgba(247, 118, 142, 0.15);
+}
+
+.approval-defer {
+  border-color: var(--muted);
+}
+
+.approval-defer:hover {
+  background: var(--border);
+}
