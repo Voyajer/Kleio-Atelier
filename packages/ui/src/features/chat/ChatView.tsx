@@ -9,7 +9,19 @@ export interface ChatViewProps {
   onOpenSettings: () => void;
 }
 
-/** One message bubble. Reasoning stays collapsed until opened. */
+/**
+ * One message bubble. Reasoning stays collapsed until opened.
+ *
+ * The class names here are the ones `apps/desktop/src/renderer/styles.css`
+ * defines. Stage 1.6 item 5 found the two lists had diverged — the component
+ * emitted `.messages`, `.empty`, `.composer`, `.error-banner`, `.reasoning-text`
+ * and `.message-content` while the stylesheet defined `.chat-messages`,
+ * `.chat-empty`, `.chat-composer`, `.banner` and nothing at all for the last
+ * three — which is why the chat scroller had no `flex: 1` / `min-height: 0` /
+ * `overflow` and a long line could widen the window. The component's names won,
+ * because they are the ones the tests and the DOM already assert; the stylesheet
+ * was brought in line and the stale aliases are gone.
+ */
 function MessageBubble({ message }: { message: UiMessage }): React.ReactNode {
   const [open, setOpen] = useState(false);
 
@@ -26,7 +38,12 @@ function MessageBubble({ message }: { message: UiMessage }): React.ReactNode {
           >
             {open ? 'Hide reasoning' : 'Show reasoning'}
           </button>
-          {open && <pre className="reasoning-text">{message.reasoning}</pre>}
+          {open && (
+            // The reasoning body is its own scrolling box: a long line wraps
+            // inside the bubble and a long block scrolls inside this max-height
+            // instead of pushing the conversation out of view (item 5).
+            <pre className="reasoning-text">{message.reasoning}</pre>
+          )}
         </div>
       )}
       <div className="message-content">

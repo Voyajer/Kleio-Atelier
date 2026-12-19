@@ -181,3 +181,119 @@ describe('ChatView', () => {
     expect(onOpenSettings).toHaveBeenCalledOnce();
   });
 });
+
+/**
+ * Stage 1.6 item 5 — the wrapping contract, asserted on the half jsdom CAN
+ * check.
+ *
+ * jsdom 31 has no layout engine: every `getBoundingClientRect()` is zeros and
+ * there is no hit testing, so nothing here can say whether a line actually
+ * wrapped or how wide a box is. What jsdom CAN check, and what the defect
+ * actually turned on, is that the element carrying the text is the one the
+ * stylesheet's wrapping rules are written against — the class name — and that
+ * the text reaches the DOM intact rather than being truncated on the way.
+ *
+ * The declarations themselves are asserted in
+ * `apps/desktop/src/renderer/chat-layout.test.ts`, which reads the real
+ * stylesheet from disk, because DESIGN.md §3 forbids `ui` from importing the
+ * desktop renderer.
+ */
+describe('ChatView reasoning wrapping (item 5)', () => {
+  afterEach(cleanup);
+
+  /**
+   * Render a ChatView driven by a scripted reasoning stream and wait until the
+   * toggle exists. Returns the store and a teardown that removes the listeners
+   * BEFORE the tree is unmounted, so a late event cannot re-render a root that
+   * `cleanup` has already torn down.
+   */
+  async function withReasoning(reasoningChunks: string[]) {
+    const { store } = setup({ reasoningChunks, replyChunks: ['answer'] });
+    const view = render(
+      <ChatView
+        state={store.getState()}
+        onSend={() => undefined}
+        onStop={() => undefined}
+        onOpenSettings={() => undefined}
+      />,
+    );
+    const unsubscribe = store.subscribe((state) =>
+      view.rerender(
+        <ChatView
+          state={state}
+          onSend={() => undefined}
+          onStop={() => undefined}
+          onOpenSettings={() => undefined}
+        />,
+      ),
+    );
+    await store.send('go');
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Show reasoning' })).toBeTruthy();
+    });
+    return { store, unsubscribe: () => unsubscribe() };
+  }
+
+  it('puts the reasoning text in an element carrying the wrapping class', async () => {
+    const { unsubscribe } = await withReasoning(['a long line of thinking']);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Show reasoning' }));
+    const body = screen.getByText('a long line of thinking');
+    // The class the stylesheet's `.reasoning-text` rule is written against. If
+    // this name drifts away from styles.css the wrapping silently stops
+    // applying, which is exactly the divergence item 5 found.
+    expect(body.className).toBe('reasoning-text');
+    expect(body.tagName).toBe('PRE');
+    unsubscribe();
+  });
+
+  it('renders a long reasoning line in full, with nothing truncated', async () => {
+    // 5000 characters with NO whitespace: the hard case. A line of ordinary
+    // words would wrap at a space even with no wrapping rule at all, so it
+    // would prove nothing about the declarations.
+    const run = 'Qwen3TokenRun'.repeat(500).slice(0, 5000);
+    expect(run).toHaveLength(5000);
+    expect(/\s/.test(run)).toBe(false);
+
+    const { unsubscribe } = await withReasoning([run]);
+    fireEvent.click(screen.getByRole('button', { name: 'Show reasoning' }));
+
+    const body = screen.getByText(run);
+    // The whole run, character for character, in the DOM. Not sliced, not
+    // ellipsed, not clipped by a `text-overflow` — the element holds all of it
+    // and the CSS is what makes it wrap and scroll.
+    expect(body.textContent).toBe(run);
+    expect(body.textContent).toHaveLength(5000);
+    // And it is the scrolling, wrapping box rather than some other node.
+    expect(body.className).toBe('reasoning-text');
+    unsubscribe();
+  });
+  it('keeps the reasoning in its own scrolling box, not the window', async () => {
+    // Two deltas, because the point is that they land in ONE box: if each delta
+    // got its own element, a long reasoning would be a run of small scrollers
+    // instead of one scrollable block.
+    const { unsubscribe } = await withReasoning(['first thought', 'second thought']);
+    fireEvent.click(screen.getByRole('button', { name: 'Show reasoning' }));
+
+    // The two deltas are concatenated into one text node, so the body holds the
+    // whole reasoning rather than a child per delta.
+    const body = screen.getByText('first thoughtsecond thought');
+    // The reasoning body is a SIBLING of the toggle, inside `.reasoning`, and
+    // the conversation scroller is an ANCESTOR of it. That arrangement is what
+    // lets one long reasoning block scroll inside the bubble: the scroller is
+    // `.reasoning-text` itself (max-height + overflow-y in styles.css), and the
+    // conversation has `.messages` above it. If the body WERE the conversation
+    // element, one long block would push everything else out of view.
+    const container = body.parentElement;
+    expect(container?.className).toBe('reasoning');
+    expect(container?.parentElement?.className).toBe('message message-assistant');
+    // Exactly one reasoning body per message, so the scroller is unambiguous.
+    expect(container?.parentElement?.querySelectorAll('.reasoning-text')).toHaveLength(1);
+
+    // The conversation scroller exists and wraps the bubble.
+    const scroller = document.querySelector('.messages');
+    expect(scroller).toBeTruthy();
+    expect(scroller?.contains(body)).toBe(true);
+    unsubscribe();
+  });
+});

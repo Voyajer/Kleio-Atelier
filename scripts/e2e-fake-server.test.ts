@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
-import { createFakeServer } from './e2e-fake-server.js';
+import { createFakeServer, unbrokenRun } from './e2e-fake-server.js';
 
 /**
  * Tests for the e2e fake server itself. The point of the server is to be run
@@ -14,14 +14,20 @@ const BASE = `http://127.0.0.1:${PORT}`;
 
 type Options = Parameters<typeof createFakeServer>[0];
 
-/** Servers under test live on these ports; the suite's own is 8799. */
-const TEST_PORTS = [8810, 8811, 8812] as const;
+/**
+ * Servers under test live on these ports; the suite's own is 8799. Six, because
+ * the restriction tests and the long-line tests each start their own servers
+ * and reusing a port between them would make a leaked socket look like a
+ * failure of the code under test.
+ */
+const TEST_PORTS = [8810, 8811, 8812, 8813, 8814, 8815] as const;
 
 function options(overrides: Partial<Options> = {}): Options {
   return {
     port: PORT,
     delayMs: 0,
     chunks: 3,
+    longLine: 0,
     rejectStreamOptions: 'off',
     requireAuth: false,
     routes: 'both',
@@ -330,5 +336,68 @@ describe('route restriction modes (item 3)', () => {
     // two cases above would pass for the wrong reason.
     const base = await start({}, TEST_PORTS[2]);
     expect(await statusesOf(base)).toEqual([200, 200, 200, 200]);
+  });
+});
+
+/**
+ * Stage 1.6 item 5. The wrapping fix is about a line with NO break
+ * opportunity, and no existing stream produces one: every reasoning delta here
+ * is a short word. `--long-line` adds that input so the real-window check can
+ * exercise the hard case. These tests prove the flag actually produces it.
+ */
+describe('the unbroken long line (item 5)', () => {
+  /** Every reasoning string in the stream, in order, as a client concatenates them. */
+  async function reasoningOf(base: string): Promise<string[]> {
+    const response = await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'x', messages: [], stream: true }),
+    });
+    expect(response.status).toBe(200);
+    const text = await response.text();
+    return text
+      .split('\n')
+      .filter((line) => line.startsWith('data:') && !line.includes('[DONE]'))
+      .map((line) => line.slice(5).trim())
+      .filter((payload) => payload.startsWith('{'))
+      .map((payload) => JSON.parse(payload) as { choices?: { delta?: { reasoning?: unknown } }[] })
+      .flatMap((chunk) => chunk.choices ?? [])
+      .map((choice) => choice.delta?.reasoning)
+      .filter((value): value is string => typeof value === 'string');
+  }
+
+  it('builds a run of exactly the requested length with no whitespace in it', () => {
+    const run = unbrokenRun(5000);
+    expect(run).toHaveLength(5000);
+    // The whole point: no space, tab, newline, or any other whitespace. A run
+    // with a space in it would wrap at the space and prove nothing.
+    expect(/\s/.test(run)).toBe(false);
+    // And it is not one collapsed character repeated in a way a reader might
+    // normalise away — the pattern is visible, so a break point is locatable.
+    expect(new Set(run).size).toBeGreaterThan(1);
+  });
+
+  it('streams the unbroken run as the FIRST reasoning delta when --long-line is set', async () => {
+    const base = await start({ longLine: 5000, chunks: 2 }, TEST_PORTS[3]);
+    const reasoning = await reasoningOf(base);
+
+    expect(reasoning).toHaveLength(6);
+    // FIRST, so the failure is visible immediately rather than after a screen
+    // of ordinary text.
+    expect(reasoning[0]).toHaveLength(5000);
+    expect(/\s/.test(reasoning[0] ?? '')).toBe(false);
+    // The short deltas are unchanged after it, so the existing item-5 ordering
+    // assertion (both-fields delta, then content) still holds.
+    expect(reasoning.slice(1).join('')).toBe('Thinking about the question first.Now the answer:');
+  });
+
+  it('streams the normal short reasoning when --long-line is not set (the control)', async () => {
+    const base = await start({ chunks: 2 }, TEST_PORTS[4]);
+    const reasoning = await reasoningOf(base);
+
+    // Five deltas, none of them long: without this control the test above
+    // could pass for a server that always emits the long line.
+    expect(reasoning).toHaveLength(5);
+    expect(Math.max(...reasoning.map((value) => value.length))).toBeLessThan(100);
   });
 });

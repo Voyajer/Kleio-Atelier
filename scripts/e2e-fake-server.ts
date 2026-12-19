@@ -30,6 +30,15 @@
  *   --port <n>            listen port.            KLEIO_E2E_PORT          (default 8791)
  *   --delay <ms>          pause between chunks.   KLEIO_E2E_DELAY_MS      (default 400)
  *   --chunks <n>          content deltas.         KLEIO_E2E_CHUNKS        (default 24)
+ *   --long-line <n>       stream ONE reasoning delta of `n` characters with
+ *                         no whitespace anywhere in it (stage 1.6 item 5).
+ *                         The hard case for a wrapping bug: there is no break
+ *                         opportunity, so a box that only says
+ *                         `overflow-wrap: break-word` — or nothing at all —
+ *                         widens the page instead of wrapping. Default 0
+ *                         (off), so every existing end-to-end run is
+ *                         unchanged. `n` must be a positive integer.
+ *                         KLEIO_E2E_LONG_LINE
  *   --reject-stream-options
  *                         answer 400 to a request that carries `stream_options`
  *                         so the client's exactly-once retry (item 6) runs
@@ -74,7 +83,6 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
  * one retry is never observable.
  */
 export type RouteMode = 'both' | 'v1' | 'root';
-
 /** The knobs, all of them settable from the command line or the environment. */
 interface Options {
   port: number;
@@ -82,6 +90,12 @@ interface Options {
   delayMs: number;
   /** How many content deltas to stream. */
   chunks: number;
+  /**
+   * Length of the single unbroken reasoning delta to prepend (stage 1.6
+   * item 5), or 0 for the normal short reasoning. The line contains no
+   * whitespace at all, so it is the hardest input a wrapping rule can meet.
+   */
+  longLine: number;
   /** Refuse `stream_options` on every request, or only the first. */
   rejectStreamOptions: 'off' | 'once' | 'always';
   /** Require a Bearer token on every route. */
@@ -178,6 +192,23 @@ function parseRouteMode(argv: string[], env: string): RouteMode | undefined {
   return raw as RouteMode;
 }
 
+/**
+ * Parse `--long-line`, falling back to the environment and then to 0 (off).
+ *
+ * Like `--routes`, an unusable value is an ERROR rather than a silent default:
+ * a run that meant `--long-line 5000` and typo'd it must not quietly stream the
+ * short reasoning, where the wrapping behaviour under test is invisible.
+ */
+function parseLongLine(argv: string[], env: string): number {
+  const raw = flag(argv, '--long-line', env);
+  if (raw === undefined) return 0;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isInteger(parsed) || parsed < 0 || String(parsed) !== raw.trim()) {
+    throw new Error(`--long-line must be a non-negative integer (got "${raw}"); refusing to guess`);
+  }
+  return parsed;
+}
+
 function parseOptions(argv: string[]): Options {
   const portRaw = flag(argv, '--port', 'KLEIO_E2E_PORT');
   const delayRaw = flag(argv, '--delay', 'KLEIO_E2E_DELAY_MS');
@@ -193,6 +224,7 @@ function parseOptions(argv: string[]): Options {
     port: portRaw === undefined ? 8791 : Number.parseInt(portRaw, 10),
     delayMs: delayRaw === undefined ? 400 : Number.parseInt(delayRaw, 10),
     chunks: chunksRaw === undefined ? 24 : Number.parseInt(chunksRaw, 10),
+    longLine: parseLongLine(argv, 'KLEIO_E2E_LONG_LINE'),
     rejectStreamOptions,
     requireAuth: boolFlag(argv, '--auth', 'KLEIO_E2E_AUTH'),
     routes: parseRouteMode(argv, 'KLEIO_E2E_ROUTES') ?? 'both',
@@ -229,10 +261,36 @@ function authorised(request: IncomingMessage, options: Options): boolean {
 }
 
 /**
+ * A single run of `length` characters with NO whitespace anywhere in it
+ * (stage 1.6 item 5).
+ *
+ * The point is the absence of a break opportunity: a line of ordinary words
+ * wraps at a space even in a box with no wrapping rule at all, so it proves
+ * nothing. A 5000-character token run only wraps if the box says so
+ * (`overflow-wrap: anywhere`), and otherwise forces the page sideways — which
+ * is exactly the defect this item fixes.
+ *
+ * The characters are printable ASCII with no space, tab or newline, so the run
+ * survives JSON encoding and an SSE line intact.
+ */
+export function unbrokenRun(length: number): string {
+  // A repeating pattern rather than one repeated character: a browser or a
+  // screenshot can show WHERE it broke, and a reader that collapses runs would
+  // be visible rather than looking correct.
+  const pattern = 'Qwen3TokenRun';
+  let run = '';
+  while (run.length < length) {
+    run += pattern;
+  }
+  return run.slice(0, length);
+}
+
+/**
  * Build the SSE frames for one reply.
  *
  * Order matters and is the point of the whole stream:
- * 1. reasoning-only deltas,
+ * 1. reasoning-only deltas — preceded by ONE unbroken line when `--long-line`
+ *    is set (stage 1.6 item 5),
  * 2. ONE delta carrying BOTH `reasoning` and `content` — reasoning first —
  *    which is the item-5 regression: a reader that assigns one field over the
  *    other loses half of it,
@@ -253,7 +311,12 @@ function buildFrames(options: Options): string[] {
     );
   };
 
-  // 1. Reasoning only.
+  // 1. Reasoning only. The unbroken line comes FIRST, so it is the first thing
+  //    the UI has to lay out and the failure is visible immediately rather than
+  //    after a screenful of normal text.
+  if (options.longLine > 0) {
+    push({ role: 'assistant', content: null, reasoning: unbrokenRun(options.longLine) });
+  }
   for (const word of ['Thinking about', ' the', ' question', ' first.']) {
     push({ role: 'assistant', content: null, reasoning: word });
   }
@@ -439,6 +502,12 @@ function main(): void {
     console.log(`[fake]   routes served: ${options.routes}`);
     console.log(`[fake]   /props at the server root (llama.cpp style), n_ctx=16384`);
     console.log(`[fake]   ${options.chunks} content deltas, ${options.delayMs}ms apart`);
+    console.log(
+      options.longLine > 0
+        ? `[fake]   unbroken reasoning line: ${options.longLine} chars, no whitespace ` +
+            '(item 5 — the wrapping hard case)'
+        : '[fake]   unbroken reasoning line: off',
+    );
     console.log(`[fake]   reject stream_options: ${options.rejectStreamOptions}`);
     console.log(`[fake]   require auth: ${String(options.requireAuth)}`);
   });

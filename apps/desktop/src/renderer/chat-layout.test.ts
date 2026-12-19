@@ -1,0 +1,240 @@
+// @vitest-environment node
+/**
+ * The chat's wrapping and scrolling contract, checked against the stylesheet
+ * that implements it (stage 1.6 item 5).
+ *
+ * The user-visible defect was a horizontal scrollbar on the window when a
+ * reasoning line got long. The cause was NOT a missing wrapping rule in the
+ * abstract — it was that `ChatView` and `styles.css` had drifted apart: the
+ * component emitted `.messages`, `.empty`, `.composer`, `.error-banner`,
+ * `.reasoning-text` and `.message-content`, while the stylesheet defined
+ * `.chat-messages`, `.chat-empty`, `.chat-composer`, `.banner` and nothing at
+ * all for the last three. So the element that actually holds the reasoning text
+ * carried no `overflow`, no `max-height` and no wrapping declaration of its
+ * own, and the conversation scroller had no `flex: 1` / `min-height: 0`.
+ *
+ * jsdom computes no geometry and has no hit testing, so nothing here can prove
+ * a line wrapped or that a scrollbar is absent. What these tests prove is that
+ * the declarations the geometry depends on are present, on the selectors the
+ * component actually renders, and coherent — so a regression in the CSS fails
+ * here even though nothing in the DOM changed. This is the same pattern as
+ * `settings-layout.test.ts`, for the same reason: DESIGN.md §3 forbids `ui`
+ * from importing the desktop renderer, so the assertions live next to the
+ * stylesheet.
+ *
+ * The DOM half — that the text element really carries `reasoning-text` and
+ * holds the whole 5000-character run — is in
+ * `packages/ui/src/features/chat/chat-view.test.tsx`.
+ */
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+
+import { describe, expect, it } from 'vitest';
+
+const stylesheetPath = fileURLToPath(new URL('./styles.css', import.meta.url));
+const stylesheet = readFileSync(stylesheetPath, 'utf8');
+/**
+ * Every rule in the file as `{ selector list, declarations }`, with comments
+ * and newlines stripped.
+ *
+ * Parsed rather than searched with `indexOf` because a selector can be one
+ * member of a list (`.composer .send, .composer .stop { … }`) and a naive
+ * `selector {` search would miss it and report a false failure.
+ *
+ * Comments are removed FIRST: a `/* … { … }` comment would otherwise be
+ * mistaken for a rule body, and this stylesheet documents itself at length.
+ */
+interface Rule {
+  selectors: string[];
+  declarations: string[];
+}
+
+const withoutComments = stylesheet.replace(/\/\*[\s\S]*?\*\//g, '');
+
+const rules: Rule[] = [...withoutComments.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((match) => ({
+  selectors: (match[1] ?? '')
+    .split(',')
+    .map((part) => part.trim().replace(/\s+/g, ' '))
+    .filter((part) => part.length > 0),
+  declarations: (match[2] ?? '')
+    .split(';')
+    .map((declaration) => declaration.trim().replace(/\s+/g, ' '))
+    .filter((declaration) => declaration.length > 0),
+}));
+
+/** The declarations of the FIRST rule that lists `selector`, spaces collapsed. */
+function rule(selector: string): string[] {
+  const found = rules.find((entry) => entry.selectors.includes(selector));
+  if (!found) throw new Error(`no rule for ${selector} in styles.css`);
+  return found.declarations;
+}
+
+function has(selector: string, declaration: string): boolean {
+  return rule(selector).includes(declaration);
+}
+
+/** True when some rule's selector list contains `selector`. */
+function definesRule(selector: string): boolean {
+  return rules.some((entry) => entry.selectors.includes(selector));
+}
+
+/** Every selector of every rule that carries a declaration STARTING WITH `property`. */
+function selectorsWith(property: string): string[] {
+  return rules
+    .filter((entry) =>
+      entry.declarations.some((declaration) => declaration.startsWith(`${property}:`)),
+    )
+    .flatMap((entry) => entry.selectors);
+}
+
+/**
+ * Every class `ChatView.tsx` renders on the chat side, as it appears in
+ * `styles.css`. Kept here as the single list both directions of the divergence
+ * check read, so the two cannot drift from each other.
+ *
+ * `status-<state>`, `error-<code>` and `message-<role>` are state modifiers the
+ * component also emits; they carry no rule of their own by design and are not
+ * listed.
+ */
+const CHAT_SELECTORS = [
+  '.chat-view',
+  '.chat-header',
+  '.messages',
+  '.empty',
+  '.message',
+  '.message-user',
+  '.message-assistant',
+  '.message-role',
+  '.reasoning',
+  '.reasoning-toggle',
+  '.reasoning-text',
+  '.message-content',
+  '.composer',
+  '.composer textarea',
+  '.composer .send',
+  '.composer .stop',
+  '.error-banner',
+  '.error-banner button',
+  '.error-hint',
+  '.status',
+  '.cursor',
+];
+
+describe('chat wrapping and scrolling (item 5)', () => {
+  it('gives the reasoning body its own wrapping and scrolling declarations', () => {
+    // The element that carries the model's thinking. Every declaration here is
+    // load-bearing:
+    //  - `white-space: pre-wrap` keeps the model's line breaks AND wraps at the
+    //    box edge. It is a `<pre>`, so the UA stylesheet's `white-space: pre`
+    //    would otherwise win and the line would overflow.
+    //  - `overflow-wrap: anywhere` breaks inside a word that has no break
+    //    opportunity — an unbroken token run — and, unlike `break-word`,
+    //    contributes to intrinsic sizing so the box does not grow to the run's
+    //    width.
+    //  - `max-height` + `overflow-y: auto` is the vertical scroll: one long
+    //    reasoning block scrolls inside the bubble instead of pushing the
+    //    conversation out of view.
+    //  - `overflow-x: hidden` is the backstop that keeps a stray wide line from
+    //    widening the container.
+    //  - `min-width`/`min-height: 0` let the box shrink, or the max-height is
+    //    never reached.
+    expect(has('.reasoning-text', 'white-space: pre-wrap')).toBe(true);
+    expect(has('.reasoning-text', 'overflow-wrap: anywhere')).toBe(true);
+    expect(has('.reasoning-text', 'max-height: 12em')).toBe(true);
+    expect(has('.reasoning-text', 'overflow-y: auto')).toBe(true);
+    expect(has('.reasoning-text', 'overflow-x: hidden')).toBe(true);
+    expect(has('.reasoning-text', 'min-width: 0')).toBe(true);
+    expect(has('.reasoning-text', 'min-height: 0')).toBe(true);
+    // The UA `<pre>` margin would add space the max-height does not account for.
+    expect(has('.reasoning-text', 'margin: 0')).toBe(true);
+  });
+
+  it('makes the reasoning body the scrolling element, so the window need not scroll', () => {
+    // The reasoning body must carry a max-height, and it must be the ONLY chat
+    // box that does: two competing chat scrollers would each claim a slice of
+    // the bubble and neither would be the element the arrangement assumes.
+    // (`.settings-form` also carries a max-height — item 4 — and is a different
+    // overlay entirely, so it is filtered out rather than treated as a
+    // competing chat scroller.)
+    const chatMaxHeights = selectorsWith('max-height').filter((selector) =>
+      CHAT_SELECTORS.includes(selector),
+    );
+    expect(chatMaxHeights).toEqual(['.reasoning-text']);
+    // The bubble itself must NOT scroll: if it did, the toggle button would be
+    // part of the scrolling content and would leave the view — the same failure
+    // mode as the settings footer in item 4.
+    expect(has('.message', 'overflow-y')).toBe(false);
+    expect(has('.reasoning', 'overflow-y')).toBe(false);
+    // And the reasoning body must not be `overflow: hidden` alone, which would
+    // clip the rest of a long block with no way to reach it.
+    expect(has('.reasoning-text', 'overflow-y: auto')).toBe(true);
+  });
+
+  it('lets the bubble shrink instead of growing to its content', () => {
+    // A flex item refuses to shrink below its content's min-content size. A
+    // 5000-character unbroken run has a very large min-content width, so
+    // without `min-width: 0` the bubble would be forced wider than the
+    // container and push the page sideways — this is the horizontal defect.
+    expect(has('.message', 'min-width: 0')).toBe(true);
+    expect(has('.message', 'max-width: 80%')).toBe(true);
+    // The wrapping declarations are on the bubble too, so the reply body and
+    // anything else inside inherits them.
+    expect(has('.message', 'white-space: pre-wrap')).toBe(true);
+    expect(has('.message', 'overflow-wrap: anywhere')).toBe(true);
+    // The reply body states its own rather than relying on inheritance alone.
+    expect(has('.message-content', 'white-space: pre-wrap')).toBe(true);
+    expect(has('.message-content', 'overflow-wrap: anywhere')).toBe(true);
+    expect(has('.message-content', 'min-width: 0')).toBe(true);
+  });
+
+  it('keeps the conversation a flex child that can give up space', () => {
+    // `flex: 1` + `min-height: 0` is what makes `.messages` the vertical scroller
+    // for the whole conversation. Without `min-height: 0` the composer is pushed
+    // off the bottom of the window — the item-4 failure mode, in a second place.
+    expect(has('.messages', 'flex: 1')).toBe(true);
+    expect(has('.messages', 'min-height: 0')).toBe(true);
+    expect(has('.messages', 'overflow-y: auto')).toBe(true);
+    // The backstop: nothing inside may widen the window.
+    expect(has('.messages', 'overflow-x: hidden')).toBe(true);
+    // The chat view itself is a column that can shrink.
+    expect(has('.chat-view', 'display: flex')).toBe(true);
+    expect(has('.chat-view', 'flex-direction: column')).toBe(true);
+    expect(has('.chat-view', 'min-height: 0')).toBe(true);
+  });
+
+  it('keeps the composer on screen and out of the horizontal fight', () => {
+    expect(has('.composer', 'flex-shrink: 0')).toBe(true);
+    expect(has('.composer textarea', 'min-width: 0')).toBe(true);
+    // The buttons must not be squeezed out of view by a long message list.
+    expect(has('.composer .send', 'flex-shrink: 0')).toBe(true);
+    expect(has('.composer .stop', 'flex-shrink: 0')).toBe(true);
+  });
+
+  it('styles every class ChatView renders, and no class it does not', () => {
+    // The divergence this item fixed, asserted in BOTH directions:
+    //  1. every class the chat side emits has a rule, so nothing renders
+    //     unstyled while looking styled;
+    //  2. the stylesheet defines no rule for a name nothing emits, so there is
+    //     exactly one naming per element rather than two competing ones.
+    for (const name of CHAT_SELECTORS) {
+      expect(definesRule(name), `styles.css has no rule for ${name}, which ChatView renders`).toBe(
+        true,
+      );
+    }
+
+    for (const stale of ['.chat-messages', '.chat-empty', '.chat-composer', '.banner']) {
+      expect(
+        definesRule(stale),
+        `styles.css still defines ${stale}, a name no component renders`,
+      ).toBe(false);
+    }
+  });
+
+  it('turns no pointer events off anywhere in the chat', () => {
+    // A `pointer-events: none` would make the toggle, Stop and Send unhittable
+    // however correct they look. Item 4 established that this string is the
+    // signature of a hit-target bug, so it is asserted absent for the whole
+    // file rather than only for the chat.
+    expect(stylesheet).not.toMatch(/pointer-events:\s*none/);
+  });
+});

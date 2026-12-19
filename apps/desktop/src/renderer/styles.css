@@ -56,23 +56,63 @@ body {
   margin: 0;
 }
 
-.chat-messages {
+/*
+ * The scroll container for the message list (stage 1.6 item 5).
+ *
+ * `flex: 1` + `min-height: 0` is what lets this box take the space the header
+ * and the composer leave and give up space instead of pushing them out of the
+ * view. Without `min-height: 0` a flex item refuses to shrink below its content
+ * and the composer is pushed off the bottom of the window — the same failure
+ * mode as the settings card in item 4.
+ *
+ * `overflow-y: auto` is the vertical scroll: a long conversation scrolls here.
+ *
+ * `overflow-x: hidden` is the belt-and-braces half of the horizontal fix. The
+ * real fix is that every text box wraps (`.message`, `.reasoning-text`,
+ * `.message-content`), so nothing overflows in the first place; this makes sure
+ * that if something ever does, it is clipped HERE rather than widening the
+ * window. Clipping is deliberately a backstop and not the mechanism: a box that
+ * only clips hides content instead of wrapping it.
+ */
+.messages {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 16px;
   display: flex;
   flex-direction: column;
   gap: 12px;
 }
 
-.chat-empty {
+.empty {
   color: var(--muted);
   text-align: center;
   margin-top: 40px;
+  /* The empty-state line is prose: let it wrap rather than push the window. */
+  overflow-wrap: anywhere;
 }
 
+/*
+ * One message bubble.
+ *
+ * `max-width: 80%` keeps it inside the container. `min-width: 0` matters more
+ * than it looks: a flex item refuses to shrink below its content's min-content
+ * size, and a 5000-character token run has a very large min-content width, so
+ * without this the bubble would be forced wider than the container and push the
+ * page sideways.
+ *
+ * `white-space: pre-wrap` keeps the model's line breaks AND wraps at the box
+ * edge. `overflow-wrap: anywhere` is the value that also breaks inside a word
+ * with no break opportunity — an unbroken token run — and, unlike
+ * `break-word`, contributes to intrinsic sizing so the box does not grow to the
+ * run's width. Both are inherited by `.message-content` and `.reasoning-text`;
+ * the latter is a `<pre>` and restates them, because the UA stylesheet's
+ * `white-space: pre` and `margin` would otherwise apply.
+ */
 .message {
   max-width: 80%;
+  min-width: 0;
   padding: 10px 12px;
   border-radius: 8px;
   background: var(--panel);
@@ -97,12 +137,21 @@ body {
   letter-spacing: 0.04em;
 }
 
+/*
+ * The box around the reasoning body and its toggle.
+ *
+ * It deliberately does NOT scroll: the toggle must stay visible while the body
+ * below scrolls, which is why the scroll lives on `.reasoning-text` and not
+ * here. `min-width: 0` lets it shrink inside the bubble instead of being forced
+ * to the reasoning's min-content width.
+ */
 .reasoning {
   border-left: 2px solid var(--border);
   padding: 6px 10px;
   margin-bottom: 8px;
   color: var(--muted);
   font-size: 12px;
+  min-width: 0;
 }
 
 .reasoning-toggle {
@@ -115,15 +164,71 @@ body {
   margin-bottom: 6px;
 }
 
-.chat-composer {
+/*
+ * The reasoning body: the element that carries the model's thinking, and the
+ * one that must not widen the page (stage 1.6 item 5).
+ *
+ * `max-height` + `overflow-y: auto` is the vertical scroll. One long reasoning
+ * block therefore scrolls INSIDE the bubble and cannot push the whole
+ * conversation out of view; the conversation has its own scroller
+ * (`.messages`).
+ *
+ * `overflow-wrap: anywhere` — not merely `break-word` — is what handles the
+ * hard case: a single unbroken token run with no spaces at all has no break
+ * opportunity, and `anywhere` is the value that also contributes to intrinsic
+ * (min-content) sizing, so the box refuses to grow to the run's width.
+ * `break-word` alone would leave the min-content width unchanged.
+ *
+ * `white-space: pre-wrap` restates the bubble's value for this `<pre>`, so the
+ * model's line breaks are kept AND the line wraps at the box edge. Without it
+ * the UA stylesheet's `white-space: pre` would win and the line would overflow.
+ *
+ * `margin: 0` overrides the UA `<pre>` margin, which would otherwise add space
+ * the max-height does not account for.
+ */
+.reasoning-text {
+  margin: 0;
+  max-height: 12em;
+  overflow-y: auto;
+  overflow-x: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  /* Let the box shrink below its content, or the max-height above is never
+     reached and the line overflows instead of scrolling. */
+  min-width: 0;
+  min-height: 0;
+}
+
+/*
+ * The reply body. It inherits `pre-wrap` / `anywhere` from `.message`, but they
+ * are restated here so the box is correct on its own and does not depend on
+ * being inside a `.message` forever.
+ */
+.message-content {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+/*
+ * The composer: the message box and the Send/Stop button.
+ *
+ * `flex-shrink: 0` is what keeps it on screen when the message list is long —
+ * the same failure mode as the settings footer in item 4, fixed the same way.
+ * The textarea takes the remaining width and `min-width: 0` lets it shrink
+ * instead of forcing the row wider than the window.
+ */
+.composer {
   display: flex;
   gap: 8px;
   padding: 12px 16px;
   border-top: 1px solid var(--border);
+  flex-shrink: 0;
 }
 
-.chat-composer textarea {
+.composer textarea {
   flex: 1;
+  min-width: 0;
   resize: none;
   background: var(--panel);
   color: var(--text);
@@ -131,6 +236,21 @@ body {
   border-radius: 8px;
   padding: 8px 10px;
   font: inherit;
+}
+
+/*
+ * The Send and Stop buttons. Both are named here because the component swaps
+ * one for the other; they are laid out identically and only Stop carries the
+ * danger tint.
+ */
+.composer .send,
+.composer .stop {
+  flex-shrink: 0;
+}
+
+.composer .stop {
+  color: var(--danger);
+  border-color: var(--danger);
 }
 
 button {
@@ -163,16 +283,53 @@ button.danger {
   border-color: var(--danger);
 }
 
-.banner {
+/*
+ * The error banner — the class ChatView renders. The stylesheet used to call
+ * this `.banner`, a name nothing emitted; stage 1.6 item 5 made the component's
+ * name the single source of truth and dropped the alias rather than leaving two
+ * competing namings.
+ *
+ * `overflow-wrap: anywhere` keeps a long error message (a URL, a stack line)
+ * from widening the window.
+ */
+.error-banner {
   padding: 8px 16px;
   border-bottom: 1px solid var(--border);
   color: var(--danger);
   background: color-mix(in srgb, var(--danger) 10%, transparent);
+  overflow-wrap: anywhere;
 }
 
-.status {
+/* The dismiss button inside the banner. */
+.error-banner button {
+  background: none;
+  border: none;
+  color: inherit;
+  font-size: 16px;
+  padding: 0 4px;
+}
+
+/*
+ * The status line in the header, and the retry hint under the banner. Both are
+ * secondary text: small and muted. The `status-<state>` modifier the component
+ * also emits carries no styling of its own — that is deliberate, not an
+ * oversight — so it is not listed here.
+ */
+.status,
+.error-hint {
   font-size: 12px;
   color: var(--muted);
+}
+
+/*
+ * The streaming cursor. It is decorative, so the component removes it from the
+ * accessible tree; `user-select: none` keeps a click-drag from selecting it as
+ * if it were text. It must never contribute width: `white-space: pre` would let
+ * a leading space widen the line.
+ */
+.cursor {
+  color: var(--accent);
+  user-select: none;
 }
 
 /* Settings overlay: full-screen backdrop that centres one form card. */
