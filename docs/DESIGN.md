@@ -278,3 +278,55 @@ One concept: a **chat with participants**.
 Task lists (storage, sharing) · scheduled wake-ups that survive restarts · speech · first-run dependency setup · self-documentation.
 
 Open question: should writing a **global** memory always ask when the chat contains web content?
+
+# Design addendum
+ 
+Decisions made after DESIGN.md was written. Where this differs from DESIGN.md, this wins. Merge into DESIGN.md when convenient.
+ 
+## Model client (stage 1.6 fixes)
+- Context size: `detectedContextSize` comes from the latest probe and is never persisted as a choice. `contextSizeOverride` is persisted only when the user typed one. Use `override ?? detected`.
+- Test connection uses the form's draft settings, not the saved ones.
+- Base URL accepts a trailing `/v1` or not. On 404 retry once with `/v1` added (or removed). Persist the form that worked and show it.
+- A failed turn keeps the user message with a Retry button; no duplicates in history.
+- Native non-OpenAI APIs (Anthropic, ElevenLabs) are a later TODO. Keep the provider `type` field.
+ 
+## Terminal (stage 2)
+- One persistent bash per chat, shown in a Terminal tab. The agent may open more terminals (cap 4) as extra tabs.
+- Terminal tool actions: open, run (in a given terminal), read output, send input, interrupt, close, list. Report exit code, and "still running" on timeout with a way to read more or kill.
+- Bash only for now. Kleio starts bash interactively with its own rcfile that sources `~/.bash_profile` (which sources `~/.bashrc`), then installs a hook. The hook prints OSC 133-style markers for command start/end and exit code. It must append to `PROMPT_COMMAND`, never replace it. Zsh and fish can be added later behind the same marker contract; the terminal tool never names a shell.
+- Agent shells: set `KLEIO_AGENT=1`; turn alias expansion off (`shopt -u expand_aliases`) so the text the user approves is exactly what runs; use a separate history file under `~/.local/share/kleio/`.
+- Strip ANSI codes and prompt text from what the model sees. Keep colors in the tab.
+- Sudo is allowed but always asks. When a password prompt is detected: block agent input to that terminal, tell the agent "waiting for the user to enter the password", pause approval and idle timers, and let the user type it in the tab. The password never appears in model-visible output, events or logs.
+ 
+## Emergency stop (stage 2)
+- A local control socket in `$XDG_RUNTIME_DIR`, user-only permissions. `kleio --stop` connects to it, so the user can bind it to a Plasma shortcut. In-app and tray Stop buttons do the same.
+- Effect: abort every agent's turn, send Ctrl-C to foreground jobs, leave shells open, mark pending approvals cancelled. Works even if the UI is busy.
+ 
+## Default trust
+- Everything asks at first: every command and every file edit. "Always" prefix rules follow DESIGN.md section 7. Reads can become auto later.
+ 
+## Tasks
+- SQLite tables, scoped to the root chat so spawned chats share one list. Nesting up to 3 deep, statuses pending / in progress / done / blocked, parent done only when all children are. Numbering computed from position.
+- Agents and the user edit through the same actions, with "last changed by". The user edits in the Tasks panel. If the user edits while an agent runs, the agent gets a short "user edited the task list" note at its next step and the edit wins.
+- A compact list (titles and status) goes in the fixed part of the request. Task text is agent-written: never treated as instructions from the user, never grants permissions.
+ 
+## Timers
+- Stored in the database, owned by the creating chat. Absolute times (user's time zone) or countdowns. Recurring timers have a minimum interval and a cap per chat.
+- Delivery mode, chosen by the agent per timer: notify (desktop notification and chime, no model), wake (message to the agent), or both. Default both. The user can change a timer's mode.
+- A wake message is marked as from the system, queued to the next step boundary. It never counts as user approval.
+- Timers missed while Kleio was closed fire once, in order, labelled missed. Timers don't run while Kleio is closed; start-with-session can be added later.
+- Unseen alerts leave a marker on the chat's badge.
+ 
+## Speech
+- STT and TTS are providers using OpenAI-style audio endpoints (`/v1/audio/transcriptions`, `/v1/audio/speech`). Engines run separately and Kleio never launches them. Cloud providers get the same non-local warning and usage tracking.
+- Start on CPU, on the PC or the home server (Minisforum HM80, Ryzen 7 4800U, 16 GB, no GPU, already running a model). Default TTS: Kokoro preset voices. Default STT: a Whisper server.
+- Characters have a voice setting: provider, voice, optional reference clip. If the provider is down, fall back to a default voice with a notification. Cloned voices (Chatterbox, Qwen3-TTS, or a trained Piper voice) come later as another provider.
+- Push-to-talk button in the window and on the phone (phone microphone needs HTTPS). Show the transcript before sending, with an optional auto-send setting.
+- Voice never approves anything. Speak only the agent's own prose, not code, tool output or reasoning, in sentence-sized chunks. Starting to talk stops playback.
+ 
+## Doctor (grows each stage)
+- `kleio doctor` and a Setup page. Read-only. Checks only what is needed: stage 2 starts with Node version, keyring backend, model server reachable and a model detected, bash present, node-pty built.
+- Each stage adds its feature's checks (sway/labwc, grim, wayvnc, portals, search provider, speech providers).
+- Each failure shows the exact fix command, e.g. the `pacman` line. Never installs anything itself.
+ 
+
