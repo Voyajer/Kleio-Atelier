@@ -648,7 +648,6 @@ Record every ambiguity resolution here.
   Three commits on `main` (see `git log` for the hashes). This is the first
   step where the evidence is the REAL app against a REAL socket, not a
   scripted `fetch`, and it found three bugs no unit test could see.
-
   - **Why this step existed.** Unit tests drive `openai-client` against a
     scripted `fetch`, which proves the parsing but nothing about a real
     socket, a real SSE body, a real disconnect or a real 400. So I built
