@@ -55,3 +55,76 @@ pnpm lint    # biome only
 
 See `docs/DESIGN.md` for the full design and `docs/STAGE-1-REPORT.md` for what
 stage 1 verified and what it could not.
+
+## Emergency stop
+
+Kleio provides multiple ways to trigger an emergency stop that aborts all running
+chat turns and cancels all pending approvals:
+
+### In-window Stop button
+
+Click the **Stop** button in the chat header while a reply is streaming. This
+sends a `stop-all` command to the core, which aborts every running turn and
+cancels every pending approval — not just the current chat.
+
+### System tray (if available)
+
+A tray icon appears in your system tray (notification area). Click it and select
+**Stop Everything** to trigger the same emergency stop as the in-window button.
+If the tray cannot be created (no system tray support), the app logs the failure
+and continues — the CLI and control socket remain available.
+
+### Control socket (for scripts and shortcuts)
+
+The app listens on a Unix domain socket at:
+
+```
+$XDG_RUNTIME_DIR/kleio/control.sock
+```
+
+To trigger emergency stop, send the literal string `stop` followed by a newline.
+The socket replies with `ok` on success.
+
+**Using `socat` (recommended):**
+
+```sh
+printf 'stop\n' | socat - UNIX-CONNECT:"$XDG_RUNTIME_DIR/kleio/control.sock"
+```
+
+This sends `stop` and prints the server's `ok` reply. Verified against the
+running socket on this machine.
+
+**Using `nc` (netcat):**
+
+```sh
+printf 'stop\n' | nc -U "$XDG_RUNTIME_DIR/kleio/control.sock"
+```
+
+Note: `nc` is not installed on this machine, so this variant was not verified
+here. Install it with your package manager (e.g., `sudo pacman -S netcat` on
+Arch, `sudo apt install netcat` on Debian/Ubuntu) if you prefer this method.
+
+### Plasma shortcut (KDE)
+
+To bind the emergency stop to a keyboard shortcut in KDE Plasma:
+
+1. Open **System Settings** → **Shortcuts** → **Custom Shortcuts**.
+2. Click **New** → **Global Shortcut** → **Command/URL**.
+3. Set the command to:
+
+   ```sh
+   printf 'stop\n' | socat - UNIX-CONNECT:"$XDG_RUNTIME_DIR/kleio/control.sock"
+   ```
+
+4. Assign your preferred key combination (e.g., `Ctrl+Alt+Escape`).
+5. Click **Apply**.
+
+You can also use the CLI alternative:
+
+```sh
+pnpm kleio -- --stop
+```
+
+The socket has mode `0600` (owner read/write only), so only your user can send
+commands to it. The socket is created after the core starts, so a `stop` command
+sent immediately after launch will be delivered to a live core.

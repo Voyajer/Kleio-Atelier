@@ -111,14 +111,28 @@ via the `stop-all` emergency path documented below.
 - 18 tests in `chat-view.test.tsx` and `chat-store.test.ts` cover rendering, note
   handling, timer pause/resume, expiry-defers, and store actions.
 
-### Item 3 — stop buttons and tray icon
+### Item 3 — stop buttons and tray icon (completed in follow-up)
 
-- **In-window Stop button**: already existed from stage 1.6 and stops the current chat
-  (sends `stop` command to core). No change made here; the emergency `stop-all` path
-  documented above is the "stop everything" mechanism.
-- **Tray icon with Stop item**: NOT started. Requires Electron tray API and platform-
-  specific menu setup; deferred to a follow-up.
-- **README Plasma shortcut docs**: NOT started; will be added with the tray icon work.
+- **In-window Stop button**: now triggers the full emergency stop (`stop-all`) via a
+  new IPC channel `kleio:emergency-stop`. The renderer's `ChatStore` gained an optional
+  `EmergencyStopBridge`; when present, `stop()` calls `emergencyStop()` instead of the
+  per-chat `stop` command. On success the store marks the turn stopped and returns
+  `{ok: true}`; on failure it falls back to the per-chat stop. Tests cover all three
+  paths (bridge used, bridge fails, no bridge).
+- **Tray icon with Stop item**: implemented in `apps/desktop/src/main/tray.ts`.
+  `createTray(onStop)` builds a `Tray` with a "Stop Everything" menu item that invokes
+  the same `emergencyStop()` as the CLI and control socket. Created after the core
+  starts; destroyed on `window-all-closed` and `before-quit`. If tray creation throws
+  (no system tray support), the failure is logged and the app continues — the CLI and
+  control socket remain available. Tests mock the Electron tray API and verify the menu
+  item wiring, the tooltip, the destroy handle, and graceful failure. The tray itself
+  was NOT exercised in a real window (no display in this environment).
+- **README Plasma shortcut docs**: added an "Emergency stop" section documenting the
+  socket path `$XDG_RUNTIME_DIR/kleio/control.sock`, the `socat` command (verified
+  against a real temp socket: `printf 'stop\n' | socat - UNIX-CONNECT:...` prints `ok`
+  and fires `onStop`), the `nc -U` variant (NOT verified — `nc` is not installed on
+  this machine), the CLI alternative `pnpm kleio -- --stop`, and step-by-step Plasma
+  Custom Shortcuts instructions. Verification script: `scripts/verify-socat-stop.mjs`.
 
 ### Item 7 — note delivery
 
