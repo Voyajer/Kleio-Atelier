@@ -48,8 +48,12 @@ export class CoreProcess {
   private readonly pending = new Map<number, (result: CommandResult) => void>();
   /** Monotonic counter for synthetic events emitted by the main process itself. */
   private syntheticSeq = 0;
-  /** Commands posted to the core immediately after it is forked, in order. */
-  private readonly initialCommands: Command[];
+  /**
+   * Commands to post once the core says it is listening, in order. Held back
+   * from `start()` because a message posted straight after `fork()` can reach a
+   * child that has not registered its `message` listener yet.
+   */
+  private queuedInitialCommands: Command[];
   private readonly onConfigChanged: ((config: ConnectionConfig) => void) | undefined;
   private readonly onStarted: (() => void) | undefined;
 
@@ -58,25 +62,28 @@ export class CoreProcess {
     private readonly onEvent: (event: CoreEvent) => void,
     options: CoreProcessOptions = {},
   ) {
-    this.initialCommands = options.initialCommands ? [...options.initialCommands] : [];
+    this.queuedInitialCommands = options.initialCommands ? [...options.initialCommands] : [];
     this.onConfigChanged = options.onConfigChanged;
     this.onStarted = options.onStarted;
   }
 
-  /** Fork the core. Must be called after app is ready. */
+  /**
+   * Fork the core. Must be called after app is ready.
+   *
+   * The initial commands are NOT posted here. `utilityProcess.fork` returns
+   * before the child has run its own module, so a message posted synchronously
+   * after the fork can reach a child that has not registered its `message`
+   * listener yet and is dropped on the floor — which is how the persisted
+   * settings silently stopped being applied on every start (stage 1.5 item 8,
+   * found by driving the real window). Instead the core announces itself with a
+   * `ready` message and the queued commands are flushed when it arrives.
+   */
   start(): void {
     if (this.process) return;
     this.process = utilityProcess.fork(this.hostPath, [], {
       serviceName: 'kleio-core',
       stdio: 'pipe',
     });
-    for (const command of this.initialCommands) {
-      this.process.postMessage({ id: nextInitialId(), command });
-    }
-    // Let the main process re-push out-of-band state (the API key) now that
-    // the core is running again. Without this a core restart would leave the
-    // core without a key and the user would see a confusing 401.
-    this.onStarted?.();
 
     this.process.on('message', (message: unknown) => this.handleMessage(message));
     this.process.on('exit', (code) => {
@@ -100,9 +107,32 @@ export class CoreProcess {
     });
   }
 
+  /**
+   * Flush the commands queued before the core was ready, in order. Called when
+   * the core announces that it is listening, so nothing is posted into a child
+   * that cannot receive it yet.
+   */
+  private flushInitialCommands(): void {
+    const queued = this.queuedInitialCommands;
+    this.queuedInitialCommands = [];
+    for (const command of queued) {
+      this.process?.postMessage({ id: nextInitialId(), command });
+    }
+    // Out-of-band state (the API key) goes out only once the core can accept
+    // it, so a core restart cannot leave the user with a confusing 401.
+    this.onStarted?.();
+  }
+
   private handleMessage(message: unknown): void {
     if (typeof message !== 'object' || message === null) return;
     const record = message as { type?: unknown };
+
+    // The core host says it is listening. Everything queued for startup goes
+    // out now; see `start()`.
+    if (record.type === 'ready') {
+      this.flushInitialCommands();
+      return;
+    }
 
     if (record.type === 'response') {
       const response = message as HostResponse;
@@ -189,7 +219,19 @@ export class CoreProcess {
  * renderer's small increasing ids so a response can never be confused with a
  * renderer request.
  */
-let initialCommandId = -1_000_000;
+/**
+ * Ids for the startup commands, in their own namespace far from the renderer's.
+ *
+ * These MUST be non-negative: `rpcRequestSchema` declares `id` as
+ * `z.number().int().nonnegative()`, and the core host parses every inbound
+ * message with that schema. A negative id made the whole `apply-settings`
+ * command fail validation, so the core answered "Malformed request sent to the
+ * core" and the persisted config was silently discarded on every start — which
+ * is why saved settings did not survive a restart (stage 1.5 item 8, found by
+ * driving the real window). The namespace sits between the renderer's
+ * (from 0) and the notifications' (from 2_000_000).
+ */
+let initialCommandId = 1_000_000;
 function nextInitialId(): number {
   initialCommandId += 1;
   return initialCommandId;

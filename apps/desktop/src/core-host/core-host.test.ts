@@ -123,6 +123,65 @@ describe('core host (built entry, real agent service)', () => {
     expect(config.model).toBe('saved-model');
   }, 10_000);
 
+  /**
+   * The host must announce that it is listening (stage 1.5 item 8).
+   *
+   * The main process holds its startup commands — the persisted
+   * `apply-settings` — until this arrives, because `utilityProcess.fork`
+   * returns before the child module has run and a message posted synchronously
+   * after the fork can reach a child with no `message` listener yet. Without
+   * the announcement the saved settings are dropped on every start.
+   *
+   * The order matters as much as the fact: `ready` must come AFTER the
+   * listener is registered, so the test asserts a real command posted
+   * immediately after `ready` is answered rather than merely that a message
+   * of that type appears.
+   */
+  it('announces ready once the listener is registered, then serves commands', async () => {
+    const worker = new Worker(hostEntry);
+    const seen: Array<{ type?: unknown }> = [];
+    let ready = false;
+    let commandsAfterReady: number | null = null;
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const onMessage = (message: unknown): void => {
+          const record = message as { type?: unknown };
+          seen.push(record);
+
+          if (record.type === 'ready') {
+            ready = true;
+            // Prove the listener is live the moment `ready` is seen: this is
+            // the exact gap the fix closes.
+            worker.postMessage({
+              id: 7,
+              command: { type: 'get-connection', agentId: 'main', chatId: 'main' },
+            });
+            return;
+          }
+
+          if (record.type === 'response' && ready && commandsAfterReady === null) {
+            commandsAfterReady = (record as { id?: unknown }).id as number;
+            worker.off('message', onMessage);
+            resolve();
+          }
+        };
+
+        worker.on('message', onMessage);
+        worker.once('error', reject);
+      });
+
+      expect(ready).toBe(true);
+      // Exactly one announcement, and it is the first thing the host says.
+      expect(seen.filter((entry) => entry.type === 'ready')).toHaveLength(1);
+      expect(seen[0]?.type).toBe('ready');
+      // The command posted after `ready` was answered, with its own id.
+      expect(commandsAfterReady).toBe(7);
+    } finally {
+      await worker.terminate();
+    }
+  }, 20_000);
+
   it('keeps the defaults and emits settings-load-failed for a corrupt apply-settings', async () => {
     const events: Array<Record<string, unknown>> = [];
     const worker = new Worker(hostEntry);

@@ -90,6 +90,20 @@ inboundPort?.on('message', ((message: unknown) => {
   void handleMessage(unwrap(message));
 }) as (message: never) => void);
 
+/**
+ * Announce that this host is listening, AFTER the listener above is registered.
+ *
+ * The main process holds its startup commands (the persisted `apply-settings`)
+ * until this arrives: `utilityProcess.fork` returns before this module has run,
+ * so a command posted synchronously after the fork can be delivered to a child
+ * with no listener yet and is silently dropped. That is why saved settings
+ * stopped being applied on every start (found by driving the real window, stage
+ * 1.5 item 8). Without a port there is nobody to announce to.
+ */
+if (inboundPort) {
+  postToMain({ type: 'ready' });
+}
+
 async function handleMessage(message: unknown): Promise<void> {
   const parsed = rpcRequestSchema.safeParse(message);
   if (!parsed.success) {

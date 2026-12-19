@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
 
-import { coreEventSchema } from '@kleio/protocol';
+import { coreEventSchema, rpcRequestSchema } from '@kleio/protocol';
 import type { CoreEvent } from '@kleio/protocol';
 
 /**
@@ -104,6 +104,91 @@ describe('CoreProcess', () => {
     // The forwarded event must be a valid CoreEvent per the protocol schema.
     const parsed = coreEventSchema.safeParse(events[0]);
     expect(parsed.success).toBe(true);
+  });
+
+  /**
+   * Regression test for the negative startup id (stage 1.5 item 8, found by
+   * driving the real window): `rpcRequestSchema` requires a NON-NEGATIVE id, but
+   * the startup namespace started at -1_000_000, so the persisted `apply-settings`
+   * failed validation in the core and saved settings were discarded on every
+   * start. Whatever id namespace is chosen, it must satisfy the schema.
+   */
+  it('posts startup commands with an id the core will accept', () => {
+    core = new CoreProcess('/fake/host/index.cjs', () => undefined, {
+      initialCommands: [{ type: 'get-connection', agentId: 'main', chatId: 'main' }],
+    });
+
+    core.start();
+    mockStub.current.emit('message', { type: 'ready' });
+
+    const posted = mockStub.current.posted[0];
+    // This is the assertion that was missing: the core parses with
+    // rpcRequestSchema, so anything it posts must survive that schema.
+    const parsed = rpcRequestSchema.safeParse(posted);
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) {
+      expect(parsed.error.issues.map((issue) => issue.message)).toEqual([]);
+    }
+  });
+
+  /**
+   * Regression test for the startup-command race (stage 1.5 item 8, found by
+   * driving the real window): the persisted `apply-settings` was posted
+   * synchronously after `utilityProcess.fork`, before the child had registered
+   * its message listener, so it was dropped and saved settings never came back
+   * after a restart. The commands must wait for the core's `ready` message.
+   */
+  it('holds startup commands until the core announces it is ready', () => {
+    const applySettings = {
+      type: 'apply-settings' as const,
+      agentId: 'main',
+      chatId: 'main',
+      result: {
+        settings: {
+          provider: {
+            id: 'unsloth',
+            name: 'Unsloth Studio',
+            type: 'openai-compatible' as const,
+            baseUrl: 'http://127.0.0.1:8791/v1',
+          },
+          model: 'kleio-e2e-reasoning-8b',
+        },
+      },
+    };
+    const started: string[] = [];
+    core = new CoreProcess('/fake/host/index.cjs', () => undefined, {
+      initialCommands: [applySettings],
+      onStarted: () => started.push('started'),
+    });
+
+    core.start();
+
+    // Nothing may be posted before the child says it is listening.
+    expect(mockStub.current.posted).toHaveLength(0);
+    expect(started).toHaveLength(0);
+
+    mockStub.current.emit('message', { type: 'ready' });
+
+    expect(mockStub.current.posted).toEqual([{ id: expect.any(Number), command: applySettings }]);
+    // The API key re-push must also wait for a core that can accept it.
+    expect(started).toEqual(['started']);
+  });
+
+  it('flushes each startup command exactly once, in order', () => {
+    core = new CoreProcess('/fake/host/index.cjs', () => undefined, {
+      initialCommands: [
+        { type: 'get-connection', agentId: 'main', chatId: 'main' },
+        { type: 'get-state', agentId: 'main', chatId: 'main' },
+      ],
+    });
+
+    core.start();
+    mockStub.current.emit('message', { type: 'ready' });
+    // A second `ready` (a restarted core) must not replay the old commands.
+    mockStub.current.emit('message', { type: 'ready' });
+
+    const posted = mockStub.current.posted as { command: { type: string } }[];
+    expect(posted.map((entry) => entry.command.type)).toEqual(['get-connection', 'get-state']);
   });
 
   it('returns a failure result for a malformed request without posting', async () => {
