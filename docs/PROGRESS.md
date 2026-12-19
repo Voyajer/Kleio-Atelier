@@ -997,3 +997,91 @@ for one error path, which is now fixed.
     the same sandbox reason as step 1.6-1, and no live Unsloth Studio server was
     probed — the migration is exercised against real files written to a temp dir
     and against the in-repo fake server's shapes.
+- Step 1.6-3 (2026-12-19, commit `75baf5e`): stage 1.6 item 3 — a base URL that
+  is one `/v1` away from working now works. One code commit; this log entry and
+  the new decision file are a second, docs-only commit, as the definition of done
+  requires. Nothing else in stage 1.6 or stage 2 was touched.
+  - **Where the change lives.** New module
+    `packages/core/src/model/base-url.ts` (85 lines) holds the whole rule:
+    `baseUrlCandidates()` returns the typed address then **at most one**
+    alternative — `/v1` appended, or removed when it was already there — so the
+    list is two entries maximum and there is no loop to write;
+    `alternativeBaseUrl()` returns `undefined` when there is nothing to try, which
+    is what stops a retry; `isMissingRoute()` is `status === 404` and nothing
+    else. `/api`, `/openai` and `/api/v1` are **never** tried, and a test asserts
+    it. It is its own module because `openai-client.ts` was already ~709 lines,
+    past DESIGN.md §3's 300-400 guidance, and it is in the core because the UI may
+    not fetch (DESIGN.md §3: `ui` imports `protocol` only).
+  - **The retry.** `getWithTolerance()` in `openai-client.ts` walks the candidates,
+    returns immediately on any non-404, and returns the second response as-is when
+    the alternative 404s too — **two requests maximum, always**. `listModels` and
+    `detectContextSize` go through it and share one `resolved` slot, so the address
+    reported for the model list and the one shown beside the field cannot disagree
+    (requirement 5). **Chat requests never resolve anything:** `postChat`/`stream`
+    are untouched and a test pins it, because decision 003's boundary is that a
+    re-sent completion can duplicate output. A GET that 404s generated nothing, so
+    the risk does not exist there. **Worst case for a failing probe: four requests**
+    (`/models` twice, then `/props` twice).
+  - **The reported address is probe output, on the state only.**
+    `connectionStateSchema.resolvedBaseUrl` is optional and is set **only when it
+    differs from the address asked for** (`reachableState` in `agent-service.ts`),
+    so absent means "the address you typed is in use" and the form says nothing
+    rather than repeating it back. It is deliberately **not** on
+    `connectionConfigSchema` or `persistedConfigSchema`, so no code path can
+    persist a discovered address on its own — decision 005's rule applied to
+    addresses. `ModelClient.resolvedBaseUrl()` is the core-side accessor.
+  - **"Persist the form that worked" is an explicit Save, NOT an auto-save.** The
+    form adopts the resolved address into the Base URL field when the probe reports
+    it, shows `Using <url>`, and saves nothing; only Save writes, and it writes
+    whatever the field holds. Justification: item 1 exists to keep "Test
+    connection" side-effect free and an auto-save would undo it; the user asked to
+    test, not to persist; the field is visible and editable so the correction can
+    be reviewed before saving; and the cost of being wrong is one extra request on
+    the next probe versus a config the user never chose. The adoption is guarded by
+    `testedFor` — the address the probe was SENT for — so a slow answer from an
+    older probe can never overwrite what the user has typed since.
+  - **The fake server can serve one alias only.** `RouteMode = 'both' | 'v1' |
+    'root'`, `--routes` / `KLEIO_E2E_ROUTES`. `both` stays the default so every
+    existing end-to-end run is unchanged, but `both` cannot express this bug: with
+    both aliases always served a client that never resolved anything would pass
+    every test. An unrecognised value is an ERROR, not a silent default, because a
+    typo in `--routes root` must not quietly run in `both` mode where the behaviour
+    under test is invisible.
+  - **The UI strings are exact.** `Using <url>` under the Base URL field (only when
+    the core had to move) and the fixed `Example: http://localhost:8888/v1`
+    (`BASE_URL_EXAMPLE`), rendered by `baseUrlPresentation()` in
+    `SettingsForm.tsx`.
+  - **The regression tests bite, three ways, each reverted.** (1) Widening
+    `isMissingRoute` to include 401 failed 3 tests across `base-url.test.ts` and
+    `openai-client.test.ts` ("retries only on 404…", "maps 401 to unauthorized…",
+    "does NOT retry a 401, a 403, a 429 or a 5xx…"). (2) Swapping the candidate
+    order failed 10 tests, including both directions and "makes exactly ONE retry
+    when both addresses 404". (3) Removing the one-retry stop failed
+    "makes exactly ONE retry when both addresses 404 — no loop, no third guess".
+    A fourth mutation — dropping the field adoption in `SettingsForm` — failed
+    "adopts the resolved address into the field so Save sends what worked". Every
+    mutation reverted, `diff` against the pre-mutation copies clean, `pnpm check`
+    re-run green afterwards.
+  - **Two real `node:http` servers, not stubs, prove it over a socket.** One serving
+    only `/v1/*` and one serving only the root routes, each with a real 404 status
+    line, which is what a llama.cpp or a proxy actually sends.
+  - **Decision 006 records the choices without amending DESIGN.md:** new file
+    `docs/decisions/006-base-url-resolution.md`, with the six rejected alternatives
+    (retry on any 4xx; a candidate list of common prefixes; resolve in the UI;
+    persist `resolvedBaseUrl` on the config; auto-save on a successful probe; a
+    "remember this address" button; retry a chat request too) and the reason each
+    was rejected. DESIGN.md, biome.json and the lockfile are untouched.
+  - **Tests:** +31 (314 total in 14 files; the baseline was 283 in 13).
+    base-url +7 (new file), openai-client +11 (incl. the two real servers),
+    agent-service +4, settings form +6, fake server +3. No test was weakened or
+    skipped, no lint rule disabled, no `any`.
+  - `pnpm check` passes: typecheck clean, `biome check .` "Checked 83 files",
+    **zero warnings**, **314 tests in 14 files** in ~0.9 s.
+    `Kleio.code-workspace` was NOT committed and NOT touched. **Nothing pushed.**
+  - **Not verified in this environment:** a real Unsloth Studio server and the real
+    GUI. The sandbox cannot drive Electron's window (the same limitation carried
+    over from step 1.5-8), so the resolution is proven against two real
+    `node:http` servers that serve one alias each, the in-repo fake server in both
+    restricted modes, and stubbed fetches — not against a live server, and not by
+    clicking through the app. The `--routes` flag was also not exercised from a
+    real command line, only through `createFakeServer` in tests.
