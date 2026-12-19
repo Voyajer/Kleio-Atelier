@@ -616,7 +616,7 @@ async function checkStaleContext(send, label, expectedDetected) {
 async function checkFailedTurn(send, text) {
   await closeSettings(send);
   const before = await state(send);
-  const userBefore = before.messages.filter((message) => message.role === 'You').length;
+  const userBefore = before.messages.filter((message) => message.role === 'user').length;
 
   await typeInto(send, 'textarea', null, text);
   await pressEnter(send);
@@ -639,7 +639,7 @@ async function checkFailedTurn(send, text) {
   // full budget and reporting a timeout that was really a completed turn.
   let seen = running;
   for (let attempt = 0; attempt < 40; attempt += 1) {
-    const failed = seen.messages.some((message) => message.failed === 'true');
+    const failed = seen.messages.some((message) => message.failed === true);
     if (failed || seen.banner) break;
     // A turn that ended without a marker is over; keep reading a little longer
     // in case the error event is still in flight, then stop.
@@ -648,7 +648,7 @@ async function checkFailedTurn(send, text) {
     seen = await state(send);
   }
   const failedShot = await screenshot(send, 'failed-turn');
-  const failedMessage = seen.messages.find((message) => message.failed === 'true');
+  const failedMessage = seen.messages.find((message) => message.failed === true);
 
   const retryBox = await boxOf(send, 'button.retry', null);
   let retried = null;
@@ -668,7 +668,7 @@ async function checkFailedTurn(send, text) {
   await screenshot(send, 'after-retry');
 
   const after = retried ?? seen;
-  const userAfter = after.messages.filter((message) => message.role === 'You').length;
+  const userAfter = after.messages.filter((message) => message.role === 'user').length;
   const markerRendered = failedMessage !== undefined;
   const noDuplicate = userAfter === userBefore + 1;
 
@@ -731,7 +731,7 @@ async function checkStopMidReply(send, text) {
   for (let attempt = 0; attempt < 40; attempt += 1) {
     const replies = mid.messages
       .slice(messagesBefore)
-      .filter((message) => message.role === 'Kleio');
+      .filter((message) => message.role === 'assistant');
     const streaming = replies.some((message) => (message.content ?? '').length > 20);
     if (mid.hasStop && streaming) break;
     await sleep(300);
@@ -740,7 +740,7 @@ async function checkStopMidReply(send, text) {
   // This turn's assistant messages only.
   const partial = mid.messages
     .slice(messagesBefore)
-    .filter((message) => message.role === 'Kleio')
+    .filter((message) => message.role === 'assistant')
     .map((message) => (message.content ?? '').length);
   await screenshot(send, 'stop-before');
 
@@ -761,9 +761,9 @@ async function checkStopMidReply(send, text) {
 
   const kept = after.messages
     .slice(messagesBefore)
-    .filter((message) => message.role === 'Kleio')
+    .filter((message) => message.role === 'assistant')
     .map((message) => (message.content ?? '').length);
-  const anyFailed = after.messages.some((message) => message.failed === 'true');
+  const anyFailed = after.messages.some((message) => message.failed === true);
   // "Kept" means the text that had arrived is still there: the same length, or
   // a few characters longer because a chunk was in flight when Stop landed.
   // Never shorter, and never zero.
@@ -1026,7 +1026,7 @@ async function checkRealChat(send, baseUrl, model) {
     const finished = current.messages.some(
       (m) => m.role === 'assistant' && (m.content?.length ?? 0) > 0,
     );
-    const failed = current.messages.some((m) => m.failed === 'true' || m.failed === true);
+    const failed = current.messages.some((m) => m.failed === true);
     if (finished || failed) break;
     await sleep(1000);
     current = await state(send);
@@ -1050,7 +1050,7 @@ async function checkRealChat(send, baseUrl, model) {
     replyLength: last?.content?.length ?? 0,
     reasoningLength: last?.reasoningLength ?? 0,
     usage: current.usage,
-    failed: current.messages.some((m) => m.failed === 'true' || m.failed === true),
+    failed: current.messages.some((m) => m.failed === true),
     screenshot: shot,
   });
 }
@@ -1060,64 +1060,124 @@ async function checkRealChat(send, baseUrl, model) {
  * observed: the failed marker and the Retry button render, but the replay itself
  * was only ever clicked while the model was unset, so it re-failed.
  *
- * `failNext` is the fake server's `--fail-next`: the first chat is refused with
- * a 400 before any body byte, so the app shows the failed turn, and the retry
- * that follows must SUCCEED and append exactly one assistant message.
+ * The app is pointed at the fake server FIRST (`--fail-next 1` on the server side
+ * makes the first chat fail), then a message is sent. The refusal produces the
+ * failed marker; pressing Retry must then SUCCEED and append exactly one
+ * assistant message, WITHOUT appending a second copy of the user message.
  *
- * This proves the replay is not a duplicate: the user message count must not
- * move when Retry is pressed.
+ * `baseUrl` is required: a check that silently reused the previous run's
+ * settings would report a pass against the wrong server, which is exactly the
+ * mistake this check exists to avoid.
  */
-async function checkRetrySuccess(send, text) {
+async function checkRetrySuccess(send, baseUrl, text) {
+  await openSettings(send);
+  await typeInto(send, '.settings-form label:nth-of-type(1) input', null, baseUrl);
+  await rawClick(send, '.settings-form footer button', 'Test connection');
+  let configured = await state(send);
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    configured = await state(send);
+    if (configured.models.length > 0) break;
+    await sleep(250);
+  }
+  await rawClick(send, '.settings-form footer button', 'Save');
+  await sleep(600);
+  await closeSettings(send);
+
+  // A message LEFT OVER from an earlier run is not this check's subject, and a
+  // failed one from an earlier run would be retried instead of the one this
+  // check causes. Measure from the last assistant message so the counts are
+  // about THIS turn only.
   const before = await state(send);
-  const userBefore = before.messages.filter((m) => m.role === 'user').length;
+  const lastAssistant = before.messages.reduce(
+    (last, message, index) => (message.role === 'assistant' ? index : last),
+    -1,
+  );
+  const userBefore = before.messages
+    .slice(lastAssistant + 1)
+    .filter((message) => message.role === 'user').length;
 
   // Send into the failing server.
   await typeInto(send, 'textarea', null, text);
   await pressEnter(send);
 
-  let current = await state(send);
+  // Wait for the turn to START before waiting for the failure: the store only
+  // marks a message failed while a turn is in flight, so reading too early sees
+  // a healthy window (same trap as `checkFailedTurn`).
+  let seen = await state(send);
+  for (let attempt = 0; attempt < 30; attempt += 1) {
+    if (seen.hasStop || seen.status === 'Replying…') break;
+    await sleep(200);
+    seen = await state(send);
+  }
   for (let attempt = 0; attempt < 40; attempt += 1) {
-    if (current.messages.some((m) => m.failed === 'true' || m.failed === true)) break;
-    await sleep(500);
-    current = await state(send);
+    if (seen.messages.some((m) => m.failed === true) || seen.banner) break;
+    if (!seen.hasStop && seen.status !== 'Replying…' && attempt > 4) break;
+    await sleep(250);
+    seen = await state(send);
   }
 
-  const failedBefore = current.messages.some((m) => m.failed === 'true' || m.failed === true);
+  const failedBefore = seen.messages.some((m) => m.failed === true);
+  // The count AFTER the failed send and BEFORE the retry: the baseline the
+  // replay must not move.
+  const userAtFailure = seen.messages
+    .slice(lastAssistant + 1)
+    .filter((message) => message.role === 'user').length;
   const retries = await evaluate(
     send,
     `document.querySelectorAll('.message-failed-retry, button.retry').length`,
   );
   const shotFailed = await screenshot(send, 'retry-failed');
 
-  // Now press Retry against a server that will answer.
+  // Now press Retry, which replays the user message already in the history.
   await rawClick(send, '.message-failed-retry, button.retry', null);
 
+  // Wait for the replay to FINISH, not merely for an assistant message to
+  // appear: the reply streams in deltas, and reading mid-stream reports a
+  // partial bubble whose length happens to be greater than zero. The status is
+  // the signal — it is 'Replying…'/'Connecting…' while the turn runs and goes
+  // back to 'Ready' when the turn closes.
   let after = await state(send);
   for (let attempt = 0; attempt < 60; attempt += 1) {
-    const answered = after.messages.filter((m) => m.role === 'assistant').length > 0;
-    if (answered) break;
-    await sleep(1000);
+    const finished =
+      after.status !== 'Replying…' &&
+      after.status !== 'Connecting…' &&
+      after.messages.some((m) => m.role === 'assistant' && (m.content?.length ?? 0) > 0);
+    if (finished) break;
+    await sleep(500);
     after = await state(send);
   }
 
-  const userAfter = after.messages.filter((m) => m.role === 'user').length;
-  const assistant = after.messages.filter((m) => m.role === 'assistant');
+  const userAfter = after.messages
+    .slice(lastAssistant + 1)
+    .filter((message) => message.role === 'user').length;
+  const assistant = after.messages
+    .slice(lastAssistant + 1)
+    .filter((message) => message.role === 'assistant');
   const last = assistant[assistant.length - 1];
   const shotAfter = await screenshot(send, 'retry-success');
 
+  // The replay is proved by the REPLY plus the user-message count, and the
+  // count is measured as a DELTA from after the send, exactly as `checkFailedTurn`
+  // does: the user message is appended when the turn STARTS, so the count has
+  // already moved by the time the failure is seen, and Retry must not move it
+  // again. Comparing it against the count BEFORE the send would demand a second
+  // user message and call the correct behaviour a duplicate.
   const replayed = (last?.content?.length ?? 0) > 0;
   record(
     'retry-success',
-    failedBefore && retries > 0 && replayed && userAfter === userBefore ? 'PASS' : 'FAIL',
+    failedBefore && retries > 0 && replayed && userAfter === userAtFailure ? 'PASS' : 'FAIL',
     {
+      baseUrl,
       failedMarkerRendered: failedBefore,
       retryButtons: retries,
-      userMessagesBefore: userBefore,
-      userMessagesAfter: userAfter,
-      userMessageDuplicated: userAfter !== userBefore,
+      banner: seen.banner,
+      userMessagesBeforeSend: userBefore,
+      userMessagesAfterFailedSend: userAtFailure,
+      userMessagesAfterRetry: userAfter,
+      userMessageDuplicated: userAfter !== userAtFailure,
       assistantMessages: assistant.length,
       replayedReply: last?.content ?? null,
-      stillFailed: after.messages.some((m) => m.failed === 'true' || m.failed === true),
+      stillFailed: after.messages.some((m) => m.failed === true),
       screenshotFailed: shotFailed,
       screenshotAfter: shotAfter,
     },
@@ -1125,7 +1185,13 @@ async function checkRetrySuccess(send, text) {
 }
 
 const [, , command, ...rest] = process.argv;
+// Arguments are joined with a SPACE, then split on TAB by each command. A value
+// that contains a space must not be joined into a single argument: `check
+// retry-success http://x:1/v1 hello` would arrive as one space-joined string and
+// split into the wrong fields. Splitting the JOINED string on tab is what lets a
+// check take several values without quoting them.
 const arg = rest.join(' ');
+const fields = arg.split('\t');
 const connection = await connect();
 const { send, logs, close } = connection;
 
@@ -1150,25 +1216,30 @@ try {
     console.log(`viewport set to ${width}x${height}`);
   } else if (command === 'check') {
     // check <name> [baseUrl] — one check, so a run can be repeated piecemeal.
-    const name = arg.split('\t')[0];
-    const baseUrl = arg.split('\t')[1];
+    const name = fields[0];
+    const baseUrl = fields[1];
     if (name === 'short-window') await checkShortWindow(send);
     else if (name === 'typed-no-v1') await checkTypedNoV1(send, baseUrl ?? '');
     else if (name === 'stale-context') {
-      const [label, expected] = arg.split('\t');
+      const [label, expected] = fields;
       await checkStaleContext(send, label, Number.parseInt(expected ?? '0', 10));
-    } else if (name === 'failed-turn') await checkFailedTurn(send, arg.split('\t')[1] ?? 'hello');
+    } else if (name === 'failed-turn') await checkFailedTurn(send, fields[1] ?? 'hello');
     else if (name === 'stop-mid-reply') {
-      await checkStopMidReply(send, arg.split('\t')[1] ?? 'count slowly');
-    } else if (name === 'long-line') await checkLongLine(send, arg.split('\t')[1] ?? 'think hard');
-    else if (name === 'persistence') await checkPersistence(send, arg.split('\t')[1] ?? 'before');
+      await checkStopMidReply(send, fields[1] ?? 'count slowly');
+    } else if (name === 'long-line') await checkLongLine(send, fields[1] ?? 'think hard');
+    else if (name === 'persistence') await checkPersistence(send, fields[1] ?? 'before');
     else if (name === 'real-chat') {
-      const [, baseUrl, model] = arg.split('\t');
+      const [, baseUrl, model] = fields;
       if (!baseUrl)
         throw new Error('check real-chat needs a baseUrl: check real-chat\t<baseUrl>\t<model>');
       await checkRealChat(send, baseUrl, model ?? '');
     } else if (name === 'retry-success') {
-      await checkRetrySuccess(send, arg.split('\t')[1] ?? 'hello');
+      const [, fakeBaseUrl, retryText] = fields;
+      if (!fakeBaseUrl)
+        throw new Error(
+          'check retry-success needs a baseUrl: check retry-success\t<baseUrl>\t[message]',
+        );
+      await checkRetrySuccess(send, fakeBaseUrl, retryText ?? 'hello');
     } else if (ALL_CHECKS.includes(name)) {
       console.log(`check "${name}" is one of the seven; run it by name`);
     } else {
