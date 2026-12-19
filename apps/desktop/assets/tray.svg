@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  The system-tray icon (stage 2a defect 3).
+
+  A stop sign: an octagon in the palette's danger red with a white stop bar.
+  Chosen because the tray's only job is "Stop Everything", and a stop sign reads
+  as one at 22 px without any text. Colours come from the renderer palette in
+  apps/desktop/src/renderer/styles.css (danger, text) so the tray and the window
+  agree.
+
+  The tray.png beside this file is the rasterised 22x22 render that Electron
+  actually loads: Electron's Tray takes a file path or a NativeImage, not SVG.
+  Regenerate it after editing this file with:
+
+      magick MSVG:tray.svg -background none -resize 22x22 PNG32:tray.png
+
+  and commit the PNG too: it is a shipped asset, not a build product.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 22 22" role="img">
+  <title>Stop everything</title>
+  <polygon points="7,1 15,1 21,7 21,15 15,21 7,21 1,15 1,7"
+           fill="#f7768e" stroke="#14161a" stroke-width="1"/>
+  <rect x="6" y="9.5" width="10" height="3" rx="1" fill="#e6e8ec"/>
+</svg>
