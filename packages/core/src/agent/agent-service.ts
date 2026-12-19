@@ -109,14 +109,23 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
   // Stage 2a: the in-memory approval registry. Created with the service's own
   // emit so a registered request's event crosses the same validated sink path
   // as every other event on this chat (see createApprovals for the stamping).
+  //
+  // The core OWNS the deadline and the expiry timer, so the real Node timers
+  // are injected here. `@kleio/core` compiles without a DOM lib, so it cannot
+  // name `setTimeout` itself; the host supplies it. Expiry therefore happens on
+  // the core's own schedule and never depends on a renderer being alive.
   const approvals: Approvals = createApprovals({
     agentId,
     emit: (event) => {
-      // `approval-requested` events are per-request, not per-chat-stream: the
-      // chat sink stamps seq, so route through the chat's sink when the chat
-      // is known, else straight through emit (a request can precede any chat
-      // event, and the sink is created lazily per chat anyway).
+      // `approval-requested` / `approval-expired` events are per-request, not
+      // per-chat-stream: the chat sink stamps seq, so route through the chat's
+      // sink when the chat is known, else straight through emit (a request can
+      // precede any chat event, and the sink is created lazily per chat).
       emit(event);
+    },
+    scheduleTimer: (delayMs, callback) => setTimeout(callback, delayMs),
+    cancelTimer: (handle) => {
+      clearTimeout(handle as ReturnType<typeof setTimeout>);
     },
   });
   // In-memory only. Set by the main process at startup and on keyring change;
@@ -576,6 +585,28 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         // are error results, never a crash. The decider is the user, so the
         // service's agentId never matches a requesting agent here.
         const outcome = approvals.answer(command.requestId, 'user', command.decision, command.note);
+        if (!outcome.ok) {
+          return { ok: false, code: 'bad-request', message: outcome.message };
+        }
+        return { ok: true };
+      }
+
+      case 'pause-approval-timer': {
+        // The UI detected focus/hover and asks the CORE to pause the countdown
+        // (stage 2a gap fix). The core owns the deadline and the timer; the UI
+        // never does arithmetic. Unknown/already-resolved ids are error results.
+        const outcome = approvals.pauseTimer(command.requestId);
+        if (!outcome.ok) {
+          return { ok: false, code: 'bad-request', message: outcome.message };
+        }
+        return { ok: true };
+      }
+
+      case 'resume-approval-timer': {
+        // Resume a paused countdown: the core restores the remaining budget
+        // from pause and re-arms the expiry timer. Unknown/already-resolved ids
+        // are error results.
+        const outcome = approvals.resumeTimer(command.requestId);
         if (!outcome.ok) {
           return { ok: false, code: 'bad-request', message: outcome.message };
         }

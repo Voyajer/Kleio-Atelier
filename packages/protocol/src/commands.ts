@@ -172,6 +172,37 @@ export const answerApprovalCommandSchema = commandBaseSchema.extend({
   note: z.string().optional(),
 });
 
+/**
+ * Stage 2a gap fix: pause the approval countdown for a pending request.
+ *
+ * The UI detects focus/hover and sends this; the CORE owns the deadline, the
+ * pause state and the actual timer, so the UI never drives timer arithmetic.
+ * Pausing pushes the deadline forward by the remaining budget and disarms the
+ * expiry timer — a paused request does not expire while paused.
+ *
+ * An unknown or already-resolved `requestId` is a returned error result, never
+ * a crash and never a throw across the wire (same rule as `answer-approval`).
+ */
+export const pauseApprovalTimerCommandSchema = commandBaseSchema.extend({
+  type: z.literal('pause-approval-timer'),
+  /** The `requestId` from the `approval-requested` event this pauses. */
+  requestId: z.string().min(1),
+});
+
+/**
+ * Stage 2a gap fix: resume a paused approval countdown. The core restores the
+ * deadline to the remaining budget captured at pause and re-arms the expiry
+ * timer from that budget.
+ *
+ * An unknown or already-resolved `requestId` is a returned error result, never
+ * a crash and never a throw across the wire (same rule as `answer-approval`).
+ */
+export const resumeApprovalTimerCommandSchema = commandBaseSchema.extend({
+  type: z.literal('resume-approval-timer'),
+  /** The `requestId` from the `approval-requested` event this resumes. */
+  requestId: z.string().min(1),
+});
+
 export const commandSchema = z.discriminatedUnion('type', [
   sendMessageCommandSchema,
   stopCommandSchema,
@@ -185,6 +216,8 @@ export const commandSchema = z.discriminatedUnion('type', [
   applySettingsCommandSchema,
   setApiKeyCommandSchema,
   answerApprovalCommandSchema,
+  pauseApprovalTimerCommandSchema,
+  resumeApprovalTimerCommandSchema,
 ]);
 
 export type Command = z.infer<typeof commandSchema>;
@@ -200,3 +233,5 @@ export type ResetHistoryCommand = z.infer<typeof resetHistoryCommandSchema>;
 export type ApplySettingsCommand = z.infer<typeof applySettingsCommandSchema>;
 export type SetApiKeyCommand = z.infer<typeof setApiKeyCommandSchema>;
 export type AnswerApprovalCommand = z.infer<typeof answerApprovalCommandSchema>;
+export type PauseApprovalTimerCommand = z.infer<typeof pauseApprovalTimerCommandSchema>;
+export type ResumeApprovalTimerCommand = z.infer<typeof resumeApprovalTimerCommandSchema>;

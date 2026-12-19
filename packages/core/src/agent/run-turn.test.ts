@@ -415,6 +415,8 @@ describe('runTurn event sequence (characterisation)', () => {
         return `settings-load-failed@${event.seq}`;
       case 'approval-requested':
         return `approval-requested:${event.requestId}@${event.seq}`;
+      case 'approval-expired':
+        return `approval-expired:${event.requestId}@${event.seq}`;
       default: {
         // Exhaustive today; a new event type must be described here, not skipped.
         const never: never = event;

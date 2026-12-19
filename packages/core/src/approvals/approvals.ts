@@ -1,9 +1,12 @@
 import type { ApprovalRequestedEvent, CoreEvent } from '@kleio/protocol';
 
 /**
- * Stage 2a: pending approval requests, held IN MEMORY (STAGE-2.md item 6).
+ * Stage 2a gap fix: pending approval requests, held IN MEMORY (STAGE-2.md item 6),
+ * with the CORE owning the deadline.
+ *
  * Nothing is persisted yet — the database is stage 3 — so this module owns the
- * whole lifecycle of a request: registration, exactly-once resolution, and
+ * whole lifecycle of a request: registration, exactly-once resolution, the
+ * expiry deadline, pause/resume of the countdown, expiry behaviour, and
  * cancellation.
  *
  * The invariants, stated the way stage 2 asks for them:
@@ -15,7 +18,26 @@ import type { ApprovalRequestedEvent, CoreEvent } from '@kleio/protocol';
  * - The agent can never approve its own request: resolution requires a decider
  *   id that differs from the requesting agent's id, and the check happens in
  *   `answer()` where the ids are both visible.
+ * - **The core owns the deadline.** `expiresAt` is computed and held here; the
+ *   module owns the actual timer, the pause state and the resume arithmetic.
+ *   The UI never drives timer state and never defers a request on expiry —
+ *   that is this module's job, on its own schedule, independent of whether any
+ *   renderer is alive (a window may be hidden, unfocused or closed).
+ * - **Expiry defers, never denies** (DESIGN.md §7). When a finite deadline
+ *   passes, the request is deferred by the core itself and an
+ *   `approval-expired` event makes it visible to clients. A deferred request
+ *   leaves the pending list and the waiting caller resolves with `defer`.
+ * - **Indefinite requests never expire.** `expiresAt: null` means no deadline,
+ *   no timer is armed, and such a request is never treated as expired.
  */
+
+/**
+ * Opaque handle for a scheduled timer. `@kleio/core` compiles against
+ * `"lib": ["ES2023"]` with no DOM, so `setTimeout`/`clearTimeout` are not part
+ * of its type environment; the host (the agent service, running in Node) supplies
+ * them via `ApprovalsOptions`, and tests inject fake timers the same way.
+ */
+export type TimerHandle = unknown;
 
 /** A pending request, as registered by the module. */
 export interface PendingApproval {
@@ -26,8 +48,14 @@ export interface PendingApproval {
   summary: string;
   exactAction: string;
   justification?: string;
-  /** Epoch-ms deadline, or null for "no expiry". */
+  /**
+   * Epoch-ms deadline, or null for "no expiry". An ABSOLUTE instant: pausing
+   * the countdown moves this value forward (see `pauseTimer`), resuming moves
+   * it back to the remaining budget captured at pause.
+   */
   expiresAt: number | null;
+  /** Whether the countdown is currently paused. */
+  timerPaused: boolean;
 }
 
 /** What the user (or emergency stop) decided about a request. */
@@ -73,14 +101,22 @@ export interface ApprovalsOptions {
   minTimeoutMs?: number;
   /** Clock for expiry stamps. Injected in tests; defaults to Date.now. */
   now?: () => number;
+  /**
+   * Arm the expiry timer: call `callback` after `delayMs`. REQUIRED — the core
+   * cannot assume a timer global (its tsconfig has no DOM lib), so the host
+   * supplies the real one and tests supply fake timers.
+   */
+  scheduleTimer: (delayMs: number, callback: () => void) => TimerHandle;
+  /** Disarm a timer previously armed by `scheduleTimer`. REQUIRED. */
+  cancelTimer: (handle: TimerHandle) => void;
 }
 
 export interface Approvals {
   /**
    * Register a request and emit its `approval-requested` event. The returned
-   * object resolves when the request is answered, deferred away, or cancelled
-   * — it never rejects. `expiresAt` (epoch ms) overrides the default;
-   * `indefinite: true` registers a request with no expiry.
+   * object resolves when the request is answered, deferred away (including by
+   * expiry), or cancelled — it never rejects. `expiresAt` (epoch ms) overrides
+   * the default; `indefinite: true` registers a request with no expiry.
    */
   request(input: {
     /** Optional caller-supplied id. Generated (`approval-N`) when omitted. */
@@ -108,43 +144,85 @@ export interface Approvals {
     note?: string,
   ): AnswerOutcome;
   /**
+   * Pause the countdown for a pending request: the deadline is pushed forward
+   * by the remaining budget, and the expiry timer is disarmed. A paused
+   * request does NOT expire while paused — the deadline moved with the pause,
+   * it did not stop. Returns an error outcome for an unknown or already-
+   * resolved id, never a crash. Pausing an already-paused request, or one
+   * with no expiry, changes nothing.
+   */
+  pauseTimer(requestId: string): TimerOutcome;
+  /**
+   * Resume a paused request: the deadline is set back to "remaining budget at
+   * pause" from now, and a fresh expiry timer is armed for that budget.
+   * Returns an error outcome for an unknown or already-resolved id, never a
+   * crash. Resuming a request that is not paused, or one with no expiry,
+   * changes nothing.
+   */
+  resumeTimer(requestId: string): TimerOutcome;
+  /**
    * Cancel everything that is still pending (emergency stop: "marks pending
    * approvals cancelled"). Returns whether anything was cancelled and which
    * requests went with it. Waiting callers resolve with a `deny` decision
-   * marked as a cancellation note.
+   * marked as a cancellation note. Every expiry timer is disarmed.
    */
   cancelAll(): CancelOutcome;
   /** Pending requests, oldest first. A copy; mutating it changes nothing. */
   pending(): PendingApproval[];
   /** Whether a request with this id is still pending. */
   isPending(requestId: string): boolean;
+  /**
+   * Shut the registry down: disarm every pending expiry timer. The core host
+   * calls this when the service is torn down so nothing fires afterwards.
+   */
+  dispose(): void;
 }
+
+/**
+ * Outcome of a `pauseTimer()` / `resumeTimer()` call: success, or why it was
+ * refused. Mirrors `AnswerOutcome`'s error shape (unknown / already-resolved)
+ * so a decision for a dead id is a returned result, never a crash and never
+ * something thrown across the wire.
+ */
+export type TimerOutcome =
+  | { ok: true }
+  | { ok: false; reason: 'unknown' | 'already-resolved'; message: string };
 
 /** Default 5 minutes (DESIGN.md section 7); suggested floor 30 s. */
 const DEFAULT_TIMEOUT_MS = 5 * 60 * 1000;
 const DEFAULT_MIN_TIMEOUT_MS = 30 * 1000;
 
+/** Per-request bookkeeping the registry keeps alongside the visible request. */
+interface PendingEntry {
+  request: PendingApproval;
+  resolve: (d: ApprovalDecision) => void;
+  /** Armed expiry timer, while one is running (finite deadline, not paused). */
+  timerHandle?: TimerHandle;
+  /** Remaining budget captured at pause, so resume continues from it. */
+  remainingWhenPaused?: number;
+}
+
 /**
- * Create the in-memory approval registry. One per service instance; it holds
- * no timers of its own — expiry is stamped onto each request as `expiresAt`
- * and reported, and the UI countdown and the "expires → defer" behaviour are
- * driven from that value (the timer itself is part 2a item 5's UI, later).
+ * Create the in-memory approval registry with core-owned deadlines. One per
+ * service instance. The module arms a real expiry timer per finite-deadline
+ * request (through the injected `scheduleTimer`/`cancelTimer`, so tests use
+ * fake timers) and DEFERS the request itself when the deadline passes — it
+ * never denies, and it never needs a renderer to be alive.
  */
 export function createApprovals(options: ApprovalsOptions): Approvals {
   const defaultTimeoutMs = options.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS;
   const minTimeoutMs = options.minTimeoutMs ?? DEFAULT_MIN_TIMEOUT_MS;
   const now = options.now ?? (() => Date.now());
+  const { scheduleTimer, cancelTimer } = options;
 
-  /** id -> pending request, plus the resolver of whoever is waiting for it. */
-  const pending = new Map<
-    string,
-    { request: PendingApproval; resolve: (d: ApprovalDecision) => void }
-  >();
+  /** id -> pending entry. Insertion order is registration order. */
+  const pending = new Map<string, PendingEntry>();
   /** Ids that were resolved once, kept so a second answer is "already" not "unknown". */
   const resolvedIds = new Set<string>();
   let nextId = 0;
 
-  const emitRequest = (request: PendingApproval): void => {
+  const emitRequest = (entry: PendingEntry): void => {
+    const request = entry.request;
     const event: ApprovalRequestedEvent = {
       type: 'approval-requested',
       agentId: request.agentId,
@@ -162,11 +240,104 @@ export function createApprovals(options: ApprovalsOptions): Approvals {
     options.emit(event);
   };
 
+  /**
+   * Announce a state change on a still-pending request (pause, resume, expiry)
+   * by re-emitting its `approval-requested` event with the CURRENT deadline and
+   * pause state. Clients already render a pending request from this event, so
+   * re-emitting is the same channel every other state change travels on — no
+   * new event type, and the UI's countdown is derived from what arrives.
+   */
+  const announce = (entry: PendingEntry): void => {
+    emitRequest(entry);
+  };
+
+  /** Disarm the entry's expiry timer if one is armed. */
+  const disarm = (entry: PendingEntry): void => {
+    if (entry.timerHandle !== undefined) {
+      cancelTimer(entry.timerHandle);
+      entry.timerHandle = undefined;
+    }
+  };
+
+  /**
+   * Arm the expiry timer for a finite, unpaused deadline. The callback re-checks
+   * the deadline against the clock when it fires, so a stale or shifted timer
+   * can never defer a request whose deadline has since moved (pause pushed it,
+   * resume pulled it back).
+   */
+  const armExpiry = (entry: PendingEntry): void => {
+    disarm(entry);
+    const expiresAt = entry.request.expiresAt;
+    if (expiresAt === null) return; // Indefinite: no timer, never expires.
+    const delayMs = Math.max(0, expiresAt - now());
+    entry.timerHandle = scheduleTimer(delayMs, () => {
+      entry.timerHandle = undefined;
+      // The request may have been answered, cancelled, paused or resolved in
+      // the meantime; only a still-pending, unpaused, passed deadline defers.
+      const current = pending.get(entry.request.requestId);
+      if (!current || current.request.expiresAt === null) return;
+      if (current.request.timerPaused) return;
+      if (now() < current.request.expiresAt) return; // Deadline moved forward.
+      deferOnExpiry(current);
+    });
+  };
+
+  /**
+   * The expiry behaviour itself: DEFER, never deny (DESIGN.md §7). The request
+   * leaves the pending list (deferred away), the waiting caller resolves with a
+   * `defer` decision carrying a visible note, and an `approval-expired` event
+   * makes the change visible to clients on the same channel as every other
+   * state change. Never throws; never needs the renderer.
+   */
+  const deferOnExpiry = (entry: PendingEntry): void => {
+    disarm(entry);
+    pending.delete(entry.request.requestId);
+    resolvedIds.add(entry.request.requestId);
+    const request = entry.request;
+    const decision: ApprovalDecision = {
+      requestId: request.requestId,
+      decision: 'defer',
+      note: 'expired: deferred by the core, never denied',
+    };
+    const event: CoreEvent = {
+      type: 'approval-expired',
+      agentId: request.agentId,
+      chatId: request.chatId,
+      seq: 0,
+      requestId: request.requestId,
+      tool: request.tool,
+      summary: request.summary,
+      exactAction: request.exactAction,
+      ...(request.justification !== undefined ? { justification: request.justification } : {}),
+    };
+    options.emit(event);
+    entry.resolve(decision);
+  };
+
   const resolveAndForget = (requestId: string, decision: ApprovalDecision): void => {
     const entry = pending.get(requestId);
+    if (entry) disarm(entry);
     pending.delete(requestId);
     resolvedIds.add(requestId);
     entry?.resolve(decision);
+  };
+
+  /** The shared unknown/already-resolved error for a timer command. */
+  const timerError = (
+    requestId: string,
+  ): { ok: false; reason: 'unknown' | 'already-resolved'; message: string } => {
+    if (resolvedIds.has(requestId)) {
+      return {
+        ok: false,
+        reason: 'already-resolved',
+        message: `Approval request ${requestId} was already resolved`,
+      };
+    }
+    return {
+      ok: false,
+      reason: 'unknown',
+      message: `Unknown approval request ${requestId}`,
+    };
   };
 
   return {
@@ -176,47 +347,44 @@ export function createApprovals(options: ApprovalsOptions): Approvals {
       const agentId = input.agentId ?? options.agentId;
       const expiresAt = input.indefinite ? null : (input.expiresAt ?? now() + defaultTimeoutMs);
       // A finite timeout shorter than the floor is raised to the floor, never
-      // honoured as given (DESIGN.md section 7: suggested floor 30 s).
+      // honoured as given (DESIGN.md section 7: suggested floor 30 s). The
+      // floor is measured from the REGISTRATION instant, which is also the
+      // instant the first timer is armed at.
       const effectiveExpiresAt =
-        expiresAt === null
-          ? null
-          : Math.max(expiresAt, now() + Math.min(minTimeoutMs, defaultTimeoutMs));
+        expiresAt === null ? null : Math.max(expiresAt, now() + Math.min(minTimeoutMs, defaultTimeoutMs));
 
-      const request: PendingApproval = {
-        requestId,
-        agentId,
-        chatId: input.chatId,
-        tool: input.tool,
-        summary: input.summary,
-        exactAction: input.exactAction,
-        ...(input.justification !== undefined ? { justification: input.justification } : {}),
-        expiresAt: effectiveExpiresAt,
+      const entry: PendingEntry = {
+        request: {
+          requestId,
+          agentId,
+          chatId: input.chatId,
+          tool: input.tool,
+          summary: input.summary,
+          exactAction: input.exactAction,
+          ...(input.justification !== undefined ? { justification: input.justification } : {}),
+          expiresAt: effectiveExpiresAt,
+          timerPaused: false,
+        },
+        resolve: () => undefined,
       };
 
-      // A promise, resolved by `answer` / `cancelAll`. The tool path awaits
-      // it; the event above is what the user sees while it is pending.
+      // A promise, resolved by `answer` / expiry / `cancelAll`. The tool path
+      // awaits it; the event above is what the user sees while it is pending.
       const settled = new Promise<ApprovalDecision>((resolve) => {
-        pending.set(requestId, { request, resolve });
+        entry.resolve = resolve;
+        pending.set(requestId, entry);
       });
-      emitRequest(request);
+      emitRequest(entry);
+      // Arm the deadline timer now, so expiry is the core's own schedule and
+      // does not depend on any client being alive to drive it.
+      armExpiry(entry);
       return settled;
     },
 
     answer(requestId, deciderId, decision, note) {
       const entry = pending.get(requestId);
       if (!entry) {
-        if (resolvedIds.has(requestId)) {
-          return {
-            ok: false,
-            reason: 'already-resolved',
-            message: `Approval request ${requestId} was already resolved`,
-          };
-        }
-        return {
-          ok: false,
-          reason: 'unknown',
-          message: `Unknown approval request ${requestId}`,
-        };
+        return timerError(requestId);
       }
       if (deciderId === entry.request.agentId) {
         return {
@@ -231,7 +399,7 @@ export function createApprovals(options: ApprovalsOptions): Approvals {
         return {
           ok: true,
           resolution: {
-            request: entry.request,
+            request: { ...entry.request },
             decision: { requestId, decision, ...(note !== undefined ? { note } : {}) },
           },
         };
@@ -245,10 +413,39 @@ export function createApprovals(options: ApprovalsOptions): Approvals {
       return { ok: true, resolution: { request: entry.request, decision: approvalDecision } };
     },
 
+    pauseTimer(requestId) {
+      const entry = pending.get(requestId);
+      if (!entry) return timerError(requestId);
+      // Already paused, or no deadline to pause: nothing changes, and that is
+      // not an error — the command is idempotent by design.
+      if (entry.request.timerPaused || entry.request.expiresAt === null) return { ok: true };
+
+      const remainingMs = Math.max(0, entry.request.expiresAt - now());
+      entry.remainingWhenPaused = remainingMs;
+      entry.request = { ...entry.request, timerPaused: true, expiresAt: now() + remainingMs };
+      disarm(entry);
+      announce(entry);
+      return { ok: true };
+    },
+
+    resumeTimer(requestId) {
+      const entry = pending.get(requestId);
+      if (!entry) return timerError(requestId);
+      // Not paused, or no deadline to resume: nothing changes, not an error.
+      if (!entry.request.timerPaused || entry.remainingWhenPaused === undefined) return { ok: true };
+
+      const remainingMs = entry.remainingWhenPaused;
+      entry.remainingWhenPaused = undefined;
+      entry.request = { ...entry.request, timerPaused: false, expiresAt: now() + remainingMs };
+      announce(entry);
+      armExpiry(entry);
+      return { ok: true };
+    },
+
     cancelAll() {
       const requests: PendingApproval[] = [];
       for (const entry of pending.values()) {
-        requests.push(entry.request);
+        requests.push({ ...entry.request });
         resolveAndForget(entry.request.requestId, {
           requestId: entry.request.requestId,
           decision: 'deny',
@@ -264,6 +461,12 @@ export function createApprovals(options: ApprovalsOptions): Approvals {
 
     isPending(requestId) {
       return pending.has(requestId);
+    },
+
+    dispose() {
+      for (const entry of pending.values()) {
+        disarm(entry);
+      }
     },
   };
 }

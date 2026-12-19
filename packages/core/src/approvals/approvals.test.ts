@@ -1,20 +1,66 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CoreEvent } from '@kleio/protocol';
 
 import { createApprovals, type Approvals } from './approvals.js';
 
-function setup(options: { now?: () => number } = {}): {
+/**
+ * Stage 2a gap fix: the CORE owns the approval deadline. These tests use VITEST
+ * FAKE TIMERS so the deadline, pause/resume arithmetic and the "expiry defers,
+ * never denies" behaviour are exercised deterministically and instantly — no
+ * real waiting, and no dependence on a renderer being alive.
+ */
+
+/** A controllable clock plus a fake timer pair wired into the registry. */
+function setup(options: { defaultTimeoutMs?: number; minTimeoutMs?: number } = {}): {
   approvals: Approvals;
   events: CoreEvent[];
+  /** Advance the fake clock AND fire any timers whose deadline has passed. */
+  advance: (ms: number) => void;
+  /** Current fake time. */
+  now: () => number;
 } {
   const events: CoreEvent[] = [];
+  // A fixed starting instant. `vi.setSystemTime` makes `Date.now()` (the
+  // registry's default clock) agree with the fake timer queue, so an absolute
+  // `expiresAt` and the timer fired by `vi.advanceTimersByTime` line up.
+  const start = 1_000_000;
+  vi.useFakeTimers();
+  vi.setSystemTime(start);
+
   const approvals = createApprovals({
     emit: (event) => events.push(event),
     agentId: 'main',
-    ...(options.now !== undefined ? { now: options.now } : {}),
+    // The registry requires the host to supply timer functions (core has no DOM
+    // lib). Here we hand it the FAKE timer pair via vitest's global timers, so
+    // expiry is driven by the test clock — exactly as the real host hands it
+    // Node's timers. `vi.useFakeTimers()` replaces the globals, so referring to
+    // `setTimeout`/`clearTimeout` here picks up the fakes.
+    scheduleTimer: (delayMs, callback) => setTimeout(callback, delayMs),
+    cancelTimer: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+    ...(options.defaultTimeoutMs !== undefined ? { defaultTimeoutMs: options.defaultTimeoutMs } : {}),
+    ...(options.minTimeoutMs !== undefined ? { minTimeoutMs: options.minTimeoutMs } : {}),
   });
-  return { approvals, events };
+
+  return {
+    approvals,
+    events,
+    advance: (ms: number) => {
+      vi.advanceTimersByTime(ms);
+    },
+    // The LIVE fake time, not the start instant: `vi.setSystemTime` keeps
+    // `Date.now()` in step with the fake queue, so this is what the registry's
+    // own clock reports at any point in the test.
+    now: () => Date.now(),
+  };
 }
+
+beforeEach(() => {
+  vi.useFakeTimers();
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 describe('approvals registry', () => {
   it('emits an approval-requested event when a request is registered', () => {
@@ -141,8 +187,8 @@ describe('approvals registry', () => {
   });
 
   it('stamps the default expiry five minutes out and honours an override', () => {
-    const fixedNow = 1_000_000;
-    const { approvals } = setup({ now: () => fixedNow });
+    const { approvals, now } = setup();
+    const fixedNow = now();
 
     const defaultSettled = approvals.request({
       chatId: 'chat-1',
@@ -175,8 +221,8 @@ describe('approvals registry', () => {
   });
 
   it('raises a finite timeout shorter than the floor', () => {
-    const fixedNow = 1_000_000;
-    const { approvals } = setup({ now: () => fixedNow });
+    const { approvals, now } = setup();
+    const fixedNow = now();
     const settled = approvals.request({
       chatId: 'chat-1',
       tool: 'echo',
@@ -189,5 +235,301 @@ describe('approvals registry', () => {
     const [request] = approvals.pending();
     // The floor (30 s) wins over the too-short request.
     expect(request?.expiresAt).toBe(fixedNow + 30_000);
+  });
+});
+
+describe('core-owned deadline (stage 2a gap fix)', () => {
+  it('defaults the deadline to five minutes from registration', async () => {
+    const { approvals, now, advance } = setup();
+    const settled = approvals.request({
+      chatId: 'chat-1',
+      tool: 'echo',
+      summary: 'Default',
+      exactAction: 'echo default',
+    });
+    void settled.catch(() => undefined);
+
+    const [request] = approvals.pending();
+    expect(request?.expiresAt).toBe(now() + 5 * 60 * 1000);
+
+    // Just before the deadline: still pending, not expired.
+    advance(5 * 60 * 1000 - 1_000);
+    expect(approvals.isPending('approval-1')).toBe(true);
+
+    // At the deadline: the core defers it itself.
+    advance(1_000);
+    const decision = await settled;
+    expect(decision.decision).toBe('defer');
+    expect(approvals.isPending('approval-1')).toBe(false);
+  });
+
+  it('honours an agent-set longer timeout', async () => {
+    const { approvals, now, advance } = setup();
+    const settled = approvals.request({
+      chatId: 'chat-1',
+      tool: 'echo',
+      summary: 'Longer',
+      exactAction: 'echo longer',
+      expiresAt: now() + 10 * 60 * 1000,
+    });
+    void settled.catch(() => undefined);
+
+    const [request] = approvals.pending();
+    expect(request?.expiresAt).toBe(now() + 10 * 60 * 1000);
+
+    // Past the default 5 minutes but before the custom 10: still pending.
+    advance(6 * 60 * 1000);
+    expect(approvals.isPending('approval-1')).toBe(true);
+
+    // Past the custom deadline: deferred by the core.
+    advance(4 * 60 * 1000);
+    const decision = await settled;
+    expect(decision.decision).toBe('defer');
+  });
+
+  it('honours an agent-set shorter timeout down to the floor', async () => {
+    const { approvals, now, advance } = setup();
+    const settled = approvals.request({
+      chatId: 'chat-1',
+      tool: 'echo',
+      summary: 'Shorter',
+      exactAction: 'echo shorter',
+      expiresAt: now() + 60_000,
+    });
+    void settled.catch(() => undefined);
+
+    const [request] = approvals.pending();
+    expect(request?.expiresAt).toBe(now() + 60_000);
+
+    // Past 60 s but the request is finite: deferred.
+    advance(61_000);
+    const decision = await settled;
+    expect(decision.decision).toBe('defer');
+  });
+
+  it('applies the 30 s floor to a too-short finite timeout', async () => {
+    const { approvals, now, advance } = setup();
+    const settled = approvals.request({
+      chatId: 'chat-1',
+      tool: 'echo',
+      summary: 'Too short',
+      exactAction: 'echo short',
+      expiresAt: now() + 1_000,
+    });
+    void settled.catch(() => undefined);
+
+    const [request] = approvals.pending();
+    // The floor wins: the deadline is 30 s out, not 1 s.
+    expect(request?.expiresAt).toBe(now() + 30_000);
+
+    // At 1 s the request is NOT expired — the floor held it.
+    advance(1_000);
+    expect(approvals.isPending('approval-1')).toBe(true);
+
+    // At 30 s it defers.
+    advance(29_000);
+    const decision = await settled;
+    expect(decision.decision).toBe('defer');
+  });
+
+  it('never expires an indefinite request, however long the clock runs', async () => {
+    const { approvals, advance } = setup();
+    const settled = approvals.request({
+      chatId: 'chat-1',
+      tool: 'echo',
+      summary: 'Indefinite',
+      exactAction: 'echo forever',
+      indefinite: true,
+    });
+    void settled.catch(() => undefined);
+
+    const [request] = approvals.pending();
+    expect(request?.expiresAt).toBe(null);
+
+    // Run the clock far past any finite deadline: still pending, never expired.
+    advance(60 * 60 * 1000);
+    expect(approvals.isPending('approval-1')).toBe(true);
+    const [still] = approvals.pending();
+    expect(still?.expiresAt).toBe(null);
+
+    // And it can still be answered.
+    approvals.answer('approval-1', 'user', 'approve');
+    const decision = await settled;
+    expect(decision.decision).toBe('approve');
+  });
+
+  it('expiry DEFERS, never denies, and is visible as an approval-expired event', async () => {
+    const { approvals, events, advance } = setup();
+    const settled = approvals.request({
+      chatId: 'chat-1',
+      tool: 'echo',
+      summary: 'Will expire',
+      exactAction: 'echo expire',
+      expiresAt: 1_000_000 + 60_000,
+    });
+
+    // Before the deadline: no expiry event yet.
+    advance(30_000);
+    expect(events.some((e) => e.type === 'approval-expired')).toBe(false);
+
+    // At the deadline: the core defers it and announces it.
+    advance(30_000);
+    const decision = await settled;
+    // DEFER, never deny (DESIGN.md §7).
+    expect(decision.decision).toBe('defer');
+    expect(decision.note).toContain('expired');
+
+    const expiry = events.find((e) => e.type === 'approval-expired');
+    expect(expiry?.type === 'approval-expired' ? expiry.requestId : null).toBe('approval-1');
+    expect(approvals.isPending('approval-1')).toBe(false);
+    // The pending list no longer holds it, and it is never in `pending()`.
+    expect(approvals.pending()).toHaveLength(0);
+  });
+
+  it('pause stops the countdown and resume continues from the remaining time', async () => {
+    const { approvals, now, advance } = setup();
+    const settled = approvals.request({
+      chatId: 'chat-1',
+      tool: 'echo',
+      summary: 'Pausable',
+      exactAction: 'echo pause',
+      expiresAt: now() + 60_000,
+    });
+    void settled.catch(() => undefined);
+
+    // Run 20 s, then pause: 40 s of budget remain.
+    advance(20_000);
+    const paused = approvals.pauseTimer('approval-1');
+    expect(paused.ok).toBe(true);
+    const [pausedRequest] = approvals.pending();
+    expect(pausedRequest?.timerPaused).toBe(true);
+    // The deadline moved forward by the remaining budget (40 s from now).
+    expect(pausedRequest?.expiresAt).toBe(now() + 40_000);
+
+    // Run PAST the original deadline while paused: it must NOT expire.
+    advance(120_000);
+    expect(approvals.isPending('approval-1')).toBe(true);
+
+    // Resume: the deadline is 40 s from the resume instant, and the timer is
+    // re-armed for exactly that remaining budget.
+    const resumed = approvals.resumeTimer('approval-1');
+    expect(resumed.ok).toBe(true);
+    const [resumedRequest] = approvals.pending();
+    expect(resumedRequest?.timerPaused).toBe(false);
+    expect(resumedRequest?.expiresAt).toBe(now() + 40_000);
+
+    // 39 s later: still pending (budget not exhausted).
+    advance(39_000);
+    expect(approvals.isPending('approval-1')).toBe(true);
+
+    // 1 s more: the remaining budget is spent, so the core defers.
+    advance(1_000);
+    const decision = await settled;
+    expect(decision.decision).toBe('defer');
+  });
+
+  it('pausing twice, or resuming a request that is not paused, changes nothing', async () => {
+    const { approvals, now } = setup();
+    const settled = approvals.request({
+      chatId: 'chat-1',
+      tool: 'echo',
+      summary: 'Idempotent',
+      exactAction: 'echo idem',
+      expiresAt: now() + 60_000,
+    });
+    void settled.catch(() => undefined);
+
+    approvals.pauseTimer('approval-1');
+    const firstExpiry = approvals.pending()[0]?.expiresAt;
+    // Pausing again is not an error and does not move the deadline again.
+    const second = approvals.pauseTimer('approval-1');
+    expect(second.ok).toBe(true);
+    expect(approvals.pending()[0]?.expiresAt).toBe(firstExpiry);
+
+    // Resuming a request that was never paused is not an error either.
+    const resumedFresh = approvals.resumeTimer('approval-1');
+    expect(resumedFresh.ok).toBe(true);
+    void settled.catch(() => undefined);
+  });
+
+  it('a decision after expiry returns a clean already-resolved result', async () => {
+    const { approvals, advance } = setup();
+    const settled = approvals.request({
+      chatId: 'chat-1',
+      tool: 'echo',
+      summary: 'Expiring',
+      exactAction: 'echo expire',
+      expiresAt: 1_000_000 + 60_000,
+    });
+    void settled.catch(() => undefined);
+
+    // Let the deadline pass: the core defers it.
+    advance(60_000);
+    await settled;
+
+    // A decision after expiry is a returned error, never a crash and never a
+    // second resolution.
+    const outcome = approvals.answer('approval-1', 'user', 'approve');
+    expect(outcome.ok).toBe(false);
+    expect(outcome.ok === false ? outcome.reason : null).toBe('already-resolved');
+
+    // Pausing/resuming an expired id is likewise a clean error, not a throw.
+    const pauseOutcome = approvals.pauseTimer('approval-1');
+    expect(pauseOutcome.ok).toBe(false);
+    expect(pauseOutcome.ok === false ? pauseOutcome.reason : null).toBe('already-resolved');
+    const resumeOutcome = approvals.resumeTimer('approval-1');
+    expect(resumeOutcome.ok).toBe(false);
+    expect(resumeOutcome.ok === false ? resumeOutcome.reason : null).toBe('already-resolved');
+  });
+
+  it('pause/resume for an unknown id is a clean error, never a crash', () => {
+    const { approvals } = setup();
+    const pauseOutcome = approvals.pauseTimer('no-such-id');
+    expect(pauseOutcome.ok).toBe(false);
+    expect(pauseOutcome.ok === false ? pauseOutcome.reason : null).toBe('unknown');
+
+    const resumeOutcome = approvals.resumeTimer('no-such-id');
+    expect(resumeOutcome.ok).toBe(false);
+    expect(resumeOutcome.ok === false ? resumeOutcome.reason : null).toBe('unknown');
+  });
+
+  it('answering a request disarms its expiry timer (no stray defer)', async () => {
+    const { approvals, advance, events } = setup();
+    const settled = approvals.request({
+      chatId: 'chat-1',
+      tool: 'echo',
+      summary: 'Answered early',
+      exactAction: 'echo early',
+      expiresAt: 1_000_000 + 60_000,
+    });
+
+    approvals.answer('approval-1', 'user', 'approve');
+    const decision = await settled;
+    expect(decision.decision).toBe('approve');
+
+    // Past the deadline: nothing defers, because the timer was disarmed.
+    advance(60_000);
+    expect(approvals.pending()).toHaveLength(0);
+    // The request was answered, so no expiry event was ever emitted for it.
+    expect(events.some((e) => e.type === 'approval-expired')).toBe(false);
+  });
+
+  it('cancelAll disarms every expiry timer', async () => {
+    const { approvals, advance } = setup();
+    const settled = approvals.request({
+      chatId: 'chat-1',
+      tool: 'echo',
+      summary: 'Cancelled',
+      exactAction: 'echo cancel',
+      expiresAt: 1_000_000 + 60_000,
+    });
+
+    approvals.cancelAll();
+    const decision = await settled;
+    expect(decision.decision).toBe('deny');
+
+    // Past the deadline: no stray defer event for a cancelled request.
+    advance(60_000);
+    expect(approvals.pending()).toHaveLength(0);
   });
 });

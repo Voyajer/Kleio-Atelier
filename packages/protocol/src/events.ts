@@ -133,6 +133,33 @@ export const approvalRequestedEventSchema = eventBaseSchema.extend({
   expiresAt: z.number().nullable(),
 });
 
+/**
+ * Stage 2a gap fix: a pending approval request's deadline passed, and the CORE
+ * deferred it (STAGE-2.md item 6; DESIGN.md §7: expiry defers, never denies).
+ *
+ * The core owns the deadline and the timer, so this event is how the deferral
+ * becomes visible to clients — the same way every other state change travels.
+ * It is emitted WITHOUT any renderer being alive: a window may be hidden,
+ * unfocused or closed and the core still defers on its own schedule. The
+ * waiting tool path resolves with a `defer` decision; nothing is ever denied.
+ *
+ * The request leaves the pending list when this fires, so a client that drops
+ * the banner on `approval-expired` stays consistent with the core.
+ */
+export const approvalExpiredEventSchema = eventBaseSchema.extend({
+  type: z.literal('approval-expired'),
+  /** The `requestId` of the request that was pending when it expired. */
+  requestId: z.string().min(1),
+  /** The tool that asked for approval, so the banner can say what was held. */
+  tool: z.string().min(1),
+  /** Short human-readable description of what the tool wanted to do. */
+  summary: z.string(),
+  /** The literal text that would have run, kept for the record. */
+  exactAction: z.string(),
+  /** The agent's claim, labelled as such in the UI. Never read by rules. */
+  justification: z.string().optional(),
+});
+
 export const coreEventSchema = z.discriminatedUnion('type', [
   textDeltaEventSchema,
   reasoningDeltaEventSchema,
@@ -142,6 +169,7 @@ export const coreEventSchema = z.discriminatedUnion('type', [
   messageCompletedEventSchema,
   settingsLoadFailedEventSchema,
   approvalRequestedEventSchema,
+  approvalExpiredEventSchema,
 ]);
 
 export type CoreEvent = z.infer<typeof coreEventSchema>;
@@ -153,3 +181,4 @@ export type StatusEvent = z.infer<typeof statusEventSchema>;
 export type MessageCompletedEvent = z.infer<typeof messageCompletedEventSchema>;
 export type SettingsLoadFailedEvent = z.infer<typeof settingsLoadFailedEventSchema>;
 export type ApprovalRequestedEvent = z.infer<typeof approvalRequestedEventSchema>;
+export type ApprovalExpiredEvent = z.infer<typeof approvalExpiredEventSchema>;

@@ -11,6 +11,11 @@ function setup() {
     emit: (event) =>
       events.push(event as { type: string; requestId?: string; exactAction?: string }),
     agentId: 'main',
+    // The core owns the expiry timer, so the registry requires the host to
+    // supply timer functions. These tests answer/cancel before any deadline
+    // passes, so a never-firing stub is enough (and keeps them fast).
+    scheduleTimer: () => undefined,
+    cancelTimer: () => undefined,
   });
   const tool = createEchoTool({ approvals, chatId: 'chat-1', agentId: 'main' });
   return { approvals, tool, events };
