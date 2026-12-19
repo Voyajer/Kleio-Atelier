@@ -1930,3 +1930,56 @@ for one error path, which is now fixed.
     94 files checked.
   - `docs/STAGE-2.md` is now in the tree. **Stage 2 was not started** — the file
     is read as input for a future task, not worked on here.
+
+- Step 2a-fix (2026-12-19, commits `a2e3205`, `b767d56`, `4382aa8`, `17b5f5e`,
+  docs `ff7d4a9`): four defects found by driving the **built app in a real
+  desktop session**, each fixed and re-verified. Stage 2 part 2b was NOT started.
+  - **Defect 1 — a zombie approval banner (`a2e3205`).** `cancelAll()` resolved
+    pending promises but emitted nothing, so `chat-store.ts` kept drawing a banner
+    for a request that no longer existed. Fixed with a real event following the
+    `approval-expired` pattern: `approval-cancelled` in the protocol, one emitted
+    per pending request BEFORE its promise resolves, filtered by `requestId` in
+    the store. The renderer was not told to clear the list. A test now drives a
+    live pending approval through `emergencyStop()`.
+  - **Defect 2 — a deferred approval became invisible (`b767d56`).**
+    `answerApproval()` dropped the banner on any `result.ok`, but core keeps a
+    deferred request pending (DESIGN.md §7). Now `approval-requested` carries an
+    optional `deferred` flag, the defer branch re-announces, and only `approve`
+    and `deny` remove the banner. The presentation choice was genuinely open, so
+    it is recorded in `docs/decisions/009-deferred-approval-stays-visible.md`
+    rather than decided silently.
+  - **Defect 3 — the tray never appeared (`4382aa8`).** `new Tray('')` made
+    Electron log `Failed to load image from path ''` and create no tray, so the
+    control that must work while the UI is frozen did not exist. The unit test
+    missed it because its mock accepted any argument. Fixed by committing real
+    assets (`assets/tray.svg`, `assets/tray.png` — the old `build/` directory was
+    being ignored by the root `.gitignore`), copying them into `out/main/assets/`
+    with an explicit Vite `writeBundle()` plugin (`publicDir` is renderer-only),
+    resolving the icon against `__dirname`, and refusing to build a tray when the
+    icon is missing. The test's `Tray` mock now throws on an empty image;
+    restoring the old file fails 7 of its 8 tests.
+    - **Proven in a real session**: launched under `DISPLAY=:1` and polled over
+      D-Bus, the KDE StatusNotifierWatcher gained an item one second after
+      launch — `Id = Electron_status_icon_1`, `Status = Active`,
+      `IconPixmap` = one 22×22 pixmap of 1936 bytes — and lost it on quit, with
+      no `Failed to load image` in the log. Negative control: a scratch main doing
+      `new Tray('')` logs that error and registers nothing in 20 s.
+  - **Gap 4 — the approval timeout was not configurable (`17b5f5e`).**
+    `createAgentService` never passed the registry's timeout options, so every
+    request got the 5-minute constant. Now `approvalTimeoutSeconds` is an
+    optional, bounded (30 s … 24 h) setting carried through both config schemas,
+    both settings stores, the startup command and the settings form; the registry
+    takes a `deadlineMs` **thunk** read at registration, so a saved value applies
+    to the next request and never retro-applies. The 5-minute default and 30-second
+    floor are unchanged and nothing adds an auto-approve path — expiry still
+    defers.
+    - **Proven in the real window**: typed `120`, Save, `"approvalTimeoutSeconds":
+      120` in `~/.config/kleio/settings.json`, quit, relaunch, field reads `120`.
+  - `pnpm run check` at `ff7d4a9`: typecheck clean, biome clean over 111 files,
+    **518 tests in 24 files, 0 failures**. No test skipped, no lint rule disabled,
+    no `any`. Nothing pushed.
+  - **Not started, as instructed**: no `defineTool`, no `tools.run` ordering, no
+    multi-step loop, no `maxSteps`, no `takeGuidance`, no tool-call parsing
+    decision, no tool-call UI.
+  - Full detail, including what remains only unit-tested, is in
+    `docs/STAGE-2A-REPORT.md` under "Verification after a real window".
