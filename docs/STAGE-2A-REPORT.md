@@ -195,6 +195,13 @@ via the `stop-all` emergency path documented below.
 
 ## What could NOT be verified
 
+> **Superseded in part.** The first two bullets below were written before a
+> display was available. Both have since been closed by the work documented in
+> "Verification after a real window" below: the tray now appears in a real KDE
+> session (observed over D-Bus, with a negative control), and a live pending
+> approval is now driven through `emergencyStop()` by a test. They are kept
+> because they record what was true when this section was written.
+
 - **The real Electron window**: no display was available in this environment,
   so the socket was never exercised inside a running app. The socket code, the
   CLI, the core handler and the main-process wiring are each tested, and the
@@ -233,6 +240,204 @@ via the `stop-all` emergency path documented below.
 - The CLI is a plain Node script run through `--experimental-strip-types`
   (Node 26 strips types natively), consistent with the existing
   `e2e:server` script; no build step is needed for the tool.
+
+## Verification after a real window (four fixes)
+
+The report above was written without a display. A real desktop session was
+available afterwards, and driving the built app found four things that the unit
+tests could not see. Each was fixed, committed separately, and re-verified.
+
+### Defect 1 — a zombie approval banner survived an emergency stop (`a2e3205`)
+
+`approvals.cancelAll()` resolved every pending promise but emitted nothing, so
+`packages/ui/src/state/chat-store.ts` had no event to act on and kept drawing
+the banner for a request that no longer existed. The renderer was **not** told
+to clear the list: the fix is a real event, following the existing
+`approval-expired` pattern.
+
+- `packages/protocol/src/events.ts`: `approvalCancelledEventSchema`
+  (`type: 'approval-cancelled'`, carrying the request's own fields) and the
+  `ApprovalCancelledEvent` type.
+- `packages/core/src/approvals/approvals.ts`: an `emitCancelled(request)`
+  helper; `cancelAll()` emits one event per pending request **before**
+  resolving its promise, so the UI cannot observe a resolved-but-uncancelled
+  state.
+- `packages/ui/src/state/chat-store.ts`: `case 'approval-cancelled'` in
+  `applyEvent`, filtered by `requestId` so one cancelled request cannot drop
+  another's banner.
+
+Proven by: `approvals.test.ts` (one event per pending request, none when
+nothing is pending, none for an already-answered request), `chat-store.test.ts`
+(the banner is dropped and a _later_ request is left alone; two concurrent
+requests, one cancelled), `protocol.test.ts` (the event parses and requires its
+request fields), and `agent-service.test.ts` — which drives a **live** pending
+approval through `emergencyStop()`, closing the gap the section above called
+out. `run-turn.test.ts`'s event-fingerprint switch handles the new event so a
+characterisation test cannot silently ignore it.
+
+### Defect 2 — a deferred approval became invisible (`b767d56`)
+
+`answerApproval()` removed the banner on any `result.ok`, but core keeps a
+deferred request pending (DESIGN.md §7): the user deferred it, and it then
+vanished from the screen with no way back.
+
+- `packages/protocol/src/events.ts`: optional `deferred` flag on
+  `approval-requested`, so a re-announcement is distinguishable from a first one.
+- `packages/core/src/approvals/approvals.ts`: `PendingApproval.deferred`; the
+  `defer` branch of `answer()` sets it and calls `announce(entry)`, which
+  re-emits `approval-requested`.
+- `packages/ui/src/state/chat-store.ts`: `PendingApprovalUi.deferred`, and
+  `answerApproval()` restructured so **only** `approve` and `deny` remove the
+  banner. A deferred request stays on screen and can be answered again.
+- `packages/ui/src/features/chat/ApprovalBanner.tsx`: a `.approval-deferred`
+  state, `data-deferred`, and a `<p className="approval-deferred-note"
+  data-testid="approval-deferred-note">` so the state is observable, not just
+  coloured.
+- `apps/desktop/src/renderer/styles.css`: `--deferred: #e0af68` and the rules
+  that use it.
+
+The presentation choice was genuinely open, so it is recorded rather than
+decided silently: `docs/decisions/009-deferred-approval-stays-visible.md`.
+
+Proven by: `approvals.test.ts` (the request is still pending after a defer, and
+a second `approval-requested` is emitted), `chat-store.test.ts` (the banner
+survives a defer and the command is still sent; it is dropped on approve and on
+deny, as before; a refused answer keeps it), `chat-view.test.tsx` (the banner
+is visible and re-answerable after a defer, and no deferral note appears while
+the request is still being considered).
+
+### Defect 3 — the tray never appeared (`4382aa8`)
+
+`apps/desktop/src/main/tray.ts` called `new Tray('')`. Electron logged
+`Failed to load image from path ''` and created **no tray**, so the one control
+that is supposed to work while the UI is frozen silently did not exist. The
+unit test could not catch it because its mock accepted any constructor
+argument.
+
+- Committed assets: `apps/desktop/assets/tray.svg` (a 22×22 stop-sign octagon;
+  the file's comment block records how to regenerate the PNG) and
+  `apps/desktop/assets/tray.png`. The old `apps/desktop/build/` directory was
+  removed because the root `.gitignore` line `build/` was ignoring it, so the
+  icon would never have shipped.
+- `apps/desktop/electron.vite.config.ts`: a `copyShippedAssets()` Vite plugin
+  that copies `apps/desktop/assets/*` into `out/main/assets/` in its
+  `writeBundle()` hook. `publicDir` is only honoured by the renderer build and
+  `MainBuildOptions` has no `copy`, so an explicit plugin was the only route
+  that works for the main bundle.
+- `apps/desktop/src/main/tray.ts`: `TRAY_ICON_PATH = join('assets', 'tray.png')`
+  resolved against `__dirname` — the bundle's own directory — so the answer does
+  not depend on the working directory. A missing icon is **logged and refuses
+  to build a tray**; `new Tray('')` is gone.
+- `apps/desktop/src/main/tray.test.ts`: the `Tray` mock now records the image it
+  was given and **throws** on a non-string or empty one, mirroring what Electron
+  actually does.
+
+Proven three ways:
+
+1. **The strengthened test catches the old defect.** Restoring
+   `git show 4382aa8^:apps/desktop/src/main/tray.ts` makes **7 of the 8** tray
+   tests fail; with the committed file all 8 pass.
+2. **The build ships the icon.** After `pnpm run build`,
+   `find apps/desktop/out/main -type f` lists `assets/tray.png`,
+   `assets/tray.svg`, `index.cjs`.
+3. **The real desktop shows the tray.** The built app was launched with
+   `env -u ELECTRON_RUN_AS_NODE … electron apps/desktop/out/main/index.cjs`
+   under `DISPLAY=:1`, and the KDE `StatusNotifierWatcher` was polled over D-Bus.
+   One second after launch a new item appeared — `Id = Electron_status_icon_1`,
+   `Status = Active`, `Category = ApplicationStatus`, `Menu =
+   /com/canonical/dbusmenu`, and `IconPixmap` carrying **one 22×22 pixmap of
+   1936 bytes** — and it disappeared when the app quit. The app log contains no
+   `Failed to load image` and no `tray icon not found` line.
+   **Negative control:** a scratch Electron main doing exactly what the old code
+   did (`new Tray('')`) logs `Error: Failed to load image from path ''` and
+   registers **no** item within 20 s. So the probe discriminates; the tray is
+   not some other application's.
+
+What is still **not** proven for the tray: the menu's contents were never read
+back. Electron exports its menu at `/com/canonical/dbusmenu` but `GetLayout`
+answers `org.freedesktop.DBus.Error.Failed`, so "Stop Everything" was observed
+to exist as a menu object, not as a labelled item. `Activate(0, 0)` on the item
+returned without error, but that is a click on the icon, not on the menu entry.
+The click handler itself is covered by `tray.test.ts`
+(`invokes the stop callback when the menu item is clicked`), and the emergency
+path it calls is covered end to end elsewhere.
+
+### Gap 4 — the approval timeout was not configurable (`17b5f5e`)
+
+`DEFAULT_TIMEOUT_MS` (5 min) and `DEFAULT_MIN_TIMEOUT_MS` (30 s) were options to
+`createApprovals()`, but `createAgentService` never passed them, so every
+request got the compile-time constant and the user had no way to change it.
+
+- `packages/protocol/src/connection.ts`: `APPROVAL_TIMEOUT_MIN_SECONDS = 30`,
+  `APPROVAL_TIMEOUT_MAX_SECONDS = 86_400`, `APPROVAL_TIMEOUT_DEFAULT_SECONDS =
+  300`, and an optional `approvalTimeoutSeconds` on both
+  `connectionConfigSchema` and `persistedConfigSchema`, bounded 30 s … 24 h.
+  Absent means "no preference", which is how the five-minute default survives.
+- `packages/core/src/approvals/approvals.ts`: `ApprovalsOptions.deadlineMs` is
+  now a **thunk**, read at registration. A saved setting therefore takes effect
+  on the next request and never retro-applies to one already pending.
+- `packages/core/src/agent/agent-service.ts`: reads `config.approvalTimeoutSeconds`
+  into that thunk; exposes `pendingApprovals()` so a shell can see what is
+  waiting.
+- Both settings stores carry the field in both directions
+  (`packages/core/src/settings/settings-store.ts`,
+  `apps/desktop/src/main/settings-store.ts`), as does
+  `apps/desktop/src/main/index.ts`'s startup command and
+  `packages/ui/src/connection/fake-connection.ts`.
+- `packages/ui/src/features/settings/SettingsForm.tsx`: an
+  "Approval deadline (seconds)" field with its bounds in the hint. A blank,
+  fractional or out-of-bounds value is **dropped**, never clamped silently.
+
+The five-minute default and the 30-second floor are unchanged, and **no code
+path now exists that approves on the user's behalf**: a deadline that passes
+still DEFERS the request (decision 009), never denies it and never answers it.
+
+Proven by: `protocol.test.ts` (the field is carried when set and absent when
+not; out-of-bounds values are refused), the core and desktop settings-store
+tests (round trip; a sub-floor value in a file is reported, not defaulted),
+`agent-service.test.ts` (six tests: the five-minute default when the setting is
+absent; a saved value used for the next request; the setting changes the NEXT
+request and never one already pending; a sub-floor value refused at the command
+schema; a sub-floor value in a file reported; the registry raises a sub-floor
+deadline), and `settings.test.tsx` (the field edits, shows its bounds, and shows
+a saved value).
+
+**Verified in the real window.** The built app was driven over CDP: the field
+renders with the placeholder `default: 300`; typing `120` and clicking Save
+writes `"approvalTimeoutSeconds": 120` into `~/.config/kleio/settings.json`;
+after a full quit and relaunch the field reads `120` again. Screenshot:
+`/tmp/kleio-shots/kleio-1-6-9-approval-deadline-roundtrip.png`. What is **not**
+proven there is the deadline taking effect on a live request — that needs a tool
+path wired to the registry, which is part 2b.
+
+### Still only unit-tested, stated plainly
+
+- **A live approval through the whole stack in a real window.** The
+  `approval-cancelled` path is proven by a test that drives a live pending
+  approval through `emergencyStop()` inside the core, and the banner handling is
+  proven in jsdom. It has **not** been seen in a real window, because no tool
+  path is wired to the registry yet — that is part 2b. The dev-tools scenario
+  (`KLEIO_DEV_TOOLS=1`, decision 008) can raise a real request, but driving it
+  through the built app and watching the banner disappear was not done here.
+- **The tray menu's contents.** `GetLayout` on Electron's exported
+  `/com/canonical/dbusmenu` fails, so "Stop Everything" was observed to exist as
+  a menu object, not as a labelled item, and no click on it was observed. The
+  click handler is covered by `tray.test.ts`.
+- **The approval deadline taking effect on a live request.** The real-window run
+  proves the setting is typed, saved, persisted and read back. That the core then
+  uses it for a real request is proven only at unit level
+  (`agent-service.test.ts`), for the same part 2b reason.
+- **A deferred approval in a real window.** Decision 009's presentation is proven
+  in jsdom and in the registry, not on a desktop.
+- **The Plasma panel's rendering.** The tray item was verified through the
+  StatusNotifierWatcher D-Bus interface, which is what the panel reads. Whether
+  the icon is _painted_ correctly at the panel's size was not checked by eye.
+
+### Checks after the four fixes
+
+`pnpm run check` at `17b5f5e`: typecheck clean, `biome check` clean over 111
+files, **518 tests in 24 files, 0 failures**. No test skipped, no lint rule
+disabled, no `any`. Nothing was pushed.
 
 ## Open problems
 
