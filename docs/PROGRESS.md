@@ -743,3 +743,49 @@ Record every ambiguity resolution here.
     fake server reproduces the shapes and the failure modes I could read
     about, but it is not a real engine, and `stream_options` acceptance is
     still unconfirmed against any of them (decision 003).
+- Step 1.5-8 addendum (2026-12-18): independent re-verification pass. The
+  interrupted run's commits were kept as-is (tree was clean, all four
+  commits coherent); this pass re-ran every check in the real window from
+  scratch and adds three findings the step log above does not cover.
+  - **The `detectedContextSize` suspect is RESOLVED and is NOT a bug.**
+    `modelsResultSchema.detectedContextSize` (rpc.ts) is indeed declared but
+    never populated — the core's `list-models` result carries only `models`.
+    But nothing reads it: the UI takes the detection state from
+    `connectionState.detectedContextSize` (App.tsx reads
+    `state.connectionState?.detectedContextSize`), which the core's probe DOES
+    populate from `/props`. Verified in the real window after a full restart:
+    Test connection showed "Server reachable", the three-model list, and
+    Context size **16384** (screenshot `/tmp/kleio-r8-10-test-connection-reachable.png`;
+    server log shows `GET /v1/models` then `GET /props`). The dead field is
+    worth deleting in a later cleanup step, not fixing now.
+  - **The `basic_text` keyring warning did NOT appear in this environment.**
+    Electron 45's `safeStorage.getSelectedStorageBackend()` reported a real
+    keyring backend here, so `App.tsx` set no warning and the settings overlay
+    showed none (`warning: null` via CDP eval). The warning path exists and is
+    unit-tested, but was not exercised live. The key path itself WAS observed:
+    a test key typed through real keyboard events, UI flipped to "Key set in
+    the system keyring." with a Clear key button, the password field emptied
+    itself, `~/.config/kleio/settings.json` contains no key, no file under
+    `~/.config/kleio` contains the key in plaintext (only the encrypted
+    `secrets.enc`, mode 0600), and the key appeared in no log and no renderer
+    console output.
+  - **The item-6 retry was observed over a real socket**, which the step log
+    above did not claim: with `--reject-stream-options --reject-once` running,
+    the server logged "refused stream_options with 400", the client retried
+    ("POST /v1/chat/completions" again), and the full 30-delta reply completed
+    in the window (`/tmp/kleio-r8-08-retry-complete.png`).
+  - **New UI finding (not fixed, layout scope):** a raw CDP mouse click on the
+    settings footer's "Test connection" button (y≈714 of a 734px viewport)
+    landed but did not fire the React handler — the probe stayed at the
+    default "Server not reached yet" with no request reaching the server. A
+    `element.click()` on the same button fired it immediately. Combined with
+    the footer-below-the-fold issue already recorded above, the settings
+    footer is fragile in the real window and deserves its own decision step.
+  - Re-verified independently in this pass: settings persisted across a full
+    app restart (Base URL and model present in the fresh window's settings
+    form; `get-connection` eval returned the persisted config), streaming with
+    reasoning before content and the BOTH-fields delta intact
+    ("Thinking about the question first.Now the answer:"), Stop ending the
+    stream mid-reply with the server logging `clientDisconnected=true` after
+    11 of 38 frames. `pnpm check` re-run at the end: 195 tests in 12 files,
+    zero warnings. Nothing pushed; scratch artefacts stayed in /tmp.
