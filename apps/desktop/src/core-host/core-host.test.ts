@@ -218,4 +218,20 @@ describe('core host (built entry, real agent service)', () => {
     expect(envelope.event.type).toBe('settings-load-failed');
     expect(envelope.event.problem.code).toBe('invalid');
   }, 15_000);
+
+  /**
+   * Stage 2a item 2: the `stop-all` command is what the main process posts
+   * when the control socket receives `stop`. It must be answered with ok and
+   * must not disturb the service — the emergency stop aborts every running
+   * turn and cancels pending approvals, which with nothing running is a no-op.
+   */
+  it('answers the stop-all command with ok', async () => {
+    const response = await request({
+      id: 8,
+      command: { type: 'stop-all', agentId: 'main', chatId: 'main' },
+    });
+
+    expect(response.id).toBe(8);
+    expect(response.result.ok).toBe(true);
+  }, 10_000);
 });

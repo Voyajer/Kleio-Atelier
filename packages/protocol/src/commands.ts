@@ -28,6 +28,23 @@ export const stopCommandSchema = commandBaseSchema.extend({
   type: z.literal('stop'),
 });
 
+/**
+ * Emergency stop (STAGE-2.md item 2): abort every running turn in EVERY chat
+ * and cancel every pending approval. Sent by the main process when the
+ * control socket receives `stop` (from `kleio --stop` or the stop script).
+ *
+ * Unlike `stop`, which addresses one chat, this command carries the same
+ * base ids as any command (the protocol requires them) but the core's handler
+ * ignores the specific chat: it iterates its own chat map and aborts every
+ * controller, then cancels the whole approval registry.
+ *
+ * It must work while the UI is frozen, so the main process delivers it
+ * directly over the core's utility-process port — never through the renderer.
+ */
+export const stopAllCommandSchema = commandBaseSchema.extend({
+  type: z.literal('stop-all'),
+});
+
 export const getSettingsCommandSchema = commandBaseSchema.extend({
   type: z.literal('get-connection'),
 });
@@ -158,6 +175,7 @@ export const answerApprovalCommandSchema = commandBaseSchema.extend({
 export const commandSchema = z.discriminatedUnion('type', [
   sendMessageCommandSchema,
   stopCommandSchema,
+  stopAllCommandSchema,
   getSettingsCommandSchema,
   saveSettingsCommandSchema,
   listModelsCommandSchema,
@@ -172,6 +190,7 @@ export const commandSchema = z.discriminatedUnion('type', [
 export type Command = z.infer<typeof commandSchema>;
 export type SendMessageCommand = z.infer<typeof sendMessageCommandSchema>;
 export type StopCommand = z.infer<typeof stopCommandSchema>;
+export type StopAllCommand = z.infer<typeof stopAllCommandSchema>;
 export type GetSettingsCommand = z.infer<typeof getSettingsCommandSchema>;
 export type SaveSettingsCommand = z.infer<typeof saveSettingsCommandSchema>;
 export type ListModelsCommand = z.infer<typeof listModelsCommandSchema>;

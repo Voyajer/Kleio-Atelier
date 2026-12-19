@@ -76,6 +76,13 @@ export interface AgentService {
   /** Whether a key is currently held. Exposed as a boolean only — never the key. */
   hasApiKey(): boolean;
   stop(chatId: string): void;
+  /**
+   * Emergency stop (STAGE-2.md item 2): abort every running turn in every
+   * chat and cancel every pending approval. Called by the control socket when
+   * `kleio --stop` arrives — it must work while the UI is frozen, so this
+   * path never touches the renderer and never waits for it.
+   */
+  emergencyStop(): void;
 }
 
 const DEFAULT_CONFIG: ConnectionConfig = {
@@ -152,6 +159,29 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
    */
   const emitFor = (chatId: string, event: Parameters<EventSeqSink['emit']>[0]): void => {
     chatState(chatId).sink.emit(event);
+  };
+
+  /**
+   * The emergency stop implementation (STAGE-2.md item 2). Shared by the
+   * `stop-all` command handler and the `emergencyStop()` method on the
+   * returned service, so both paths do exactly the same thing.
+   *
+   * It aborts every running turn (the per-chat controller is what `runTurn`'s
+   * one signal follows) and cancels every pending approval in the in-memory
+   * registry. It never touches the renderer, so it works while the UI is frozen.
+   */
+  const emergencyStopImpl = (): void => {
+    // Abort every running turn. The per-chat controller is what `runTurn`'s
+    // one signal follows, so aborting it ends the model stream mid-flight.
+    // Never throws: a chat with no running turn simply has nothing to abort.
+    for (const chat of chats.values()) {
+      chat.controller?.abort();
+    }
+    // Cancel every pending approval: waiting callers resolve with a deny
+    // marked as a cancellation, and the tool path sees `cancelled: emergency
+    // stop` (see echo.ts). The registry is in memory, so this works while the
+    // UI is frozen — nothing here needs the renderer.
+    approvals.cancelAll();
   };
 
   /**
@@ -552,6 +582,14 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         return { ok: true };
       }
 
+      case 'stop-all':
+        // Emergency stop (STAGE-2.md item 2): abort every running turn and
+        // cancel every pending approval. Delivered by the main process when
+        // the control socket receives `stop` — it must work while the UI is
+        // frozen, so this path never touches the renderer.
+        emergencyStopImpl();
+        return { ok: true };
+
       default: {
         const exhaustive: never = command;
         return {
@@ -574,6 +612,9 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     },
     stop(chatId: string): void {
       chatState(chatId).controller?.abort();
+    },
+    emergencyStop(): void {
+      emergencyStopImpl();
     },
   };
 }

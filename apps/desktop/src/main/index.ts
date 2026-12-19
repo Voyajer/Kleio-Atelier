@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import type { Command, ConnectionConfig } from '@kleio/protocol';
 
 import { CoreProcess } from './core-process.js';
+import { createControlSocket, type ControlSocket } from './control-socket.js';
 import {
   backendName,
   getSecret,
@@ -25,6 +26,38 @@ const API_KEY_SECRET = 'apiKey';
 
 let mainWindow: BrowserWindow | null = null;
 let core: CoreProcess | null = null;
+let controlSocket: ControlSocket | null = null;
+
+/**
+ * The emergency stop (STAGE-2.md item 2), reachable from the control socket
+ * even while the UI is frozen. It never goes through the renderer:
+ *
+ * 1. Every running turn is aborted by telling the core directly over its
+ *    utility-process port with a `stop-all` command. The core's handler
+ *    aborts every chat's controller and cancels the approval registry.
+ * 2. Every pending approval is cancelled in the core's in-memory registry
+ *    (the `stop-all` handler does both).
+ * 3. Terminals: stage 2c owns the terminal manager, so there is nothing to
+ *    interrupt yet. The hook is here so part 2c only has to fill it in.
+ *
+ * The renderer is notified best-effort: if the window is frozen the event
+ * simply never arrives, which is exactly why this path must not depend on it.
+ */
+function emergencyStop(): void {
+  // 1 + 2: the core owns the turns and the approvals registry. `notify` is
+  // fire-and-forget and validated, so a frozen or dead renderer cannot block it.
+  // The `stop-all` command makes the core abort EVERY running turn and cancel
+  // EVERY pending approval — not just the main chat's.
+  if (core) {
+    core.notify({
+      type: 'stop-all',
+      agentId: 'main',
+      chatId: 'main',
+    });
+  }
+  // 3: terminals (stage 2c). No terminal manager exists yet, so there is
+  // nothing to send Ctrl-C to. Kept as an explicit, documented no-op.
+}
 
 function hostEntryPath(): string {
   // electron-vite compiles the core host into out/core-host/ next to out/main/.
@@ -211,7 +244,7 @@ function requestId(request: unknown): number {
   return -1;
 }
 
-void app.whenReady().then(() => {
+void app.whenReady().then(async () => {
   // Keep user data out of the repo (DESIGN.md section 3).
   app.setPath('userData', join(app.getPath('appData'), 'kleio'));
 
@@ -233,6 +266,22 @@ void app.whenReady().then(() => {
   );
   core.start();
 
+  // Stage 2a item 1: the control socket. Created AFTER the core is up so a
+  // `stop` that arrives immediately is delivered to a live core. A stale
+  // socket from a crashed run is replaced safely by createControlSocket.
+  try {
+    controlSocket = await createControlSocket({
+      onStop: () => {
+        emergencyStop();
+      },
+    });
+  } catch (error) {
+    // The socket is a safety net, not a requirement: if XDG_RUNTIME_DIR is
+    // missing or the directory cannot be created, the app still runs and the
+    // in-window Stop button still works. Log and continue.
+    console.error('[main] failed to create control socket:', error);
+  }
+
   registerIpc();
   createWindow();
 
@@ -244,12 +293,14 @@ void app.whenReady().then(() => {
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') {
     core?.stop();
+    void controlSocket?.close();
     app.quit();
   }
 });
 
 app.on('before-quit', () => {
   core?.stop();
+  void controlSocket?.close();
 });
 
 // Block webview navigation away from the app itself.

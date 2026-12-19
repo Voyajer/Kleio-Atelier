@@ -20,7 +20,8 @@
     "build": "pnpm run typecheck && pnpm run build:core-host && electron-vite build apps/desktop",
     "build:core-host": "vite build --config apps/desktop/vite.config.core-host.ts",
     "preview": "electron-vite preview apps/desktop",
-    "start": "electron-vite preview apps/desktop"
+    "start": "electron-vite preview apps/desktop",
+    "kleio": "node --experimental-strip-types apps/desktop/src/main/cli.ts"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.11",
