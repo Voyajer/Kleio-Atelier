@@ -104,6 +104,59 @@ if (inboundPort) {
   postToMain({ type: 'ready' });
 }
 
+/**
+ * The dev-only approvals trigger (stage 2a gap fix).
+ *
+ * HOW A DEVELOPER USES IT
+ *
+ * Start the app with the environment variable set:
+ *
+ *     KLEIO_DEV_TOOLS=1 pnpm run dev
+ *
+ * then, from a second terminal, post the trigger to the core host's debug
+ * port:
+ *
+ *     curl -X POST http://127.0.0.1:9333/dev-approval-scenario
+ *
+ * The port is a SECOND, explicit opt-in (`KLEIO_DEV_TOOLS_PORT`): with the
+ * variable unset nothing listens, so a normal run has no way in. The trigger
+ * is NOT a command, NOT a UI control and NOT reachable from the renderer —
+ * the only path is this port, and only when both variables are set.
+ *
+ * What it does: emits ONE echo tool call through the REAL approvals registry,
+ * so `approval-requested` reaches the real UI banner. The request stays
+ * pending until a real user action in the window decides; nothing here answers
+ * it, and there is no auto-approve shortcut anywhere on this path.
+ */
+const DEV_SCENARIO_PORT = Number(process.env.KLEIO_DEV_TOOLS_PORT ?? 0);
+
+function startDevScenarioEndpoint(): void {
+  // Fail closed: no port, no listener. The gate in the service is the second
+  // lock — both must be open before a single event can be emitted.
+  if (!Number.isFinite(DEV_SCENARIO_PORT) || DEV_SCENARIO_PORT <= 0) return;
+  void import('node:http').then(({ createServer }) => {
+    const server = createServer((request, response) => {
+      if (request.method !== 'POST' || request.url !== '/dev-approval-scenario') {
+        response.writeHead(404, { 'content-type': 'text/plain' });
+        response.end('not found');
+        return;
+      }
+      void service
+        .runDevApprovalScenario('main')
+        .then((result) => {
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end(JSON.stringify(result));
+        })
+        .catch((error: unknown) => {
+          response.writeHead(500, { 'content-type': 'application/json' });
+          response.end(JSON.stringify({ ok: false, message: String(error) }));
+        });
+    });
+    // Localhost only: this is a developer's own machine, not a service.
+    server.listen(DEV_SCENARIO_PORT, '127.0.0.1');
+  });
+}
+
 async function handleMessage(message: unknown): Promise<void> {
   const parsed = rpcRequestSchema.safeParse(message);
   if (!parsed.success) {
@@ -126,6 +179,8 @@ async function handleMessage(message: unknown): Promise<void> {
     result,
   } satisfies HostResponse);
 }
+
+startDevScenarioEndpoint();
 
 // The utility process stays alive until the main process closes it.
 process.on('SIGTERM', () => {

@@ -1,5 +1,13 @@
 export { runTurn, type RunTurnOptions, type TurnResult } from './agent/run-turn.js';
 export {
+  createDevApprovalScenario,
+  isDevToolsEnabled,
+  DEV_SCENARIO_TEXT,
+  type DevApprovalScenario,
+  type DevApprovalScenarioOptions,
+  type DevToolsEnv,
+} from './agent/dev-approval-scenario.js';
+export {
   createChatEventSink,
   type ChatEventSinkOptions,
   type EventPayload,

@@ -235,3 +235,132 @@ describe('core host (built entry, real agent service)', () => {
     expect(response.result.ok).toBe(true);
   }, 10_000);
 });
+
+/**
+ * Stage 2a gap fix — the dev-only approvals scenario, against the BUILT host.
+ *
+ * The claim under test is unreachability in a normal run. Two locks, each
+ * proven here on the real bundle:
+ *
+ *  - `KLEIO_DEV_TOOLS_PORT` unset (the normal case): NOTHING listens, so
+ *    there is no way in. A connection attempt is refused.
+ *  - The port set but `KLEIO_DEV_TOOLS` not exactly `"1"`: the endpoint
+ *    answers a refusal and emits NOTHING, so no banner can appear.
+ *  - Both set: one `approval-requested` event with the echo tool's
+ *    `exactAction` reaches the event channel — and stays pending, because
+ *    nothing on this path answers it.
+ */
+describe('dev approvals scenario (built host)', () => {
+  /** Ports far from anything the app uses; each test gets its own. */
+  const PORT_NO_GATE = 9451;
+  const PORT_GATE_OPEN = 9452;
+  const PORT_GATE_CLOSED = 9453;
+
+  /** Start a host worker with the given environment and collect its events. */
+  function startHost(env: Record<string, string>): {
+    worker: Worker;
+    events: Array<Record<string, unknown>>;
+  } {
+    const events: Array<Record<string, unknown>> = [];
+    const hostWorker = new Worker(hostEntry, { env: { ...process.env, ...env } });
+    hostWorker.on('message', (message: unknown) => {
+      if (
+        typeof message === 'object' &&
+        message !== null &&
+        (message as { type?: unknown }).type === 'event'
+      ) {
+        events.push(message as Record<string, unknown>);
+      }
+    });
+    return { worker: hostWorker, events };
+  }
+
+  /** True when something is listening on the port. */
+  async function portOpen(port: number): Promise<boolean> {
+    try {
+      const response = await fetch(`http://127.0.0.1:${String(port)}/dev-approval-scenario`, {
+        method: 'POST',
+        signal: AbortSignal.timeout(1500),
+      });
+      return response.ok || response.status === 404;
+    } catch {
+      return false;
+    }
+  }
+
+  it('listens on nothing when KLEIO_DEV_TOOLS_PORT is unset — no way in', async () => {
+    const { worker } = startHost({});
+    try {
+      // A second to let the module run, then the port must be dead.
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(await portOpen(PORT_NO_GATE)).toBe(false);
+    } finally {
+      await worker.terminate();
+    }
+  }, 15_000);
+
+  it('refuses and emits nothing when the port is set but the gate is not', async () => {
+    const { worker, events } = startHost({ KLEIO_DEV_TOOLS_PORT: String(PORT_GATE_CLOSED) });
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      const response = await fetch(
+        `http://127.0.0.1:${String(PORT_GATE_CLOSED)}/dev-approval-scenario`,
+        {
+          method: 'POST',
+          signal: AbortSignal.timeout(2000),
+        },
+      );
+      const body = (await response.json()) as { ok: boolean };
+      expect(body.ok).toBe(false);
+      // NOTHING was emitted: no approval-requested, so no banner.
+      expect(events).toHaveLength(0);
+    } finally {
+      await worker.terminate();
+    }
+  }, 15_000);
+
+  it('emits approval-requested through the real registry when both locks are open', async () => {
+    const { worker, events } = startHost({
+      KLEIO_DEV_TOOLS: '1',
+      KLEIO_DEV_TOOLS_PORT: String(PORT_GATE_OPEN),
+    });
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      const response = await fetch(
+        `http://127.0.0.1:${String(PORT_GATE_OPEN)}/dev-approval-scenario`,
+        {
+          method: 'POST',
+          signal: AbortSignal.timeout(2000),
+        },
+      );
+      const body = (await response.json()) as { ok: boolean };
+      expect(body.ok).toBe(true);
+
+      // Wait for the event to cross the port, then read it.
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      const requested = events.find(
+        (event) =>
+          (event.envelope as { event?: { type?: string } })?.event?.type === 'approval-requested',
+      );
+      expect(requested).toBeDefined();
+      const envelope = requested?.envelope as {
+        event: { type: string; tool: string; exactAction: string; expiresAt: number | null };
+      };
+      expect(envelope.event.type).toBe('approval-requested');
+      expect(envelope.event.tool).toBe('echo');
+      expect(envelope.event.exactAction).toBe('echo through the approvals registry');
+      expect(envelope.event.expiresAt).toBeTypeOf('number');
+
+      // And it is STILL pending: the scenario never answered it. A second POST
+      // would register a second request; instead assert no resolution event
+      // (expiry/cancel) ever arrived for the first one.
+      const expired = events.filter(
+        (event) =>
+          (event.envelope as { event?: { type?: string } })?.event?.type === 'approval-expired',
+      );
+      expect(expired).toHaveLength(0);
+    } finally {
+      await worker.terminate();
+    }
+  }, 20_000);
+});

@@ -268,6 +268,53 @@ describe('ChatView approval banner (stage 2a gap fix)', () => {
     expect(screen.getByTestId('approval-timer').textContent).toBe('no expiry');
     unsubscribe();
   });
+
+  /**
+   * Stage 2a gap fix, the dev-scenario half: the banner renders what the
+   * scenario's `approval-requested` carries, with `exactAction` FIRST.
+   *
+   * The scenario itself lives in `packages/core` (its own test file proves the
+   * event is emitted and never auto-answered). What this layer must prove is
+   * the other half of the claim: when that event arrives, the banner shows the
+   * exact action prominently and above the summary, so a developer looking at
+   * the real window sees precisely what would run.
+   */
+  it('renders the scenario request with exactAction first and prominently', () => {
+    const store = storeWithApproval(1_500_000);
+    const { unsubscribe } = renderChat(store);
+
+    // The exact action is on screen, in its own prominent block.
+    const action = screen.getByText('echo hi');
+    expect(action.className).toBe('approval-action-text');
+    expect(action.tagName).toBe('PRE');
+    const block = action.closest('.approval-exact-action');
+    expect(block).toBeTruthy();
+
+    // THE ORDER, which is the requirement: the exact action's block comes
+    // before the summary's in the banner's children.
+    const banner = screen.getByRole('group', { name: 'Approval request for echo' });
+    const children = [...banner.children];
+    const actionIndex = children.findIndex((node) => node.className === 'approval-exact-action');
+    const summaryIndex = children.findIndex((node) => node.className === 'approval-summary');
+    expect(actionIndex).toBeGreaterThanOrEqual(0);
+    expect(summaryIndex).toBeGreaterThanOrEqual(0);
+    expect(actionIndex).toBeLessThan(summaryIndex);
+
+    // The summary is shown too, below the action.
+    expect(screen.getByText('Echo the text')).toBeTruthy();
+    unsubscribe();
+  });
+
+  it('renders NO banner before any approval-requested event arrives', () => {
+    // The "normal run" half of the claim: with nothing pending there is no
+    // banner at all, so a developer cannot stumble into one.
+    const { store } = setup({ replyChunks: ['ok'] });
+    const { unsubscribe } = renderChat(store);
+
+    expect(screen.queryByRole('group', { name: /^Approval request/ })).toBeNull();
+    expect(document.querySelectorAll('.approval-banner')).toHaveLength(0);
+    unsubscribe();
+  });
 });
 
 /**

@@ -13,6 +13,11 @@ import {
 } from '@kleio/protocol';
 
 import { createApprovals, type Approvals } from '../approvals/approvals.js';
+import {
+  createDevApprovalScenario,
+  isDevToolsEnabled,
+  type DevToolsEnv,
+} from './dev-approval-scenario.js';
 import { createInMemoryHistory, type History } from '../history/in-memory-history.js';
 import { ModelError, type ModelClient } from '../model/client.js';
 import { createOpenAiClient } from '../model/openai-client.js';
@@ -48,6 +53,16 @@ export interface AgentServiceOptions {
   /** Injected in tests; defaults to a real OpenAI-compatible client. */
   createClient?: (config: ConnectionConfig) => ModelClient;
   agentId?: string;
+  /**
+   * The environment the dev-only approvals gate reads (stage 2a gap fix).
+   * Defaults to the real `process.env`; injected in tests so a test can flip
+   * the gate without touching the process.
+   *
+   * The gate requires the EXACT value `"1"` for `KLEIO_DEV_TOOLS`. Nothing
+   * else enables the scenario: it is not in the settings file, not in the
+   * protocol and not a command, so a normal run cannot reach it.
+   */
+  env?: DevToolsEnv;
   /**
    * Called after the connection config changes (user save, or the startup
    * `apply-settings` from the main process). The host uses this to persist the
@@ -86,6 +101,19 @@ export interface AgentService {
    * path never touches the renderer and never waits for it.
    */
   emergencyStop(): void;
+  /**
+   * Dev-only (stage 2a gap fix): emit ONE echo tool call through the REAL
+   * approvals registry, so a pending approval appears in the real UI banner.
+   *
+   * UNREACHABLE unless `KLEIO_DEV_TOOLS=1` is set in the environment. With it
+   * unset (or any other value) this returns `{ok: false}` and emits NOTHING —
+   * there is no default-on path, no settings toggle and no inference.
+   *
+   * It NEVER answers the request: the request stays pending until a real user
+   * action in the UI decides, or the core's own expiry/cancellation does.
+   * There is no auto-approve shortcut anywhere on this path.
+   */
+  runDevApprovalScenario(chatId: string): Promise<CommandResult>;
 }
 
 const DEFAULT_CONFIG: ConnectionConfig = {
@@ -640,6 +668,72 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     }
   };
 
+  /**
+   * Dev-only (stage 2a gap fix): emit ONE echo tool call through the REAL
+   * approvals registry, so a pending approval appears in the real UI banner.
+   *
+   * The gate, stated precisely and enforced HERE — the only place it is
+   * enforced, so there is exactly one check to audit:
+   *
+   *   KLEIO_DEV_TOOLS === "1"   (read from `options.env`, default `process.env`)
+   *
+   * Fail closed. Any other value — unset, `"true"`, `"yes"`, `"0"`, `""` —
+   * returns a refusal and emits NOTHING, so there is no default-on path, no
+   * settings toggle a normal user could hit (the variable is not in the
+   * settings file, the protocol or any command) and nothing infers it from a
+   * build flag or a platform.
+   *
+   * This is NOT reachable from a command: no command type calls it. The only
+   * caller is the core host, which exposes it as a dev action a developer
+   * triggers deliberately.
+   *
+   * The request travels the REAL path: `createEchoTool` validates, then calls
+   * `approvals.request()`, which emits `approval-requested` through the same
+   * validated sink as every other event. Nothing on this path answers the
+   * request: the promise resolves only when a real user action in the UI
+   * decides, or when the core's own expiry/cancellation does.
+   */
+  const runDevApprovalScenario = async (chatId: string): Promise<CommandResult> => {
+    // ONE gate, read at call time from the environment (the real one unless a
+    // test injected another). There is no second flag to flip and nothing to
+    // infer from: an unset or different value is off, so a normal run can
+    // never reach the scenario.
+    if (!isDevToolsEnabled(options.env)) {
+      return {
+        ok: false,
+        code: 'bad-request',
+        message:
+          'The dev approvals scenario is disabled. Start the app with KLEIO_DEV_TOOLS=1 in its environment.',
+      };
+    }
+    // Creating the chat's state here means its sink exists before the request
+    // is emitted, so the event is numbered and validated on the same counter
+    // as everything else on this chat.
+    chatState(chatId);
+    const scenario = createDevApprovalScenario({
+      approvals,
+      chatId,
+      agentId,
+    });
+    // Fire the tool call and report that the request is now pending. The
+    // promise is deliberately NOT awaited here: the caller (a human at the
+    // window) decides, and the result belongs to the tool path, not to this
+    // command. Awaiting it would make the command hang until the user acted,
+    // which is what a UI click does — and this is not a UI click.
+    const pending = scenario.run();
+    // Record the outcome so a later reader can see what happened, without
+    // ever resolving it early. Unhandled rejections are impossible: the
+    // registry's promise never rejects.
+    void pending.then((result) => {
+      emitFor(chatId, {
+        type: 'status',
+        status: 'idle',
+        detail: `dev scenario ${result.status}`,
+      });
+    });
+    return { ok: true };
+  };
+
   return {
     handle,
     getConfig: (): ConnectionConfig | undefined => config,
@@ -655,5 +749,6 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     emergencyStop(): void {
       emergencyStopImpl();
     },
+    runDevApprovalScenario,
   };
 }
