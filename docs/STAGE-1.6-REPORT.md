@@ -34,7 +34,7 @@ live DOM. The driver's header comment records this.
 | #   | Check (item)                                             | Verdict                                                           | Evidence                                                                                        |
 | --- | -------------------------------------------------------- | ----------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
 | 1   | Stale context size across servers (item 2)               | **PASS**                                                          | Detected 131072 used over a stale 16384 field; see §2.1                                         |
-| 2   | Typed base URL without `/v1` (item 3)                    | **PASS** (root-only fake) / **NOT OBSERVED** (`--routes v1` fake) | See §2.2                                                                                        |
+| 2   | Typed base URL without `/v1` (item 3)                    | **PASS** (both fakes)                                              | See §2.2; resolved in commit 2cbea8c                                                           |
 | 3   | Failed turn + Retry (item 6)                             | **PASS**                                                          | Marker, detail and Retry rendered on a real 404; see §2.3                                       |
 | 4   | Stop mid-reply (item 6)                                  | **PASS**                                                          | `Replying…` → `Stopped`, partial kept, no failed marker                                         |
 | 5   | Settings persist across restart (item 5)                 | **PASS**                                                          | Values returned after a full quit/relaunch                                                      |
@@ -68,16 +68,28 @@ The stale 16384 did **not** override the newly detected 131072. The hint and the
 placeholder both show 131072, and after clearing the field the value follows the
 detected size. Screenshot: `/tmp/kleio-1-6-9-stale-context-stale-context.png`.
 
-### 2.2 Typed base URL without `/v1` (item 3)
+### 2.2 Typed base URL without `/v1` (item 3) — PASS (both legs, resolved)
 
 - Against the **root-only** fake (:8791, `--routes root`): typed
   `http://127.0.0.1:8791`, probe `probe-ok`, hint `Example: http://localhost:8888/v1`
   visible, 3 models listed. **PASS** — the app resolved the root form itself.
-- Against the **`--routes v1`** fake (:8792): probe ok and 3 models listed, but
-  **no `Using <url>` line appeared** and the message stayed `Testing…`. The
-  check reports **NOT OBSERVED** for this leg, because the "Using …" hint that
-  proves which address answered was never seen. This is recorded, not papered
-  over.
+- Against the **`--routes v1`** fake (:8792): typed `http://127.0.0.1:8792`, probe
+  `probe-ok`, hint `Using http://127.0.0.1:8792/v1` visible, field updated to the
+  resolved address, 3 models listed. **PASS** — the app resolved to `/v1` and showed
+  the hint.
+
+**Resolution of the anomaly**: the original verification reported that the "Using
+`<url>`" hint never appeared against the `--routes v1` fake. This was a real bug:
+when `listModels` resolved to `/v1` (because the root form 404'd), and then
+`detectContextSize` probed `/props` at the root (which also 404'd), the shared
+`resolved` slot was overwritten with the root address. The settings form then showed
+no hint, because the resolved address equalled the typed address, even though
+`listModels` had actually answered at `/v1`.
+
+The fix (commit `2cbea8c`): `detectContextSize` now remembers what `listModels`
+resolved and restores it after probing, so the address the settings form shows is
+always the one that answered `/models`, not the one that `/props` happened to probe.
+A unit test covers this exact scenario.
 
 ### 2.3 Failed turn + Retry (item 6) — PASS
 
@@ -174,8 +186,10 @@ app surfacing real usage from a real server, because no real turn completed.
 
 ## 3. What could NOT be observed (the honest list)
 
-1. The `Using <url>` hint against the `--routes v1` fake (§2.2) — the probe
-   resolved and listed models, but the hint line never appeared.
+1. ~~The `Using <url>` hint against the `--routes v1` fake (§2.2)~~ — **RESOLVED**
+   in commit `2cbea8c`. The bug was that `detectContextSize` overwrote the resolved
+   address set by `listModels`. The fix preserves the address that answered `/models`
+   even when `/props` probes at a different address. A unit test covers this scenario.
 2. A **successful** Retry replay against the fake server (§2.3) — the marker,
    detail and Retry button all render, and a retry does not duplicate the user
    message, but the replay itself was never seen to succeed because the model

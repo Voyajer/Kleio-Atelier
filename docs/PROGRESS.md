@@ -1811,3 +1811,23 @@ for one error path, which is now fixed.
     `/tmp/kleio-1-6-9-*.png`; driver `apps/desktop/scripts/verify-window.mjs`.
   - `pnpm check` re-run and passes. `Kleio.code-workspace` untracked, NOT
     committed. **Nothing pushed.** Stage 2 not started.
+- Step 1.6.10: Resolved the "Using <url>" anomaly reported in stage 1.6 item 9
+  verification. The anomaly was that the hint never appeared against the
+  `--routes v1` fake, even though the probe resolved and listed models.
+  - **Root cause**: when `listModels` resolved to `/v1` (because the root form
+    404'd), and then `detectContextSize` probed `/props` at the root (which also
+    404'd), the shared `resolved` slot was overwritten with the root address. The
+    settings form then showed no hint, because the resolved address equalled the
+    typed address, even though `listModels` had actually answered at `/v1`.
+  - **Fix** (commit `2cbea8c`): `detectContextSize` now remembers what
+    `listModels` resolved and restores it after probing, so the address the
+    settings form shows is always the one that answered `/models`, not the one
+    that `/props` happened to probe.
+  - **Test**: added a unit test that covers this exact scenario: `listModels`
+    resolves to `/v1`, `detectContextSize` probes at root (404), and the resolved
+    address is still `/v1` afterwards.
+  - **Verification**: re-ran the focused test against the `--routes v1` fake on
+    port 8793. The field updated to `http://127.0.0.1:8793/v1`, the hint
+    `Using http://127.0.0.1:8793/v1` appeared, and the verdict was PASS.
+  - `pnpm check` passes: 401 tests in 19 files (up from 400).
+  - Updated `docs/STAGE-1.6-REPORT.md` §2.2 and §3 to reflect the resolution.
