@@ -1305,3 +1305,161 @@ for one error path, which is now fixed.
     The `--long-line` flag was also not exercised from a real command line, only
     through `createFakeServer` in tests, and the live Unsloth Studio server was
     not probed.
+
+- Step 1.6-6 (2026-12-19, commit `e7f2fbd`): stage 1.6 item 6 — a failed turn
+  keeps the user message, marks it, and Retry replays it without duplicating it.
+  One code commit; this log entry is a second, docs-only commit, as the
+  definition of done requires. Nothing else in stage 1.6 or stage 2 was touched,
+  and no DESIGN.md decision was changed — this is behaviour the design already
+  implies ("Every tool call gets a result, even 'Not run: the user stopped'",
+  §5), so no `docs/decisions/` file was needed and none was written.
+  - **The bug, in three parts, all read off the code before anything was
+    changed.** (1) `agent-service.runChat` appended the user message BEFORE the
+    turn (`packages/core/src/agent/agent-service.ts:253`) and never rolled it
+    back, so a failed message stayed in the history and re-typing the same text
+    appended a SECOND one. (2) `run-turn.recordReply` appended whatever had
+    accumulated, skipping only when BOTH text and reasoning were empty, so a
+    stream that broke mid-reply persisted a TRUNCATED assistant message — the
+    model would see a half reply next to a user message it was about to answer
+    again. (3) The UI had no per-message failure state at all: `UiMessage` was
+    `{id, role, content, reasoning, streaming}`, failure was GLOBAL only via
+    `ErrorBanner`, and `ChatStore.load()` ignored `result.history` entirely.
+  - **The history-identity mechanism: POSITIONAL, and deliberately the smallest
+    thing that works.** The store has no message ids and the task said not to
+    over-engineer, so "the message for this turn" is identified by POSITION:
+    the service knows the turn it just ran, so it remembers the FAILED turn's
+    text in a per-chat `failedTurns` map, and the next `send-message` whose text
+    matches REPLAYS it instead of appending a copy. No ids, no timestamps, no
+    turn graph. The companion piece is `History.popLastAssistant()`
+    (`packages/core/src/history/in-memory-history.ts`), which removes at most one
+    TRAILING assistant message and REFUSES when the last message is not an
+    assistant reply — so a mistaken rollback can never eat the user's message.
+    Rejected alternatives: message ids on `ChatMessage` (a protocol change to a
+    schema five packages read, for one call site); a turn graph (stage 3 has its
+    own storage design, DESIGN.md §8); matching by content alone (two identical
+    messages in a row are legal and would collide).
+  - **How Retry avoids duplicating, end to end.** The UI's `retry()`
+    (`packages/ui/src/state/chat-store.ts`) sends a `send-message` carrying the
+    FAILED message's own text and appends NOTHING to the list — it clears the
+    marker in place. The core's `runChat` sees the text matches the remembered
+    failed turn, sets `isRetry`, and SKIPS `history.append`, so the model's view
+    still contains that message exactly once. `send()` refuses the same text
+    while a failure is pending, which is what stops the retype-a-copy path. The
+    invariant is asserted on what the MODEL was asked with (`client.requests`),
+    not only on `get-state`, because that is the view that matters.
+  - **Failure drops the partial, stop keeps it — one decision point.**
+    `recordReply(history, output, events, messageId, result)` in
+    `packages/core/src/agent/run-turn.ts` returns early when `result === 'error'`
+    and is otherwise unchanged. `result` comes from `classifyFailure`, which was
+    already the single place that decides stop-vs-error (`isAbortError(error) ||
+    signal.aborted` → `stopped`, anything else → `error`), so the new rule hangs
+    off the existing decision rather than adding a second one. The STOP exception
+    is untouched: a stopped reply's partial text is still stored, which is the
+    pre-existing pinned behaviour (`run-turn.test.ts` "stops mid-reply when the
+    signal aborts" and "a stop after some chunks keeps the partial reply") and
+    is now ALSO asserted in the new describe block, so the exception cannot be
+    lost by a later change.
+  - **The UI half.** `UiMessage.failed` (`{code, message, retryable}`) marks the
+    user message; `ChatView` renders `.message-failed-marker` ("Failed"), the
+    detail line and a `.retry` button ON the bubble, and `App.tsx` wires
+    `onRetry={() => void store.retry()}`. Two things I decided rather than
+    guessed:
+    - **The marker has NO `role="alert"`.** The error BANNER is the alert; a
+      second live region would make `getByRole('alert')` ambiguous and announce
+      one failure twice. This was found by a test failing, not assumed: the
+      pre-existing "shows a clear error state when the server is down" test
+      broke when I first added the marker with a role. That test was NOT changed
+      — the marker was.
+    - **The partial assistant text is DROPPED from the UI list on failure**,
+      because the core does not persist it either; keeping it would make the two
+      lists disagree, which is the invariant this item is about. A stopped reply
+      is not an error event, so its text is untouched — the exception in one
+      place.
+  - **The error event carries no message id**, so the marker goes on the LAST
+    user message, and ONLY while a turn is in flight (`this.state.running`).
+    That gate matters: a connection probe (`test-connection`, `list-models`)
+    raises the very same `error` event type with no turn behind it, and marking
+    an unrelated message because a probe failed would be wrong. The store refuses
+    a second turn while one runs, so "the last user message" is unambiguous.
+  - **Message ids moved off the positional scheme.** `user-${messages.length + 1}`
+    collides with an existing id on any insert or removal, and this item removes
+    and re-marks messages, so ids now come from a per-store counter
+    (`newId('user')`). Pinned by a test that sends two messages and asserts the
+    ids are `user-1`/`user-2` and unique.
+  - **`runChat` still returns `{ok: true}` for a failed turn.** The task said to
+    prefer the event-driven design if the requirement could be met without
+    changing it, and it could: the failure already reaches the user as an
+    `error` EVENT, and the retry invariant lives in the history, not in the
+    result. **So the pinned test at `agent-service.test.ts` ("reports a server
+    error through an event and a failed result") was NOT changed**, and no test
+    in the repo was weakened, rewritten to pass, or skipped.
+  - **One pinned behaviour I did change, and why:** the fake connection's
+    `failWith` used to throw before the first chunk, which cannot distinguish
+    "dropped a partial reply" from "stored nothing because nothing arrived". It
+    gained an optional `afterChunks` (and the fake model a matching
+    `failAfterChunks`) so a test can produce a stream that breaks MID-reply.
+    Additive: every existing caller keeps its old behaviour because the new key
+    is optional and defaults to absent.
+  - **A complexity warning I introduced and removed rather than disabled.** The
+    mid-stream failure path duplicated the chunk loop and pushed
+    `fake-model.ts`'s `stream` over `noExcessiveCognitiveComplexity`. The two
+    loops were extracted into one `yieldChunks` helper (delay + abort handling in
+    one place, which also removes a real duplication), and `stream` is now
+    shorter than before. `biome.json` is untouched; `pnpm run lint` reports zero
+    warnings.
+  - **The leak audit was extended (AUDIT 6)**, because the retry memory is a new
+    place user text and a failure detail are HELD. One honest note about it: my
+    first version put the sentinel key INSIDE the thrown error message and the
+    audit failed — correctly. A hand-crafted error leaking its own message says
+    nothing about the product (the real client redacts before building a
+    `ModelError`, AUDIT 1), so the harness now throws a plain message and the
+    audit asserts what this path actually adds. A fourth case records the
+    KNOWN LIMITATION in the same spirit as AUDIT 3: a secret pasted into the
+    message text is stored, as any chat message is, because the guard matches
+    the key NAME and not values that look like keys.
+  - **The regression tests bite, five mutations, each reverted.** (1) Removing
+    the `result === 'error'` early return in `recordReply` failed 4 tests
+    ("drops the partial reply when the stream FAILS after some chunks" plus 3
+    service-level ones). (2) Appending the user message on a retry failed 3,
+    including the AUDIT 6 retry case. (3) Disabling the duplicate guard in
+    `send()` failed "refuses to send the same text again after a failure".
+    (4) Making `retry()` append a copy failed 2. (5) Keeping the streaming
+    partial on failure failed 4 across the store and the view. Every mutation
+    reverted, `grep` for the markers clean, `pnpm check` re-run green.
+  - **Tests:** +32 (370 total in 18 files; the baseline was 338 in 17).
+    run-turn +4 (failure drops the partial, stop keeps it, failure before the
+    first chunk, success still stores), agent-service +5 (the invariant on
+    `get-state` AND on `client.requests`, retry-without-duplicating, a retry that
+    recovers, a stop is not a failure, one turn at a time), in-memory-history
+    +5 (NEW FILE — the rollback mechanism and its safety property), chat-store
+    +9 (marker, partial dropped, duplicate refused, retry without a copy, retry
+    that fails again, retry with nothing failed, the stop exception, a probe
+    error does not mark a message, stable ids), chat-view +4 (marker renders and
+    the bubble carries `data-failed`, Retry calls the retry path, the partial is
+    not left on screen, no marker after success), chat-layout +1 (the new
+    classes' declarations, read from the real stylesheet), leak audit +4.
+    No test was weakened or skipped, no `it.skip`, no lint rule disabled, no
+    `any`. The `chat-view.test.tsx` diff is large only because the six existing
+    tests were moved onto a shared `renderChat` helper — an extraction, with
+    every assertion preserved.
+  - **The restart/history-reload gap is NOT fixed and still exists.**
+    `ChatStore.load()` still ignores `result.history`, so after a restart the
+    core holds the history and the UI shows none. This item's invariant does not
+    depend on it — the failed-turn memory and the history both live in the core,
+    so a retry after a restart replays correctly from the CORE's view; what is
+    lost is the UI's rendering of the past, and the failed MARKER with it (the
+    marker is UI state). Fixing it is a history-reload feature, explicitly out
+    of this item's scope, so it is recorded here for the verification pass
+    rather than half-implemented.
+  - `pnpm check` passes: typecheck clean, `biome check .` "Checked 87 files",
+    **zero warnings**, **370 tests in 18 files** in ~1.2 s.
+    `pnpm run build` succeeds. `Kleio.code-workspace` was NOT committed and NOT
+    touched. **Nothing pushed.**
+  - **Not verified in this environment:** the real GUI and the real keyring, for
+    the same sandbox reason as steps 1.6-1 through 1.6-5. Nothing here drives an
+    Electron window, so the failed marker's rendering, the Retry button's
+    hit-target and the marker's appearance in a real failure are proven through
+    jsdom and the fake connection only, not by clicking through the app. No live
+    Unsloth Studio server was probed, and no real mid-stream disconnect was
+    observed over a socket — the breaking stream is the in-repo fake's, which
+    reproduces the shape but is not a real engine dropping a connection.
