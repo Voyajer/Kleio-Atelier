@@ -841,3 +841,49 @@ for one error path, which is now fixed.
   protocol imports zod and vitest in tests only). The six known-open items are
   all real and accurately described, including `modelsResultSchema.detectedContextSize`
   never being populated by any handler.
+- Step 1.5-10 (2026-12-18): `docs/STAGE-1.5-REPORT.md` written — the final
+  deliverable of stage 1.5. One commit on `main`.
+  - **The report was written from re-verification, not from the notes above.**
+    Every number in it was re-checked by hand at `7396e1c`, because the audit at
+    1.5-9 proved that subtask claims can be wrong.
+  - **What I ran and saw:** `pnpm check` → typecheck clean, `biome check .`
+    "Checked 77 files", **zero warnings**, **216 tests in 13 files** in ~1.2 s.
+    `git log origin/main..HEAD` → **15** unpushed commits, `origin/main` still at
+    `a385842`, nothing pushed. `git diff a385842 HEAD -- biome.json docs/DESIGN.md`
+    → empty for both (md5 of `biome.json` identical on both sides). Per-file
+    commit stats for every stage commit, confirming none mixed unrelated work.
+    Item-7 complexity re-measured with a throwaway Biome config at
+    `maxAllowedComplexity: 1`: scores 2, 2, 2, 5, 3, 3 — highest 5, as claimed;
+    the repo's `biome.json` was restored byte-identical afterwards. Grep checks:
+    `apiKey` appears in `packages/protocol/src/*.ts` outside tests only in a
+    comment about its absence; `redactSecret()` at three sites in `openai-client.ts`;
+    no `it.skip` / `.only(` / `@ts-ignore` / `: any` anywhere.
+  - **No-leak claim re-checked on disk**, not trusted: `~/.config/kleio/settings.json`
+    carries no key material, `secrets.enc` is mode 0600, and a grep for key-shaped
+    strings under `~/.config/kleio` returned only two false positives — `apiKey`
+    inside a _cached copy_ of `connection.ts` (the dev-server HTTP cache, and the
+    cached text is the comment about its absence) and `mask-type` in a cached CSS
+    blob. No plaintext key on disk.
+  - **Two discrepancies found between the brief and the repo, reported rather
+    than transcribed:**
+    1. "Test connection shows 3 models" is NOT supported by the artefacts. The
+       model picker is a `<select>`; no screenshot shows three model ids. What the
+       evidence does show is "Server reachable" + context size 16384, plus
+       `GET /v1/models` in the server log. The report claims only reachability and
+       context-size detection.
+    2. The commit count is **15**, not 14 (`git log a385842..HEAD | wc -l`).
+  - **Every cited artefact was confirmed to exist before being cited**
+    (`/tmp/kleio-r8-0{2,3,4,6,7,8}-*.png`, `/tmp/kleio-r8-10-*.png`,
+    `/tmp/kleio-e2e-server.log`), and the six screenshots were opened and read,
+    not just listed. The stop evidence was confirmed at line 38 of the server log
+    (`sent=11 frames, clientDisconnected=true`).
+  - **The leak finding is stated at its true scope** in the report: a real defect,
+    fixed, with the auditor's own caveat preserved — Node's built-in fetch does not
+    put the request in its rejection message, so it was probably NOT exploitable in
+    the live app as run. Not inflated, not softened.
+  - All eleven known-open items are in the report, ranked, with the two smaller
+    corrections noted where checking made the position better (the no-space
+    reasoning string is real; the `[DONE] {json}` limit is documented and pinned).
+  - `pnpm check` re-run before committing: 216 tests in 13 files, zero warnings.
+    `Kleio.code-workspace` still untracked and untouched. **Nothing pushed
+    (AGENTS.md rule 11). Stage 2 not started.**
