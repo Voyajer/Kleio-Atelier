@@ -109,19 +109,19 @@ if (inboundPort) {
  *
  * HOW A DEVELOPER USES IT
  *
- * Start the app with the environment variable set:
+ * Start the app with BOTH variables set — the gate and the port:
  *
- *     KLEIO_DEV_TOOLS=1 pnpm run dev
+ *     KLEIO_DEV_TOOLS=1 KLEIO_DEV_TOOLS_PORT=9333 pnpm run dev
  *
- * then, from a second terminal, post the trigger to the core host's debug
- * port:
+ * then, from a second terminal, post the trigger:
  *
  *     curl -X POST http://127.0.0.1:9333/dev-approval-scenario
  *
- * The port is a SECOND, explicit opt-in (`KLEIO_DEV_TOOLS_PORT`): with the
- * variable unset nothing listens, so a normal run has no way in. The trigger
- * is NOT a command, NOT a UI control and NOT reachable from the renderer —
- * the only path is this port, and only when both variables are set.
+ * `KLEIO_DEV_TOOLS_PORT` is a SECOND, explicit opt-in: with it unset nothing
+ * listens, so a normal run has no way in at all. `KLEIO_DEV_TOOLS=1` is the
+ * gate the service enforces; without it the endpoint answers a refusal and
+ * emits nothing. Neither is a command, a UI control or a settings value, and
+ * the renderer cannot reach either.
  *
  * What it does: emits ONE echo tool call through the REAL approvals registry,
  * so `approval-requested` reaches the real UI banner. The request stays
