@@ -12,6 +12,7 @@
   },
   "include": [
     "apps/desktop/electron.vite.config.ts",
+    "apps/desktop/scripts/verify-window.mjs",
     "scripts/e2e-fake-server.ts",
     "vitest.config.ts"
   ]
