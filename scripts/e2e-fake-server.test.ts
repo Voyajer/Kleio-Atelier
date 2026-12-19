@@ -1,3 +1,5 @@
+import { setTimeout as sleep } from 'node:timers/promises';
+
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { createFakeServer, unbrokenRun } from './e2e-fake-server.js';
@@ -9,28 +11,51 @@ import { createFakeServer, unbrokenRun } from './e2e-fake-server.js';
  * shape silently changed, the end-to-end check would be proving nothing.
  */
 
-const PORT = 8799;
-const BASE = `http://127.0.0.1:${PORT}`;
+/**
+ * The suite's own server, bound to an ephemeral port for the reason given at
+ * `EPHEMERAL` below. `BASE` is read back after `beforeAll` starts listening.
+ */
+let BASE = '';
 
 type Options = Parameters<typeof createFakeServer>[0];
 
 /**
- * Servers under test live on these ports; the suite's own is 8799. Six, because
- * the restriction tests and the long-line tests each start their own servers
- * and reusing a port between them would make a leaked socket look like a
- * failure of the code under test.
+ * The port a server under test binds.
+ *
+ * Every server in this file now asks the OS for an ephemeral port (port 0)
+ * instead of a numbered one. Numbered ports are a trap that cost real time to
+ * find: a worker killed mid-run leaves its sockets in TIME_WAIT, the next run's
+ * first test on that port gets EADDRINUSE, and the failure is reported against
+ * whichever test happened to be running — so a leaked socket from an unrelated
+ * earlier run looks like a bug in the code under test. Ephemeral ports cannot
+ * collide with a previous run at all.
+ *
+ * `start()` reads the port back off the listening handle, so no test has to
+ * know which number it got.
  */
-const TEST_PORTS = [8810, 8811, 8812, 8813, 8814, 8815] as const;
+const EPHEMERAL = 0;
+
+/** The port a started server actually bound to. */
+function portOf(target: ReturnType<typeof createFakeServer>): number {
+  const address = target.address();
+  if (address === null || typeof address === 'string') {
+    throw new Error('the server is not listening on a TCP port');
+  }
+  return address.port;
+}
 
 function options(overrides: Partial<Options> = {}): Options {
   return {
-    port: PORT,
+    port: EPHEMERAL,
     delayMs: 0,
     chunks: 3,
     longLine: 0,
     rejectStreamOptions: 'off',
     requireAuth: false,
     routes: 'both',
+    contextSize: 16384,
+    failNext: 0,
+    failDetail: 'upstream model failed (fake server)',
     quiet: true,
     ...overrides,
   };
@@ -39,26 +64,62 @@ function options(overrides: Partial<Options> = {}): Options {
 /** Servers started by the restriction tests, so they can be closed again. */
 const started: ReturnType<typeof createFakeServer>[] = [];
 
-/** Start a server on its own port and return its base URL. */
-async function start(overrides: Partial<Options> = {}, port: number): Promise<string> {
-  const server = createFakeServer(options({ ...overrides, port }));
-  await new Promise<void>((resolve) => server.listen(port, '127.0.0.1', resolve));
+/**
+ * Start a server on its own port and return its base URL.
+ *
+ * `listen()` REJECTS on EADDRINUSE, and an unawaited rejection inside this
+ * helper would surface as an unhandled error attributed to whichever test was
+ * running last — which is how a leaked socket from an earlier run masquerades as
+ * a failure of the code under test. The rejection is captured and re-thrown from
+ * the test that asked for the port, so the cause names the real port.
+ */
+async function start(overrides: Partial<Options> = {}): Promise<string> {
+  const server = createFakeServer(options(overrides));
+  const listened = new Promise<void>((resolve) => server.listen(EPHEMERAL, '127.0.0.1', resolve));
+  const failure = new Promise<never>((_resolve, reject) => server.once('error', reject));
+  await Promise.race([listened, failure]);
   started.push(server);
-  return `http://127.0.0.1:${port}`;
+  return `http://127.0.0.1:${portOf(server)}`;
 }
 
 let server: ReturnType<typeof createFakeServer>;
 
 beforeAll(async () => {
   server = createFakeServer(options());
-  await new Promise<void>((resolve) => server.listen(PORT, '127.0.0.1', resolve));
+  const listened = new Promise<void>((resolve) => server.listen(EPHEMERAL, '127.0.0.1', resolve));
+  const failure = new Promise<never>((_resolve, reject) => server.once('error', reject));
+  await Promise.race([listened, failure]);
+  BASE = `http://127.0.0.1:${portOf(server)}`;
 });
+
+/**
+ * Close one server, bounding the wait.
+ *
+ * `close()` waits for every open connection to end, and a live keep-alive socket
+ * would hang the suite here — a hang that looks like a test failure but is a
+ * leaked socket. Destroying the connections first releases them; the timeout is
+ * belt and braces so one stuck server can never hold the whole run.
+ */
+async function closeServer(target: ReturnType<typeof createFakeServer>): Promise<void> {
+  const closed = new Promise<void>((resolve) => target.close(() => resolve()));
+  target.closeAllConnections();
+  await Promise.race([closed, sleep(500)]);
+}
+
+/**
+ * Close the server the most recent `start()` opened and forget it, so a test
+ * that owns its own server does not have one closed twice.
+ */
+async function closeLast(): Promise<void> {
+  const last = started.pop();
+  if (last) await closeServer(last);
+}
 
 afterAll(async () => {
   for (const extra of started) {
-    await new Promise<void>((resolve) => extra.close(() => resolve()));
+    await closeServer(extra);
   }
-  await new Promise<void>((resolve) => server.close(() => resolve()));
+  await closeServer(server);
 });
 
 /** Collect an SSE body into its `data:` payloads. */
@@ -165,10 +226,9 @@ describe('the streamed reply', () => {
   it('stops streaming when the client disconnects (the Stop button path)', async () => {
     const controller = new AbortController();
     // A server that keeps every frame; the client gives up after the first.
-    const slow = createFakeServer(options({ port: PORT + 1, delayMs: 60, chunks: 40 }));
-    await new Promise<void>((resolve) => slow.listen(PORT + 1, '127.0.0.1', resolve));
+    const base = await start({ delayMs: 60, chunks: 40 });
     try {
-      const response = await fetch(`http://127.0.0.1:${PORT + 1}/v1/chat/completions`, {
+      const response = await fetch(`${base}/v1/chat/completions`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ model: 'x', messages: [], stream: true }),
@@ -180,25 +240,25 @@ describe('the streamed reply', () => {
       controller.abort();
       await reader?.cancel().catch(() => undefined);
       // Give the server a tick to notice the socket went away.
-      await new Promise((resolve) => setTimeout(resolve, 120));
+      await sleep(120);
       // The proof is in the server's own log line, which is silenced here; what
       // matters is that the read ended without throwing and the server is still
       // able to answer another request.
-      const again = await fetch(`http://127.0.0.1:${PORT + 1}/v1/models`);
+      const again = await fetch(`${base}/v1/models`);
       expect(again.status).toBe(200);
       await again.text();
     } finally {
-      await new Promise<void>((resolve) => slow.close(() => resolve()));
+      await closeServer(started[started.length - 1] as ReturnType<typeof createFakeServer>);
+      started.pop();
     }
   });
 });
 
 describe('the stream_options rejection (item 6 retry path)', () => {
   it('answers 400 before any body byte when asked to refuse', async () => {
-    const server2 = createFakeServer(options({ port: PORT + 2, rejectStreamOptions: 'always' }));
-    await new Promise<void>((resolve) => server2.listen(PORT + 2, '127.0.0.1', resolve));
+    const base = await start({ rejectStreamOptions: 'always' });
     try {
-      const response = await fetch(`http://127.0.0.1:${PORT + 2}/v1/chat/completions`, {
+      const response = await fetch(`${base}/v1/chat/completions`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -213,7 +273,7 @@ describe('the stream_options rejection (item 6 retry path)', () => {
       // which would hold `close()` open for the whole keep-alive timeout.
       await response.text();
       // A retry without the field must succeed on the same server.
-      const retry = await fetch(`http://127.0.0.1:${PORT + 2}/v1/chat/completions`, {
+      const retry = await fetch(`${base}/v1/chat/completions`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ model: 'x', messages: [], stream: true }),
@@ -221,13 +281,12 @@ describe('the stream_options rejection (item 6 retry path)', () => {
       expect(retry.status).toBe(200);
       await retry.text();
     } finally {
-      await new Promise<void>((resolve) => server2.close(() => resolve()));
+      await closeLast();
     }
   });
 
   it('refuses only the FIRST request with --reject-once, so the retry succeeds', async () => {
-    const server3 = createFakeServer(options({ port: PORT + 3, rejectStreamOptions: 'once' }));
-    await new Promise<void>((resolve) => server3.listen(PORT + 3, '127.0.0.1', resolve));
+    const base = await start({ rejectStreamOptions: 'once' });
     try {
       const body = JSON.stringify({
         model: 'x',
@@ -235,14 +294,14 @@ describe('the stream_options rejection (item 6 retry path)', () => {
         stream: true,
         stream_options: { include_usage: true },
       });
-      const first = await fetch(`http://127.0.0.1:${PORT + 3}/v1/chat/completions`, {
+      const first = await fetch(`${base}/v1/chat/completions`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body,
       });
       expect(first.status).toBe(400);
       await first.text();
-      const second = await fetch(`http://127.0.0.1:${PORT + 3}/v1/chat/completions`, {
+      const second = await fetch(`${base}/v1/chat/completions`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body,
@@ -250,26 +309,25 @@ describe('the stream_options rejection (item 6 retry path)', () => {
       expect(second.status).toBe(200);
       await second.text();
     } finally {
-      await new Promise<void>((resolve) => server3.close(() => resolve()));
+      await closeLast();
     }
   });
 });
 
 describe('the auth mode (item 2 key path)', () => {
   it('answers 401 without a Bearer token and 200 with one', async () => {
-    const server4 = createFakeServer(options({ port: PORT + 4, requireAuth: true }));
-    await new Promise<void>((resolve) => server4.listen(PORT + 4, '127.0.0.1', resolve));
+    const base = await start({ requireAuth: true });
     try {
-      const anon = await fetch(`http://127.0.0.1:${PORT + 4}/v1/models`);
+      const anon = await fetch(`${base}/v1/models`);
       expect(anon.status).toBe(401);
       await anon.text();
-      const keyed = await fetch(`http://127.0.0.1:${PORT + 4}/v1/models`, {
+      const keyed = await fetch(`${base}/v1/models`, {
         headers: { authorization: 'Bearer e2e-test-token' },
       });
       expect(keyed.status).toBe(200);
       await keyed.text();
     } finally {
-      await new Promise<void>((resolve) => server4.close(() => resolve()));
+      await closeLast();
     }
   });
 });
@@ -316,7 +374,7 @@ describe('route restriction modes (item 3)', () => {
   }
 
   it('serves ONLY /v1 routes when routes is "v1"', async () => {
-    const base = await start({ routes: 'v1' }, TEST_PORTS[0]);
+    const base = await start({ routes: 'v1' });
     // /v1/models and /v1/props answer; the root aliases 404.
     expect(await statusesOf(base)).toEqual([200, 404, 200, 404]);
     expect(await postChat(base, '/v1/chat/completions')).toBe(200);
@@ -324,7 +382,7 @@ describe('route restriction modes (item 3)', () => {
   });
 
   it('serves ONLY root routes when routes is "root"', async () => {
-    const base = await start({ routes: 'root' }, TEST_PORTS[1]);
+    const base = await start({ routes: 'root' });
     // The mirror image: the root answers, the /v1 aliases 404.
     expect(await statusesOf(base)).toEqual([404, 200, 404, 200]);
     expect(await postChat(base, '/chat/completions')).toBe(200);
@@ -334,7 +392,7 @@ describe('route restriction modes (item 3)', () => {
   it('serves BOTH aliases in the default mode, so the restriction is what changed', async () => {
     // The control. The same requests that 404 above must succeed here, or the
     // two cases above would pass for the wrong reason.
-    const base = await start({}, TEST_PORTS[2]);
+    const base = await start({});
     expect(await statusesOf(base)).toEqual([200, 200, 200, 200]);
   });
 });
@@ -378,7 +436,7 @@ describe('the unbroken long line (item 5)', () => {
   });
 
   it('streams the unbroken run as the FIRST reasoning delta when --long-line is set', async () => {
-    const base = await start({ longLine: 5000, chunks: 2 }, TEST_PORTS[3]);
+    const base = await start({ longLine: 5000, chunks: 2 });
     const reasoning = await reasoningOf(base);
 
     expect(reasoning).toHaveLength(6);
@@ -392,12 +450,135 @@ describe('the unbroken long line (item 5)', () => {
   });
 
   it('streams the normal short reasoning when --long-line is not set (the control)', async () => {
-    const base = await start({ chunks: 2 }, TEST_PORTS[4]);
+    const base = await start({ chunks: 2 });
     const reasoning = await reasoningOf(base);
 
     // Five deltas, none of them long: without this control the test above
     // could pass for a server that always emits the long line.
     expect(reasoning).toHaveLength(5);
     expect(Math.max(...reasoning.map((value) => value.length))).toBeLessThan(100);
+  });
+});
+
+/**
+ * Stage 1.6 item 2. The stale-context bug could not be reproduced with a server
+ * that always reports the same number: a hard-coded 16384 is indistinguishable
+ * from a 16384 the app persisted yesterday. `--context-size` makes the reported
+ * size a knob so two runs can disagree, and these tests prove the knob moves the
+ * number the client reads — in the nested location, and in no other.
+ */
+describe('the reported context size (item 2)', () => {
+  /** The `n_ctx` this server reports, read the way the client reads it. */
+  async function reportedCtx(base: string): Promise<unknown> {
+    const response = await fetch(`${base}/props`);
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as Record<string, unknown>;
+    return (body.default_generation_settings as Record<string, unknown>).n_ctx;
+  }
+
+  it('reports 16384 by default, so existing runs are unchanged (the control)', async () => {
+    const base = await start({});
+    expect(await reportedCtx(base)).toBe(16384);
+  });
+
+  it('reports a DIFFERENT size when --context-size is given', async () => {
+    const base = await start({ contextSize: 65536 });
+    expect(await reportedCtx(base)).toBe(65536);
+  });
+
+  it('leaves the decoys alone, so a wrong reader is still visibly wrong', async () => {
+    // `n_ctx_train` (32768) is a top-level decoy and `slot[0].n_ctx` is 0. If a
+    // knob moved a top-level key, a reader that scans top-level keys would look
+    // correct and the test above would prove nothing.
+    const base = await start({ contextSize: 65536 });
+    const response = await fetch(`${base}/props`);
+    const body = (await response.json()) as Record<string, unknown>;
+    expect(body.n_ctx_train).toBe(32768);
+    expect(body.n_ctx).toBeUndefined();
+    const slot = body.slot as { n_ctx: number }[];
+    expect(slot[0]?.n_ctx).toBe(0);
+  });
+
+  it('reports the same size under both route aliases', async () => {
+    // The app may probe either alias depending on the base URL it resolved, so
+    // the knob has to move BOTH or the check would depend on which one answered.
+    const base = await start({ contextSize: 65536 });
+    expect(await reportedCtx(base)).toBe(65536);
+    const v1 = await fetch(`${base}/v1/props`);
+    expect(v1.status).toBe(200);
+    const body = (await v1.json()) as Record<string, unknown>;
+    expect((body.default_generation_settings as Record<string, unknown>).n_ctx).toBe(65536);
+  });
+});
+
+/**
+ * Stage 1.6 item 6. The failed-turn marker and Retry were proven in jsdom
+ * against a fake connection. These prove the SERVER half over a real socket: a
+ * refusal that arrives before any body byte (the only shape that cannot
+ * duplicate output), and a server that is healthy again afterwards — otherwise
+ * "Retry worked" would be indistinguishable from "nothing ever failed".
+ */
+describe('the fail-next refusal (item 6 failed turn)', () => {
+  /** The status of one chat request, with the body drained. */
+  async function postChat(base: string): Promise<number> {
+    const response = await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'x', messages: [], stream: true }),
+    });
+    const status = response.status;
+    await response.text();
+    return status;
+  }
+
+  it('refuses exactly the NEXT request and then streams normally', async () => {
+    const base = await start({ failNext: 1, chunks: 2 });
+    expect(await postChat(base)).toBe(400);
+    // The recovery is the point: a server that stayed broken would hide whether
+    // Retry actually resent and got a reply.
+    expect(await postChat(base)).toBe(200);
+    expect(await postChat(base)).toBe(200);
+  });
+
+  it('refuses the number it was given, not one more', async () => {
+    const base = await start({ failNext: 2, chunks: 2 });
+    expect(await postChat(base)).toBe(400);
+    expect(await postChat(base)).toBe(400);
+    expect(await postChat(base)).toBe(200);
+  });
+
+  it('reports the message it was given, so the UI shows a real detail', async () => {
+    const base = await start({
+      failNext: 1,
+      failDetail: 'upstream model failed (fake server)',
+      chunks: 2,
+    });
+    const response = await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'x', messages: [], stream: true }),
+    });
+    expect(response.status).toBe(400);
+    const body = (await response.json()) as { error?: { message?: string } };
+    expect(body.error?.message).toBe('upstream model failed (fake server)');
+  });
+
+  it('never refuses when the flag is absent (the control)', async () => {
+    const base = await start({ chunks: 2 });
+    expect(await postChat(base)).toBe(200);
+  });
+
+  it('does not let a refusal consume the props or models routes', async () => {
+    // A failed chat must not make the server unreadable: the app probes /props
+    // and /models around every turn, and losing those would look like a
+    // connection failure rather than a failed reply.
+    const base = await start({ failNext: 1, chunks: 2 });
+    expect(await postChat(base)).toBe(400);
+    const props = await fetch(`${base}/props`);
+    expect(props.status).toBe(200);
+    await props.text();
+    const models = await fetch(`${base}/v1/models`);
+    expect(models.status).toBe(200);
+    await models.text();
   });
 });

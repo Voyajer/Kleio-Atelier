@@ -30,6 +30,25 @@
  *   --port <n>            listen port.            KLEIO_E2E_PORT          (default 8791)
  *   --delay <ms>          pause between chunks.   KLEIO_E2E_DELAY_MS      (default 400)
  *   --chunks <n>          content deltas.         KLEIO_E2E_CHUNKS        (default 24)
+ *   --context-size <n>    the `n_ctx` this server reports in /props,
+ *                         under `default_generation_settings` where llama.cpp
+ *                         and Unsloth Studio put it (stage 1.6 item 2).
+ *                         Default 16384. It exists so a run can report ONE size,
+ *                         quit, report a DIFFERENT one, and prove the app uses
+ *                         the new value instead of the size a previous server
+ *                         left behind in its settings. Without it the hard-coded
+ *                         16384 could never be told apart from a stale persisted
+ *                         value, because both are 16384. `n` must be a positive
+ *                         integer.                          KLEIO_E2E_CONTEXT_SIZE
+ *   --fail-next [detail]
+ *                         answer 400 to the NEXT chat request and only that one,
+ *                         then stream normally (stage 1.6 item 6). The failure is
+ *                         refused BEFORE any body byte, which is the only shape
+ *                         that cannot duplicate output, so the run exercises the
+ *                         app's failed-turn marker and Retry over a real socket.
+ *                         `detail` is the message text, default "upstream model
+ *                         failed (fake server)".
+ *                                                            KLEIO_E2E_FAIL_NEXT
  *   --long-line <n>       stream ONE reasoning delta of `n` characters with
  *                         no whitespace anywhere in it (stage 1.6 item 5).
  *                         The hard case for a wrapping bug: there is no break
@@ -102,6 +121,20 @@ interface Options {
   requireAuth: boolean;
   /** Which of `/…` and `/v1/…` this server answers. */
   routes: RouteMode;
+  /**
+   * The context window this server REPORTS in `/props` (stage 1.6 item 2).
+   * Settable so two runs can disagree, which is the only way to tell "the app
+   * read the new server's size" apart from "the app never read anything".
+   */
+  contextSize: number;
+  /**
+   * How many upcoming chat requests to refuse with a 400 before streaming
+   * normally again (stage 1.6 item 6). `0` streams everything; `1` fails exactly
+   * the next one, which is what the failed-turn and Retry check needs.
+   */
+  failNext: number;
+  /** The error message `--fail-next` reports. Never a secret; it is a test server. */
+  failDetail: string;
   quiet: boolean;
 }
 
@@ -123,38 +156,54 @@ const TEST_TOKEN = 'e2e-test-token';
 const MODELS = ['kleio-e2e-reasoning-8b', 'kleio-e2e-plain-8b', 'kleio-e2e-slow-8b'] as const;
 
 /**
- * A realistic llama.cpp `/props` body. Kept in step with
+ * The `/props` body, with the context window at `contextSize`.
+ *
+ * A realistic llama.cpp body, kept in step with
  * `packages/core/src/model/fixtures/props.ts`: the same nesting, the same
- * misleading top-level numbers, the same noise. `n_ctx` here is deliberately
- * DIFFERENT from `n_ctx_train` (16384 vs 32768) so a wrong reader is visible
- * in the report rather than looking correct.
+ * misleading top-level numbers, the same noise. `n_ctx` is deliberately
+ * DIFFERENT from `n_ctx_train` (default 16384 vs 32768) so a wrong reader is
+ * visible in the report rather than looking correct.
+ *
+ * A function rather than a constant because the number is a KNOB: the whole
+ * point of `--context-size` is that two runs of the app can be told by
+ * different servers. `n_ctx` stays inside `default_generation_settings` and
+ * stays different from `n_ctx_train`, so a wrong reader is still visibly wrong
+ * whatever the knob is set to.
  */
-const PROPS_BODY: Record<string, unknown> = {
-  build_info: 'b4580-e2efake',
-  model_path: '/home/user/.config/unsloth/models/kleio-e2e-8b-q4_k_m.gguf',
-  model_alias: 'kleio-e2e',
-  chat_template: 'qwen3',
-  n_ctx_train: 32768,
-  n_ctx_max: 32768,
-  n_parallel: 1,
-  n_gpu_layers: 99,
-  n_threads: 8,
-  total_slots: 1,
-  slot: [{ id: 0, n_ctx: 0, n_sequences: 1, is_processing: false, prompt: 'hi' }],
-  timing_stats: { prompt_n: 4, prompt_ms: 12.5, prompt_per_token_ms: 3.125 },
-  // The real location of the context window (stage 1.5 item 3).
-  default_generation_settings: {
-    n_ctx: 16384,
+function propsBody(contextSize: number): Record<string, unknown> {
+  return {
+    build_info: 'b4580-e2efake',
+    model_path: '/home/user/.config/unsloth/models/kleio-e2e-8b-q4_k_m.gguf',
+    model_alias: 'kleio-e2e',
+    chat_template: 'qwen3',
+    n_ctx_train: 32768,
+    n_ctx_max: 32768,
+    n_parallel: 1,
     n_gpu_layers: 99,
-    seed: -1,
-    params: { temperature: 0.7, top_k: 40, top_p: 0.95, min_p: 0.0 },
-    antiprompt: ['<|user|>'],
-    samplers: ['min_p', 'temperature', 'top_k', 'top_p'],
-  },
-  vocab: { type: 'bpe' },
-  n_vocab: 151936,
-  modalities: { vision: false, audio: false },
-};
+    n_threads: 8,
+    total_slots: 1,
+    slot: [{ id: 0, n_ctx: 0, n_sequences: 1, is_processing: false, prompt: 'hi' }],
+    timing_stats: { prompt_n: 4, prompt_ms: 12.5, prompt_per_token_ms: 3.125 },
+    // The real location of the context window (stage 1.5 item 3).
+    default_generation_settings: {
+      n_ctx: contextSize,
+      n_gpu_layers: 99,
+      seed: -1,
+      params: { temperature: 0.7, top_k: 40, top_p: 0.95, min_p: 0.0 },
+      antiprompt: ['<|user|>'],
+      samplers: ['min_p', 'temperature', 'top_k', 'top_p'],
+    },
+    vocab: { type: 'bpe' },
+    n_vocab: 151936,
+    modalities: { vision: false, audio: false },
+  };
+}
+
+/** The size a server reports when `--context-size` was not given. */
+export const DEFAULT_CONTEXT_SIZE = 16384;
+
+/** What `--fail-next` says when it was given no detail of its own. */
+export const DEFAULT_FAIL_DETAIL = 'upstream model failed (fake server)';
 
 /** Read one flag, falling back to the environment. */
 function flag(argv: string[], name: string, env: string): string | undefined {
@@ -209,6 +258,62 @@ function parseLongLine(argv: string[], env: string): number {
   return parsed;
 }
 
+/**
+ * Parse a flag that must be a positive integer, falling back to the environment
+ * and then to `fallback`.
+ *
+ * An unusable value is an ERROR rather than a silent default, for the same
+ * reason as `--routes` and `--long-line`: a run that meant `--context-size
+ * 65536` and typo'd it must not quietly report 16384, where "the app picked up
+ * the new size" is indistinguishable from "nothing changed".
+ */
+function parsePositiveInt(argv: string[], name: string, env: string, fallback: number): number {
+  const raw = flag(argv, name, env);
+  if (raw === undefined) return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isInteger(parsed) || parsed <= 0 || String(parsed) !== raw.trim()) {
+    throw new Error(`${name} must be a positive integer (got "${raw}"); refusing to guess`);
+  }
+  return parsed;
+}
+
+/**
+ * Parse `--fail-next` and the message it may carry.
+ *
+ * Accepted shapes, in the order they are read:
+ *
+ *   --fail-next                 fail exactly one request, with the default text
+ *   --fail-next 3               fail three
+ *   --fail-next "text"          fail one, reporting `text`
+ *   --fail-next 2 "text"        fail two, reporting `text`
+ *
+ * Anything that is neither a positive count nor prose is an ERROR rather than a
+ * silent default, for the same reason as `--routes`: a run that meant to fail a
+ * reply and typo'd it must not quietly stream a healthy reply, where "Retry
+ * recovered" is indistinguishable from "nothing ever failed".
+ */
+function parseFailNext(argv: string[], env: string): { count: number; detail: string } {
+  const raw = flag(argv, '--fail-next', env);
+  if (raw === undefined) return { count: 0, detail: DEFAULT_FAIL_DETAIL };
+
+  // Prose rather than a count: anything that is not a positive integer IS the
+  // message, and the count is one.
+  if (!/^\d+$/.test(raw)) return { count: 1, detail: raw };
+
+  const count = Number.parseInt(raw, 10);
+  if (count <= 0) {
+    throw new Error(`--fail-next must be a positive count or a message (got "${raw}")`);
+  }
+
+  // A value AFTER the flag that is not itself a flag is the message. Reading it
+  // this way — rather than swallowing `argv[index + 1]` blindly — is what keeps
+  // `--fail-next 3 --routes v1` from turning "--routes" into failure prose.
+  const index = argv.indexOf('--fail-next');
+  const next = index === -1 ? undefined : argv[index + 1];
+  const detail = next !== undefined && !next.startsWith('--') ? next : DEFAULT_FAIL_DETAIL;
+  return { count, detail };
+}
+
 function parseOptions(argv: string[]): Options {
   const portRaw = flag(argv, '--port', 'KLEIO_E2E_PORT');
   const delayRaw = flag(argv, '--delay', 'KLEIO_E2E_DELAY_MS');
@@ -220,6 +325,8 @@ function parseOptions(argv: string[]): Options {
     rejectStreamOptions = rejectOnce ? 'once' : 'always';
   }
 
+  const fail = parseFailNext(argv, 'KLEIO_E2E_FAIL_NEXT');
+
   return {
     port: portRaw === undefined ? 8791 : Number.parseInt(portRaw, 10),
     delayMs: delayRaw === undefined ? 400 : Number.parseInt(delayRaw, 10),
@@ -228,6 +335,14 @@ function parseOptions(argv: string[]): Options {
     rejectStreamOptions,
     requireAuth: boolFlag(argv, '--auth', 'KLEIO_E2E_AUTH'),
     routes: parseRouteMode(argv, 'KLEIO_E2E_ROUTES') ?? 'both',
+    contextSize: parsePositiveInt(
+      argv,
+      '--context-size',
+      'KLEIO_E2E_CONTEXT_SIZE',
+      DEFAULT_CONTEXT_SIZE,
+    ),
+    failNext: fail.count,
+    failDetail: fail.detail,
     quiet: boolFlag(argv, '--quiet', 'KLEIO_E2E_QUIET'),
   };
 }
@@ -406,6 +521,10 @@ function routeIsServed(path: string, mode: RouteMode): boolean {
 /** Create the server. Exported so it can be started from a test or a driver. */
 export function createFakeServer(options: Options) {
   let streamOptionsRequests = 0;
+  // How many more chat requests to refuse (stage 1.6 item 6). Counted down, so
+  // `--fail-next` fails EXACTLY that many and then the server is healthy again:
+  // a run that left it failing would hide whether Retry actually recovered.
+  let failuresLeft = options.failNext;
 
   return createServer((request, response) => {
     const url = request.url ?? '/';
@@ -423,7 +542,7 @@ export function createFakeServer(options: Options) {
     }
 
     if (method === 'GET' && routeIsServed(url, options.routes) && url.endsWith('/props')) {
-      json(response, 200, PROPS_BODY);
+      json(response, 200, propsBody(options.contextSize));
       return;
     }
 
@@ -452,6 +571,19 @@ export function createFakeServer(options: Options) {
             body = JSON.parse(raw) as Record<string, unknown>;
           } catch {
             body = {};
+          }
+
+          // The failed-turn path (stage 1.6 item 6), over a real socket. Like
+          // the `stream_options` refusal below, this is a 400 BEFORE any body
+          // byte, so nothing was generated and the client cannot have emitted
+          // anything — the only shape in which a user-facing failure is honest.
+          if (failuresLeft > 0) {
+            failuresLeft -= 1;
+            log(`refused the chat request with 400: ${options.failDetail}`);
+            json(response, 400, {
+              error: { message: options.failDetail, type: 'invalid_request_error' },
+            });
+            return;
           }
 
           // The item-6 retry path, over a real socket. A 400 BEFORE any body
@@ -500,7 +632,10 @@ function main(): void {
     console.log(`[fake] Kleio e2e fake server on http://127.0.0.1:${options.port}`);
     console.log(`[fake]   base URL for the app:  http://127.0.0.1:${options.port}/v1`);
     console.log(`[fake]   routes served: ${options.routes}`);
-    console.log(`[fake]   /props at the server root (llama.cpp style), n_ctx=16384`);
+    console.log(
+      `[fake]   routes: ${options.routes}; /props reports n_ctx=${options.contextSize} ` +
+        `(stage 1.6 item 2 — the number the app should detect)`,
+    );
     console.log(`[fake]   ${options.chunks} content deltas, ${options.delayMs}ms apart`);
     console.log(
       options.longLine > 0
@@ -509,6 +644,12 @@ function main(): void {
         : '[fake]   unbroken reasoning line: off',
     );
     console.log(`[fake]   reject stream_options: ${options.rejectStreamOptions}`);
+    console.log(
+      options.failNext > 0
+        ? `[fake]   will refuse the next ${options.failNext} chat request(s): ` +
+            `"${options.failDetail}" (stage 1.6 item 6)`
+        : '[fake]   fail-next: off',
+    );
     console.log(`[fake]   require auth: ${String(options.requireAuth)}`);
   });
 
