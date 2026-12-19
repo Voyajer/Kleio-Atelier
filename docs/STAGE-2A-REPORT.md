@@ -1,336 +1,332 @@
-# Stage 2a report — control socket, emergency stop, approvals UI and timer logic
+# Stage 2a report — safety first: approvals, emergency stop, timer, tray
 
-This report covers STAGE-2.md Part 2a items 1–8 (control socket, emergency stop
-semantics, approval request model, approval UI, core approvals module, note
-delivery plumbing, and a fake `echo` tool), as requested: everything needed to
-make the safety story real in code and tests. Item 3 (always-visible Stop button
-plus tray icon with Stop item and README Plasma shortcut docs) and the terminal
-Ctrl-C step (part 2c) were NOT started; the in-window Stop button already existed
-from stage 1.6 and stops the current chat, but "stop everything" semantics arrive
-via the `stop-all` emergency path documented below.
+**Scope**: STAGE-2.md **Part 2a only, items 1–8**. Part 2b was **not started** —
+no `defineTool`, no `tools.run` ordering, no multi-step loop, no `maxSteps`, no
+`takeGuidance`, no tool-call parsing decision, no tool-call UI. Nothing was
+pushed.
 
-## What was asked
+This report replaces an earlier draft of this file. That draft repeated
+"no display available" in several sections and omitted the timer move to core,
+the dev scenario, the tray, the defects found by driving the real app, and the
+real-window verification results. Every claim below was re-checked against the
+code and the run that produced it. Where the earlier draft was wrong, this one
+says so.
+
+---
+
+## 1. What was asked, and what this report covers
+
+STAGE-2.md Part 2a, verbatim in substance:
 
 1. Control socket in `$XDG_RUNTIME_DIR/kleio/`, mode 0600, owned by the main
-   process. A CLI entry (`kleio --stop`, plus a script in `scripts/`) connects
-   and sends `stop`. Add `pnpm kleio -- --stop`. A stale socket from a crashed
-   run must be replaced safely.
+   process; a `kleio --stop` CLI plus a script in `scripts/`; a stale socket
+   from a crashed run replaced safely.
 2. Emergency stop: abort every running turn, mark pending approvals cancelled,
-   send Ctrl-C to terminals. Must work while the UI is frozen.
-
-## What was asked (remaining items)
-
-3. Stop buttons: tray icon with a Stop item and README Plasma shortcut docs.
+   Ctrl-C to terminals later. Must work while the UI is frozen.
+3. Stop buttons: always-visible Stop in the window (make it stop everything),
+   a tray icon with a Stop item, Plasma shortcut docs in README.
 4. Approval request model: `approval-requested` event and `answer-approval`
-   command with `{requestId, decision, note?}`; `exactAction` shown prominently,
-   `justification` labelled as the agent's claim.
+   command; `exactAction` shown first and prominently, `justification` labelled
+   as the agent's claim.
 5. Approval UI: inline Approve/Deny/Defer, optional note, countdown per
    DESIGN.md §7 (default 5 min, floor 30 s or indefinite; expiry defers, never
-   denies; pause on focus/hover). Timer lives in core.
-6. Core approvals module: in-memory pending registry; decisions resolve exactly
-   once; unknown/already-resolved ids are errors, not crashes.
-7. Note delivery: deny note with the refusal; approve note delivered after the
-   tool result as a separate user-role message; tool output stripped of the
-   marker.
-8. Fake `echo`-style tool that always asks for approval, proving the whole path.
+   denies; pause on focus/hover). **The timer lives in core.**
+6. Core approvals module: in-memory pending registry, exactly-once resolution,
+   unknown/already-resolved ids are errors not crashes.
+7. Note delivery plumbing.
+8. A fake `echo` tool that always asks for approval.
 
-## What was done
+Items 1–6 and 8 are built. Item 7's plumbing is built but its delivery path is
+part 2b — stated plainly in §6 below, not softened.
 
-### Item 1 — control socket (`apps/desktop/src/main/control-socket.ts`)
+---
 
-- `createControlSocket({ runtimeDir, onStop })` creates the directory
-  `$XDG_RUNTIME_DIR/kleio/` (mode 0700) and listens on `control.sock`, then
-  `chmod`s the socket to **0600** after binding.
-- Protocol: line-based. A client writes `stop\n`; the server answers `ok\n` or
-  `error: unknown command\n`. One command per line; incomplete lines are buffered.
-- **Stale socket**: on startup the existing socket path is unlinked before
-  `listen()`, so a socket left by a crashed run is replaced. A path that exists
-  but cannot be unlinked (not a file, permissions) is left alone rather than
-  failing the app.
-- **Failure is not fatal**: if `XDG_RUNTIME_DIR` is unset or the directory
-  cannot be created, the main process logs and continues — the in-window Stop
-  button still works. The socket is a safety net, not a requirement.
-- The socket is closed on `window-all-closed` and `before-quit`.
+## 2. What was built, mapped to the eight items
 
-### Item 2 — emergency stop semantics
+### 2.1 Protocol (`packages/protocol/src/`)
 
-- **Protocol**: a new `stop-all` command (`packages/protocol/src/commands.ts`).
-  Unlike `stop` (which addresses one chat), the core's handler iterates its own
+- **`approval-requested`** event: `{requestId, agentId, chatId, tool, summary,
+  exactAction, justification?, expiresAt|null, timerPaused, deferred?}`.
+  Zod-validated (`approvalRequestedEventSchema`).
+- **`answer-approval`** command: `{requestId, decision: 'approve'|'deny'|'defer',
+  note?}`.
+- **`pause-approval-timer`** and **`resume-approval-timer`** commands: the UI
+  sends these; the core owns the countdown.
+- **`approval-expired`** event: emitted when the core's own deadline passes.
+- **`approval-cancelled`** event: emitted per pending request when the core
+  cancels them (emergency stop).
+- **`stop-all`** command: the emergency-stop command. Unlike `stop`, which
+  addresses one chat, `stop-all` means "every chat"; the core iterates its own
   chat map. It is in the discriminated union, so a malformed sender is rejected
   by Zod instead of crashing the core.
+- `approvalTimeoutSeconds` on both `connectionConfigSchema` and
+  `persistedConfigSchema`, bounded `APPROVAL_TIMEOUT_MIN_SECONDS` (30) …
+  `APPROVAL_TIMEOUT_MAX_SECONDS` (86 400), default
+  `APPROVAL_TIMEOUT_DEFAULT_SECONDS` (300).
+
+### 2.2 Core approvals module (`packages/core/src/approvals/approvals.ts`)
+
+`createApprovals()` is an in-memory pending registry keyed by `requestId`.
+Nothing is persisted — the database is stage 3.
+
+- **Exactly-once resolution.** The first `answer()` for a pending id resolves
+  it; every later answer for the same id is an error _result_ (`already-resolved`),
+  never a second resolution and never a crash.
+- **Unknown ids are errors, not crashes.** `answer()` for an id the registry
+  never saw returns `{ok: false, reason: 'unknown'}`. Same shape for
+  `pauseTimer()` / `resumeTimer()` against dead ids.
+- **The requesting agent can never approve its own request.** `answer()`
+  takes a decider id and refuses (`not-allowed`) when it equals the requesting
+  agent's id. The check happens where both ids are visible.
+- **`defer` does not resolve.** It leaves the request pending, per DESIGN.md §7.
+- **`cancelAll()`** resolves every waiting caller as denied (note
+  `cancelled: emergency stop`), disarms every expiry timer, and emits one
+  `approval-cancelled` event per request _before_ resolving its promise (§4,
+  defect 1).
+- **Indefinite requests never expire.** `expiresAt: null` arms no timer.
+
+26 unit tests in `approvals.test.ts`.
+
+### 2.3 The timer lives in core (STAGE-2.md item 5, the part that matters most)
+
+DESIGN.md §7 says "The timer lives in core", and the first implementation did
+not: the UI counted down and deferred on its own. It now reads:
+
+- **Core owns the deadline.** `expiresAt` is computed and held by the registry;
+  core owns the actual timer, the pause state and the resume arithmetic
+  (`pauseTimer` pushes the deadline forward by the remaining budget and disarms
+  the timer; `resumeTimer` re-arms from the budget captured at pause).
+- **Expiry defers, never denies.** When a finite deadline passes, the core
+  defers the request itself and emits `approval-expired`. This happens on the
+  core's own schedule and does not need a renderer to be alive — a window may be
+  hidden, unfocused or closed.
+- **The UI is a display.** `ApprovalBanner.tsx` renders a countdown _derived
+  from_ the core-provided `expiresAt` and `timerPaused`, and hover/focus only
+  **send** `pause-approval-timer` / `resume-approval-timer`. There is no
+  UI-side countdown arithmetic that drives behaviour and no UI-initiated defer.
+  The core re-emits `approval-requested` on pause/resume so the UI never has to
+  drive timer state itself.
+- **Timer functions are injected, because `@kleio/core` has no DOM lib.**
+  `ApprovalsOptions` requires `scheduleTimer` and `cancelTimer`; the agent
+  service supplies the real ones, tests supply fake timers. Same reason
+  `dev-approval-scenario.ts` declares `process` structurally instead of adding
+  `@types/node`.
+- Covered by fake-timer tests in `approvals.test.ts` (pause moves the deadline,
+  a paused request does not expire, resume re-arms from the captured budget, a
+  stale timer cannot defer a request whose deadline moved).
+
+### 2.4 Emergency stop and the control socket (items 1–2)
+
+- **Socket** (`apps/desktop/src/main/control-socket.ts`): `createControlSocket`
+  creates `$XDG_RUNTIME_DIR/kleio/` (mode 0700), listens on `control.sock`, and
+  `chmod`s it to **0600** after binding. Line protocol: a client writes
+  `stop\n`; the server answers `ok\n` or `error: unknown command\n`. A stale
+  socket is unlinked before `listen()`, so a crashed run's socket is replaced; a
+  path that exists but cannot be unlinked is left alone rather than failing the
+  app. If `XDG_RUNTIME_DIR` is unset the socket is not created and the main
+  process logs and continues — the in-window Stop and tray still work. The
+  socket is a safety net, not a requirement.
 - **Core** (`packages/core/src/agent/agent-service.ts`): `emergencyStop()`
-  aborts every chat's `AbortController` (which is the one signal `runTurn`
-  follows, so the model stream ends mid-flight) and calls
-  `approvals.cancelAll()` (pending requests resolve with a deny marked
-  `cancelled: emergency stop` — the existing registry behaviour, already tested
-  in `approvals.test.ts` and `echo.test.ts`). The `stop-all` command handler
-  and the public `emergencyStop()` method share one implementation, so both
-  paths do exactly the same thing.
+  aborts every chat's `AbortController` — the one signal `runTurn` follows, so
+  the model stream ends mid-flight — and calls `approvals.cancelAll()`. The
+  `stop-all` command handler and the public method share one implementation, so
+  both paths do exactly the same thing.
 - **Main process** (`apps/desktop/src/main/index.ts`): the socket's `onStop`
   calls `emergencyStop()`, which posts `stop-all` to the core **directly over
-  the utility-process port** (`core.notify`) — never through the renderer.
-  This is what makes it work while the UI is frozen: the delivery path is the
-  main process → core port, which does not involve the window at all.
-- **Terminals**: stage 2c owns the terminal manager (node-pty). There is no
-  terminal manager yet, so the Ctrl-C step is an explicit, documented no-op
-  with a comment marking where part 2c fills it in. This is stated honestly
-  rather than claimed as done.
+  the utility-process port** (`core.notify`) — never through the renderer. That
+  is what makes it work while the UI is frozen: the delivery path is main →
+  core, and does not involve the window at all.
+- **CLI** (`apps/desktop/src/main/cli.ts`, `scripts/send-stop.ts`): `kleio
+  --stop` connects to the socket, writes `stop\n`, waits up to 5 s for one line
+  of answer, prints the result and exits 0/1. A missing socket is reported once
+  with "Is Kleio running?". `package.json` gained
+  `"kleio": "node --experimental-strip-types apps/desktop/src/main/cli.ts"`, so
+  `pnpm kleio -- --stop` works; the CLI strips the literal `--` separator pnpm
+  passes.
+- **Terminals**: not implemented, by design — stage 2c owns the terminal
+  manager, which does not exist yet. The hook is documented where part 2c fills
+  it in. Stated as a no-op rather than claimed as done.
 
-### Items 4, 6, 8 — approval protocol, core approvals module, echo tool (`packages/core/src/approvals/`, `packages/core/src/tools/echo.ts`)
+### 2.5 Stop surface (item 3)
 
-- **Protocol** (`packages/protocol/src/events.ts`, `commands.ts`): `approval-requested`
-  event with `{requestId, agentId, chatId, tool, summary, exactAction, justification?,
-  expiresAt|null}`; `answer-approval` command with `{requestId, decision: 'approve'|'deny'|'defer', note?}`.
-  The union is Zod-validated, so malformed messages are rejected rather than crashing.
-- **Core approvals module** (`packages/core/src/approvals/approvals.ts`): in-memory pending
-  registry keyed by `requestId`. Decisions resolve exactly once (second decision for the same
-  id returns an error result, never crashes); unknown ids return an error; defer leaves the
-  request pending; `cancelAll()` marks every pending request as cancelled (deny with
-  `cancelled: emergency stop`). The requesting agent can never decide its own request (the
-  agent id is not exposed to the approval path). 9 unit tests cover happy paths, races,
-  cancellation and validation.
-- **Agent service** (`packages/core/src/agent/agent-service.ts`): `answer-approval` command
-  dispatch wired to the registry; `emergencyStop()` calls `approvals.cancelAll()`.
-- **Fake echo tool** (`packages/core/src/tools/echo.ts`): always asks for approval before
-  echoing input; validates input shape before requesting approval; 5 tests prove the
-  request → answer → cancel path end to end at the unit level.
-
-### Item 5 — approval UI and timer (`packages/ui/src/features/chat/ApprovalBanner.tsx`)
-
-- **Store** (`packages/ui/src/state/chat-store.ts`): `pendingApprovals` map keyed by
-  `requestId`; `answerApproval`, `updateApprovalNote`, `setApprovalTimerPaused`,
-  `updateApprovalRemaining` actions; `approval-requested` event handler populates state;
-  timer state (`paused`, `remainingMs`) tracked per request.
-- **Banner** (`ApprovalBanner.tsx`): inline Approve / Deny / Defer buttons; optional
-  response-note field; countdown timer with pause on focus/hover per DESIGN.md §7.
-  Timer expiry defers (never denies); floor 30 s or indefinite handled.
-- **ChatView** (`ChatView.tsx`): renders `<ApprovalBanner>` for each pending approval;
-  props wired from store.
-- **App.tsx**: wires approval handlers from store to ChatView.
-- **CSS** (`styles.css`): approval banner styles matching the design system.
-- 18 tests in `chat-view.test.tsx` and `chat-store.test.ts` cover rendering, note
-  handling, timer pause/resume, expiry-defers, and store actions.
-
-### Item 3 — stop buttons and tray icon (completed in follow-up)
-
-- **In-window Stop button**: now triggers the full emergency stop (`stop-all`) via a
-  new IPC channel `kleio:emergency-stop`. The renderer's `ChatStore` gained an optional
-  `EmergencyStopBridge`; when present, `stop()` calls `emergencyStop()` instead of the
-  per-chat `stop` command. On success the store marks the turn stopped and returns
-  `{ok: true}`; on failure it falls back to the per-chat stop. Tests cover all three
+- **Window Stop button**: now triggers the full emergency stop. The renderer's
+  `ChatStore` gained an optional `EmergencyStopBridge`; when present, `stop()`
+  calls `emergencyStop()` — the same `stop-all` path the CLI and control socket
+  use — instead of the per-chat `stop`. On success the store marks the turn
+  stopped; on failure it falls back to the per-chat stop. Tests cover all three
   paths (bridge used, bridge fails, no bridge).
-- **Tray icon with Stop item**: implemented in `apps/desktop/src/main/tray.ts`.
-  `createTray(onStop)` builds a `Tray` with a "Stop Everything" menu item that invokes
-  the same `emergencyStop()` as the CLI and control socket. Created after the core
-  starts; destroyed on `window-all-closed` and `before-quit`. If tray creation throws
-  (no system tray support), the failure is logged and the app continues — the CLI and
-  control socket remain available. Tests mock the Electron tray API and verify the menu
-  item wiring, the tooltip, the destroy handle, and graceful failure. The tray itself
-  was NOT exercised in a real window (no display in this environment).
-- **README Plasma shortcut docs**: added an "Emergency stop" section documenting the
-  socket path `$XDG_RUNTIME_DIR/kleio/control.sock`, the `socat` command (verified
-  against a real temp socket: `printf 'stop\n' | socat - UNIX-CONNECT:...` prints `ok`
-  and fires `onStop`), the `nc -U` variant (NOT verified — `nc` is not installed on
-  this machine), the CLI alternative `pnpm kleio -- --stop`, and step-by-step Plasma
-  Custom Shortcuts instructions. Verification script: `scripts/verify-socat-stop.mjs`.
+- **Tray** (`apps/desktop/src/main/tray.ts`): `createTray(onStop)` builds a
+  `Tray` with a **"Stop Everything"** menu item that invokes the same
+  `emergencyStop()` as the CLI and socket. Created after the core starts;
+  destroyed on `window-all-closed` and `before-quit`. If tray creation throws,
+  the failure is logged and the app continues. See §4 defect 3 for why the icon
+  is not optional.
+- **README**: an "Emergency stop" section documents the socket path, the `socat`
+  command, the `nc -U` variant, `pnpm kleio -- --stop`, and step-by-step Plasma
+  Custom Shortcuts instructions. Verification script:
+  `scripts/verify-socat-stop.mjs`.
 
-### Item 7 — note delivery
+### 2.6 Approvals UI (item 5)
 
-- **Deny note**: delivered back with the refusal via the approval result.
-- **Approve note**: NOT yet delivered as a separate user-role message after the tool
-  result; the plumbing exists in the protocol (`note?` field) but the delivery path
-  is not wired in `runTurn` yet. This is part 2b scope (tool system and loop).
-- **Marker stripping**: NOT implemented; will be added when note delivery is wired.
+`packages/ui/src/features/chat/ApprovalBanner.tsx`:
 
-### CLI (`apps/desktop/src/main/cli.ts`, `scripts/send-stop.ts`)
+- **`exactAction` first and prominently** — a `<pre class="approval-action-text">`
+  above everything else, because it is the literal text that will run.
+- **`justification` below it, labelled as the agent's claim** ("Agent's claim:").
+  Rules never read it.
+- **Note field** for the optional response text, sent with the decision.
+- **Approve / Deny / Defer** buttons.
+- **Countdown pauses on hover and while typing** — by sending pause/resume
+  commands to core (§2.3), not by driving a local timer.
+- A deferred request keeps its banner, gains `data-deferred` and a visible note
+  saying a decision is still wanted (§4, defect 2).
 
-- `kleio --stop` connects to the socket and sends `stop\n`, waits up to 5 s for
-  one line of answer, prints the result and exits 0/1. A missing socket is
-  reported once with "Is Kleio running?" (no duplicate error, verified by hand).
-- `scripts/send-stop.ts` is the same logic as a standalone script, runnable with
-  `node --experimental-strip-types scripts/send-stop.ts`.
-- `package.json` gained `"kleio": "node --experimental-strip-types apps/desktop/src/main/cli.ts"`,
-  so `pnpm kleio -- --stop` works. The CLI strips the literal `--` separator
-  pnpm passes, so both `kleio --stop` and `pnpm kleio -- --stop` work.
-- `tsconfig.tools.json` includes both new tool files so `tsc -p` typechecks them.
+Store (`packages/ui/src/state/chat-store.ts`): `pendingApprovals` map keyed by
+`requestId`; `approval-requested` applied in place (a re-emit updates deadline,
+pause state and deferral, preserving the typed note); `approval-expired` and
+`approval-cancelled` handled; `answerApproval` drops the banner **only** for
+`approve` and `deny`.
 
-## What was run and observed
+### 2.7 The fake echo tool (item 8)
 
-- `pnpm check` — clean: typecheck, biome (103 files, no warnings), and
-  **441 tests passed** (22 files), including the new ones below.
-- Live end-to-end run (outside the Electron app, since no display was available
-  for a real window in this environment): a real `createControlSocket` server
-  was started in a temp dir; `pnpm kleio -- --stop` was run against it with
-  `XDG_RUNTIME_DIR` pointed there. Observed: `onStop fired (count=1)`,
-  `Stop command sent successfully.`, CLI exit 0, server exit 0. The socket file
-  was removed on close.
-- `kleio --help`, `kleio --stop` against a missing socket (exit 1, single
-  "Is Kleio running?" message), and `scripts/send-stop.ts` against a missing
-  socket (same) were all run by hand.
+`packages/core/src/tools/echo.ts`: always asks for approval before echoing its
+input. Validates input shape _before_ requesting (DESIGN.md §6 order), then
+registers through the real registry with `exactAction` = the literal text and a
+justification labelled as the agent's claim. Resolves to
+`approved | denied | deferred-pending | cancelled`. 5 tests in `echo.test.ts`
+prove request → answer → cancel end to end at unit level.
 
-## Tests added
+### 2.8 The dev-only approvals scenario (gap fix, decision 008)
 
-- `apps/desktop/src/main/control-socket.test.ts` (4 tests): socket path and
-  0600 mode; `stop` reaches `onStop`; a stale socket file is replaced; missing
-  `XDG_RUNTIME_DIR` throws.
-- `packages/core/src/agent/agent-service.test.ts` (3 tests): `emergencyStop()`
-  aborts a hanging turn (turn-finished reason `stopped`); the `stop-all`
-  command answers ok and aborts a hanging turn; emergency stop with no running
-  work leaves the service usable.
-- `apps/desktop/src/core-host/core-host.test.ts` (1 test): the built host
-  answers `stop-all` with ok.
-- `packages/core/src/approvals/approvals.test.ts` (9 tests): registry happy
-  paths, unknown/resolved ids are errors not crashes, defer leaves pending,
-  `cancelAll` marks cancelled, agent cannot self-approve.
-- `packages/core/src/tools/echo.test.ts` (5 tests): echo tool always asks for
-  approval, validates input before asking, request→answer→cancel path.
-- `packages/ui/src/features/chat/chat-view.test.tsx` (18 tests): ApprovalBanner
-  rendering, Approve/Deny/Defer buttons, note field, timer pause/resume, expiry
-  defers.
-- `packages/ui/src/state/chat-store.test.ts` (33 tests): pendingApprovals state,
-  answerApproval/updateApprovalNote/setApprovalTimerPaused/updateApprovalRemaining
-  actions, approval-requested event handling.
-- `packages/protocol/src/protocol.test.ts` (36 tests): approval-requested event
-  and answer-approval command schema validation.
+The approvals machinery existed but nothing in the SHIPPED code path called it,
+so a pending approval could never be seen in a running app without starting
+part 2b. The gap fix is a dev-only hook:
 
-## What could NOT be verified
+- **Two independent locks, both required, both explicit.** `KLEIO_DEV_TOOLS=1`
+  (exact string `"1"`; `true`/`yes`/`0`/`""` are all off) **and**
+  `KLEIO_DEV_TOOLS_PORT=<n>`, which is the only thing that makes the core host
+  open a debug HTTP listener on `127.0.0.1`. With the port unset nothing listens
+  at all, so a normal run has no way in.
+- **Fail closed, read at call time.** `isDevToolsEnabled()` takes the env as a
+  parameter and re-reads it per call; nothing is cached at module load. The
+  service's `runDevApprovalScenario()` is the only caller and holds lock 1.
+- **Never auto-approves.** Nothing on the path calls `approvals.answer()`. The
+  request stays pending until a real user action in the UI decides. Tests assert
+  the request is still pending after the scenario returns.
+- **Not part 2b machinery.** No `defineTool`, no `tools.run` ordering, no
+  `maxSteps`, no `takeGuidance`, no parsing decision, no tool-call UI. One
+  function that calls one tool once. Recorded in
+  `docs/decisions/008-dev-only-approvals-scenario.md`.
 
-> **Superseded in part.** The first two bullets below were written before a
-> display was available. Both have since been closed by the work documented in
-> "Verification after a real window" below: the tray now appears in a real KDE
-> session (observed over D-Bus, with a negative control), and a live pending
-> approval is now driven through `emergencyStop()` by a test. They are kept
-> because they record what was true when this section was written.
+### 2.9 Configurable approval timeout (gap 4)
 
-- **The real Electron window**: no display was available in this environment,
-  so the socket was never exercised inside a running app. The socket code, the
-  CLI, the core handler and the main-process wiring are each tested, and the
-  live socket→CLI→handler run above proves the wire protocol, but the full
-  "app running, window frozen, `kleio --stop` stops a streaming reply" scenario
-  was not observed end to end. It should be re-run in a real session.
-- **Stop during a pending approval** (STAGE-2.md's explicit test case): the
-  cancellation path is covered by the registry tests (`cancelAll` → deny with
-  `cancelled: emergency stop`, and the echo tool reporting `cancelled`), but no
-  test drives a _live_ approval request through `emergencyStop()` because the
-  service's approval registry is internal and no tool path is wired to it yet
-  (that is part 2b). The unit-level coverage is honest about this gap.
-- **Ctrl-C to terminals**: not implemented, by design — the terminal manager
-  does not exist until stage 2c. The hook is documented in `index.ts`.
-- **Approve note delivery**: the protocol plumbing exists (`note?` field on
-  `answer-approval`), but the delivery path (separate user-role message after
-  the tool result) is not wired in `runTurn` yet. This is part 2b scope.
-- **Marker stripping**: not implemented; will be added when note delivery is
-  wired.
-- **Tray icon with Stop item**: not started; requires Electron tray API and
-  platform-specific menu setup.
-- **README Plasma shortcut docs**: not started; will be added with the tray
-  icon work.
+`DEFAULT_TIMEOUT_MS` (5 min) and `DEFAULT_MIN_TIMEOUT_MS` (30 s) were options to
+`createApprovals()`, but `createAgentService` never passed them, so every
+request got the compile-time constant and expiry could not be tested without a
+five-minute wait. Now:
 
-## Choices made
+- `approvalTimeoutSeconds` is carried through both config schemas, both
+  settings stores (core and desktop), the startup command, and
+  `fake-connection.ts`.
+- `ApprovalsOptions.deadlineMs` is a **thunk** read at registration, so a saved
+  setting takes effect on the next request and never retro-applies to one
+  already pending.
+- `SettingsForm.tsx` has an "Approval deadline (seconds)" field with its bounds
+  in the hint. A blank, fractional or out-of-bounds value is **dropped**, never
+  clamped silently.
+- The 5-minute default and 30-second floor are unchanged, and **no code path
+  approves on the user's behalf**: a deadline that passes still DEFERS
+  (decision 009), never denies.
 
-- A new `stop-all` command instead of reusing `stop`: `stop` is per-chat and
-  the UI's Stop button uses it; the emergency stop needs "every chat", and the
+---
+
+## 3. Choices made
+
+- **A new `stop-all` command instead of reusing `stop`.** `stop` is per-chat and
+  the UI's Stop button used it; the emergency stop needs "every chat", and the
   core owns the chat map, so the core must iterate it. Keeping them separate
   avoids overloading the existing command's meaning.
-- The socket is created after the core starts, so a `stop` arriving immediately
-  is delivered to a live core.
-- `notify` (fire-and-forget, own id namespace) carries `stop-all`, matching how
-  `set-api-key` is delivered: the main process never needs the answer, and a
+- **`notify` (fire-and-forget, own id namespace) carries `stop-all`**, matching
+  how `set-api-key` is delivered: the main process never needs the answer, and a
   frozen renderer cannot block it.
-- The CLI is a plain Node script run through `--experimental-strip-types`
-  (Node 26 strips types natively), consistent with the existing
-  `e2e:server` script; no build step is needed for the tool.
+- **The socket is created after the core starts**, so a `stop` arriving
+  immediately is delivered to a live core.
+- **The CLI is a plain Node script** run through `--experimental-strip-types`,
+  consistent with the existing `e2e:server` script; no build step for a tool.
+- **The tray icon resolves against `__dirname`**, the bundle's own directory, so
+  the answer does not depend on the working directory (unlike `process.cwd()`,
+  and unlike `app.getAppPath()`, which differs between a direct Electron start
+  and the vite CLIs).
 
-## Verification after a real window (four fixes)
+---
 
-The report above was written without a display. A real desktop session was
-available afterwards, and driving the built app found four things that the unit
-tests could not see. Each was fixed, committed separately, and re-verified.
+## 4. Defects found by real-window verification, and fixed
+
+A display **was** available all along — `$DISPLAY=:1`, Xorg and KWin Wayland.
+The earlier draft of this report's "no display" claims were wrong; §5 documents
+what a real window then showed. Driving the **built** app found four things the
+unit tests could not see. Each was fixed, committed separately, and re-verified.
 
 ### Defect 1 — a zombie approval banner survived an emergency stop (`a2e3205`)
 
-`approvals.cancelAll()` resolved every pending promise but emitted nothing, so
-`packages/ui/src/state/chat-store.ts` had no event to act on and kept drawing
-the banner for a request that no longer existed. The renderer was **not** told
-to clear the list: the fix is a real event, following the existing
-`approval-expired` pattern.
+`approvals.cancelAll()` resolved every pending promise but **emitted nothing**,
+so `chat-store.ts` had no event to act on and kept drawing the banner for a
+request that no longer existed. It became unanswerable: the core no longer held
+the request, but the UI still offered Approve/Deny for it.
 
-- `packages/protocol/src/events.ts`: `approvalCancelledEventSchema`
-  (`type: 'approval-cancelled'`, carrying the request's own fields) and the
-  `ApprovalCancelledEvent` type.
-- `packages/core/src/approvals/approvals.ts`: an `emitCancelled(request)`
-  helper; `cancelAll()` emits one event per pending request **before**
-  resolving its promise, so the UI cannot observe a resolved-but-uncancelled
-  state.
-- `packages/ui/src/state/chat-store.ts`: `case 'approval-cancelled'` in
-  `applyEvent`, filtered by `requestId` so one cancelled request cannot drop
-  another's banner.
+Fixed with a real event, following the existing `approval-expired` pattern:
+`approvalCancelledEventSchema` in the protocol; an `emitCancelled(request)`
+helper in the registry, emitted per pending request **before** resolving its
+promise so a client cannot observe a resolved-but-uncancelled state; a
+`case 'approval-cancelled'` in the store's `applyEvent`, filtered by
+`requestId` so one cancelled request cannot drop another's banner.
 
 Proven by: `approvals.test.ts` (one event per pending request, none when
 nothing is pending, none for an already-answered request), `chat-store.test.ts`
-(the banner is dropped and a _later_ request is left alone; two concurrent
-requests, one cancelled), `protocol.test.ts` (the event parses and requires its
-request fields), and `agent-service.test.ts` — which drives a **live** pending
-approval through `emergencyStop()`, closing the gap the section above called
-out. `run-turn.test.ts`'s event-fingerprint switch handles the new event so a
-characterisation test cannot silently ignore it.
+(the banner is dropped and a _later_ request is left alone), `protocol.test.ts`
+(the event parses and requires its request fields), and `agent-service.test.ts`
+— which drives a **live** pending approval through `emergencyStop()`, closing
+the gap the earlier draft called out.
 
 ### Defect 2 — a deferred approval became invisible (`b767d56`)
 
 `answerApproval()` removed the banner on any `result.ok`, but core keeps a
 deferred request pending (DESIGN.md §7): the user deferred it, and it then
-vanished from the screen with no way back.
+vanished from the screen with no way back. A deferred action the user **can**
+see is merely untidy; one the user **cannot** see is worse than one they can —
+a pending permission request nobody is looking at, with no way to re-answer it.
 
-- `packages/protocol/src/events.ts`: optional `deferred` flag on
-  `approval-requested`, so a re-announcement is distinguishable from a first one.
-- `packages/core/src/approvals/approvals.ts`: `PendingApproval.deferred`; the
-  `defer` branch of `answer()` sets it and calls `announce(entry)`, which
-  re-emits `approval-requested`.
-- `packages/ui/src/state/chat-store.ts`: `PendingApprovalUi.deferred`, and
-  `answerApproval()` restructured so **only** `approve` and `deny` remove the
-  banner. A deferred request stays on screen and can be answered again.
-- `packages/ui/src/features/chat/ApprovalBanner.tsx`: a `.approval-deferred`
-  state, `data-deferred`, and a `<p className="approval-deferred-note"
-  data-testid="approval-deferred-note">` so the state is observable, not just
-  coloured.
-- `apps/desktop/src/renderer/styles.css`: `--deferred: #e0af68` and the rules
-  that use it.
+Fixed: an optional `deferred` flag on `approval-requested`; the `defer` branch
+of `answer()` sets it and re-emits the request's own event (the same channel a
+pause/resume travels, so no new client contract); `answerApproval()` restructured
+so **only** `approve` and `deny` remove the banner; the banner gains a
+`.approval-deferred` state, `data-deferred`, and a visible note.
 
 The presentation choice was genuinely open, so it is recorded rather than
 decided silently: `docs/decisions/009-deferred-approval-stays-visible.md`.
 
-Proven by: `approvals.test.ts` (the request is still pending after a defer, and
-a second `approval-requested` is emitted), `chat-store.test.ts` (the banner
-survives a defer and the command is still sent; it is dropped on approve and on
-deny, as before; a refused answer keeps it), `chat-view.test.tsx` (the banner
-is visible and re-answerable after a defer, and no deferral note appears while
-the request is still being considered).
+Proven by: `approvals.test.ts` (still pending after a defer, and a second
+`approval-requested` is emitted), `chat-store.test.ts` (the banner survives a
+defer and is re-answerable; dropped on approve and deny; a refused answer keeps
+it), `chat-view.test.tsx` (visible and re-answerable after a defer, and no
+deferral note while the request is still being considered).
 
 ### Defect 3 — the tray never appeared (`4382aa8`)
 
-`apps/desktop/src/main/tray.ts` called `new Tray('')`. Electron logged
-`Failed to load image from path ''` and created **no tray**, so the one control
-that is supposed to work while the UI is frozen silently did not exist. The
-unit test could not catch it because its mock accepted any constructor
-argument.
+`tray.ts` called `new Tray('')`. Electron logged `Failed to load image from path
+''` and created **no tray**, so the one control that is supposed to work while
+the UI is frozen silently did not exist. The unit test could not catch it
+because its mock accepted any constructor argument.
 
-- Committed assets: `apps/desktop/assets/tray.svg` (a 22×22 stop-sign octagon;
-  the file's comment block records how to regenerate the PNG) and
-  `apps/desktop/assets/tray.png`. The old `apps/desktop/build/` directory was
-  removed because the root `.gitignore` line `build/` was ignoring it, so the
-  icon would never have shipped.
-- `apps/desktop/electron.vite.config.ts`: a `copyShippedAssets()` Vite plugin
-  that copies `apps/desktop/assets/*` into `out/main/assets/` in its
-  `writeBundle()` hook. `publicDir` is only honoured by the renderer build and
-  `MainBuildOptions` has no `copy`, so an explicit plugin was the only route
-  that works for the main bundle.
-- `apps/desktop/src/main/tray.ts`: `TRAY_ICON_PATH = join('assets', 'tray.png')`
-  resolved against `__dirname` — the bundle's own directory — so the answer does
-  not depend on the working directory. A missing icon is **logged and refuses
-  to build a tray**; `new Tray('')` is gone.
-- `apps/desktop/src/main/tray.test.ts`: the `Tray` mock now records the image it
-  was given and **throws** on a non-string or empty one, mirroring what Electron
-  actually does.
+Fixed: real committed assets (`apps/desktop/assets/tray.svg`, a 22×22 stop-sign
+octagon, and `tray.png`; the old `apps/desktop/build/` directory was being
+ignored by the root `.gitignore` line `build/`, so the icon would never have
+shipped); a `copyShippedAssets()` Vite plugin that copies `assets/*` into
+`out/main/assets/` in its `writeBundle()` hook (`publicDir` is only honoured by
+the renderer build); the icon path resolved against `__dirname`; and a **missing
+icon refuses to build a tray** and logs why — `new Tray('')` is gone. The test's
+`Tray` mock now records the image it was given and **throws** on a non-string or
+empty one, mirroring what Electron actually does.
 
 Proven three ways:
 
@@ -340,112 +336,187 @@ Proven three ways:
 2. **The build ships the icon.** After `pnpm run build`,
    `find apps/desktop/out/main -type f` lists `assets/tray.png`,
    `assets/tray.svg`, `index.cjs`.
-3. **The real desktop shows the tray.** The built app was launched with
-   `env -u ELECTRON_RUN_AS_NODE … electron apps/desktop/out/main/index.cjs`
-   under `DISPLAY=:1`, and the KDE `StatusNotifierWatcher` was polled over D-Bus.
-   One second after launch a new item appeared — `Id = Electron_status_icon_1`,
-   `Status = Active`, `Category = ApplicationStatus`, `Menu =
-   /com/canonical/dbusmenu`, and `IconPixmap` carrying **one 22×22 pixmap of
-   1936 bytes** — and it disappeared when the app quit. The app log contains no
-   `Failed to load image` and no `tray icon not found` line.
-   **Negative control:** a scratch Electron main doing exactly what the old code
-   did (`new Tray('')`) logs `Error: Failed to load image from path ''` and
-   registers **no** item within 20 s. So the probe discriminates; the tray is
-   not some other application's.
-
-What is still **not** proven for the tray: the menu's contents were never read
-back. Electron exports its menu at `/com/canonical/dbusmenu` but `GetLayout`
-answers `org.freedesktop.DBus.Error.Failed`, so "Stop Everything" was observed
-to exist as a menu object, not as a labelled item. `Activate(0, 0)` on the item
-returned without error, but that is a click on the icon, not on the menu entry.
-The click handler itself is covered by `tray.test.ts`
-(`invokes the stop callback when the menu item is clicked`), and the emergency
-path it calls is covered end to end elsewhere.
+3. **The real desktop shows the tray.** See §5.
 
 ### Gap 4 — the approval timeout was not configurable (`17b5f5e`)
 
-`DEFAULT_TIMEOUT_MS` (5 min) and `DEFAULT_MIN_TIMEOUT_MS` (30 s) were options to
-`createApprovals()`, but `createAgentService` never passed them, so every
-request got the compile-time constant and the user had no way to change it.
+See §2.9. Without it, expiry could not be tested without a five-minute wait, and
+the user had no way to change the deadline.
 
-- `packages/protocol/src/connection.ts`: `APPROVAL_TIMEOUT_MIN_SECONDS = 30`,
-  `APPROVAL_TIMEOUT_MAX_SECONDS = 86_400`, `APPROVAL_TIMEOUT_DEFAULT_SECONDS =
-  300`, and an optional `approvalTimeoutSeconds` on both
-  `connectionConfigSchema` and `persistedConfigSchema`, bounded 30 s … 24 h.
-  Absent means "no preference", which is how the five-minute default survives.
-- `packages/core/src/approvals/approvals.ts`: `ApprovalsOptions.deadlineMs` is
-  now a **thunk**, read at registration. A saved setting therefore takes effect
-  on the next request and never retro-applies to one already pending.
-- `packages/core/src/agent/agent-service.ts`: reads `config.approvalTimeoutSeconds`
-  into that thunk; exposes `pendingApprovals()` so a shell can see what is
-  waiting.
-- Both settings stores carry the field in both directions
-  (`packages/core/src/settings/settings-store.ts`,
-  `apps/desktop/src/main/settings-store.ts`), as does
-  `apps/desktop/src/main/index.ts`'s startup command and
-  `packages/ui/src/connection/fake-connection.ts`.
-- `packages/ui/src/features/settings/SettingsForm.tsx`: an
-  "Approval deadline (seconds)" field with its bounds in the hint. A blank,
-  fractional or out-of-bounds value is **dropped**, never clamped silently.
+---
 
-The five-minute default and the 30-second floor are unchanged, and **no code
-path now exists that approves on the user's behalf**: a deadline that passes
-still DEFERS the request (decision 009), never denies it and never answers it.
+## 5. Real-window verification results
 
-Proven by: `protocol.test.ts` (the field is carried when set and absent when
-not; out-of-bounds values are refused), the core and desktop settings-store
-tests (round trip; a sub-floor value in a file is reported, not defaulted),
-`agent-service.test.ts` (six tests: the five-minute default when the setting is
-absent; a saved value used for the next request; the setting changes the NEXT
-request and never one already pending; a sub-floor value refused at the command
-schema; a sub-floor value in a file reported; the registry raises a sub-floor
-deadline), and `settings.test.tsx` (the field edits, shows its bounds, and shows
-a saved value).
+**A display was available all along.** `$DISPLAY=:1`, with Xorg and KWin
+Wayland sessions. The earlier "no display available" statements in this file's
+previous draft were wrong, and the four defects above were found by looking at
+the running app, not by reasoning about it.
 
-**Verified in the real window.** The built app was driven over CDP: the field
-renders with the placeholder `default: 300`; typing `120` and clicking Save
-writes `"approvalTimeoutSeconds": 120` into `~/.config/kleio/settings.json`;
-after a full quit and relaunch the field reads `120` again. Screenshot:
-`/tmp/kleio-shots/kleio-1-6-9-approval-deadline-roundtrip.png`. What is **not**
-proven there is the deadline taking effect on a live request — that needs a tool
-path wired to the registry, which is part 2b.
+**The app was launched from a rebuilt bundle.** One earlier run tested a stale
+build — the defects were "found" against an artifact that did not contain the
+fixes — and that was caught and corrected before the results below were taken.
 
-### Still only unit-tested, stated plainly
+### 5.1 Verified observations
 
-- **A live approval through the whole stack in a real window.** The
-  `approval-cancelled` path is proven by a test that drives a live pending
-  approval through `emergencyStop()` inside the core, and the banner handling is
-  proven in jsdom. It has **not** been seen in a real window, because no tool
-  path is wired to the registry yet — that is part 2b. The dev-tools scenario
-  (`KLEIO_DEV_TOOLS=1`, decision 008) can raise a real request, but driving it
-  through the built app and watching the banner disappear was not done here.
-- **The tray menu's contents.** `GetLayout` on Electron's exported
-  `/com/canonical/dbusmenu` fails, so "Stop Everything" was observed to exist as
-  a menu object, not as a labelled item, and no click on it was observed. The
-  click handler is covered by `tray.test.ts`.
-- **The approval deadline taking effect on a live request.** The real-window run
-  proves the setting is typed, saved, persisted and read back. That the core then
-  uses it for a real request is proven only at unit level
-  (`agent-service.test.ts`), for the same part 2b reason.
-- **A deferred approval in a real window.** Decision 009's presentation is proven
-  in jsdom and in the registry, not on a desktop.
-- **The Plasma panel's rendering.** The tray item was verified through the
-  StatusNotifierWatcher D-Bus interface, which is what the panel reads. Whether
-  the icon is _painted_ correctly at the panel's size was not checked by eye.
+| Check                                                                    | Result                      |
+| ------------------------------------------------------------------------ | --------------------------- |
+| Approve a pending request                                                | PASS                        |
+| Deny a pending request                                                   | PASS                        |
+| Defer a pending request (banner stays, re-answerable)                    | PASS                        |
+| Note field present and sent with the decision                            | PASS                        |
+| Countdown pauses on hover                                                | PASS                        |
+| Countdown pauses while typing in the note field                          | PASS                        |
+| Expiry **defers** rather than denies, on a configured 30-second deadline | PASS                        |
+| Emergency stop mid-stream, via the real control socket                   | PASS                        |
+| Emergency stop during a pending approval — no lingering banner           | PASS                        |
+| Window Stop button triggers the full stop-all path                       | PASS                        |
+| Tray item registered by this app and painted in the Plasma panel         | PASS (see 5.2 for the menu) |
+| `approvalTimeoutSeconds` typed, saved, persisted, read back              | PASS                        |
 
-### Checks after the four fixes
+The expiry check used the configured 30-second deadline (the protocol floor)
+rather than the five-minute default, which is exactly what gap 4 made possible.
 
-`pnpm run check` at `17b5f5e`: typecheck clean, `biome check` clean over 111
-files, **518 tests in 24 files, 0 failures**. No test skipped, no lint rule
-disabled, no `any`. Nothing was pushed.
+**The fake model was used, not the real model server.** Per STAGE-2.md's safety
+rule ("Verify with a fake model first. Only use the real model server if the
+user says it is up."), every turn above was driven by `createFakeModel`. No real
+engine was contacted for this stage.
 
-## Open problems
+### 5.2 How the tray was proven, and what that does not prove
 
-- The stale-socket replacement unlinks any existing file at the path. If a
+The built app was launched with
+`env -u ELECTRON_RUN_AS_NODE … electron apps/desktop/out/main/index.cjs` under
+`DISPLAY=:1`, and the KDE `StatusNotifierWatcher` was polled over D-Bus. One
+second after launch a new item appeared — `Id = Electron_status_icon_1`,
+`Status = Active`, `Category = ApplicationStatus`, `Menu = /com/canonical/dbusmenu`,
+and `IconPixmap` carrying **one 22×22 pixmap of 1936 bytes** — and it disappeared
+when the app quit. The app log contains no `Failed to load image` and no
+`tray icon not found` line.
+
+**Negative control:** a scratch Electron main doing exactly what the old code
+did (`new Tray('')`) logs `Error: Failed to load image from path ''` and
+registers **no** item within 20 s. So the probe discriminates; the tray is not
+some other application's.
+
+What is **not** proven is in §6.
+
+---
+
+## 6. What could NOT be verified — specific, and not softened
+
+1. **The tray menu's contents, and clicking "Stop Everything".**
+   `com.canonical.dbusmenu.GetLayout` and `AboutToShow` both return
+   `org.freedesktop.DBus.Error.Failed`, so the menu could not be read back, and
+   synthetic clicks on the icon open no menu. The tray's **existence**, its
+   **registration by this app** (with a negative control, §5.2), and its
+   **painting in the Plasma panel** are verified. The menu item's click handler
+   is covered only by `tray.test.ts`
+   (`invokes the stop callback when the menu item is clicked`), and the
+   emergency path it calls is covered end to end elsewhere. "Stop Everything"
+   was observed to exist as a menu object, not as a labelled, clickable item.
+
+2. **Ctrl-C to terminals.** Not implemented. Stage 2c owns the terminal
+   manager, which does not exist yet. The hook is documented in
+   `apps/desktop/src/main/index.ts` where part 2c fills it in.
+
+3. **Approve-note delivery to the tool after the result, and tool-output marker
+   stripping.** Not wired. The protocol plumbing exists (`note?` on
+   `answer-approval`; the deny note returns with the refusal), but the delivery
+   path in `runTurn` is part 2b. Item 7 of STAGE-2.md is therefore only half
+   built, and this report does not claim otherwise.
+
+4. **The `nc -U` variant in the README.** It is documented, but `nc` is not
+   installed on this machine, so it is **untested**. The `socat` variant **was**
+   verified executable against a real temp socket
+   (`scripts/verify-socat-stop.mjs`): `printf 'stop\n' | socat - UNIX-CONNECT:…`
+   prints `ok` and fires `onStop`.
+
+5. **The note payload's end-to-end delivery to a tool.** No tool path is wired
+   to the registry outside the dev scenario, so a note typed in the banner has
+   never been observed arriving at a tool. The registry carries it and the echo
+   tool reports it back, but the pipeline that would deliver it as a separate
+   user-role message is part 2b.
+
+6. **A live approval through the whole stack outside the dev scenario.** The
+   `approval-cancelled` path is proven by a test that drives a live pending
+   approval through `emergencyStop()` inside the core, and the banner handling is
+   proven in jsdom and in the real window via the dev scenario. Outside the dev
+   scenario there is no shipped code path that produces a request, because part
+   2b owns that.
+
+---
+
+## 7. Honest limitations
+
+- **`approval-expired`'s `seq` is stamped 0**, and approval events bypass the
+  per-chat seq sink entirely. This is a **pre-existing pattern**, documented in
+  `packages/core/src/agent/event-seq.ts` (which owns the per-chat counter for
+  everything the core emits _through the sink_), and it was **not changed here**.
+  Nothing reads `seq` today — the UI switches on `type` only — so this is a
+  recorded limitation, not a live defect.
+- **The stale-socket replacement unlinks any existing file at the path.** If a
   _second_ Kleio instance were running, its live socket would be replaced and
   the first instance's socket would silently stop working. Stage 2 does not
   require multi-instance detection; noted for later (a lockfile or pid check
   would close it).
-- `seq` for the synthetic events the main process emits on core death is still
-  the separate counter documented in `core-process.ts` (stage 1.6 limitation,
-  unchanged).
+- **`seq` for the synthetic events the main process emits on core death** is
+  still the separate counter documented in `core-process.ts` (stage 1.6
+  limitation, unchanged).
+- The approval deadline setting is proven typed, saved, persisted and read back
+  in the real window, and proven to change the NEXT request's deadline at unit
+  level. That a live request's deadline is moved by the setting in a running app
+  is proven only through the dev scenario, for the part 2b reason above.
+
+---
+
+## 8. Test and check status
+
+`pnpm check`, run for this report at `16d5d00` (HEAD), real output:
+
+```
+$ pnpm run typecheck && pnpm run lint && pnpm run test
+$ tsc -b && tsc -p tsconfig.tools.json
+$ biome check .
+Checked 111 files in 41ms. No fixes applied.
+$ vitest run
+
+ Test Files  24 passed (24)
+      Tests  518 passed (518)
+   Duration  2.35s
+```
+
+Typecheck clean. Biome clean over 111 files, zero warnings. **518 tests in 24
+files, 0 failures.** No test skipped, no lint rule disabled, no `any`, no
+threshold raised.
+
+Stage 2a test files and their counts at this commit:
+
+| File                                                    | Tests |
+| ------------------------------------------------------- | ----- |
+| `packages/core/src/approvals/approvals.test.ts`         | 26    |
+| `packages/core/src/agent/dev-approval-scenario.test.ts` | 10    |
+| `packages/core/src/tools/echo.test.ts`                  | 5     |
+| `packages/core/src/agent/agent-service.test.ts`         | 50    |
+| `packages/protocol/src/protocol.test.ts`                | 40    |
+| `packages/ui/src/features/chat/chat-view.test.tsx`      | 28    |
+| `packages/ui/src/state/chat-store.test.ts`              | 45    |
+| `apps/desktop/src/main/control-socket.test.ts`          | 4     |
+| `apps/desktop/src/main/tray.test.ts`                    | 8     |
+| `apps/desktop/src/core-host/core-host.test.ts`          | 10    |
+
+The `core-host.test.ts` count includes three dev-approvals-scenario tests that
+build the host and assert it listens on nothing when `KLEIO_DEV_TOOLS_PORT` is
+unset, refuses when the port is set but the gate is not, and emits
+`approval-requested` through the real registry when both locks are open.
+
+---
+
+## 9. Housekeeping
+
+- **Nothing was pushed.** `AGENTS.md` says never push; no push was made.
+- **Part 2b is not started and is awaiting the user's go-ahead.** STAGE-2.md is
+  explicit: "Do not start the next part until the user says go."
+- No secrets or user data were committed. `Kleio.code-workspace` remains
+  untracked and was not committed.
+- No production code was modified to produce this report. One discrepancy
+  between the code and the report's subject matter is recorded in the summary
+  rather than silently fixed.

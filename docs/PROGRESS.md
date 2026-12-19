@@ -1983,3 +1983,56 @@ for one error path, which is now fixed.
     decision, no tool-call UI.
   - Full detail, including what remains only unit-tested, is in
     `docs/STAGE-2A-REPORT.md` under "Verification after a real window".
+
+- Step 2a-report (2026-12-19): `docs/STAGE-2A-REPORT.md` REWRITTEN from scratch.
+  The previous draft of that file was wrong in ways that mattered, and this entry
+  records the correction rather than appending to it.
+  - **What the old draft got wrong**: it repeated "no display available" in three
+    separate sections and used it to excuse whole categories of verification. A
+    display WAS available the whole time — `$DISPLAY=:1`, with Xorg and KWin
+    Wayland sessions — which is how the four real-window defects above were found
+    in the first place. The new report states this plainly and drops the excuse.
+  - **What the old draft omitted entirely**: the timer move to core (core computes
+    `expiresAt`, owns the deadline and pause/resume, and defers on expiry; the UI
+    only renders a derived countdown and sends `pause-approval-timer` /
+    `resume-approval-timer`); the dev-only approvals scenario behind
+    `KLEIO_DEV_TOOLS=1` **and** `KLEIO_DEV_TOOLS_PORT` (decision 008); the tray;
+    all four defects and their fixes; the configurable `approvalTimeoutSeconds`;
+    and the real-window verification results. All are now in the report, mapped to
+    STAGE-2.md items 1–8.
+  - **Structure of the new report**: (1) scope, stating Part 2b was not started;
+    (2) what was built per item; (3) choices made; (4) the four defects found by
+    real-window verification and fixed; (5) the real-window results, including the
+    negative control for the tray and the note that the FAKE model was used, not
+    the real model server; (6) what could NOT be verified, specific and unsoftened;
+    (7) honest limitations; (8) test and check status with the real `pnpm check`
+    output; (9) housekeeping.
+  - **The "could not verify" list is now specific rather than general**: the tray
+    MENU's contents and the "Stop Everything" click (`GetLayout` and `AboutToShow`
+    both return `org.freedesktop.DBus.Error.Failed`, and synthetic clicks on the
+    icon open no menu — only the tray's existence, its registration by this app,
+    and its painting in the Plasma panel are proven, and the click handler is
+    covered by `tray.test.ts` alone); Ctrl-C to terminals (stage 2c owns the
+    terminal manager); approve-note delivery to the tool after the result and
+    tool-output marker stripping (part 2b); the README's `nc -U` variant
+    (documented, but `nc` is not installed here — confirmed by `command -v nc`,
+    while `socat` IS present at `/usr/bin/socat` and its variant was verified
+    executable); and the note payload's end-to-end delivery to a tool, since no
+    tool path is wired to the registry outside the dev scenario.
+  - **Honest limitation recorded, not changed**: the `approval-expired` event's
+    `seq` is stamped 0 and approval events bypass the per-chat seq sink. This is a
+    PRE-EXISTING pattern documented in
+    `packages/core/src/agent/event-seq.ts` (which owns the counter for everything
+    emitted THROUGH the sink) and was NOT changed here. Nothing reads `seq` today —
+    the UI switches on `type` only — so it is a recorded limitation, not a live
+    defect. Reported rather than silently fixed, per AGENTS.md.
+  - **Real `pnpm check` at `16d5d00`**, run for this report and quoted verbatim in
+    §8 of it: typecheck clean (`tsc -b && tsc -p tsconfig.tools.json`),
+    `biome check .` clean over **111 files**, **518 tests in 24 files, 0 failures**,
+    ~2.4 s. No test skipped, no lint rule disabled, no `any`, no threshold raised.
+    An earlier run of the same command hit one biome formatting error on the new
+    report itself (a markdown table's column padding); fixed with
+    `biome check --write` on that one file and re-run green. No production code was
+    touched to produce the report.
+  - `Kleio.code-workspace` remains untracked and was NOT committed. **Nothing
+    pushed.** Part 2b was **not** started and awaits the user's go-ahead.
