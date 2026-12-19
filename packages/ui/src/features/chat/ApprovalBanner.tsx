@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 import type { PendingApprovalUi } from '../../state/chat-store.js';
 
@@ -6,14 +6,27 @@ export interface ApprovalBannerProps {
   approval: PendingApprovalUi;
   onAnswer: (decision: 'approve' | 'deny' | 'defer') => void;
   onNoteChange: (note: string) => void;
-  onTimerPause: (paused: boolean) => void;
+  /**
+   * Stage 2a gap fix: ask the CORE to pause the countdown (focus/hover detected).
+   * The UI owns no timer; it sends the command and renders what the core reports.
+   */
+  onPause: () => void;
+  /** Stage 2a gap fix: ask the CORE to resume a paused countdown. */
+  onResume: () => void;
 }
 
 /**
- * Format remaining milliseconds as mm:ss or "no expiry".
+ * Format remaining milliseconds as mm:ss, or "no expiry" / "paused".
+ *
+ * Stage 2a gap fix: this is a DISPLAY helper only. The remaining time is derived
+ * from the core-provided `expiresAt` and the core-provided pause state; the UI
+ * computes no countdown arithmetic that drives behaviour and never defers on
+ * expiry (the core does that on its own schedule).
  */
-function formatRemaining(remainingMs: number | null): string {
-  if (remainingMs === null) return 'no expiry';
+function formatRemaining(expiresAt: number | null, timerPaused: boolean, nowMs: number): string {
+  if (expiresAt === null) return 'no expiry';
+  if (timerPaused) return 'paused';
+  const remainingMs = expiresAt - nowMs;
   if (remainingMs <= 0) return 'expired';
   const totalSeconds = Math.ceil(remainingMs / 1000);
   const minutes = Math.floor(totalSeconds / 60);
@@ -22,46 +35,68 @@ function formatRemaining(remainingMs: number | null): string {
 }
 
 /**
- * Stage 2a: inline approval banner shown in the chat view.
+ * Stage 2a gap fix: inline approval banner shown in the chat view.
  *
  * Shows the exact action first and prominently, then the agent's justification
  * (labelled as its claim), and offers Approve / Deny / Defer buttons with an
- * optional response-note field. The countdown timer pauses while the note field
- * is focused or the mouse is over the banner.
+ * optional response-note field.
+ *
+ * The UI is a DISPLAY, not a timer owner: the countdown is DERIVED from the
+ * core-provided `expiresAt` plus the core-provided pause state, and focus/hover
+ * only SEND pause/resume commands to the core. There is no UI-side countdown
+ * arithmetic driving behaviour and no UI-initiated defer on expiry — the core
+ * defers on its own schedule, so whether the window is hidden, unfocused or
+ * closed changes nothing about what happens when expiry occurs.
+ *
+ * A one-second tick re-reads `Date.now()` purely so the DERIVED display number
+ * refreshes; it drives nothing. The authoritative deadline, pause state and
+ * expiry behaviour all live in the core.
  */
 export function ApprovalBanner({
   approval,
   onAnswer,
   onNoteChange,
-  onTimerPause,
+  onPause,
+  onResume,
 }: ApprovalBannerProps): React.ReactNode {
   const noteRef = useRef<HTMLTextAreaElement | null>(null);
   const bannerRef = useRef<HTMLFieldSetElement | null>(null);
+  // A display-only clock so the derived countdown refreshes each second. It
+  // never decides anything: expiry, pause and resume are the core's.
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   // Focus the note field when the banner mounts, so the user can type immediately.
   useEffect(() => {
     noteRef.current?.focus();
   }, []);
 
+  // Re-read the clock once a second, ONLY to refresh the derived display. No
+  // behaviour hangs off this: the core owns the deadline and defers on its own.
+  useEffect(() => {
+    if (approval.expiresAt === null) return;
+    const interval = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(interval);
+  }, [approval.expiresAt]);
+
   const handleNoteFocus = (): void => {
-    onTimerPause(true);
+    onPause();
   };
 
   const handleNoteBlur = (): void => {
-    onTimerPause(false);
+    onResume();
   };
 
   const handleMouseEnter = (): void => {
     // Only pause if the note field is not focused (focus takes precedence).
     if (document.activeElement !== noteRef.current) {
-      onTimerPause(true);
+      onPause();
     }
   };
 
   const handleMouseLeave = (): void => {
     // Only resume if the note field is not focused.
     if (document.activeElement !== noteRef.current) {
-      onTimerPause(false);
+      onResume();
     }
   };
 
@@ -90,7 +125,7 @@ export function ApprovalBanner({
       <div className="approval-header">
         <span className="approval-tool">{approval.tool}</span>
         <span className="approval-timer" data-testid="approval-timer">
-          {formatRemaining(approval.remainingMs)}
+          {formatRemaining(approval.expiresAt, approval.timerPaused, nowMs)}
         </span>
       </div>
 

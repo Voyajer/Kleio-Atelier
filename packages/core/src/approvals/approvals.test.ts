@@ -37,7 +37,9 @@ function setup(options: { defaultTimeoutMs?: number; minTimeoutMs?: number } = {
     // `setTimeout`/`clearTimeout` here picks up the fakes.
     scheduleTimer: (delayMs, callback) => setTimeout(callback, delayMs),
     cancelTimer: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
-    ...(options.defaultTimeoutMs !== undefined ? { defaultTimeoutMs: options.defaultTimeoutMs } : {}),
+    ...(options.defaultTimeoutMs !== undefined
+      ? { defaultTimeoutMs: options.defaultTimeoutMs }
+      : {}),
     ...(options.minTimeoutMs !== undefined ? { minTimeoutMs: options.minTimeoutMs } : {}),
   });
 

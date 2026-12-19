@@ -283,6 +283,16 @@ export function createFakeConnection(options: FakeConnectionOptions = {}): FakeC
           return { ok: true };
         case 'apply-settings':
           return applySettingsCommand(command);
+        case 'answer-approval':
+        case 'pause-approval-timer':
+        case 'resume-approval-timer':
+          // Stage 2a gap fix: the UI sends these to the CORE, which owns the
+          // approval deadline, pause state and expiry. The fake has no approval
+          // registry of its own, so it accepts the command (the UI's job here is
+          // only to SEND it and render what the core reports back); a test that
+          // needs the core's behaviour drives the real registry in
+          // `packages/core/src/approvals/approvals.test.ts`.
+          return { ok: true };
         default:
           return { ok: false, code: 'invalid-command', message: 'Unknown command' };
       }

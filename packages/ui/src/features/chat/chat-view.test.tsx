@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import type { Command, CommandResult, CoreEvent } from '@kleio/protocol';
 
 import { ChatStore } from '../../state/chat-store.js';
 import { createFakeConnection } from '../../connection/fake-connection.js';
@@ -26,8 +27,12 @@ function renderChat(
       note?: string,
     ) => void;
     onUpdateApprovalNote?: (requestId: string, note: string) => void;
-    onSetApprovalTimerPaused?: (requestId: string, paused: boolean) => void;
-    onUpdateApprovalRemaining?: (requestId: string, remainingMs: number) => void;
+    /**
+     * Stage 2a gap fix: the UI sends pause/resume COMMANDS to the core; it owns
+     * no timer. These spies assert the command is sent, not that the UI ticks.
+     */
+    onPauseApprovalTimer?: (requestId: string) => void;
+    onResumeApprovalTimer?: (requestId: string) => void;
   } = {},
 ) {
   const onSend = handlers.onSend ?? (() => undefined);
@@ -35,8 +40,8 @@ function renderChat(
   const onStop = handlers.onStop ?? (() => undefined);
   const onAnswerApproval = handlers.onAnswerApproval ?? (() => undefined);
   const onUpdateApprovalNote = handlers.onUpdateApprovalNote ?? (() => undefined);
-  const onSetApprovalTimerPaused = handlers.onSetApprovalTimerPaused ?? (() => undefined);
-  const onUpdateApprovalRemaining = handlers.onUpdateApprovalRemaining ?? (() => undefined);
+  const onPauseApprovalTimer = handlers.onPauseApprovalTimer ?? (() => undefined);
+  const onResumeApprovalTimer = handlers.onResumeApprovalTimer ?? (() => undefined);
   const view = render(
     <ChatView
       state={store.getState()}
@@ -46,8 +51,8 @@ function renderChat(
       onOpenSettings={() => undefined}
       onAnswerApproval={onAnswerApproval}
       onUpdateApprovalNote={onUpdateApprovalNote}
-      onSetApprovalTimerPaused={onSetApprovalTimerPaused}
-      onUpdateApprovalRemaining={onUpdateApprovalRemaining}
+      onPauseApprovalTimer={onPauseApprovalTimer}
+      onResumeApprovalTimer={onResumeApprovalTimer}
     />,
   );
   const unsubscribe = store.subscribe((state) =>
@@ -60,8 +65,8 @@ function renderChat(
         onOpenSettings={() => undefined}
         onAnswerApproval={onAnswerApproval}
         onUpdateApprovalNote={onUpdateApprovalNote}
-        onSetApprovalTimerPaused={onSetApprovalTimerPaused}
-        onUpdateApprovalRemaining={onUpdateApprovalRemaining}
+        onPauseApprovalTimer={onPauseApprovalTimer}
+        onResumeApprovalTimer={onResumeApprovalTimer}
       />,
     ),
   );
@@ -153,13 +158,115 @@ describe('ChatView', () => {
         onOpenSettings={onOpenSettings}
         onAnswerApproval={() => undefined}
         onUpdateApprovalNote={() => undefined}
-        onSetApprovalTimerPaused={() => undefined}
-        onUpdateApprovalRemaining={() => undefined}
+        onPauseApprovalTimer={() => undefined}
+        onResumeApprovalTimer={() => undefined}
       />,
     );
 
     fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
     expect(onOpenSettings).toHaveBeenCalledOnce();
+  });
+});
+
+/**
+ * Stage 2a gap fix — the view's half of "the UI is a display".
+ *
+ * The banner renders a countdown DERIVED from the core-provided `expiresAt` and
+ * `timerPaused`, and focus/hover only SEND pause/resume commands. There is no
+ * UI-side countdown arithmetic driving behaviour and no UI-initiated defer on
+ * expiry, so these tests assert the commands are sent and the displayed text is
+ * derived — never that the view ticks or defers.
+ */
+describe('ChatView approval banner (stage 2a gap fix)', () => {
+  afterEach(cleanup);
+
+  /**
+   * A store wired to a connection the test can push raw core events through
+   * (the fake connection only emits scripted replies), with one pending
+   * approval already registered exactly as the core would report it.
+   */
+  function storeWithApproval(expiresAt: number | null, timerPaused = false): ChatStore {
+    const listeners = new Set<(event: CoreEvent) => void>();
+    const connection = {
+      ready: true,
+      sent: [] as Command[],
+      send: async (_command: Command): Promise<CommandResult> => ({ ok: true }),
+      onEvent: (listener: (event: CoreEvent) => void): (() => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, { agentId: 'main', chatId: 'chat-1' });
+    store.attach();
+    for (const listener of listeners)
+      listener({
+        type: 'approval-requested',
+        agentId: 'main',
+        chatId: 'chat-1',
+        seq: 0,
+        requestId: 'approval-1',
+        tool: 'echo',
+        summary: 'Echo the text',
+        exactAction: 'echo hi',
+        expiresAt,
+        timerPaused,
+      });
+    return store;
+  }
+
+  it('focus on the note field sends a pause command, not local timer state', () => {
+    const store = storeWithApproval(1_500_000);
+    const onPause = vi.fn();
+    const { unsubscribe } = renderChat(store, { onPauseApprovalTimer: onPause });
+
+    const note = screen.getByLabelText(/Response note/);
+    fireEvent.focus(note);
+    expect(onPause).toHaveBeenCalledWith('approval-1');
+    unsubscribe();
+  });
+
+  it('blur on the note field sends a resume command', () => {
+    const store = storeWithApproval(1_500_000);
+    const onResume = vi.fn();
+    const { unsubscribe } = renderChat(store, { onResumeApprovalTimer: onResume });
+
+    const note = screen.getByLabelText(/Response note/);
+    fireEvent.blur(note);
+    expect(onResume).toHaveBeenCalledWith('approval-1');
+    unsubscribe();
+  });
+
+  it('renders the countdown derived from the core-provided expiresAt', () => {
+    const store = storeWithApproval(1_500_000);
+    const { unsubscribe } = renderChat(store);
+
+    // The banner shows the tool and the derived countdown element; the exact
+    // mm:ss depends on the wall clock, so assert the element exists and the
+    // pause state attribute reflects the core-provided value.
+    const banner = screen.getByTestId('approval-timer');
+    expect(banner).toBeTruthy();
+    const fieldset = banner.closest('fieldset');
+    // Not paused: the core said timerPaused false.
+    expect(fieldset?.getAttribute('data-timer-paused')).toBe('false');
+    unsubscribe();
+  });
+
+  it('shows "paused" when the core reports the request paused', () => {
+    const store = storeWithApproval(1_500_000, true);
+    const { unsubscribe } = renderChat(store);
+
+    expect(screen.getByTestId('approval-timer').textContent).toBe('paused');
+    unsubscribe();
+  });
+
+  it('shows "no expiry" for an indefinite request and never treats it as expired', () => {
+    const store = storeWithApproval(null);
+    const { unsubscribe } = renderChat(store);
+
+    expect(screen.getByTestId('approval-timer').textContent).toBe('no expiry');
+    unsubscribe();
   });
 });
 

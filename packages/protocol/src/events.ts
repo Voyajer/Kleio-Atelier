@@ -131,6 +131,14 @@ export const approvalRequestedEventSchema = eventBaseSchema.extend({
   justification: z.string().optional(),
   /** Expiry as epoch milliseconds, or null when the request never expires. */
   expiresAt: z.number().nullable(),
+  /**
+   * Stage 2a gap fix: whether the core has paused this request's countdown.
+   * The core owns pause/resume and RE-EMITS this event when the state changes,
+   * so the UI can render the pause state without driving any timer itself.
+   * Absent (or false) means running; the field is optional so an existing
+   * sender that does not set it keeps its meaning.
+   */
+  timerPaused: z.boolean().optional(),
 });
 
 /**

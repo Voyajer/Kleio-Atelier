@@ -74,9 +74,13 @@ export interface UiMessage {
 }
 
 /**
- * Stage 2a: a pending approval request as shown in the UI.
- * Mirrors the `approval-requested` event fields plus UI state (note draft,
- * whether the timer is paused, and remaining time in milliseconds).
+ * Stage 2a gap fix: a pending approval request as shown in the UI.
+ *
+ * The UI is a DISPLAY, not a timer owner. `expiresAt` and `timerPaused` come
+ * from the core (via `approval-requested` re-emitted on pause/resume/expiry);
+ * the UI renders a countdown derived from them and sends pause/resume/answer
+ * commands. There is NO `remainingMs` countdown arithmetic here and NO
+ * UI-initiated defer on expiry — the core defers on its own schedule.
  */
 export interface PendingApprovalUi {
   requestId: string;
@@ -86,13 +90,11 @@ export interface PendingApprovalUi {
   summary: string;
   exactAction: string;
   justification?: string;
-  /** Epoch milliseconds, or null for "no expiry". */
+  /** Epoch milliseconds, or null for "no expiry". Owned by the core. */
   expiresAt: number | null;
-  /** Whether the timer is paused (user typing or hovering). */
+  /** Whether the countdown is paused. Owned by the core. */
   timerPaused: boolean;
-  /** Remaining milliseconds at the last render; recomputed by the countdown. */
-  remainingMs: number | null;
-  /** The optional response note the user has typed. */
+  /** The optional response note the user has typed. UI-owned draft only. */
   note: string;
 }
 
@@ -305,8 +307,32 @@ export class ChatStore {
         break;
 
       case 'approval-requested': {
-        // Stage 2a: a tool is asking for approval. Add it to the pending list
-        // so the UI can render the inline approval box with countdown.
+        // Stage 2a gap fix: a tool is asking for approval. The CORE owns the
+        // deadline and the pause state; the UI is a display. `expiresAt` and
+        // `timerPaused` are taken verbatim from the event — the UI computes no
+        // countdown arithmetic and never defers on expiry.
+        //
+        // The core RE-EMITS this event on pause/resume (and on expiry it emits
+        // `approval-expired`), so an existing entry is updated in place rather
+        // than duplicated, and the note draft the user typed is preserved.
+        const existing = this.state.pendingApprovals.find(
+          (approval) => approval.requestId === event.requestId,
+        );
+        if (existing) {
+          // A re-emit from the core (pause/resume): update the deadline and the
+          // pause state the core reports, preserving the user's note draft.
+          const updated = this.state.pendingApprovals.map((approval) =>
+            approval.requestId === event.requestId
+              ? {
+                  ...approval,
+                  expiresAt: event.expiresAt,
+                  timerPaused: event.timerPaused ?? false,
+                }
+              : approval,
+          );
+          this.set({ pendingApprovals: updated });
+          break;
+        }
         const approval: PendingApprovalUi = {
           requestId: event.requestId,
           agentId: event.agentId,
@@ -316,13 +342,24 @@ export class ChatStore {
           exactAction: event.exactAction,
           ...(event.justification !== undefined ? { justification: event.justification } : {}),
           expiresAt: event.expiresAt,
-          timerPaused: false,
-          remainingMs: event.expiresAt !== null ? event.expiresAt - Date.now() : null,
+          timerPaused: event.timerPaused ?? false,
           note: '',
         };
         this.set({
           pendingApprovals: [...this.state.pendingApprovals, approval],
         });
+        break;
+      }
+
+      case 'approval-expired': {
+        // Stage 2a gap fix: the CORE deferred this request because its deadline
+        // passed (expiry defers, never denies — DESIGN.md §7). The core owns
+        // that decision; the UI simply drops the banner. No defer is sent from
+        // here, and nothing is denied.
+        const updated = this.state.pendingApprovals.filter(
+          (approval) => approval.requestId !== event.requestId,
+        );
+        this.set({ pendingApprovals: updated });
         break;
       }
     }
@@ -525,36 +562,46 @@ export class ChatStore {
   }
 
   /**
-   * Stage 2a: pause or resume the countdown timer for a pending approval.
-   * Paused when the user is typing in the note field or hovering over the banner.
+   * Stage 2a gap fix: ask the CORE to pause the countdown for a pending
+   * approval. The UI detects focus/hover and sends this command; the core owns
+   * the deadline, the pause state and the actual timer, so the UI never does
+   * countdown arithmetic and never defers on expiry. The core re-emits
+   * `approval-requested` with the new deadline and pause state, which this
+   * store applies (see `applyEvent`).
+   *
+   * An unknown/already-resolved id is a returned error result from the core,
+   * never a crash; it is surfaced as a failure like any other command result.
    */
-  setApprovalTimerPaused(requestId: string, paused: boolean): void {
-    const updated = this.state.pendingApprovals.map((approval) =>
-      approval.requestId === requestId ? { ...approval, timerPaused: paused } : approval,
-    );
-    this.set({ pendingApprovals: updated });
+  async pauseApprovalTimer(requestId: string): Promise<CommandResult> {
+    const result = await this.connection.send({
+      type: 'pause-approval-timer',
+      agentId: this.agentId,
+      chatId: this.chatId,
+      requestId,
+    });
+    if (!result.ok) {
+      this.recordFailure(result);
+    }
+    return result;
   }
 
   /**
-   * Stage 2a: update the remaining time for a pending approval. Called by the
-   * countdown tick. When the timer expires (remainingMs <= 0), the request is
-   * deferred automatically (never denied, per DESIGN.md §7).
+   * Stage 2a gap fix: ask the CORE to resume a paused countdown. The core
+   * restores the remaining budget captured at pause and re-arms the expiry
+   * timer. As with pause, the UI sends the command and renders whatever the
+   * core reports back — it owns no timer state.
    */
-  updateApprovalRemaining(requestId: string, remainingMs: number): void {
-    const approval = this.state.pendingApprovals.find((a) => a.requestId === requestId);
-    if (!approval) return;
-
-    // Timer expired: defer, never deny (DESIGN.md §7).
-    if (remainingMs <= 0 && approval.expiresAt !== null) {
-      // Fire-and-forget the defer decision. The core will handle it.
-      void this.answerApproval(requestId, 'defer');
-      return;
+  async resumeApprovalTimer(requestId: string): Promise<CommandResult> {
+    const result = await this.connection.send({
+      type: 'resume-approval-timer',
+      agentId: this.agentId,
+      chatId: this.chatId,
+      requestId,
+    });
+    if (!result.ok) {
+      this.recordFailure(result);
     }
-
-    const updated = this.state.pendingApprovals.map((a) =>
-      a.requestId === requestId ? { ...a, remainingMs } : a,
-    );
-    this.set({ pendingApprovals: updated });
+    return result;
   }
 
   /** Load settings and current state from the core. */

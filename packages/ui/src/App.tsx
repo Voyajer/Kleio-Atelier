@@ -74,12 +74,8 @@ export function App({ store }: AppProps): React.ReactNode {
           void store.answerApproval(requestId, decision, note)
         }
         onUpdateApprovalNote={(requestId, note) => store.updateApprovalNote(requestId, note)}
-        onSetApprovalTimerPaused={(requestId, paused) =>
-          store.setApprovalTimerPaused(requestId, paused)
-        }
-        onUpdateApprovalRemaining={(requestId, remainingMs) =>
-          store.updateApprovalRemaining(requestId, remainingMs)
-        }
+        onPauseApprovalTimer={(requestId) => void store.pauseApprovalTimer(requestId)}
+        onResumeApprovalTimer={(requestId) => void store.resumeApprovalTimer(requestId)}
       />
       {settingsOpen && (
         <SettingsForm

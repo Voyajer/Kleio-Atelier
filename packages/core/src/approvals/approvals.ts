@@ -185,8 +185,7 @@ export interface Approvals {
  * something thrown across the wire.
  */
 export type TimerOutcome =
-  | { ok: true }
-  | { ok: false; reason: 'unknown' | 'already-resolved'; message: string };
+  { ok: true } | { ok: false; reason: 'unknown' | 'already-resolved'; message: string };
 
 /** Default 5 minutes (DESIGN.md section 7); suggested floor 30 s. */
 const DEFAULT_TIMEOUT_MS = 5 * 60 * 1000;
@@ -236,6 +235,10 @@ export function createApprovals(options: ApprovalsOptions): Approvals {
       exactAction: request.exactAction,
       ...(request.justification !== undefined ? { justification: request.justification } : {}),
       expiresAt: request.expiresAt,
+      // Stage 2a gap fix: convey the core-owned pause state so the UI can
+      // render it. The core re-emits this event on pause/resume, so the UI
+      // never has to drive timer state itself.
+      timerPaused: request.timerPaused,
     };
     options.emit(event);
   };
@@ -351,7 +354,9 @@ export function createApprovals(options: ApprovalsOptions): Approvals {
       // floor is measured from the REGISTRATION instant, which is also the
       // instant the first timer is armed at.
       const effectiveExpiresAt =
-        expiresAt === null ? null : Math.max(expiresAt, now() + Math.min(minTimeoutMs, defaultTimeoutMs));
+        expiresAt === null
+          ? null
+          : Math.max(expiresAt, now() + Math.min(minTimeoutMs, defaultTimeoutMs));
 
       const entry: PendingEntry = {
         request: {
@@ -432,7 +437,8 @@ export function createApprovals(options: ApprovalsOptions): Approvals {
       const entry = pending.get(requestId);
       if (!entry) return timerError(requestId);
       // Not paused, or no deadline to resume: nothing changes, not an error.
-      if (!entry.request.timerPaused || entry.remainingWhenPaused === undefined) return { ok: true };
+      if (!entry.request.timerPaused || entry.remainingWhenPaused === undefined)
+        return { ok: true };
 
       const remainingMs = entry.remainingWhenPaused;
       entry.remainingWhenPaused = undefined;

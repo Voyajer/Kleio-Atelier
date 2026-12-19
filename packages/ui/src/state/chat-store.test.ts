@@ -642,3 +642,189 @@ describe('ChatStore failed turns (item 6)', () => {
     expect(userIds).toEqual(['user-1', 'user-2']);
   });
 });
+
+/**
+ * Stage 2a gap fix — the store's half of "the UI is a display, the core owns the
+ * timer".
+ *
+ * The UI no longer counts down, no longer computes `remainingMs`, and no longer
+ * defers on expiry. These tests pin that contract at the store level:
+ *
+ *  - `approval-requested` is applied verbatim: `expiresAt` and `timerPaused`
+ *    come from the core, and there is NO `remainingMs` field to drive behaviour;
+ *  - a re-emit (the core's pause/resume announcement) updates the deadline and
+ *    pause state in place and preserves the user's note draft;
+ *  - `approval-expired` drops the banner — the core already deferred it, so the
+ *    UI sends nothing and denies nothing;
+ *  - pause/resume are COMMANDS sent to the core, not local state flips.
+ */
+describe('ChatStore approvals (stage 2a gap fix)', () => {
+  it('applies approval-requested verbatim, with no remainingMs field', () => {
+    // Build a store over a connection we can push a raw event through. The fake
+    // connection only emits scripted replies, so use a tiny inline connection
+    // that lets the test emit an arbitrary core event.
+    const listeners = new Set<(event: CoreEvent) => void>();
+    const connection = {
+      ready: true,
+      sent: [] as Command[],
+      send: async (_command: Command): Promise<CommandResult> => ({ ok: true }),
+      onEvent: (listener: (event: CoreEvent) => void): (() => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, ids);
+    store.attach();
+
+    const event: CoreEvent = {
+      type: 'approval-requested',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 0,
+      requestId: 'approval-1',
+      tool: 'echo',
+      summary: 'Echo the text',
+      exactAction: 'echo hi',
+      expiresAt: 1_500_000,
+      timerPaused: false,
+    };
+    for (const listener of listeners) listener(event);
+
+    const [approval] = store.getState().pendingApprovals;
+    // The deadline and pause state are the CORE's, taken verbatim.
+    expect(approval?.expiresAt).toBe(1_500_000);
+    expect(approval?.timerPaused).toBe(false);
+    // There is NO `remainingMs` on the UI model any more: the UI computes no
+    // countdown that drives behaviour.
+    expect(approval).not.toHaveProperty('remainingMs');
+  });
+
+  it('a re-emit updates the deadline and pause state and keeps the note draft', () => {
+    const listeners = new Set<(event: CoreEvent) => void>();
+    const connection = {
+      ready: true,
+      sent: [] as Command[],
+      send: async (_command: Command): Promise<CommandResult> => ({ ok: true }),
+      onEvent: (listener: (event: CoreEvent) => void): (() => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, ids);
+    store.attach();
+
+    const base = {
+      type: 'approval-requested' as const,
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 0,
+      requestId: 'approval-1',
+      tool: 'echo',
+      summary: 'Echo the text',
+      exactAction: 'echo hi',
+      expiresAt: 1_500_000,
+    };
+    for (const listener of listeners) listener({ ...base });
+
+    // The user types a note (UI-owned draft).
+    store.updateApprovalNote('approval-1', 'hold on');
+
+    // The core pauses: it re-emits with a moved deadline and timerPaused true.
+    for (const listener of listeners)
+      listener({ ...base, expiresAt: 1_540_000, timerPaused: true });
+
+    const [approval] = store.getState().pendingApprovals;
+    expect(approval?.expiresAt).toBe(1_540_000);
+    expect(approval?.timerPaused).toBe(true);
+    // The note draft survives the re-emit.
+    expect(approval?.note).toBe('hold on');
+    // And it is still ONE entry, not a duplicate.
+    expect(store.getState().pendingApprovals).toHaveLength(1);
+  });
+
+  it('approval-expired drops the banner without sending anything or denying', () => {
+    const sent: Command[] = [];
+    const listeners = new Set<(event: CoreEvent) => void>();
+    const connection = {
+      ready: true,
+      sent,
+      send: async (command: Command): Promise<CommandResult> => {
+        sent.push(command);
+        return { ok: true };
+      },
+      onEvent: (listener: (event: CoreEvent) => void): (() => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, ids);
+    store.attach();
+
+    for (const listener of listeners)
+      listener({
+        type: 'approval-requested',
+        agentId: 'main',
+        chatId: 'chat-1',
+        seq: 0,
+        requestId: 'approval-1',
+        tool: 'echo',
+        summary: 'Echo the text',
+        exactAction: 'echo hi',
+        expiresAt: 1_500_000,
+      });
+    expect(store.getState().pendingApprovals).toHaveLength(1);
+
+    // The core deferred it on its own schedule and announces it.
+    for (const listener of listeners)
+      listener({
+        type: 'approval-expired',
+        agentId: 'main',
+        chatId: 'chat-1',
+        seq: 1,
+        requestId: 'approval-1',
+        tool: 'echo',
+        summary: 'Echo the text',
+        exactAction: 'echo hi',
+      });
+
+    // The banner is gone, and the UI sent NO command (no defer, no deny).
+    expect(store.getState().pendingApprovals).toHaveLength(0);
+    expect(sent).toHaveLength(0);
+  });
+
+  it('pause and resume are commands sent to the core, not local state flips', async () => {
+    const sent: Command[] = [];
+    const connection = {
+      ready: true,
+      sent,
+      send: async (command: Command): Promise<CommandResult> => {
+        sent.push(command);
+        return { ok: true };
+      },
+      onEvent:
+        (_listener: (event: CoreEvent) => void): (() => void) =>
+        () =>
+          undefined,
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, ids);
+
+    await store.pauseApprovalTimer('approval-1');
+    await store.resumeApprovalTimer('approval-1');
+
+    expect(sent).toEqual([
+      { type: 'pause-approval-timer', agentId: 'main', chatId: 'chat-1', requestId: 'approval-1' },
+      { type: 'resume-approval-timer', agentId: 'main', chatId: 'chat-1', requestId: 'approval-1' },
+    ]);
+    // The store flipped NO local timer state: pause state only ever arrives from
+    // the core via events.
+    expect(store.getState().pendingApprovals).toHaveLength(0);
+  });
+});

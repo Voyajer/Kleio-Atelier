@@ -18,10 +18,13 @@ export interface ChatViewProps {
   ) => void;
   /** Stage 2a: update the note draft for a pending approval. */
   onUpdateApprovalNote: (requestId: string, note: string) => void;
-  /** Stage 2a: pause or resume the countdown timer for a pending approval. */
-  onSetApprovalTimerPaused: (requestId: string, paused: boolean) => void;
-  /** Stage 2a: update the remaining time for a pending approval (called by countdown tick). */
-  onUpdateApprovalRemaining: (requestId: string, remainingMs: number) => void;
+  /**
+   * Stage 2a gap fix: ask the CORE to pause the countdown (focus/hover detected).
+   * The UI owns no timer; it sends the command and renders what the core reports.
+   */
+  onPauseApprovalTimer: (requestId: string) => void;
+  /** Stage 2a gap fix: ask the CORE to resume a paused countdown. */
+  onResumeApprovalTimer: (requestId: string) => void;
 }
 
 /**
@@ -179,8 +182,8 @@ export function ChatView({
   onOpenSettings,
   onAnswerApproval,
   onUpdateApprovalNote,
-  onSetApprovalTimerPaused,
-  onUpdateApprovalRemaining,
+  onPauseApprovalTimer,
+  onResumeApprovalTimer,
 }: ChatViewProps): React.ReactNode {
   const [draft, setDraft] = useState('');
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -197,27 +200,14 @@ export function ChatView({
     }
   }, [state.messages]);
 
-  // Stage 2a: countdown timer for pending approvals.
-  // Ticks every second, updates remaining time, and pauses when the timer is paused.
-  useEffect(() => {
-    if (state.pendingApprovals.length === 0) return;
-
-    const interval = setInterval(() => {
-      for (const approval of state.pendingApprovals) {
-        // Skip if the timer is paused for this approval.
-        if (approval.timerPaused) continue;
-
-        // Skip if there's no expiry (indefinite).
-        if (approval.expiresAt === null) continue;
-
-        // Compute remaining time.
-        const remaining = approval.expiresAt - Date.now();
-        onUpdateApprovalRemaining(approval.requestId, remaining);
-      }
-    }, 1000);
-
-    return () => clearInterval(interval);
-  }, [state.pendingApprovals, onUpdateApprovalRemaining]);
+  // Stage 2a gap fix: the UI owns NO countdown timer. The core owns the
+  // deadline, the pause state and the expiry behaviour (it defers on its own
+  // schedule, independent of this renderer). The view renders a countdown
+  // DERIVED from the core-provided `expiresAt` plus pause state (see
+  // ApprovalBanner), and sends pause/resume/answer commands. There is no tick
+  // here, no `remainingMs` arithmetic, and no UI-initiated defer on expiry —
+  // so whether the window is hidden, unfocused or closed changes nothing about
+  // what happens when expiry occurs.
 
   const submit = (): void => {
     const text = draft.trim();
@@ -259,7 +249,8 @@ export function ChatView({
               approval={approval}
               onAnswer={(decision) => onAnswerApproval(approval.requestId, decision, approval.note)}
               onNoteChange={(note) => onUpdateApprovalNote(approval.requestId, note)}
-              onTimerPause={(paused) => onSetApprovalTimerPaused(approval.requestId, paused)}
+              onPause={() => onPauseApprovalTimer(approval.requestId)}
+              onResume={() => onResumeApprovalTimer(approval.requestId)}
             />
           ))}
         </div>

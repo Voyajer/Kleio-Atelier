@@ -2,11 +2,14 @@ import {
   commandSchema,
   connectionConfigSchema,
   type CoreEvent,
+  type AnswerApprovalCommand,
   type ApplySettingsCommand,
   type Command,
   type CommandResult,
   type ConnectionConfig,
   type ConnectionState,
+  type PauseApprovalTimerCommand,
+  type ResumeApprovalTimerCommand,
 } from '@kleio/protocol';
 
 import { createApprovals, type Approvals } from '../approvals/approvals.js';
@@ -492,6 +495,39 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     return { ok: true, config, state: draftState };
   };
 
+  /**
+   * The three approval commands (STAGE-2.md item 6; stage 2a gap fix). They
+   * share one shape — ask the registry, turn a refusal into an error result,
+   * never a crash — so they live in one helper. This also keeps `handle`'s
+   * cognitive complexity under the lint budget.
+   *
+   * - `answer-approval`: the user's decision. The registry resolves it exactly
+   *   once; unknown/already-resolved ids are error results. The decider is the
+   *   user, so the service's agentId never matches a requesting agent here.
+   * - `pause-approval-timer` / `resume-approval-timer`: the UI detected
+   *   focus/hover and asks the CORE to pause/resume the countdown. The core owns
+   *   the deadline and the timer; the UI never does arithmetic.
+   *
+   * Every refusal is a returned `{ok: false}` result, never a throw across the
+   * wire.
+   */
+  /** The three approval commands, narrowed to the union that carries `requestId`. */
+  type ApprovalCommand =
+    AnswerApprovalCommand | PauseApprovalTimerCommand | ResumeApprovalTimerCommand;
+
+  const handleApprovalCommand = (command: ApprovalCommand): CommandResult => {
+    const outcome =
+      command.type === 'answer-approval'
+        ? approvals.answer(command.requestId, 'user', command.decision, command.note)
+        : command.type === 'pause-approval-timer'
+          ? approvals.pauseTimer(command.requestId)
+          : approvals.resumeTimer(command.requestId);
+    if (!outcome.ok) {
+      return { ok: false, code: 'bad-request', message: outcome.message };
+    }
+    return { ok: true };
+  };
+
   const handle = async (raw: unknown): Promise<CommandResult> => {
     const parsed = commandSchema.safeParse(raw);
     if (!parsed.success) {
@@ -579,39 +615,11 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         return { ok: true };
       }
 
-      case 'answer-approval': {
-        // The user's answer to a pending request (STAGE-2.md item 6). The
-        // registry resolves it exactly once; unknown or already-resolved ids
-        // are error results, never a crash. The decider is the user, so the
-        // service's agentId never matches a requesting agent here.
-        const outcome = approvals.answer(command.requestId, 'user', command.decision, command.note);
-        if (!outcome.ok) {
-          return { ok: false, code: 'bad-request', message: outcome.message };
-        }
-        return { ok: true };
-      }
-
-      case 'pause-approval-timer': {
-        // The UI detected focus/hover and asks the CORE to pause the countdown
-        // (stage 2a gap fix). The core owns the deadline and the timer; the UI
-        // never does arithmetic. Unknown/already-resolved ids are error results.
-        const outcome = approvals.pauseTimer(command.requestId);
-        if (!outcome.ok) {
-          return { ok: false, code: 'bad-request', message: outcome.message };
-        }
-        return { ok: true };
-      }
-
-      case 'resume-approval-timer': {
-        // Resume a paused countdown: the core restores the remaining budget
-        // from pause and re-arms the expiry timer. Unknown/already-resolved ids
-        // are error results.
-        const outcome = approvals.resumeTimer(command.requestId);
-        if (!outcome.ok) {
-          return { ok: false, code: 'bad-request', message: outcome.message };
-        }
-        return { ok: true };
-      }
+      case 'answer-approval':
+      case 'pause-approval-timer':
+      case 'resume-approval-timer':
+        // The three approval commands, handled by one helper (see above).
+        return handleApprovalCommand(command);
 
       case 'stop-all':
         // Emergency stop (STAGE-2.md item 2): abort every running turn and
