@@ -627,18 +627,52 @@ export function createOpenAiClient(options: OpenAiClientOptions): ModelClient {
   const probeTimeoutMs = options.probeTimeoutMs ?? PROBE_TIMEOUT_SECONDS * 1000;
 
   /**
+   * The base URL that answered the last metadata probe (stage 1.6 item 3).
+   * Shared by `listModels` and `detectContextSize`, which both go through
+   * `getWithTolerance`, and — since the chat 404 fix — by the chat request too,
+   * so the model list can never come from a different address than the one the
+   * settings form shows or than the completion is sent to.
+   *
+   * Declared before `postChat` because the chat reads it.
+   */
+  const resolved: { baseUrl: string | undefined } = { baseUrl: undefined };
+
+  /**
+   * The address a chat request is built against: the one that ANSWERED the probe
+   * when a probe has run, otherwise the typed address (stage 1.6, chat 404 fix).
+   *
+   * Falling back to the typed address keeps a client that was never probed
+   * behaving exactly as before, so nothing outside the probe-then-chat sequence
+   * changes.
+   */
+  const chatBaseUrl = (): string => resolved.baseUrl ?? options.baseUrl;
+
+  /**
    * One POST to /chat/completions. Each call goes through `transport.request`
    * from a fresh state, so the second attempt re-arms both the response-start
    * wait and the idle timer exactly as the first one did — a retry is a new
    * request, not a continuation, and nothing about the previous attempt's
    * timers survives into it.
+   *
+   * The URL is built from the address that ANSWERED the probe, not from the one
+   * the user typed (stage 1.6, chat 404 fix). A server that serves only under
+   * `/v1` answers `GET /v1/models` and 404s `POST /chat/completions` at the
+   * root, so a chat built from the typed address never worked against it even
+   * though the probe had already found the right address and reported it.
+   *
+   * This is NOT a retry and does not weaken decision 003: the address is chosen
+   * ONCE, before the request is sent, from a probe that already succeeded, and a
+   * chat is still never re-sent at another address after a 404. The existing
+   * `stream_options` retry below is the only re-send this client makes, and it
+   * only ever fires before the first body byte.
    */
   const postChat = (
     body: Record<string, unknown>,
     signal: AbortSignal,
   ): Promise<{ response: Response; status: number }> =>
     transport.request(
-      '/chat/completions',
+      // Absolute, so `transport`'s own typed-base joining is bypassed.
+      `${stripTrailingSlash(chatBaseUrl())}/chat/completions`,
       { method: 'POST', headers: transport.headers(), body: JSON.stringify(body) },
       signal,
       // The response-START wait for a chat request is the IDLE timeout, not
@@ -646,14 +680,6 @@ export function createOpenAiClient(options: OpenAiClientOptions): ModelClient {
       // token on a long prompt, which can legitimately take minutes.
       { timeoutMs: idleTimeoutMs, idleTimeoutMs },
     );
-
-  /**
-   * The base URL that answered the last metadata probe (stage 1.6 item 3).
-   * Shared by `listModels` and `detectContextSize`, which both go through
-   * `getWithTolerance`, so the model list can never come from a different
-   * address than the one the settings form shows.
-   */
-  const resolved: { baseUrl: string | undefined } = { baseUrl: undefined };
 
   return {
     resolvedBaseUrl: (): string | undefined => resolved.baseUrl,

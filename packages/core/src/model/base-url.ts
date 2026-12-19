@@ -75,10 +75,28 @@ export function isMissingRoute(status: number): boolean {
  * The addresses a GET may try, in order: the typed one, then at most one
  * alternative. Two entries maximum, always — there is no loop and no candidate
  * list to grow.
+ *
+ * ORDER MATTERS, and it is not cosmetic. `/models` is answered at BOTH the root
+ * and `/v1` by servers whose chat lives ONLY under `/v1` — Unsloth Studio is
+ * exactly that (probed live: `GET /models` and `GET /v1/models` both 200, while
+ * `POST /chat/completions` 404s and `POST /v1/chat/completions` streams). A
+ * probe that tries the root first therefore RESOLVES to the root on such a
+ * server, records it as the address that answered, and a chat built from that
+ * address 404s forever with no retry allowed to cover it (decision 003).
+ *
+ * Trying `/v1` FIRST makes the recorded address the one that can also serve a
+ * completion, and it costs nothing where `/v1` is wrong: a root-only server
+ * 404s the first candidate and the existing one-retry fallback lands on the root.
+ * The typed address is still tried, still first in the sense that matters to the
+ * user (it is the one they typed, and it is still reported when it answers), and
+ * the list is still two long at most.
  */
 export function baseUrlCandidates(baseUrl: string): [string, string?] {
+  const trimmed = stripTrailingSlash(baseUrl);
   const alternative = alternativeBaseUrl(baseUrl);
-  return alternative === undefined
-    ? [stripTrailingSlash(baseUrl)]
-    : [stripTrailingSlash(baseUrl), alternative];
+  if (alternative === undefined) return [trimmed];
+  // `/v1` first when the two differ, so the address that answers is the one a
+  // chat can be sent to. When the user typed `/v1` the typed form is already
+  // first, and nothing about the order changes for them.
+  return trimmed.endsWith(V1_SUFFIX) ? [trimmed, alternative] : [alternative, trimmed];
 }

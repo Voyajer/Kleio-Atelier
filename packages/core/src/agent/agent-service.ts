@@ -140,6 +140,23 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     chatState(chatId).sink.emit(event);
   };
 
+  /**
+   * The address the last SUCCESSFUL probe answered at (stage 1.6, chat 404).
+   *
+   * A chat client is built fresh for every turn, so it cannot inherit a client
+   * instance's own resolution — without this it would always be built from
+   * `cfg.provider.baseUrl`, the address the user typed, and would 404 on any
+   * server whose chat route is not at that address even though a probe had
+   * already found the right one.
+   *
+   * It is keyed by the address it was resolved FROM, so a probe of a DIFFERENT
+   * address (an unsaved draft in the settings form) can never redirect chat at
+   * the server the user has not saved. It is in-memory only and is never
+   * persisted: decision 005's rule, applied to addresses — only the form's Save
+   * turns a resolved address into a saved config.
+   */
+  const resolvedFor = new Map<string, string>();
+
   const clientFor = (cfg: ConnectionConfig, key?: string): ModelClient => {
     // `key` overrides the stored credential for ONE client (stage 1.6 item 1):
     // a probe of a draft the user has typed may authenticate with a key that was
@@ -147,8 +164,13 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     // leak into chat requests or into the persisted config.
     if (options.createClient) return options.createClient(cfg);
     const effectiveKey = key ?? apiKey;
+    const askedFor = cfg.provider.baseUrl;
+    // The address that answered for THIS address, when one did. Choosing it is
+    // not a retry: it happens before the request is sent, and a chat is still
+    // never re-sent at another address after a 404 (decision 003).
+    const resolved = resolvedFor.get(askedFor) ?? askedFor;
     return createOpenAiClient({
-      baseUrl: cfg.provider.baseUrl,
+      baseUrl: resolved,
       ...(effectiveKey ? { apiKey: effectiveKey } : {}),
       ...(cfg.idleTimeoutSeconds !== undefined
         ? { idleTimeoutSeconds: cfg.idleTimeoutSeconds }
@@ -222,7 +244,14 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       // Read AFTER both probes: the client records the address that answered
       // last, and both probes share that record, so the model list and the
       // context size cannot come from two different addresses (item 3).
-      const next = reachableState(models, detectedContextSize, askedFor, client.resolvedBaseUrl());
+      const resolved = client.resolvedBaseUrl();
+      // Remember it, so a chat client built later for this same address uses the
+      // one that ANSWERED rather than the one that was typed (stage 1.6, chat
+      // 404). Only recorded when a probe actually SUCCEEDED: a failed probe
+      // proves nothing about where the server lives, and keeping the last good
+      // answer is safer than clearing it.
+      if (resolved !== undefined) resolvedFor.set(askedFor, resolved);
+      const next = reachableState(models, detectedContextSize, askedFor, resolved);
       if (publish) state = next;
       return next;
     } catch (error) {

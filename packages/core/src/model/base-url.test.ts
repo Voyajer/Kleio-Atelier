@@ -19,10 +19,20 @@ import {
  * ONLY status that triggers a retry.
  */
 describe('base URL candidates (item 3)', () => {
-  it('offers the typed address first and the /v1 form second', () => {
+  /**
+   * `/v1` FIRST when the user typed no suffix.
+   *
+   * Changed from "the typed address first" because of the real-server chat 404:
+   * a server whose `/models` answers at BOTH the root and `/v1` but whose chat
+   * lives ONLY under `/v1` (Unsloth Studio) resolves to the root under the old
+   * order, and a chat built from the root 404s forever. The typed address is
+   * still tried — second — and still wins when `/v1` 404s, which is what keeps
+   * a root-only server (plain llama.cpp) working.
+   */
+  it('offers the /v1 form first and the typed address second', () => {
     expect(baseUrlCandidates('http://localhost:8888')).toEqual([
-      'http://localhost:8888',
       'http://localhost:8888/v1',
+      'http://localhost:8888',
     ]);
   });
 
@@ -31,6 +41,15 @@ describe('base URL candidates (item 3)', () => {
       'http://localhost:8888/v1',
       'http://localhost:8888',
     ]);
+  });
+
+  it('still tries BOTH addresses for a base typed without /v1 — the order, not the set, changed', () => {
+    // The guarantee that matters: whichever form the server serves, it is tried.
+    for (const base of ['http://x', 'http://x/v1']) {
+      expect(baseUrlCandidates(base)).toHaveLength(2);
+      expect(baseUrlCandidates(base)).toContain('http://x');
+      expect(baseUrlCandidates(base)).toContain('http://x/v1');
+    }
   });
 
   it('never offers more than two addresses — there is no candidate list to grow', () => {

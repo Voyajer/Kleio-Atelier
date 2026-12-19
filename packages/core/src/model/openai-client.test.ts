@@ -830,14 +830,14 @@ describe('base URL tolerance (item 3)', () => {
   it('resolves a base typed WITHOUT /v1 against a server that serves only /v1', async () => {
     // The reported bug: `http://localhost:8888` against a /v1 server 404s on
     // /models and the user is told the server is broken.
+    //
+    // `/v1` is tried FIRST now (the chat-404 fix), so on this server the first
+    // candidate answers and there is no fallback request at all.
     const { impl, calls } = onlyRoute('/v1/models', { data: [{ id: 'qwen3' }] });
     const client = createOpenAiClient({ baseUrl: 'http://x:8888', fetchImpl: impl });
 
     await expect(client.listModels(new AbortController().signal)).resolves.toEqual(['qwen3']);
-    expect(calls.map((call) => call.url)).toEqual([
-      'http://x:8888/models', // tried first, 404
-      'http://x:8888/v1/models', // the one retry, and it answered
-    ]);
+    expect(calls.map((call) => call.url)).toEqual(['http://x:8888/v1/models']);
     expect(client.resolvedBaseUrl()).toBe('http://x:8888/v1');
   });
 
@@ -853,7 +853,6 @@ describe('base URL tolerance (item 3)', () => {
     ]);
     expect(client.resolvedBaseUrl()).toBe('http://x:8888');
   });
-
   it('makes exactly ONE retry when both addresses 404 — no loop, no third guess', async () => {
     const { impl, calls } = stubFetch({});
     const error = await createOpenAiClient({ baseUrl: 'http://x:8888', fetchImpl: impl })
@@ -861,10 +860,11 @@ describe('base URL tolerance (item 3)', () => {
       .catch((cause: unknown) => cause);
 
     expect((error as ModelError).kind).toBe('model-not-found');
-    // Two requests, and the second is the /v1 form — never /api, /openai, /api/v1.
+    // Two requests, and the second is the typed root form — never /api,
+    // /openai, /api/v1. `/v1` is first now, so the fallback is the root.
     expect(calls.map((call) => call.url)).toEqual([
-      'http://x:8888/models',
       'http://x:8888/v1/models',
+      'http://x:8888/models',
     ]);
   });
 
@@ -950,6 +950,103 @@ describe('base URL tolerance (item 3)', () => {
 
     expect((error as ModelError).kind).toBe('model-not-found');
     expect(calls.map((call) => call.url)).toEqual(['http://x:8888/chat/completions']);
+  });
+
+  /*
+   * The chat 404 (stage 1.6, found against a real server).
+   *
+   * The probe had already worked out that this server lives under /v1 and had
+   * already reported it, and the chat request IGNORED that: it built its URL
+   * from the address the user typed, so a base typed without /v1 posted to the
+   * root /chat/completions, 404'd, and — correctly, per decision 003 — was not
+   * retried. The user could never complete a turn against such a server even
+   * though the app was showing "Using http://x:8888/v1".
+   *
+   * These are the tests that would have caught it. The first is the exact
+   * reported sequence (probe, then chat); the second pins that the fix is a
+   * single up-front address choice and NOT a retry, which is the line decision
+   * 003 draws.
+   */
+  it('sends the chat to the address the probe RESOLVED, not the typed one', async () => {
+    // The reported bug: base typed WITHOUT /v1, server serves only /v1.
+    const { impl, calls } = stubFetch({
+      '/v1/models': { body: { data: [{ id: 'qwen3' }] } },
+      '/v1/chat/completions': {
+        sse: 'data: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: [DONE]\n\n',
+      },
+    });
+    const client = createOpenAiClient({ baseUrl: 'http://x:8888', fetchImpl: impl });
+
+    await client.listModels(new AbortController().signal);
+    await expect(collect(client, new AbortController().signal)).resolves.toEqual(['text:hi']);
+
+    // The chat arrived at /v1 — the address /models answered at — and there was
+    // exactly one chat POST.
+    expect(calls.map((call) => call.url)).toEqual([
+      'http://x:8888/v1/models', // probe: answered first try (/v1 is tried first)
+      'http://x:8888/v1/chat/completions', // the chat, at the RESOLVED address
+    ]);
+  });
+
+  it('chooses the chat address ONCE and never re-sends the chat at another', async () => {
+    // Decision 003's boundary, restated for the fix: applying the resolved
+    // address is not a retry. A chat that 404s AT the resolved address is still
+    // never re-sent, so a single request is still all a failing chat makes.
+    const { impl, calls } = stubFetch({
+      // The probe resolves to /v1; the chat then 404s THERE.
+      '/v1/models': { body: { data: [{ id: 'qwen3' }] } },
+    });
+    const client = createOpenAiClient({ baseUrl: 'http://x:8888', fetchImpl: impl });
+
+    await client.listModels(new AbortController().signal);
+    const error = await collect(client, new AbortController().signal).catch(
+      (cause: unknown) => cause,
+    );
+
+    expect((error as ModelError).kind).toBe('model-not-found');
+    // One probe plus exactly ONE chat POST — no second chat attempt.
+    expect(calls.map((call) => call.url)).toEqual([
+      'http://x:8888/v1/models',
+      'http://x:8888/v1/chat/completions',
+    ]);
+  });
+
+  it('uses the typed base for the chat when nothing has been probed', async () => {
+    // No probe has run, so there is nothing resolved and the typed address is
+    // used unchanged. Guards against a client that now refuses to work before a
+    // probe.
+    const { impl, calls } = stubFetch({
+      '/v1/chat/completions': { sse: 'data: [DONE]\n\n' },
+    });
+    const client = createOpenAiClient({ baseUrl: 'http://x:8888/v1', fetchImpl: impl });
+
+    await expect(collect(client, new AbortController().signal)).resolves.toEqual([]);
+    expect(calls.map((call) => call.url)).toEqual(['http://x:8888/v1/chat/completions']);
+  });
+
+  it('keeps the resolved address even when /props later 404s', async () => {
+    // The chat must not inherit a half-finished /props probe. `detectContextSize`
+    // restores the address `listModels` resolved (item 3), and the chat reads
+    // that same slot, so a context probe that finds nothing still leaves the chat
+    // pointed at the address that answered /models.
+    const { impl, calls } = stubFetch({
+      '/v1/models': { body: { data: [{ id: 'qwen3' }] } },
+      '/v1/chat/completions': { sse: 'data: [DONE]\n\n' },
+    });
+    const client = createOpenAiClient({ baseUrl: 'http://x:8888', fetchImpl: impl });
+
+    await client.listModels(new AbortController().signal);
+    await client.detectContextSize('qwen3', new AbortController().signal);
+    await collect(client, new AbortController().signal);
+
+    expect(client.resolvedBaseUrl()).toBe('http://x:8888/v1');
+    // One request per /props location, both 404 (best effort, then the end of
+    // it), and the chat still goes to the address /models answered at.
+    expect(calls.map((call) => call.url)).toEqual([
+      'http://x:8888/v1/models',
+      'http://x:8888/props', // 404, best effort
+      'http://x:8888/v1/chat/completions', // still the resolved address
+    ]);
   });
 
   it('resolves against a REAL server that serves only /v1 routes', async () => {
@@ -1038,13 +1135,127 @@ describe('base URL tolerance (item 3)', () => {
     // The resolved address is still the one listModels answered at.
     expect(client.resolvedBaseUrl()).toBe('http://x:8888/v1');
 
-    // The calls prove the sequence: /models at root (404), /models at /v1 (200),
+    // The calls prove the sequence: /models at /v1 (200, first candidate now),
     // then /props at root (404). The resolved slot was written twice (once by
     // listModels, once by detectContextSize), but detectContextSize restored it.
     expect(calls.map((call) => call.url)).toEqual([
-      'http://x:8888/models',
       'http://x:8888/v1/models',
       'http://x:8888/props',
     ]);
+  });
+
+  /**
+   * The REAL Unsloth Studio route shape (stage 1.6, chat 404).
+   *
+   * Probed live: `GET /models` and `GET /v1/models` BOTH answer 200 with the
+   * same body, but `POST /chat/completions` 404s while
+   * `POST /v1/chat/completions` streams. So the root is a legitimate answer for
+   * the /models probe and says NOTHING about where chat lives — a client that
+   * treats "the probe answered at the root" as "chat is at the root" 404s every
+   * completion, with no retry allowed to cover it (decision 003).
+   *
+   * This is the server that reports the bug. `both` mode in the e2e fake cannot:
+   * with every route served twice the chat always lands.
+   */
+  it('completes a chat against a server that serves /models at BOTH but chat only under /v1', async () => {
+    const sse = 'data: {"choices":[{"delta":{"content":"hello from /v1"}}]}\n\ndata: [DONE]\n\n';
+    const seen: string[] = [];
+    const server = createServer((request, response) => {
+      const url = request.url ?? '/';
+      seen.push(`${String(request.method)} ${url}`);
+      if (url === '/models' || url === '/v1/models') {
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ data: [{ id: 'real-qwen' }] }));
+        return;
+      }
+      if (url === '/v1/chat/completions') {
+        response.writeHead(200, { 'content-type': 'text/event-stream' });
+        response.end(sse);
+        return;
+      }
+      // Every other route — including the ROOT chat route — 404s, exactly as the
+      // real server answers `{"detail":"API endpoint not found"}`.
+      response.writeHead(404, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ detail: 'API endpoint not found' }));
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (address === null || typeof address === 'string') {
+      throw new Error('test server did not bind a port');
+    }
+    const base = `http://127.0.0.1:${String((address as AddressInfo).port)}`;
+    try {
+      // The base the user typed: the ROOT, which the /models probe accepts.
+      const client = createOpenAiClient({ baseUrl: base });
+      await expect(client.listModels(new AbortController().signal)).resolves.toEqual(['real-qwen']);
+
+      // The chat must still complete. Before the fix it posted to the root
+      // /chat/completions, 404'd, and — correctly — was not retried.
+      await expect(collect(client, new AbortController().signal)).resolves.toEqual([
+        'text:hello from /v1',
+      ]);
+
+      // Exactly ONE chat POST, at /v1. Not a retry: the address was chosen once,
+      // up front, and the root chat route was never even tried.
+      expect(seen.filter((entry) => entry.includes('chat/completions'))).toEqual([
+        'POST /v1/chat/completions',
+      ]);
+    } finally {
+      server.close();
+      await once(server, 'close');
+    }
+  });
+
+  /**
+   * Why the root is NOT assumed to be `/v1` (the alternative fix considered).
+   *
+   * A server that serves ONLY the root — plain llama.cpp, which is what the
+   * `--routes root` mode of the e2e fake is — must keep working. Preferring
+   * `<base>/v1` whenever the user typed no suffix would send its chat to a route
+   * that does not exist, and the one retry decision 003 forbids is exactly what
+   * would be needed to recover. The probe's answer is the only safe source of
+   * truth, which is why the fix applies it rather than guessing a shape.
+   */
+  it('still chats at the ROOT for a server that serves only root routes', async () => {
+    const sse = 'data: {"choices":[{"delta":{"content":"hello from root"}}]}\n\ndata: [DONE]\n\n';
+    const seen: string[] = [];
+    const server = createServer((request, response) => {
+      const url = request.url ?? '/';
+      seen.push(`${String(request.method)} ${url}`);
+      if (url === '/models') {
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ data: [{ id: 'root-qwen' }] }));
+        return;
+      }
+      if (url === '/chat/completions') {
+        response.writeHead(200, { 'content-type': 'text/event-stream' });
+        response.end(sse);
+        return;
+      }
+      response.writeHead(404, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ detail: 'API endpoint not found' }));
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (address === null || typeof address === 'string') {
+      throw new Error('test server did not bind a port');
+    }
+    const base = `http://127.0.0.1:${String((address as AddressInfo).port)}`;
+    try {
+      const client = createOpenAiClient({ baseUrl: base });
+      await client.listModels(new AbortController().signal);
+      await expect(collect(client, new AbortController().signal)).resolves.toEqual([
+        'text:hello from root',
+      ]);
+      // The root chat route was tried, and only it — no /v1 guess was made.
+      expect(seen.filter((entry) => entry.includes('chat/completions'))).toEqual([
+        'POST /chat/completions',
+      ]);
+    } finally {
+      server.close();
+      await once(server, 'close');
+    }
   });
 });
