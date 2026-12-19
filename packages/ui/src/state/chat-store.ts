@@ -25,6 +25,18 @@ export interface SecretsBridge {
   setProbeSecret?(value: string): Promise<boolean>;
 }
 
+/**
+ * Why a turn failed, carried on the user message it belongs to (stage 1.6
+ * item 6). The user message stays visible, marked failed, with a Retry button —
+ * it is never silently replaced, and the text is never re-sent as a new
+ * message.
+ */
+export interface MessageFailure {
+  code: string;
+  message: string;
+  retryable: boolean;
+}
+
 /** One message as the chat view shows it. */
 export interface UiMessage {
   id: string;
@@ -34,6 +46,13 @@ export interface UiMessage {
   reasoning: string;
   /** True while this message is still receiving deltas. */
   streaming: boolean;
+  /**
+   * Set on a USER message whose reply failed (stage 1.6 item 6). The message
+   * is kept visible with this marker and a Retry button; Retry resends the
+   * SAME message — the core replays it from its history instead of appending a
+   * copy — so the model's view still contains it exactly once.
+   */
+  failed?: MessageFailure;
 }
 
 export interface ChatStoreState {
@@ -184,12 +203,27 @@ export class ChatStore {
         });
         break;
 
-      case 'error':
+      case 'error': {
+        // Two things, both deliberate (stage 1.6 item 6):
+        //  1. the GLOBAL banner, as before — the user sees what went wrong;
+        //  2. the failed marker on the user message this turn belongs to, so
+        //     the message stays visible, marked, with a Retry button on it.
+        // The marker is set ONLY while a turn is in flight: an error from a
+        // connection probe (test-connection, list-models) raises the same event
+        // type with no turn behind it, and must not mark an unrelated message.
+        // The event carries no message id, so the marker goes on the LAST user
+        // message: a turn is always about the most recent one, and the store
+        // refuses a second turn while one is running.
+        const failedMessages = this.state.running
+          ? this.markLastUserFailed(event.code, event.message, event.retryable)
+          : this.state.messages;
         this.set({
           error: { code: event.code, message: event.message, retryable: event.retryable },
           running: false,
+          messages: failedMessages,
         });
         break;
+      }
 
       case 'settings-load-failed':
         // The persisted settings file could not be read. The core is running
@@ -204,6 +238,20 @@ export class ChatStore {
         });
         break;
     }
+  }
+
+  /**
+   * A STABLE, monotonic id scheme (stage 1.6 item 6). The old ids were
+   * positional (`user-${messages.length + 1}`), so any insert or removal made
+   * the next id collide with an existing one and React could reuse the wrong
+   * bubble. Ids now come from a per-store counter and are never derived from
+   * the list length, which also survives the failed-turn rollback below.
+   */
+  private nextId = 0;
+
+  private newId(prefix: string): string {
+    this.nextId += 1;
+    return `${prefix}-${this.nextId}`;
   }
 
   private appendDelta(messageId: string, field: 'content' | 'reasoning', text: string): void {
@@ -252,8 +300,23 @@ export class ChatStore {
       return { ok: false, code: 'bad-request', message: 'A reply is already running.' };
     }
 
+    // A user message whose previous reply FAILED is never sent again as a new
+    // message: the list keeps that message (marked failed, with Retry) and
+    // re-sending the same text would produce a second copy in the UI and in
+    // the core's history. Retry is the only way to replay it (stage 1.6 item 6).
+    const failed = this.state.messages.find(
+      (message) => message.role === 'user' && message.failed !== undefined,
+    );
+    if (failed !== undefined && failed.content === trimmed) {
+      return {
+        ok: false,
+        code: 'bad-request',
+        message: 'This message already failed. Use Retry to send it again.',
+      };
+    }
+
     const userMessage: UiMessage = {
-      id: `user-${this.state.messages.length + 1}`,
+      id: this.newId('user'),
       role: 'user',
       content: trimmed,
       reasoning: '',
@@ -272,6 +335,44 @@ export class ChatStore {
       agentId: this.agentId,
       chatId: this.chatId,
       text: trimmed,
+    });
+    // Surface a failed result in the UI instead of returning it silently.
+    if (!result.ok) {
+      this.recordFailure(result);
+    }
+    return result;
+  }
+
+  /**
+   * Retry the failed message: resend the SAME user message WITHOUT appending a
+   * copy to the list (stage 1.6 item 6). The core replays the message it
+   * already holds in its history, so the model sees it exactly once and the
+   * UI list and the core's history cannot disagree about it.
+   *
+   * The marker is cleared while the retry runs; a retry that fails again is
+   * marked failed again, which is what makes the Retry button come back.
+   */
+  async retry(): Promise<CommandResult> {
+    const failed = this.state.messages.find(
+      (message) => message.role === 'user' && message.failed !== undefined,
+    );
+    if (failed === undefined) {
+      return { ok: false, code: 'bad-request', message: 'No failed message to retry' };
+    }
+    if (this.state.running) {
+      return { ok: false, code: 'bad-request', message: 'A reply is already running.' };
+    }
+
+    const messages = this.state.messages.map((message) =>
+      message.id === failed.id ? { ...message, failed: undefined } : message,
+    );
+    this.set({ messages, running: true, error: undefined, status: 'connecting' });
+
+    const result = await this.connection.send({
+      type: 'send-message',
+      agentId: this.agentId,
+      chatId: this.chatId,
+      text: failed.content,
     });
     // Surface a failed result in the UI instead of returning it silently.
     if (!result.ok) {
@@ -372,6 +473,29 @@ export class ChatStore {
       this.recordFailure(result);
     }
     return [];
+  }
+
+  /**
+   * Mark the LAST user message as failed (stage 1.6 item 6). Returns the new
+   * list, so the caller can set it in the same `set()` as the error banner —
+   * one notification per event rather than two.
+   *
+   * Messages that streamed before the failure (the partial assistant reply the
+   * UI was painting) are DROPPED from the list: the core does not persist them
+   * either, so keeping them here would make the UI and the history disagree.
+   * A stopped reply is NOT an error event, so its partial text is untouched —
+   * the deliberate exception, in one place.
+   */
+  private markLastUserFailed(code: string, message: string, retryable: boolean): UiMessage[] {
+    const kept = this.state.messages.filter((entry) => entry.role === 'user' || !entry.streaming);
+    let marked = false;
+    return kept.map((entry) => {
+      if (marked || entry.role !== 'user') return entry;
+      // Only the LAST user message can own the failure: an earlier one already
+      // has its own (possibly resolved) outcome.
+      marked = true;
+      return { ...entry, failed: { code, message, retryable } };
+    });
   }
 
   /**

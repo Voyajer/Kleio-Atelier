@@ -135,6 +135,13 @@ function initialMessages(history: History, instructions?: string): ChatMessage[]
  * An abort is a stop the user asked for, so it is not an error. The signal is
  * checked alongside the error type because a client may reject quietly when it
  * was aborted rather than with an `AbortError`.
+ *
+ * The result is also what decides history persistence (stage 1.6 item 6): a
+ * stop keeps whatever the model had produced — the user asked for the stop, so
+ * the partial text is real content — while an ERROR drops it. `runTurn` reads
+ * the returned value and passes it to `recordReply`, which must not store a
+ * partial assistant message for a failed turn: the model would otherwise see a
+ * half reply next to the user message it is asked to answer again.
  */
 function classifyFailure(error: unknown, signal: AbortSignal, events: TurnEvents): TurnResult {
   if (isAbortError(error) || signal.aborted) {
@@ -186,17 +193,32 @@ async function drainStream(
 }
 
 /**
- * Store the assistant reply — but only if there was one. A turn that produced
- * nothing, or that failed before its first chunk, must not leave an empty
- * message in the history. The reasoning is kept on the completed message even
- * when the content is empty, so a reasoning-only turn is not lost.
+ * Store the assistant reply — but only when the turn ended in a way that keeps
+ * it, and only if there was one.
+ *
+ * Three cases, all deliberate (stage 1.6 item 6):
+ * - A turn that produced nothing stores nothing: no empty assistant message.
+ * - A FAILED turn (`result === 'error'`) stores nothing, even when the stream
+ *   produced text before failing. A partial reply is not content the model
+ *   should see next to a user message that is about to be answered again; the
+ *   history keeps the user message exactly once and no assistant message.
+ * - A STOPPED turn keeps whatever arrived: the user pressed stop, so the
+ *   partial text is their own doing and is real content (the existing pinned
+ *   behaviour, unchanged).
+ *
+ * The reasoning is kept on the completed message even when the content is
+ * empty, so a reasoning-only turn is not lost.
  */
 function recordReply(
   history: History,
   output: TurnOutput,
   events: TurnEvents,
   messageId: string,
+  result: TurnResult,
 ): void {
+  if (result === 'error') {
+    return;
+  }
   if (output.text.length === 0 && output.reasoning.length === 0) {
     return;
   }
@@ -251,7 +273,7 @@ export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
     result = classifyFailure(error, signal, events);
   }
 
-  recordReply(history, output, events, messageId);
+  recordReply(history, output, events, messageId, result);
   closeTurn(result, output, events);
   return result;
 }

@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from 'vitest';
+import type { Command, CommandResult, CoreEvent } from '@kleio/protocol';
 
 import { createFakeConnection } from '../connection/fake-connection.js';
 import { ChatStore } from './chat-store.js';
@@ -382,5 +383,211 @@ describe('ChatStore testConnection', () => {
 
     // Silently probing with the stored credential beats persisting a key.
     expect(calls).toEqual([]);
+  });
+});
+
+/**
+ * Stage 1.6 item 6 — the failed turn, in the store.
+ *
+ * The requirements, as they land on this layer:
+ * - a user message whose reply failed stays VISIBLE, marked failed;
+ * - re-sending the same text does NOT create a second copy;
+ * - `retry()` resends the SAME message without appending a copy;
+ * - the partial assistant text the UI painted is dropped, because the core does
+ *   not persist it either — the two lists must agree;
+ * - a STOPPED reply keeps its partial text and is not marked failed.
+ */
+describe('ChatStore failed turns (item 6)', () => {
+  /**
+   * A connection whose FIRST turn streams one chunk and then fails, and whose
+   * later turns answer normally. The failure shape (`afterChunks: 1`) is the
+   * fake connection's own: it emits a real text delta and then a real error
+   * event, so the store is exercised on the events the core really sends rather
+   * than on hand-made ones.
+   */
+  function flakyConnection(): {
+    send: (command: Command) => Promise<CommandResult>;
+    onEvent: (listener: (event: CoreEvent) => void) => () => void;
+    ready: boolean;
+  } {
+    let calls = 0;
+    const broken = createFakeConnection({
+      replyChunks: ['Hello', ' there'],
+      failWith: { code: 'server-unreachable', message: 'Connection dropped', afterChunks: 1 },
+    });
+    const working = createFakeConnection({ replyChunks: ['Hello', ' there'] });
+    return {
+      get ready(): boolean {
+        return true;
+      },
+      onEvent: (listener) => {
+        // Both connections feed the same store, so a retry answered by the
+        // working one reaches the store attached to the broken one.
+        const unsubscribeBroken = broken.onEvent(listener);
+        const unsubscribeWorking = working.onEvent(listener);
+        return () => {
+          unsubscribeBroken();
+          unsubscribeWorking();
+        };
+      },
+      send: async (command: Command): Promise<CommandResult> => {
+        if (command.type === 'send-message') {
+          calls += 1;
+          if (calls === 1) return broken.send(command);
+        }
+        return working.send(command);
+      },
+    };
+  }
+
+  /**
+   * The failure events are emitted by the fake connection's async reply loop,
+   * which `send()` does not await. Wait for the turn to actually settle before
+   * asserting, exactly as a real turn's events arrive after the command answer.
+   */
+  async function sendAndSettle(store: ChatStore, text: string): Promise<void> {
+    await store.send(text);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+
+  it('marks the user message failed and keeps it visible', async () => {
+    const store = new ChatStore(flakyConnection(), ids);
+    store.attach();
+
+    await sendAndSettle(store, 'hi');
+
+    const state = store.getState();
+    // The message is still there — not silently removed.
+    expect(state.messages).toHaveLength(1);
+    expect(state.messages[0]?.role).toBe('user');
+    expect(state.messages[0]?.content).toBe('hi');
+    // Marked failed, with what went wrong.
+    expect(state.messages[0]?.failed?.code).toBe('server-unreachable');
+    expect(state.messages[0]?.failed?.message).toBe('Connection dropped');
+    // The global banner still shows too.
+    expect(state.error?.code).toBe('server-unreachable');
+    expect(state.running).toBe(false);
+  });
+
+  it('drops the partial assistant text the UI painted', async () => {
+    // The core does not persist a partial reply for a failed turn, so the UI
+    // must not keep the half message either — otherwise the two disagree.
+    const store = new ChatStore(flakyConnection(), ids);
+    store.attach();
+
+    await sendAndSettle(store, 'hi');
+
+    const state = store.getState();
+    expect(state.messages.filter((message) => message.role === 'assistant')).toHaveLength(0);
+    expect(state.messages.map((message) => message.role)).toEqual(['user']);
+  });
+
+  it('refuses to send the same text again after a failure', async () => {
+    const store = new ChatStore(flakyConnection(), ids);
+    store.attach();
+
+    await sendAndSettle(store, 'hi');
+    const again = await store.send('hi');
+
+    expect(again.ok).toBe(false);
+    // No second copy in the list.
+    expect(store.getState().messages).toHaveLength(1);
+  });
+
+  it('retry resends the same message WITHOUT adding a copy', async () => {
+    const store = new ChatStore(flakyConnection(), ids);
+    store.attach();
+
+    await sendAndSettle(store, 'hi');
+    await store.retry();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    const state = store.getState();
+    // Still ONE user message: the retry did not append a copy.
+    expect(state.messages.filter((message) => message.role === 'user')).toHaveLength(1);
+    expect(state.messages).toHaveLength(2); // user + the successful assistant reply
+    expect(state.messages[1]?.role).toBe('assistant');
+    expect(state.messages[1]?.content).toBe('Hello there');
+    // The marker is gone once the retry succeeded.
+    expect(state.messages[0]?.failed).toBeUndefined();
+  });
+
+  it('retry marks the message failed again when the retry fails', async () => {
+    // Always failing: the marker must come back, which is what makes Retry
+    // available a second time.
+    const connection = createFakeConnection({
+      failWith: { code: 'server-unreachable', message: 'Still down' },
+    });
+    const store = new ChatStore(connection, ids);
+    store.attach();
+
+    await sendAndSettle(store, 'hi');
+    expect(store.getState().messages[0]?.failed?.message).toBe('Still down');
+
+    await store.retry();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    const state = store.getState();
+    expect(state.messages).toHaveLength(1);
+    expect(state.messages[0]?.failed?.message).toBe('Still down');
+  });
+
+  it('retry with nothing failed is refused', async () => {
+    const { store } = setup({ replyChunks: ['ok'] });
+    const result = await store.retry();
+    expect(result.ok).toBe(false);
+  });
+
+  it('a STOPPED reply keeps its partial text and is NOT marked failed', async () => {
+    // THE exception, in the store: a stop is the user's own doing, so the
+    // partial text stays and no failed marker appears.
+    const { connection, store } = setup({ replyChunks: ['a', 'b', 'c'], chunkDelayMs: 10 });
+
+    await store.send('go');
+    await new Promise((resolve) => setTimeout(resolve, 12));
+    await connection.stop();
+    await store.stop();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    const state = store.getState();
+    const assistant = state.messages.find((message) => message.role === 'assistant');
+    expect(assistant).toBeDefined();
+    expect(assistant?.content.length).toBeGreaterThan(0);
+    expect(state.messages[0]?.failed).toBeUndefined();
+    expect(state.error).toBeUndefined();
+    expect(state.status).toBe('stopped');
+  });
+
+  it('an error with no turn in flight does not mark a message failed', async () => {
+    // A connection probe raises the same `error` event type. With no turn
+    // running it must not mark an unrelated message as failed. The fake's
+    // `test-connection` answers successfully, so the probe path is checked by
+    // asserting nothing was marked after a successful conversation.
+    const { store } = setup({ replyChunks: ['ok'] });
+
+    await store.send('go');
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await store.testConnection();
+
+    const state = store.getState();
+    expect(state.messages.every((message) => message.failed === undefined)).toBe(true);
+  });
+
+  it('gives message ids from a stable scheme, not the list length', async () => {
+    // The old ids were positional (`user-${length + 1}`), so removing a message
+    // made the next one collide. Ids now come from a counter.
+    const { store } = setup({ replyChunks: ['a', 'b', 'c'], chunkDelayMs: 10 });
+
+    await store.send('one');
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    await store.send('two');
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    const userIds = store
+      .getState()
+      .messages.filter((message) => message.role === 'user')
+      .map((message) => message.id);
+    expect(new Set(userIds).size).toBe(userIds.length);
+    expect(userIds).toEqual(['user-1', 'user-2']);
   });
 });

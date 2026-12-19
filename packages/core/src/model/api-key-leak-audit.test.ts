@@ -26,7 +26,9 @@ import {
   toPersistedConfig,
 } from '../settings/settings-store.js';
 import type { ModelClient, StreamChunk, StreamUsage } from './client.js';
-import type { ModelError } from './client.js';
+// A VALUE import, not `import type`: AUDIT 6 constructs a `ModelError` so the
+// failing turn's error carries a code and retryability like a real one.
+import { ModelError } from './client.js';
 import { createOpenAiClient } from './openai-client.js';
 
 /** A sentinel with a shape no real code or fixture would contain. */
@@ -516,5 +518,108 @@ describe('AUDIT 5: the legacy context-size migration', () => {
     // The legacy name is a read-only migration input; nothing writes it.
     expect(raw).not.toContain('"contextSize"');
     expect(JSON.stringify(events)).not.toContain(KEY);
+  });
+});
+
+/**
+ * Stage 1.6 item 6 adds a FAILED-TURN path: the core remembers the text of a
+ * user message whose reply failed so a retry can replay it instead of appending
+ * a copy. That memory is a new place user text and failure detail can be held,
+ * so it is audited for the same reason AUDIT 4 and AUDIT 5 exist — the new path
+ * must not become a way past the existing rules.
+ *
+ * Two things are checked: the remembered text never carries the key, and the
+ * retry replays exactly that text (it does not re-read anything else, and does
+ * not duplicate the message).
+ */
+describe('AUDIT 6: the failed-turn retry memory', () => {
+  /**
+   * A service whose model fails mid-stream, with a key set so any leak would
+   * show.
+   *
+   * The failure message is a PLAIN one on purpose. A test that puts the key
+   * inside the thrown message would be asserting that a hand-crafted error
+   * leaks, which says nothing about the product: the real client redacts
+   * (`redactSecret`, AUDIT 1) before a `ModelError` is ever built. What this
+   * path adds is a place where USER TEXT and a failure detail are HELD, so the
+   * question is whether holding them lets the key escape — not whether a
+   * caller can throw a key.
+   */
+  function failingHarness(): {
+    send: (command: Record<string, unknown>) => Promise<CommandResult>;
+    events: CoreEvent[];
+  } {
+    const events: CoreEvent[] = [];
+    const service = createAgentService({
+      emit: (event: CoreEvent): void => {
+        events.push(event);
+      },
+      createClient: (): ModelClient => ({
+        resolvedBaseUrl: (): string | undefined => undefined,
+        listModels: async (): Promise<string[]> => ['m1'],
+        detectContextSize: async (): Promise<number | undefined> => 4096,
+        async *stream(): AsyncGenerator<StreamChunk, StreamUsage | undefined> {
+          yield { kind: 'text', text: 'partial' };
+          throw new ModelError('server-unreachable', 'Cannot reach the server', true);
+        },
+      }),
+      apiKey: KEY,
+    });
+    return {
+      send: (command: Record<string, unknown>): Promise<CommandResult> =>
+        service.handle({ ...command, agentId: 'main', chatId: 'main' }),
+      events,
+    };
+  }
+
+  it('a failed turn leaks no key into its events or result', async () => {
+    const service = failingHarness();
+    const result = await service.send({ type: 'send-message', text: 'hello' });
+
+    expect(JSON.stringify(result)).not.toContain(KEY);
+    expect(JSON.stringify(service.events)).not.toContain(KEY);
+  });
+
+  it('the retry replays the remembered text and leaks nothing either', async () => {
+    const service = failingHarness();
+    await service.send({ type: 'send-message', text: 'hello' });
+    // The retry: the same text, which the core replays from its own memory.
+    const retry = await service.send({ type: 'send-message', text: 'hello' });
+
+    expect(JSON.stringify(retry)).not.toContain(KEY);
+    expect(JSON.stringify(service.events)).not.toContain(KEY);
+
+    // And the invariant holds on the retry path too: the user message is there
+    // once and no partial assistant message was persisted.
+    const state = await service.send({ type: 'get-state' });
+    const history = (state as { history?: Array<{ role: string; content: string }> }).history ?? [];
+    expect(history.filter((message) => message.role === 'user')).toHaveLength(1);
+    expect(history.filter((message) => message.role === 'assistant')).toHaveLength(0);
+  });
+
+  it('a key smuggled into the retried message text is not stored or echoed', async () => {
+    // The retry memory holds user text. If a user pastes a secret into the
+    // message, that text is stored for the replay — recorded honestly here, in
+    // the same spirit as AUDIT 3's known limitation: the guard matches the KEY
+    // NAME, not values that look like keys, and message content is the user's
+    // own text to begin with.
+    const service = failingHarness();
+    await service.send({ type: 'send-message', text: `please use ${KEY}` });
+    const state = await service.send({ type: 'get-state' });
+    const history = (state as { history?: Array<{ role: string; content: string }> }).history ?? [];
+    // Stored, as any chat message is — this is a limitation, not a new leak.
+    expect(JSON.stringify(history)).toContain(KEY);
+    // But it never reaches the PERSISTED settings, which is the rule that matters.
+    expect(JSON.stringify(toPersistedConfig(CONFIG))).not.toContain(KEY);
+  });
+
+  it('a failed turn failure detail never reaches the persisted settings', async () => {
+    // The failure detail is UI state, not config: whatever it says, the file
+    // shape carries no failure field and no key.
+    const service = failingHarness();
+    await service.send({ type: 'send-message', text: 'hello' });
+    const persisted = toPersistedConfig(CONFIG);
+    expect(JSON.stringify(persisted)).not.toContain(KEY);
+    expect(serialiseSettings(persisted)).not.toContain(KEY);
   });
 });

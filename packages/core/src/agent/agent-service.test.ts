@@ -439,6 +439,171 @@ describe('agent service', () => {
   });
 });
 
+/**
+ * Stage 1.6 item 6 — the failed-turn invariant, at the service level.
+ *
+ * The requirement: a user message whose reply failed must not be sent again as
+ * a duplicate, and Retry resends it WITHOUT adding a copy to the history. The
+ * invariant that matters is about what the MODEL sees, so every assertion here
+ * is on `get-state`'s history and on the messages the client was actually
+ * asked with — not on the command result.
+ *
+ * `runChat` returning `{ok: true}` for a failed turn is the pinned behaviour
+ * (the failure arrives as an `error` EVENT, which is how the UI learns about
+ * it); these tests keep that and add the history invariant on top.
+ */
+describe('failed turns and retry (item 6)', () => {
+  const CONFIG = {
+    provider: { id: 'p', name: 'p', type: 'openai-compatible' as const, baseUrl: 'http://x/v1' },
+    model: 'm',
+  };
+
+  /**
+   * A service whose model fails the FIRST turn (after one chunk, so a partial
+   * reply exists to be dropped) and answers normally afterwards.
+   */
+  function setupFlaky() {
+    const events: CoreEvent[] = [];
+    const client = createFakeModel({
+      textChunks: ['Hello', ' there'],
+      failWith: new ModelError('server-unreachable', 'Connection dropped', true),
+      failAfterChunks: 1,
+    });
+    const service = createAgentService({
+      emit: (event) => events.push(event),
+      createClient: () => client,
+    });
+    return { service, client, events };
+  }
+
+  /** Only the messages the model was actually asked to answer. */
+  function askedOf(client: {
+    requests: Array<{ messages: Array<{ role: string; content: string }> }>;
+  }): Array<{ role: string; content: string }> {
+    return client.requests[0]?.messages ?? [];
+  }
+
+  it('a failed turn leaves the user message once and NO assistant message', async () => {
+    const { service, client } = setupFlaky();
+    await service.handle({ ...base, type: 'set-connection', config: CONFIG });
+
+    await service.handle({ ...base, type: 'send-message', text: 'hi' });
+
+    const state = asState(await service.handle({ ...base, type: 'get-state' }));
+    // THE invariant: the user message is there, and no partial reply is.
+    expect(state.history).toEqual([{ role: 'user', content: 'hi' }]);
+    expect(state.history.filter((message) => message.role === 'assistant')).toHaveLength(0);
+    // The model did see the user message, exactly once.
+    expect(askedOf(client)).toEqual([{ role: 'user', content: 'hi' }]);
+  });
+
+  it('Retry resends WITHOUT adding a second copy of the user message', async () => {
+    const { service, client } = setupFlaky();
+    await service.handle({ ...base, type: 'set-connection', config: CONFIG });
+    await service.handle({ ...base, type: 'send-message', text: 'hi' });
+
+    // The retry: the same text again. The core must NOT append a copy.
+    await service.handle({ ...base, type: 'send-message', text: 'hi' });
+
+    const state = asState(await service.handle({ ...base, type: 'get-state' }));
+    expect(state.history).toEqual([{ role: 'user', content: 'hi' }]);
+    // The user message appears exactly once in history after a retry.
+    expect(state.history.filter((message) => message.content === 'hi')).toHaveLength(1);
+    // And the model was asked with it once per request — two requests, one copy
+    // each — never two copies in one request.
+    expect(client.requests).toHaveLength(2);
+    for (const request of client.requests) {
+      expect(request.messages.filter((message) => message.content === 'hi')).toHaveLength(1);
+    }
+  });
+
+  it('a retry that succeeds stores one assistant reply after the one user message', async () => {
+    // A client that fails the FIRST request and answers afterwards: the shape
+    // of "the server came back". The history must end up as one user message
+    // and one assistant reply — not user + user + …
+    let calls = 0;
+    const client = createFakeModel({ textChunks: ['Hello', ' there'] });
+    const flaky: typeof client = {
+      ...client,
+      async *stream(
+        request: Parameters<typeof client.stream>[0],
+        signal: AbortSignal,
+      ): AsyncGenerator<
+        ReturnType<typeof client.stream> extends AsyncGenerator<infer T> ? T : never,
+        undefined
+      > {
+        calls += 1;
+        if (calls === 1) {
+          yield { kind: 'text', text: 'half' };
+          throw new ModelError('server-unreachable', 'Connection dropped', true);
+        }
+        yield* client.stream(request, signal);
+      },
+    };
+    const service = createAgentService({
+      emit: () => undefined,
+      createClient: () => flaky,
+    });
+    await service.handle({ ...base, type: 'set-connection', config: CONFIG });
+    await service.handle({ ...base, type: 'send-message', text: 'hi' });
+    await service.handle({ ...base, type: 'send-message', text: 'hi' });
+
+    expect(calls).toBe(2);
+    const state = asState(await service.handle({ ...base, type: 'get-state' }));
+    // One user message, and the successful reply after it.
+    expect(state.history.filter((message) => message.role === 'user')).toHaveLength(1);
+    expect(state.history.filter((message) => message.role === 'assistant')).toHaveLength(1);
+    expect(state.history.at(-1)).toEqual({ role: 'assistant', content: 'Hello there' });
+  });
+
+  it('a stopped turn keeps its partial reply and is NOT a failed turn', async () => {
+    // The exception, at the service level: a stop is the user's own doing, so
+    // the partial text stays in the history and a later send is a NEW message
+    // rather than a retry of the stopped one.
+    const events: CoreEvent[] = [];
+    const client = createFakeModel({ textChunks: ['one', 'two'], hangAfterChunks: 2 });
+    const service = createAgentService({
+      emit: (event) => events.push(event),
+      createClient: () => client,
+    });
+    await service.handle({ ...base, type: 'set-connection', config: CONFIG });
+
+    const running = service.handle({ ...base, type: 'send-message', text: 'go' });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await service.handle({ ...base, type: 'stop' });
+    await running;
+
+    const state = asState(await service.handle({ ...base, type: 'get-state' }));
+    // The partial reply IS kept …
+    const assistant = state.history.filter((message) => message.role === 'assistant');
+    expect(assistant).toHaveLength(1);
+    expect(assistant[0]?.content.length).toBeGreaterThan(0);
+    // … and no error event was raised, so nothing is marked failed.
+    expect(events.filter((event) => event.type === 'error')).toHaveLength(0);
+    const finished = events.find((event) => event.type === 'turn-finished');
+    expect(finished?.type === 'turn-finished' ? finished.reason : null).toBe('stopped');
+  });
+
+  it('the second send while a turn is running is refused, not queued twice', async () => {
+    // The existing "one chat at a time" rule, re-asserted on the retry path:
+    // while a turn is in flight a second send is refused, so a retry cannot
+    // stack a second attempt on top of one already running.
+    const client = createFakeModel({ textChunks: ['a', 'b'], hangAfterChunks: 1 });
+    const service = createAgentService({
+      emit: () => undefined,
+      createClient: () => client,
+    });
+    await service.handle({ ...base, type: 'set-connection', config: CONFIG });
+
+    const first = service.handle({ ...base, type: 'send-message', text: 'hi' });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const second = await service.handle({ ...base, type: 'send-message', text: 'hi' });
+    expect(second.ok).toBe(false);
+    await service.handle({ ...base, type: 'stop' });
+    await first;
+  });
+});
+
 describe('API key out-of-band delivery', () => {
   const FAKE_KEY = 'sk-fake-test-key-12345';
 

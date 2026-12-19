@@ -66,6 +66,7 @@ export function App({ store }: AppProps): React.ReactNode {
       <ChatView
         state={state}
         onSend={(text) => void store.send(text)}
+        onRetry={() => void store.retry()}
         onStop={() => void store.stop()}
         onOpenSettings={() => setSettingsOpen(true)}
       />

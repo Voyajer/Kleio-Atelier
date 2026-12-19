@@ -238,6 +238,25 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
   const probe = async (chatId: string, cfg: ConnectionConfig): Promise<ConnectionState> =>
     runProbe(chatId, cfg, true);
 
+  /**
+   * One assistant turn, already appended to the history, that FAILED (stage 1.6
+   * item 6). Retry replays the request for the LAST user message instead of
+   * appending a copy, so the model sees that message exactly once.
+   *
+   * This is the smallest identity mechanism that works for the invariant: a
+   * POSITIONAL one. The service knows the turn it just ran, so it stores the
+   * pending text and lets `runChat` decide whether to append or to replay. No
+   * ids, no timestamps, no turn graph.
+   */
+  interface FailedTurn {
+    /** The user message already in the history — replay sends exactly this. */
+    text: string;
+    /** Idempotency guard: the same retry twice must not queue twice. */
+    queued: boolean;
+  }
+
+  const failedTurns = new Map<string, FailedTurn>();
+
   const runChat = async (chatId: string, text: string): Promise<CommandResult> => {
     const chat = chatState(chatId);
     if (chat.controller) {
@@ -248,9 +267,27 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       };
     }
 
+    const failed = failedTurns.get(chatId);
+    // A retry: replay the message that is ALREADY in the history. The user
+    // message is not appended again, so the model's view still contains it once
+    // (the invariant). A retry while a queued attempt is running is refused —
+    // one attempt per failed turn at a time.
+    const isRetry = failed !== undefined;
+    if (isRetry && failed?.queued) {
+      return {
+        ok: false,
+        code: 'bad-request',
+        message: 'A retry is already running.',
+      };
+    }
+    const replayedText = isRetry ? failed.text : text;
+    if (isRetry && failed) failed.queued = true;
+
     const controller = new AbortController();
     chat.controller = controller;
-    chat.history.append({ role: 'user', content: text });
+    if (!isRetry) {
+      chat.history.append({ role: 'user', content: replayedText });
+    }
 
     const messageId = `msg-${chat.seq + 1}`;
     emitFor(chatId, { type: 'status', status: 'connecting' });
@@ -268,6 +305,15 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     });
 
     chat.controller = null;
+    if (isRetry && failed) failed.queued = false;
+    // The turn failed: remember what to replay. A retry of a retry that fails
+    // again replaces the record, which is what the user sees — the last failed
+    // attempt is the one worth replaying.
+    if (result === 'error') {
+      failedTurns.set(chatId, { text: replayedText, queued: false });
+    } else {
+      failedTurns.delete(chatId);
+    }
     void result;
     return { ok: true };
   };

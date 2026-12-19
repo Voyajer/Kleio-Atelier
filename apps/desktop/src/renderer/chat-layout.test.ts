@@ -109,6 +109,11 @@ const CHAT_SELECTORS = [
   '.reasoning-toggle',
   '.reasoning-text',
   '.message-content',
+  // Stage 1.6 item 6: the failed-turn marker and its Retry button.
+  '.message-failure',
+  '.message-failed-marker',
+  '.message-failure-detail',
+  '.retry',
   '.composer',
   '.composer textarea',
   '.composer .send',
@@ -208,6 +213,22 @@ describe('chat wrapping and scrolling (item 5)', () => {
     // The buttons must not be squeezed out of view by a long message list.
     expect(has('.composer .send', 'flex-shrink: 0')).toBe(true);
     expect(has('.composer .stop', 'flex-shrink: 0')).toBe(true);
+  });
+
+  it('keeps the failed-turn marker readable and its Retry button hittable', () => {
+    // Stage 1.6 item 6. Two declarations are load-bearing:
+    //  - the Retry button must not be squeezed out by a long server message,
+    //    which is the item-4 failure mode (an unhittable button);
+    //  - the detail line restates `overflow-wrap: anywhere` rather than
+    //    inheriting it, because a server message can be one long unbroken run
+    //    (a URL, a stack line) with no break opportunity.
+    expect(has('.retry', 'flex-shrink: 0')).toBe(true);
+    expect(has('.message-failure-detail', 'overflow-wrap: anywhere')).toBe(true);
+    // The marker box must not scroll: the bubble is not a scroller, so the
+    // button stays in view (the same rule item 5 established for `.reasoning`).
+    expect(has('.message-failure', 'overflow-y')).toBe(false);
+    // And it must be a distinct box, not prose run into the message.
+    expect(has('.message-failure', 'display: flex')).toBe(true);
   });
 
   it('styles every class ChatView renders, and no class it does not', () => {

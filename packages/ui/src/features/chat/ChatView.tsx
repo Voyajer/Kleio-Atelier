@@ -5,6 +5,8 @@ import type { ChatStoreState, UiMessage } from '../../state/chat-store.js';
 export interface ChatViewProps {
   state: ChatStoreState;
   onSend: (text: string) => void;
+  /** Retry the failed message (stage 1.6 item 6). Resends it, no new copy. */
+  onRetry: () => void;
   onStop: () => void;
   onOpenSettings: () => void;
 }
@@ -22,11 +24,21 @@ export interface ChatViewProps {
  * because they are the ones the tests and the DOM already assert; the stylesheet
  * was brought in line and the stale aliases are gone.
  */
-function MessageBubble({ message }: { message: UiMessage }): React.ReactNode {
+function MessageBubble({
+  message,
+  onRetry,
+}: {
+  message: UiMessage;
+  onRetry: () => void;
+}): React.ReactNode {
   const [open, setOpen] = useState(false);
+  const failed = message.failed;
 
   return (
-    <div className={`message message-${message.role}`}>
+    <div
+      className={`message message-${message.role}${failed ? ' message-failed' : ''}`}
+      data-failed={failed ? 'true' : undefined}
+    >
       <div className="message-role">{message.role === 'user' ? 'You' : 'Kleio'}</div>
       {message.reasoning.length > 0 && (
         <div className="reasoning">
@@ -54,6 +66,25 @@ function MessageBubble({ message }: { message: UiMessage }): React.ReactNode {
           </span>
         )}
       </div>
+      {failed && (
+        // The failed marker and the Retry button live ON the message (stage 1.6
+        // item 6): the user message stays visible, says what went wrong, and
+        // offers to resend it. Retry does not add a copy — the core replays the
+        // message it already holds.
+        //
+        // NO `role="alert"` here on purpose: the error BANNER is the alert, and
+        // a second one would make `getByRole('alert')` ambiguous and put two
+        // live regions on screen for one failure. The marker is a label, read
+        // in place; `data-failed` on the bubble is what the tests and any CSS
+        // hook key off.
+        <div className="message-failure">
+          <span className="message-failed-marker">Failed</span>
+          <span className="message-failure-detail">{failed.message}</span>
+          <button type="button" className="retry" onClick={onRetry}>
+            Retry
+          </button>
+        </div>
+      )}
     </div>
   );
 }
@@ -93,6 +124,7 @@ function ErrorBanner({
 export function ChatView({
   state,
   onSend,
+  onRetry,
   onStop,
   onOpenSettings,
 }: ChatViewProps): React.ReactNode {
@@ -144,7 +176,7 @@ export function ChatView({
           </p>
         )}
         {state.messages.map((message) => (
-          <MessageBubble key={message.id} message={message} />
+          <MessageBubble key={message.id} message={message} onRetry={onRetry} />
         ))}
       </div>
 

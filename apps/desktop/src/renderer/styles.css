@@ -211,6 +211,58 @@ body {
 }
 
 /*
+ * The failed-turn marker (stage 1.6 item 6).
+ *
+ * A user message whose reply failed stays visible, marked, with a Retry button
+ * on it. The marker is a distinct box inside the bubble so it is readable
+ * without reading the message again, and it does NOT scroll: the bubble is not
+ * a scroller (the same rule item 5 established for `.reasoning`), so the
+ * button stays hittable — the item-4 failure mode, avoided a third time.
+ *
+ * `overflow-wrap: anywhere` is restated rather than inherited because the
+ * detail line carries a server message, which can be one long unbroken run
+ * (a URL, a stack line) with no break opportunity.
+ */
+.message-failure {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+  min-width: 0;
+}
+
+.message-failed-marker {
+  color: var(--danger);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  flex-shrink: 0;
+}
+
+.message-failure-detail {
+  color: var(--muted);
+  /* Restated, not inherited: see the block comment above. */
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+/* The Retry button. `flex-shrink: 0` keeps it on screen when the detail line
+   is long — a squeezed-out button is unhittable, which is what item 4 fixed. */
+.retry {
+  flex-shrink: 0;
+  background: none;
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  color: var(--accent);
+  cursor: pointer;
+  font-size: 12px;
+  padding: 2px 10px;
+}
+
+/*
  * The composer: the message box and the Send/Stop button.
  *
  * `flex-shrink: 0` is what keeps it on screen when the message list is long —

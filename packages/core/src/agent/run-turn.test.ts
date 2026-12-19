@@ -833,3 +833,114 @@ describe('runTurn event sequence (characterisation)', () => {
     expect(events.slice(6).map((event) => event.seq)).toEqual([0, 1, 2, 3, 4]);
   });
 });
+
+/**
+ * Stage 1.6 item 6 — a failed turn leaves no partial reply in the history; a
+ * STOPPED turn does.
+ *
+ * The rule, and why the two differ: a stop is the user's own doing, so the text
+ * the model had produced is real content and is kept (the existing pinned
+ * behaviour, asserted here too so the exception cannot be lost). An ERROR is
+ * not: a half reply sitting next to a user message the model is about to answer
+ * again would make the model see a conversation that never happened, so the
+ * history keeps the user message once and NO assistant message.
+ *
+ * The interesting case is a failure that lands AFTER some chunks: before this
+ * item `recordReply` stored whatever had accumulated, so a stream that broke
+ * mid-reply persisted a truncated assistant message.
+ */
+describe('runTurn failed vs stopped (item 6)', () => {
+  it('drops the partial reply when the stream FAILS after some chunks', async () => {
+    const client = createFakeModel({
+      textChunks: ['half a ', 'reply that '],
+      failWith: new ModelError('server-unreachable', 'Connection dropped mid-reply', true),
+      failAfterChunks: 2,
+    });
+    const history = createInMemoryHistory([{ role: 'user', content: 'go' }]);
+    const { events, emit } = collector();
+
+    const result = await runTurn({
+      client,
+      history,
+      model: 'fake-model',
+      ...base,
+      emit,
+      signal: new AbortController().signal,
+    });
+
+    expect(result).toBe('error');
+    // The deltas still reach the UI (the user saw text appear) …
+    expect(events.filter((event) => event.type === 'text-delta')).toHaveLength(2);
+    // … but nothing is stored and no completion is announced.
+    expect(history.snapshot()).toEqual([{ role: 'user', content: 'go' }]);
+    expect(history.snapshot().filter((message) => message.role === 'assistant')).toHaveLength(0);
+    expect(events.filter((event) => event.type === 'message-completed')).toHaveLength(0);
+  });
+
+  it('keeps the partial reply when the user STOPS mid-stream', async () => {
+    const controller = new AbortController();
+    const client = createFakeModel({
+      textChunks: ['one', 'two', 'three', 'four'],
+      chunkDelayMs: 5,
+    });
+    const history = createInMemoryHistory([{ role: 'user', content: 'go' }]);
+
+    const running = runTurn({
+      client,
+      history,
+      model: 'fake-model',
+      ...base,
+      emit: () => undefined,
+      signal: controller.signal,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 12));
+    controller.abort();
+    const result = await running;
+
+    expect(result).toBe('stopped');
+    // THE EXCEPTION, pinned: the partial text is the user's own doing and is
+    // real content, so it stays in the history.
+    const last = history.snapshot().at(-1);
+    expect(last?.role).toBe('assistant');
+    expect(last?.content.length).toBeGreaterThan(0);
+    // And the turn is not a failure: no error event was emitted.
+  });
+
+  it('a failure before the first chunk stores nothing either', async () => {
+    const client = createFakeModel({
+      failWith: new ModelError('model-loading', 'Model is loading', true),
+    });
+    const history = createInMemoryHistory([{ role: 'user', content: 'hi' }]);
+
+    const result = await runTurn({
+      client,
+      history,
+      model: 'fake-model',
+      ...base,
+      emit: () => undefined,
+      signal: new AbortController().signal,
+    });
+
+    expect(result).toBe('error');
+    expect(history.snapshot()).toEqual([{ role: 'user', content: 'hi' }]);
+  });
+
+  it('a successful turn still stores the full reply', async () => {
+    const client = createFakeModel({ textChunks: ['whole', ' reply'] });
+    const history = createInMemoryHistory([{ role: 'user', content: 'go' }]);
+
+    await runTurn({
+      client,
+      history,
+      model: 'fake-model',
+      ...base,
+      emit: () => undefined,
+      signal: new AbortController().signal,
+    });
+
+    expect(history.snapshot()).toEqual([
+      { role: 'user', content: 'go' },
+      { role: 'assistant', content: 'whole reply' },
+    ]);
+  });
+});

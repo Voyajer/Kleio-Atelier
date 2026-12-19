@@ -16,6 +16,14 @@ export interface FakeModelOptions {
   chunkDelayMs?: number;
   /** Fail with this on any call: listModels, detectContextSize and stream. */
   failWith?: ModelError;
+  /**
+   * Emit this many text chunks in `stream()` and THEN fail with `failWith`
+   * (stage 1.6 item 6): a stream that broke mid-reply, the case a failed turn
+   * must handle by dropping the partial text instead of persisting it. Without
+   * it a `failWith` throws before the first chunk, which cannot tell "dropped a
+   * partial reply" apart from "stored nothing because nothing arrived".
+   */
+  failAfterChunks?: number;
   /** Emit this many text chunks then hang until aborted. */
   hangAfterChunks?: number;
   usage?: StreamUsage;
@@ -57,6 +65,31 @@ export function createFakeModel(options: FakeModelOptions = {}): FakeModel {
       signal.addEventListener('abort', onAbort, { once: true });
     });
 
+  /**
+   * Yield chunks one at a time, honouring the delay and the abort signal, and
+   * stop after `limit`. ONE helper for both loops — the normal reply and the
+   * stream that breaks mid-reply (stage 1.6 item 6) — so the delay/abort
+   * handling cannot drift between them and `stream` stays readable.
+   *
+   * A closure over `deliveredChunks` rather than a return value because that
+   * count is what the tests assert about a stop. Declared after `sleep`, which
+   * it calls, so the reading order matches the call order.
+   */
+  const yieldChunks = async function* (
+    chunks: StreamChunk[],
+    limit: number,
+    signal: AbortSignal,
+  ): AsyncGenerator<StreamChunk, void> {
+    for (const [index, chunk] of chunks.entries()) {
+      if (index >= limit) return;
+      const delay = options.chunkDelayMs ?? 0;
+      if (delay > 0) await sleep(delay, signal);
+      if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+      deliveredChunks += 1;
+      yield chunk;
+    }
+  };
+
   return {
     requests,
     get deliveredChunks(): number {
@@ -82,26 +115,29 @@ export function createFakeModel(options: FakeModelOptions = {}): FakeModel {
     ): AsyncGenerator<StreamChunk, StreamUsage | undefined> {
       requests.push({ ...req, messages: [...req.messages] });
 
+      const chunks: StreamChunk[] = [
+        ...(options.reasoningChunks ?? []).map((text) => ({ kind: 'reasoning' as const, text })),
+        ...(options.textChunks ?? []).map((text) => ({ kind: 'text' as const, text })),
+      ];
+
+      // A stream that breaks MID-REPLY (stage 1.6 item 6) delivers some chunks
+      // and then fails. That is a different shape from a connection that never
+      // answered, so it is handled before the fail-before-first-chunk path
+      // below rather than sharing it.
+      if (options.failWith && options.failAfterChunks !== undefined) {
+        yield* yieldChunks(chunks, options.failAfterChunks, signal);
+        // Let the caller see the attempt before the failure lands.
+        await sleep(0, signal);
+        throw options.failWith;
+      }
+
       if (options.failWith) {
         // Let the caller see the connection attempt before the failure lands.
         await sleep(0, signal);
         throw options.failWith;
       }
 
-      const chunks: StreamChunk[] = [
-        ...(options.reasoningChunks ?? []).map((text) => ({ kind: 'reasoning' as const, text })),
-        ...(options.textChunks ?? []).map((text) => ({ kind: 'text' as const, text })),
-      ];
-
-      const limit = options.hangAfterChunks ?? chunks.length;
-      for (const [index, chunk] of chunks.entries()) {
-        if (index >= limit) break;
-        const delay = options.chunkDelayMs ?? 0;
-        if (delay > 0) await sleep(delay, signal);
-        if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
-        deliveredChunks += 1;
-        yield chunk;
-      }
+      yield* yieldChunks(chunks, options.hangAfterChunks ?? chunks.length, signal);
 
       if (options.hangAfterChunks !== undefined) {
         // Never finishes on its own; only the abort signal ends it.

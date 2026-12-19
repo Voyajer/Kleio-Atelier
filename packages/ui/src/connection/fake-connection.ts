@@ -21,8 +21,13 @@ export interface FakeConnectionOptions {
   replyChunks?: string[];
   /** Reasoning chunks emitted before the text. */
   reasoningChunks?: string[];
-  /** Emit an error event instead of a reply. */
-  failWith?: { code: ErrorCode; message: string };
+  /**
+   * Emit an error event instead of a reply. `afterChunks` (stage 1.6 item 6)
+   * emits that many text chunks FIRST, then fails: the shape of a reply that
+   * broke mid-stream, which is the case a failed turn must handle by dropping
+   * the partial text rather than persisting it.
+   */
+  failWith?: { code: ErrorCode; message: string; afterChunks?: number };
   /** Milliseconds between chunks. */
   chunkDelayMs?: number;
   /**
@@ -90,38 +95,30 @@ export function createFakeConnection(options: FakeConnectionOptions = {}): FakeC
       setTimeout(resolve, ms);
     });
 
-  const runReply = async (): Promise<void> => {
-    running = true;
-    let stopped = false;
-    abortCurrent = () => {
-      stopped = true;
-    };
+  /** The error half of a failed turn: an error event and nothing else. */
+  const emitFailure = (code: ErrorCode, message: string): void => {
+    emitFor({ type: 'error', code, message, retryable: true });
+  };
 
-    emitFor({ type: 'status', status: 'connecting' });
-
-    if (options.failWith) {
-      emitFor({
-        type: 'error',
-        code: options.failWith.code,
-        message: options.failWith.message,
-        retryable: true,
-      });
-      running = false;
-      abortCurrent = null;
-      return;
-    }
-
+  /**
+   * The success half: reasoning, then text, then the two closing events.
+   * `messageId` is the id the caller already announced, so the deltas and the
+   * completion agree on one message.
+   */
+  const emitReply = async (
+    messageId: string,
+    stopped: () => boolean,
+  ): Promise<{ text: string; stopped: boolean }> => {
     emitFor({ type: 'status', status: 'streaming' });
-    const messageId = `msg-${nextSeq()}`;
     let text = '';
 
     for (const chunk of options.reasoningChunks ?? []) {
-      if (stopped) break;
+      if (stopped()) break;
       await sleep(options.chunkDelayMs ?? 0);
       emitFor({ type: 'reasoning-delta', messageId, text: chunk });
     }
     for (const chunk of options.replyChunks ?? []) {
-      if (stopped) break;
+      if (stopped()) break;
       await sleep(options.chunkDelayMs ?? 0);
       text += chunk;
       emitFor({ type: 'text-delta', messageId, text: chunk });
@@ -131,15 +128,53 @@ export function createFakeConnection(options: FakeConnectionOptions = {}): FakeC
       type: 'message-completed',
       message: { id: messageId, role: 'assistant', content: text },
     });
+    return { text, stopped: stopped() };
+  };
+
+  const runReply = async (): Promise<void> => {
+    running = true;
+    let stopped = false;
+    abortCurrent = () => {
+      stopped = true;
+    };
+
+    emitFor({ type: 'status', status: 'connecting' });
+    const messageId = `msg-${nextSeq()}`;
+
+    // A failure AFTER some chunks is the mid-stream break (stage 1.6 item 6):
+    // the UI painted those chunks, so it must drop them when the turn fails,
+    // exactly as the core drops the partial reply from history.
+    const afterChunks = options.failWith?.afterChunks;
+    if (options.failWith && afterChunks !== undefined && afterChunks > 0) {
+      emitFor({ type: 'status', status: 'streaming' });
+      for (const chunk of (options.replyChunks ?? []).slice(0, afterChunks)) {
+        if (stopped) break;
+        await sleep(options.chunkDelayMs ?? 0);
+        emitFor({ type: 'text-delta', messageId, text: chunk });
+      }
+      if (!stopped) {
+        emitFailure(options.failWith.code, options.failWith.message);
+        running = false;
+        abortCurrent = null;
+        return;
+      }
+    } else if (options.failWith) {
+      emitFailure(options.failWith.code, options.failWith.message);
+      running = false;
+      abortCurrent = null;
+      return;
+    }
+
+    const reply = await emitReply(messageId, () => stopped);
     emitFor({
       type: 'turn-finished',
       messageId,
-      reason: stopped ? 'stopped' : 'done',
+      reason: reply.stopped ? 'stopped' : 'done',
       // Omitted entirely when the fake has no usage, so the "absent stays
       // absent" path is exercised by default.
       ...(options.usage ? { usage: options.usage } : {}),
     });
-    emitFor({ type: 'status', status: stopped ? 'stopped' : 'idle' });
+    emitFor({ type: 'status', status: reply.stopped ? 'stopped' : 'idle' });
 
     running = false;
     abortCurrent = null;

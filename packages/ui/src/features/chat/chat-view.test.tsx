@@ -13,44 +13,50 @@ function setup(options: Parameters<typeof createFakeConnection>[0] = {}) {
   return { connection, store };
 }
 
+/** Render a ChatView wired to a store, re-rendering on every state change. */
+function renderChat(
+  store: ChatStore,
+  handlers: { onSend?: (text: string) => void; onRetry?: () => void; onStop?: () => void } = {},
+) {
+  const onSend = handlers.onSend ?? (() => undefined);
+  const onRetry = handlers.onRetry ?? (() => undefined);
+  const onStop = handlers.onStop ?? (() => undefined);
+  const view = render(
+    <ChatView
+      state={store.getState()}
+      onSend={onSend}
+      onRetry={onRetry}
+      onStop={onStop}
+      onOpenSettings={() => undefined}
+    />,
+  );
+  const unsubscribe = store.subscribe((state) =>
+    view.rerender(
+      <ChatView
+        state={state}
+        onSend={onSend}
+        onRetry={onRetry}
+        onStop={onStop}
+        onOpenSettings={() => undefined}
+      />,
+    ),
+  );
+  return { view, unsubscribe: () => unsubscribe() };
+}
+
 describe('ChatView', () => {
   afterEach(cleanup);
 
   it('shows the empty state before anything is sent', () => {
     const { store } = setup();
-    render(
-      <ChatView
-        state={store.getState()}
-        onSend={() => undefined}
-        onStop={() => undefined}
-        onOpenSettings={() => undefined}
-      />,
-    );
+    renderChat(store);
     expect(screen.getByText(/No messages yet/)).toBeTruthy();
   });
 
   it('sends a message and streams the reply', async () => {
     const { store } = setup({ replyChunks: ['Hello', ' there'] });
     const onSend = vi.fn();
-
-    const view = render(
-      <ChatView
-        state={store.getState()}
-        onSend={onSend}
-        onStop={() => undefined}
-        onOpenSettings={() => undefined}
-      />,
-    );
-    const unsubscribe = store.subscribe((state) =>
-      view.rerender(
-        <ChatView
-          state={state}
-          onSend={onSend}
-          onStop={() => undefined}
-          onOpenSettings={() => undefined}
-        />,
-      ),
-    );
+    const { unsubscribe } = renderChat(store, { onSend });
 
     fireEvent.change(screen.getByLabelText('Message'), { target: { value: 'hi' } });
     fireEvent.click(screen.getByRole('button', { name: 'Send' }));
@@ -69,25 +75,7 @@ describe('ChatView', () => {
   it('shows Stop while a reply is running and calls onStop', async () => {
     const { store } = setup({ replyChunks: ['a', 'b'], chunkDelayMs: 20 });
     const onStop = vi.fn();
-
-    const view = render(
-      <ChatView
-        state={store.getState()}
-        onSend={() => undefined}
-        onStop={onStop}
-        onOpenSettings={() => undefined}
-      />,
-    );
-    const unsubscribe = store.subscribe((state) =>
-      view.rerender(
-        <ChatView
-          state={state}
-          onSend={() => undefined}
-          onStop={onStop}
-          onOpenSettings={() => undefined}
-        />,
-      ),
-    );
+    const { unsubscribe } = renderChat(store, { onStop });
 
     await store.send('go');
     expect(screen.getByRole('button', { name: 'Stop' })).toBeTruthy();
@@ -100,25 +88,7 @@ describe('ChatView', () => {
 
   it('keeps reasoning collapsed until it is opened', async () => {
     const { store } = setup({ reasoningChunks: ['secret thought'], replyChunks: ['answer'] });
-
-    const view = render(
-      <ChatView
-        state={store.getState()}
-        onSend={() => undefined}
-        onStop={() => undefined}
-        onOpenSettings={() => undefined}
-      />,
-    );
-    const unsubscribe = store.subscribe((state) =>
-      view.rerender(
-        <ChatView
-          state={state}
-          onSend={() => undefined}
-          onStop={() => undefined}
-          onOpenSettings={() => undefined}
-        />,
-      ),
-    );
+    const { unsubscribe } = renderChat(store);
 
     await store.send('go');
     await waitFor(() => {
@@ -137,25 +107,7 @@ describe('ChatView', () => {
     const { store } = setup({
       failWith: { code: 'server-unreachable', message: 'Cannot reach the server' },
     });
-
-    const view = render(
-      <ChatView
-        state={store.getState()}
-        onSend={() => undefined}
-        onStop={() => undefined}
-        onOpenSettings={() => undefined}
-      />,
-    );
-    const unsubscribe = store.subscribe((state) =>
-      view.rerender(
-        <ChatView
-          state={state}
-          onSend={() => undefined}
-          onStop={() => undefined}
-          onOpenSettings={() => undefined}
-        />,
-      ),
-    );
+    const { unsubscribe } = renderChat(store);
 
     await store.send('hi');
     await waitFor(() => {
@@ -172,6 +124,7 @@ describe('ChatView', () => {
       <ChatView
         state={store.getState()}
         onSend={() => undefined}
+        onRetry={() => undefined}
         onStop={() => undefined}
         onOpenSettings={onOpenSettings}
       />,
@@ -209,24 +162,7 @@ describe('ChatView reasoning wrapping (item 5)', () => {
    */
   async function withReasoning(reasoningChunks: string[]) {
     const { store } = setup({ reasoningChunks, replyChunks: ['answer'] });
-    const view = render(
-      <ChatView
-        state={store.getState()}
-        onSend={() => undefined}
-        onStop={() => undefined}
-        onOpenSettings={() => undefined}
-      />,
-    );
-    const unsubscribe = store.subscribe((state) =>
-      view.rerender(
-        <ChatView
-          state={state}
-          onSend={() => undefined}
-          onStop={() => undefined}
-          onOpenSettings={() => undefined}
-        />,
-      ),
-    );
+    const { unsubscribe } = renderChat(store);
     await store.send('go');
     await waitFor(() => {
       expect(screen.getByRole('button', { name: 'Show reasoning' })).toBeTruthy();
@@ -294,6 +230,95 @@ describe('ChatView reasoning wrapping (item 5)', () => {
     const scroller = document.querySelector('.messages');
     expect(scroller).toBeTruthy();
     expect(scroller?.contains(body)).toBe(true);
+    unsubscribe();
+  });
+});
+
+/**
+ * Stage 1.6 item 6 — the failed turn, in the view.
+ *
+ * The requirements this layer owns: the user message whose reply failed stays
+ * VISIBLE, carries a "failed" marker, and has a Retry button on it that calls
+ * the retry path. Nothing here decides what the history holds — that is the
+ * store's and the core's job — so these tests assert the DOM and the callback.
+ */
+describe('ChatView failed turn (item 6)', () => {
+  afterEach(cleanup);
+
+  /** A connection whose first turn streams one chunk and then fails. */
+  function failingStore(): ChatStore {
+    const connection = createFakeConnection({
+      replyChunks: ['Hello', ' there'],
+      failWith: { code: 'server-unreachable', message: 'Connection dropped', afterChunks: 1 },
+    });
+    const store = new ChatStore(connection, { agentId: 'main', chatId: 'chat-1' });
+    store.attach();
+    return store;
+  }
+
+  it('renders the failed marker on the user message and a Retry button', async () => {
+    const store = failingStore();
+    const { unsubscribe } = renderChat(store);
+
+    await store.send('hi');
+    await waitFor(() => {
+      expect(screen.getByText('Failed')).toBeTruthy();
+    });
+
+    // The marker is on the USER's bubble, and the message is still visible.
+    const bubble = screen.getByText('hi').closest('.message');
+    expect(bubble?.className).toContain('message-failed');
+    expect(bubble?.getAttribute('data-failed')).toBe('true');
+    // The Retry button is on the message itself.
+    const retry = screen.getByRole('button', { name: 'Retry' });
+    expect(bubble?.contains(retry)).toBe(true);
+    // And the global banner still shows the error too.
+    expect(screen.getByRole('alert')).toBeTruthy();
+    unsubscribe();
+  });
+
+  it('the Retry button calls the retry path', async () => {
+    const store = failingStore();
+    const onRetry = vi.fn();
+    const { unsubscribe } = renderChat(store, { onRetry });
+
+    await store.send('hi');
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(onRetry).toHaveBeenCalledOnce();
+    unsubscribe();
+  });
+
+  it('the partial assistant text is not left on screen after a failure', async () => {
+    // The UI painted "half" before the turn failed. The core does not persist
+    // it, so the view must not keep it either.
+    const store = failingStore();
+    const { unsubscribe } = renderChat(store);
+
+    await store.send('hi');
+    await waitFor(() => {
+      expect(screen.getByText('Failed')).toBeTruthy();
+    });
+
+    expect(screen.queryByText('half')).toBeNull();
+    expect(store.getState().messages.map((message) => message.role)).toEqual(['user']);
+    unsubscribe();
+  });
+
+  it('shows no failed marker after a successful reply', async () => {
+    const { store } = setup({ replyChunks: ['all good'] });
+    const { unsubscribe } = renderChat(store);
+
+    await store.send('hi');
+    await waitFor(() => {
+      expect(screen.getByText('all good')).toBeTruthy();
+    });
+
+    expect(screen.queryByText('Failed')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
     unsubscribe();
   });
 });
