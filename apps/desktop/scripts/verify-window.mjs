@@ -1019,20 +1019,36 @@ async function checkRealChat(send, baseUrl, model) {
   await typeInto(send, 'textarea', null, 'Reply with one short sentence.');
   await pressEnter(send);
 
+  // Remember where THIS turn starts, so the reply reported is this turn's and
+  // not one left over from an earlier run against another server.
+  const beforeSend = await state(send);
+  const lastAssistant = beforeSend.messages.reduce(
+    (last, message, index) => (message.role === 'assistant' ? index : last),
+    -1,
+  );
+
   // Wait for the turn to finish. A real server can take a while on a cold model,
   // so this polls for a terminal state rather than sleeping a fixed time.
+  //
+  // The status is part of the condition, not just "an assistant message exists":
+  // the reply streams in deltas, so a check that stops at the first non-empty
+  // bubble reads a PARTIAL reply as the answer. That is how this check once
+  // reported the previous run's fake-server reply as the real server's answer.
   let current = await state(send);
   for (let attempt = 0; attempt < 120; attempt += 1) {
-    const finished = current.messages.some(
-      (m) => m.role === 'assistant' && (m.content?.length ?? 0) > 0,
-    );
+    const finished =
+      current.status !== 'Replying…' &&
+      current.status !== 'Connecting…' &&
+      current.messages
+        .slice(lastAssistant + 1)
+        .some((m) => m.role === 'assistant' && (m.content?.length ?? 0) > 0);
     const failed = current.messages.some((m) => m.failed === true);
     if (finished || failed) break;
     await sleep(1000);
     current = await state(send);
   }
 
-  const assistant = current.messages.filter((m) => m.role === 'assistant');
+  const assistant = current.messages.slice(lastAssistant + 1).filter((m) => m.role === 'assistant');
   const last = assistant[assistant.length - 1];
   const shot = await screenshot(send, 'real-chat');
 
