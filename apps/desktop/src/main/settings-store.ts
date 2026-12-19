@@ -58,13 +58,18 @@ export function loadSettings(filePath: string): SettingsFileResult {
     return { kind: 'problem', problem: loaded.settingsProblem };
   }
 
-  // Reconstruct the live config; the persisted shape is a strict subset.
+  // Reconstruct the live config; the persisted shape is a strict subset. The
+  // legacy `contextSize` key was already migrated to `contextSizeOverride` by
+  // `toConnectionConfig` (decision 005), so an old file keeps its value here
+  // rather than losing it to Zod's unknown-key stripping.
   const persisted = loaded.settings;
   const config: ConnectionConfig = {
     provider: { ...persisted.provider },
     model: persisted.model,
     ...(persisted.temperature !== undefined ? { temperature: persisted.temperature } : {}),
-    ...(persisted.contextSize !== undefined ? { contextSize: persisted.contextSize } : {}),
+    ...(persisted.contextSizeOverride !== undefined
+      ? { contextSizeOverride: persisted.contextSizeOverride }
+      : {}),
     ...(persisted.idleTimeoutSeconds !== undefined
       ? { idleTimeoutSeconds: persisted.idleTimeoutSeconds }
       : {}),

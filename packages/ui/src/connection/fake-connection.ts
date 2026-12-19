@@ -160,7 +160,11 @@ export function createFakeConnection(options: FakeConnectionOptions = {}): FakeC
         provider: { ...persisted.provider },
         model: persisted.model,
         ...(persisted.temperature !== undefined ? { temperature: persisted.temperature } : {}),
-        ...(persisted.contextSize !== undefined ? { contextSize: persisted.contextSize } : {}),
+        // Only a manual override survives the file; a detected size is probe
+        // output and is never persisted (stage 1.6 item 2).
+        ...(persisted.contextSizeOverride !== undefined
+          ? { contextSizeOverride: persisted.contextSizeOverride }
+          : {}),
         ...(persisted.idleTimeoutSeconds !== undefined
           ? { idleTimeoutSeconds: persisted.idleTimeoutSeconds }
           : {}),

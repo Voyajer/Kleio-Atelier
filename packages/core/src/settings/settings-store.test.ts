@@ -18,7 +18,7 @@ const FULL_CONFIG: ConnectionConfig = {
   },
   model: 'qwen3',
   temperature: 0.7,
-  contextSize: 8192,
+  contextSizeOverride: 8192,
   idleTimeoutSeconds: 300,
 };
 
@@ -33,7 +33,7 @@ describe('toConnectionConfig', () => {
       },
       model: 'qwen3',
       temperature: 0.7,
-      contextSize: 8192,
+      contextSizeOverride: 8192,
       idleTimeoutSeconds: 300,
     });
 
@@ -42,7 +42,7 @@ describe('toConnectionConfig', () => {
       expect(result.settings.provider.baseUrl).toBe('http://localhost:8888/v1');
       expect(result.settings.model).toBe('qwen3');
       expect(result.settings.temperature).toBe(0.7);
-      expect(result.settings.contextSize).toBe(8192);
+      expect(result.settings.contextSizeOverride).toBe(8192);
       expect(result.settings.idleTimeoutSeconds).toBe(300);
     }
   });
@@ -152,7 +152,7 @@ describe('toPersistedConfig', () => {
     expect(persisted.provider.baseUrl).toBe('http://localhost:8888/v1');
     expect(persisted.model).toBe('qwen3');
     expect(persisted.temperature).toBe(0.7);
-    expect(persisted.contextSize).toBe(8192);
+    expect(persisted.contextSizeOverride).toBe(8192);
     expect(persisted.idleTimeoutSeconds).toBe(300);
     // The whole point: no API key in the persisted shape.
     expect('apiKey' in persisted.provider).toBe(false);
@@ -170,8 +170,124 @@ describe('toPersistedConfig', () => {
     });
 
     expect(persisted.temperature).toBeUndefined();
-    expect(persisted.contextSize).toBeUndefined();
+    expect(persisted.contextSizeOverride).toBeUndefined();
     expect(persisted.idleTimeoutSeconds).toBeUndefined();
+  });
+});
+
+/**
+ * Stage 1.6 item 2. The bug this guards: one `contextSize` field on the config
+ * meant a value saved from the fake server (16384) looked like a user choice and
+ * beat the real server's 8192 forever. A context size is now persisted only as
+ * an override the user typed, and a detection is never written.
+ */
+describe('context size: persisted as an override only', () => {
+  const LEGACY_FILE = JSON.stringify({
+    provider: {
+      id: 'unsloth',
+      name: 'Unsloth Studio',
+      type: 'openai-compatible',
+      baseUrl: 'http://localhost:8888/v1',
+    },
+    model: 'qwen3',
+    contextSize: 16384,
+  });
+
+  it('migrates a file written before item 2, keeping its value as an override', () => {
+    const result = toConnectionConfig(LEGACY_FILE);
+    expect('settings' in result).toBe(true);
+    if ('settings' in result) {
+      // Not silently dropped by Zod's unknown-key stripping, and not invented:
+      // the number the user's file had is still there.
+      expect(result.settings.contextSizeOverride).toBe(16384);
+      expect('contextSize' in result.settings).toBe(false);
+    }
+  });
+
+  it('never writes a detected context size into the file', () => {
+    // A config the core holds has no override field for "detected"; the only
+    // way a size reaches disk is a manual one.
+    const persisted = toPersistedConfig({
+      provider: FULL_CONFIG.provider,
+      model: 'qwen3',
+    });
+    const raw = serialiseSettings(persisted);
+
+    expect(raw).not.toContain('contextSize');
+    expect(raw).not.toContain('detectedContextSize');
+    expect(raw).not.toContain('16384');
+    expect(raw).not.toContain('8192');
+  });
+
+  it('round-trips: no override typed means no context size in the file at all', () => {
+    const text = serialiseSettings(
+      toPersistedConfig({ provider: FULL_CONFIG.provider, model: 'qwen3', temperature: 0.7 }),
+    );
+    const reloaded = toConnectionConfig(text);
+
+    expect('settings' in reloaded).toBe(true);
+    if ('settings' in reloaded) {
+      expect(reloaded.settings.contextSizeOverride).toBeUndefined();
+    }
+  });
+
+  it('round-trips: a typed override survives, and stays an override', () => {
+    const text = serialiseSettings(toPersistedConfig(FULL_CONFIG));
+    const reloaded = toConnectionConfig(text);
+
+    expect('settings' in reloaded).toBe(true);
+    if ('settings' in reloaded) {
+      expect(reloaded.settings.contextSizeOverride).toBe(8192);
+      expect(text).toContain('contextSizeOverride');
+    }
+  });
+
+  /**
+   * Which key the user meant is not guessable, so a file with both is refused
+   * rather than resolved by whichever Zod happens to strip.
+   */
+  it('refuses a file that carries both the legacy and the new key', () => {
+    const result = toConnectionConfig(
+      JSON.stringify({
+        provider: FULL_CONFIG.provider,
+        model: 'qwen3',
+        contextSize: 16384,
+        contextSizeOverride: 8192,
+      }),
+    );
+
+    expect('settingsProblem' in result).toBe(true);
+    if ('settingsProblem' in result) {
+      expect(result.settingsProblem.code).toBe('invalid');
+      expect(result.settingsProblem.message).toContain('both');
+    }
+  });
+
+  it('still refuses a legacy file that also carries an API key', () => {
+    // The migration must not become a way past the key guard.
+    const result = toConnectionConfig(
+      JSON.stringify({
+        provider: { ...FULL_CONFIG.provider, apiKey: 'sk-leak' },
+        model: 'qwen3',
+        contextSize: 16384,
+      }),
+    );
+
+    expect('settingsProblem' in result).toBe(true);
+    if ('settingsProblem' in result) {
+      expect(result.settingsProblem.message).toContain('API key');
+    }
+  });
+
+  it('refuses a legacy context size that is not a positive whole number', () => {
+    for (const bad of [0, -5, 1.5]) {
+      const result = toConnectionConfig({
+        provider: FULL_CONFIG.provider,
+        model: 'qwen3',
+        contextSize: bad,
+      });
+      expect('settingsProblem' in result).toBe(true);
+    }
   });
 });
 

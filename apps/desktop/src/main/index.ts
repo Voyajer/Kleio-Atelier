@@ -58,8 +58,8 @@ function startupSettingsCommand(): Command {
           ...(loaded.config.temperature !== undefined
             ? { temperature: loaded.config.temperature }
             : {}),
-          ...(loaded.config.contextSize !== undefined
-            ? { contextSize: loaded.config.contextSize }
+          ...(loaded.config.contextSizeOverride !== undefined
+            ? { contextSizeOverride: loaded.config.contextSizeOverride }
             : {}),
           ...(loaded.config.idleTimeoutSeconds !== undefined
             ? { idleTimeoutSeconds: loaded.config.idleTimeoutSeconds }

@@ -1,11 +1,33 @@
 import { describe, expect, it } from 'vitest';
-import type { CommandResult, ConnectionConfig, ConnectionState, CoreEvent } from '@kleio/protocol';
+import {
+  connectionConfigSchema,
+  effectiveContextSize,
+  type CommandResult,
+  type ConnectionConfig,
+  type ConnectionState,
+  type CoreEvent,
+} from '@kleio/protocol';
 
 import { createAgentService } from './agent-service.js';
 import { createFakeModel } from './fake-model.js';
 import { ModelError } from '../model/client.js';
+import { toConnectionConfig } from '../settings/settings-store.js';
 
 const base = { agentId: 'main', chatId: 'chat-1' };
+
+/**
+ * What the fake model reports for a context size, and what the e2e fake server
+ * hard-codes. Different on purpose: the stale-override test needs a detected
+ * value that a wrongly-persisted 16384 would visibly beat.
+ */
+const DETECTED_FROM_REAL_SERVER = 8192;
+const STALE_FROM_OLD_FILE = 16384;
+
+/** Narrow a command result to the live connection config it carries. */
+function asConfig(result: CommandResult): ConnectionConfig | undefined {
+  const narrowed = asSettings(result).config;
+  return narrowed as ConnectionConfig | undefined;
+}
 
 /** Narrow a command result to the state shape, failing the test if it is not. */
 function asState(result: CommandResult): {
@@ -36,12 +58,13 @@ function asModels(result: CommandResult): { models: string[] } {
   return result;
 }
 
-function setup(options: { failWith?: ModelError; hang?: boolean } = {}) {
+function setup(options: { failWith?: ModelError; hang?: boolean; contextSize?: number } = {}) {
   const events: CoreEvent[] = [];
   const client = createFakeModel({
     textChunks: ['Hello', ' there'],
     ...(options.failWith ? { failWith: options.failWith } : {}),
     ...(options.hang ? { hangAfterChunks: 1 } : {}),
+    ...(options.contextSize === undefined ? {} : { contextSize: options.contextSize }),
   });
   const service = createAgentService({
     emit: (event) => events.push(event),
@@ -245,7 +268,7 @@ describe('agent service', () => {
           },
           model: 'saved-model',
           temperature: 0.4,
-          contextSize: 4096,
+          contextSizeOverride: 4096,
         },
       },
     });
@@ -257,8 +280,80 @@ describe('agent service', () => {
       provider: { baseUrl: 'http://saved:1234/v1' },
       model: 'saved-model',
       temperature: 0.4,
-      contextSize: 4096,
+      contextSizeOverride: 4096,
     });
+  });
+
+  /**
+   * Stage 1.6 item 2, end to end at the unit level. The bug: a settings file
+   * saved while pointed at the fake server (n_ctx 16384) carried a flat
+   * `contextSize`, which loaded into the form as if the user had typed it and
+   * beat the real server's size forever. The old file must still load — as a
+   * MANUAL override — and clearing it must hand the effective size back to the
+   * server's own reading.
+   */
+  /**
+   * Stage 1.6 item 2, end to end at the unit level. The bug: a settings file
+   * saved while pointed at the fake server (n_ctx 16384) carried a flat
+   * `contextSize`, which loaded into the form as if the user had typed it and
+   * beat the real server's size forever.
+   *
+   * The file itself is loaded through `toConnectionConfig` (the same call the
+   * main process makes) and then handed to the core as `apply-settings` — which
+   * is exactly the order the app uses. Asserting the migration INSIDE the core
+   * would be asserting the wrong layer: by the time a command reaches the core
+   * the payload has already been through the store.
+   */
+  it('lets a detected size win once a stale manual override is cleared', async () => {
+    // The fake model reports 8192, like the in-repo llama.cpp fixture; the old
+    // file's 16384 is what the e2e fake server would have saved.
+    const { service } = setup({ contextSize: DETECTED_FROM_REAL_SERVER });
+
+    // The old file: a flat contextSize from a server that reported 16384.
+    const loaded = toConnectionConfig({
+      provider: {
+        id: 'unsloth',
+        name: 'Unsloth Studio',
+        type: 'openai-compatible',
+        baseUrl: 'http://real:8888/v1',
+      },
+      model: 'qwen3',
+      contextSize: STALE_FROM_OLD_FILE,
+    });
+    expect('settings' in loaded).toBe(true);
+    if (!('settings' in loaded)) throw new Error('the old file must still load');
+    await service.handle({ ...base, type: 'apply-settings', result: loaded });
+
+    const staleConfig = asConfig(await service.handle({ ...base, type: 'get-connection' }));
+    // Still reported as a MANUAL override, not silently discarded.
+    expect(staleConfig?.contextSizeOverride).toBe(STALE_FROM_OLD_FILE);
+    // The stale value is the effective one until the user clears it: that is the
+    // bug's starting point, stated rather than hidden.
+    expect(effectiveContextSize(staleConfig, DETECTED_FROM_REAL_SERVER)).toBe(STALE_FROM_OLD_FILE);
+
+    // The probe of the real server reports a DIFFERENT size. `test-connection`
+    // returns the settings shape ({config, state}), not the state shape.
+    const probe = await service.handle({ ...base, type: 'test-connection' });
+    const detected = asSettings(probe).state.detectedContextSize;
+    expect(detected).toBe(DETECTED_FROM_REAL_SERVER);
+    expect(detected).not.toBe(STALE_FROM_OLD_FILE);
+
+    // The user clicks "Use detected": the override is gone, everything else kept.
+    const withoutOverride = connectionConfigSchema.parse({
+      provider: {
+        id: 'unsloth',
+        name: 'Unsloth Studio',
+        type: 'openai-compatible',
+        baseUrl: 'http://real:8888/v1',
+      },
+      model: 'qwen3',
+    });
+    expect(withoutOverride.contextSizeOverride).toBeUndefined();
+    await service.handle({ ...base, type: 'set-connection', config: withoutOverride });
+    const cleared = asConfig(await service.handle({ ...base, type: 'get-connection' }));
+    expect(cleared?.contextSizeOverride).toBeUndefined();
+    // THE regression: the real server's size is now what is used.
+    expect(effectiveContextSize(cleared, detected)).toBe(DETECTED_FROM_REAL_SERVER);
   });
 
   it('keeps the defaults and emits settings-load-failed for a corrupt file', async () => {

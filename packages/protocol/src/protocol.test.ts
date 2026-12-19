@@ -7,6 +7,8 @@ import {
   commandSchema,
   connectionConfigSchema,
   coreEventSchema,
+  effectiveContextSize,
+  migrateLegacyContextSize,
   persistedConfigSchema,
   rpcRequestSchema,
   rpcResponseSchema,
@@ -155,7 +157,8 @@ describe('connection config', () => {
       model: 'qwen3',
     });
     expect(config.temperature).toBeUndefined();
-    expect(config.contextSize).toBeUndefined();
+    // No manual override: the effective size is whatever the probe detects.
+    expect(config.contextSizeOverride).toBeUndefined();
     // The live config schema carries NO apiKey field either (stage 1.5 item 2):
     // the key lives in the keyring and reaches the core out-of-band.
     expect('apiKey' in config.provider).toBe(false);
@@ -177,7 +180,7 @@ describe('connection config', () => {
     expect('apiKey' in config.provider).toBe(false);
   });
 
-  it('accepts temperature and context size when set', () => {
+  it('accepts temperature and a manual context-size override when set', () => {
     const config = connectionConfigSchema.parse({
       provider: {
         id: 'unsloth',
@@ -187,10 +190,49 @@ describe('connection config', () => {
       },
       model: 'qwen3',
       temperature: 0.7,
-      contextSize: 8192,
+      contextSizeOverride: 8192,
     });
     expect(config.temperature).toBe(0.7);
-    expect(config.contextSize).toBe(8192);
+    expect(config.contextSizeOverride).toBe(8192);
+  });
+
+  /**
+   * Stage 1.6 item 2. The old schema had one `contextSize` field that a probe
+   * could fill in and a user could type into, so a stale value saved from one
+   * server overrode the next one forever. The field is now explicitly an
+   * OVERRIDE, and the legacy name is not a schema field at all.
+   */
+  it('has no legacy contextSize field on the live config', () => {
+    const config = connectionConfigSchema.parse({
+      provider: {
+        id: 'unsloth',
+        name: 'Unsloth',
+        type: 'openai-compatible',
+        baseUrl: 'http://localhost:8888/v1',
+      },
+      model: 'qwen3',
+      contextSize: 16384,
+    });
+    // Zod strips it, so it can never reappear as a live value.
+    expect('contextSize' in config).toBe(false);
+    expect(config.contextSizeOverride).toBeUndefined();
+  });
+
+  it('rejects a non-positive or fractional context-size override', () => {
+    for (const bad of [0, -1, 1.5]) {
+      expect(() =>
+        connectionConfigSchema.parse({
+          provider: {
+            id: 'unsloth',
+            name: 'Unsloth',
+            type: 'openai-compatible',
+            baseUrl: 'http://localhost:8888/v1',
+          },
+          model: 'qwen3',
+          contextSizeOverride: bad,
+        }),
+      ).toThrow();
+    }
   });
 
   it('rejects an out-of-range temperature', () => {
@@ -220,13 +262,34 @@ describe('persisted config', () => {
       },
       model: 'qwen3',
       temperature: 0.7,
-      contextSize: 8192,
+      contextSizeOverride: 8192,
     });
 
     expect(parsed.provider.baseUrl).toBe('http://localhost:8888/v1');
     expect(parsed.model).toBe('qwen3');
+    expect(parsed.contextSizeOverride).toBe(8192);
     // The persisted shape must never carry a key (DESIGN.md section 4).
     expect('apiKey' in parsed.provider).toBe(false);
+  });
+
+  /**
+   * The persisted shape alone STRIPS a legacy `contextSize` — which is exactly
+   * why the stores migrate explicitly instead of relying on Zod (decision 005).
+   * Without that step an old file would load with the user's value gone.
+   */
+  it('does not silently keep a legacy contextSize', () => {
+    const parsed = persistedConfigSchema.parse({
+      provider: {
+        id: 'unsloth',
+        name: 'Unsloth Studio',
+        type: 'openai-compatible',
+        baseUrl: 'http://localhost:8888/v1',
+      },
+      model: 'qwen3',
+      contextSize: 16384,
+    });
+    expect('contextSize' in parsed).toBe(false);
+    expect(parsed.contextSizeOverride).toBeUndefined();
   });
 
   it('strips an apiKey that a hand-edited file smuggles in', () => {
@@ -242,6 +305,96 @@ describe('persisted config', () => {
     });
 
     expect('apiKey' in parsed.provider).toBe(false);
+  });
+});
+
+/**
+ * Stage 1.6 item 2. Two rules that must not drift: the EFFECTIVE size is
+ * `override ?? detected`, and an old file's `contextSize` becomes an override
+ * through a real migration rather than being stripped by Zod.
+ */
+describe('context size: override versus detected', () => {
+  // NOT `as const`: a readonly object is not assignable to the mutable record
+  // the migration copies into.
+  const provider = {
+    id: 'unsloth',
+    name: 'Unsloth Studio',
+    type: 'openai-compatible',
+    baseUrl: 'http://localhost:8888/v1',
+  };
+
+  /** A whole live config, so the helper is called the way real callers call it. */
+  function configWith(override?: number) {
+    return connectionConfigSchema.parse({
+      provider,
+      model: 'qwen3',
+      ...(override === undefined ? {} : { contextSizeOverride: override }),
+    });
+  }
+
+  it('uses the detected size when there is no override', () => {
+    expect(effectiveContextSize(configWith(), 8192)).toBe(8192);
+  });
+
+  it('uses the override when the user typed one, even if a size was detected', () => {
+    // THE regression: a stale 16384 saved from the fake server must not beat
+    // the 8192 the real server reports — but only while it is still an override.
+    expect(effectiveContextSize(configWith(16384), 8192)).toBe(16384);
+    expect(effectiveContextSize(configWith(), 8192)).toBe(8192);
+  });
+
+  it('has nothing to use when there is neither an override nor a detection', () => {
+    expect(effectiveContextSize(configWith(), undefined)).toBeUndefined();
+    expect(effectiveContextSize(undefined, undefined)).toBeUndefined();
+  });
+
+  /**
+   * A whole persisted FILE, the way `toConnectionConfig` receives it. Built here
+   * rather than by spreading the provider: the payload is the file's top level,
+   * so the provider belongs inside it.
+   */
+  function legacyFile(extra: Record<string, unknown> = {}): Record<string, unknown> {
+    return { provider, model: 'qwen3', ...extra };
+  }
+
+  it('migrates a legacy contextSize into an override', () => {
+    const migrated = migrateLegacyContextSize(legacyFile({ contextSize: 16384 }));
+    expect(migrated.ok).toBe(true);
+    if (migrated.ok) {
+      // The legacy key is gone and the value now sits under the new name, so it
+      // parses under the CURRENT schema — the old file keeps working instead of
+      // losing its number to Zod's unknown-key stripping.
+      const record = migrated.value as Record<string, unknown>;
+      expect('contextSize' in record).toBe(false);
+      expect(record.contextSizeOverride).toBe(16384);
+      const parsed = persistedConfigSchema.parse(migrated.value);
+      expect(parsed.contextSizeOverride).toBe(16384);
+    }
+  });
+
+  it('leaves a current file untouched', () => {
+    const migrated = migrateLegacyContextSize(legacyFile());
+    expect(migrated.ok).toBe(true);
+    if (migrated.ok) {
+      expect(migrated.value).toEqual(legacyFile());
+    }
+  });
+
+  /**
+   * Which key the user meant is not something to guess. Zod would strip the
+   * unknown one and pick a winner by accident; the migration refuses instead.
+   */
+  it('refuses a file that carries both keys', () => {
+    const migrated = migrateLegacyContextSize(
+      legacyFile({ contextSize: 16384, contextSizeOverride: 8192 }),
+    );
+    expect(migrated.ok).toBe(false);
+  });
+
+  it('passes non-object payloads through so the schema reports them', () => {
+    expect(migrateLegacyContextSize('not an object').ok).toBe(true);
+    expect(migrateLegacyContextSize(null).ok).toBe(true);
+    expect(migrateLegacyContextSize([1, 2]).ok).toBe(true);
   });
 });
 

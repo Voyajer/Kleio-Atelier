@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import {
   IDLE_TIMEOUT_DEFAULT_SECONDS,
   IDLE_TIMEOUT_MAX_SECONDS,
   IDLE_TIMEOUT_MIN_SECONDS,
+  effectiveContextSize,
   type ConnectionConfig,
   type ConnectionState,
 } from '@kleio/protocol';
@@ -47,12 +48,19 @@ export interface SettingsFormProps {
   onClose: () => void;
 }
 
-/** What the form holds while the user is typing. Empty string means "not set". */
+/**
+ * What the form holds while the user is typing. Empty string means "not set".
+ *
+ * `contextSizeOverride` is named for what it is: a value the USER typed. The
+ * detected size is not part of the draft at all — it comes from the probe props
+ * on every render, so a detection can never be mistaken for a typed value
+ * (stage 1.6 item 2, decision 005).
+ */
 export interface Draft {
   baseUrl: string;
   model: string;
   temperature: string;
-  contextSize: string;
+  contextSizeOverride: string;
   idleTimeoutSeconds: string;
 }
 
@@ -60,7 +68,7 @@ const EMPTY_DRAFT: Draft = {
   baseUrl: 'http://localhost:8888/v1',
   model: '',
   temperature: '',
-  contextSize: '',
+  contextSizeOverride: '',
   idleTimeoutSeconds: '',
 };
 
@@ -70,9 +78,77 @@ function toDraft(config: ConnectionConfig | undefined): Draft {
     baseUrl: config.provider.baseUrl,
     model: config.model,
     temperature: config.temperature === undefined ? '' : String(config.temperature),
-    contextSize: config.contextSize === undefined ? '' : String(config.contextSize),
+    contextSizeOverride:
+      config.contextSizeOverride === undefined ? '' : String(config.contextSizeOverride),
     idleTimeoutSeconds:
       config.idleTimeoutSeconds === undefined ? '' : String(config.idleTimeoutSeconds),
+  };
+}
+
+/**
+ * The manual context size a typed field stands for: undefined when the field is
+ * blank, not a whole number, or not positive. Blank means "use the detected
+ * size", which is the ABSENCE of an override, not a value of its own.
+ */
+export function parseContextSizeOverride(field: string): number | undefined {
+  if (field.trim().length === 0) return undefined;
+  const value = Number(field);
+  return Number.isInteger(value) && value > 0 ? value : undefined;
+}
+
+/** What the form says beside the context-size field. */
+export interface ContextSizePresentation {
+  /** Placeholder while the field is empty. */
+  placeholder: string;
+  /** True when a manual override is in force, so "Use detected" is offered. */
+  hasOverride: boolean;
+  /** "Detected: N" or "Using N (manual)" — never both, never ambiguous. */
+  status: string | undefined;
+  /** Only when an override is in force and nothing was detected. */
+  note: string | undefined;
+  /** The unchanged failure line: detection failed and nothing is masking it. */
+  failure: string | undefined;
+}
+
+/**
+ * Say plainly which number is in effect, and never blur the two together.
+ *
+ * Extracted from the component so the wording is testable on its own and the
+ * component's complexity stays inside the lint budget (stage 1.6 item 2).
+ */
+export function contextSizePresentation(input: {
+  typed: number | undefined;
+  detected: number | undefined;
+  detectionFailed: boolean | undefined;
+}): ContextSizePresentation {
+  const { typed, detected, detectionFailed } = input;
+  const hasOverride = typed !== undefined;
+  const effective = effectiveContextSize(
+    hasOverride ? { contextSizeOverride: typed } : undefined,
+    detected,
+  );
+
+  return {
+    placeholder: detected === undefined ? 'not detected, type it' : `detected: ${detected}`,
+    hasOverride,
+    status: hasOverride
+      ? `Using ${effective} (manual)`
+      : detected !== undefined
+        ? `Detected: ${detected}`
+        : undefined,
+    note:
+      hasOverride && detected === undefined
+        ? detectionFailed === true
+          ? "Couldn't detect the context size, so the manual value is all there is. Clear it to go back to detection."
+          : 'No value detected yet. Clearing the manual value uses whatever the server reports.'
+        : undefined,
+    // Shown only when nothing was detected AND no override is masking it, so
+    // "the probe reached the server and read no size" stays distinguishable
+    // from "no probe yet" (decision 005).
+    failure:
+      hasOverride || detected !== undefined || detectionFailed !== true
+        ? undefined
+        : "Couldn't detect the context size. Enter it manually.",
   };
 }
 
@@ -96,9 +172,11 @@ export function draftToConfig(draft: Draft): ConnectionConfig {
     config.temperature = temperature;
   }
 
-  const contextSize = Number(draft.contextSize);
-  if (draft.contextSize.trim().length > 0 && Number.isInteger(contextSize) && contextSize > 0) {
-    config.contextSize = contextSize;
+  // An empty field means "use the detected size", so NO override is written at
+  // all — saving never invents one, and never writes a detected value (item 2).
+  const contextSizeOverride = parseContextSizeOverride(draft.contextSizeOverride);
+  if (contextSizeOverride !== undefined) {
+    config.contextSizeOverride = contextSizeOverride;
   }
 
   // Idle timeout: whole seconds inside the protocol's bounds. Blank, non-numeric
@@ -137,15 +215,10 @@ export function SettingsForm({
   const [draft, setDraft] = useState<Draft>(() => toDraft(config));
   const [message, setMessage] = useState<string | undefined>(undefined);
 
-  // Pick up a detected context size once, but never overwrite what was typed.
-  useEffect(() => {
-    if (detectedContextSize === undefined) return;
-    setDraft((previous) =>
-      previous.contextSize.length > 0
-        ? previous
-        : { ...previous, contextSize: String(detectedContextSize) },
-    );
-  }, [detectedContextSize]);
+  // No effect fills the context-size field from the probe. That was the bug:
+  // a stale persisted value counted as "typed" and beat the real server for
+  // ever. The field holds ONLY what the user typed, and the detected value is
+  // shown beside it (below) through `effectiveContextSize`.
 
   const set = (field: keyof Draft, value: string): void =>
     setDraft((previous) => ({ ...previous, [field]: value }));
@@ -159,21 +232,12 @@ export function SettingsForm({
    */
   const probedModels = connectionState?.models ?? [];
   const probedModelCount = connectionState ? probedModels.length : undefined;
-  const contextSizePlaceholder =
-    detectedContextSize === undefined
-      ? 'not detected, type it'
-      : `detected: ${detectedContextSize}`;
 
-  /**
-   * One line describing the context size the probe found, or a clear
-   * "couldn't detect" state when it did not.
-   */
-  const detectionHint =
-    detectedContextSize !== undefined
-      ? undefined
-      : contextSizeDetectionFailed === true
-        ? "Couldn't detect the context size. Enter it manually."
-        : undefined;
+  const contextSize = contextSizePresentation({
+    typed: parseContextSizeOverride(draft.contextSizeOverride),
+    detected: detectedContextSize,
+    detectionFailed: contextSizeDetectionFailed,
+  });
 
   const save = (): void => {
     if (draft.baseUrl.trim().length === 0) {
@@ -286,14 +350,30 @@ export function SettingsForm({
 
         <label>
           Context size
+          {/* The field is the MANUAL override, labelled as such: a number here
+              is what the user typed, never what a probe read (decision 005). */}
           <input
-            value={draft.contextSize}
-            onChange={(event) => set('contextSize', event.target.value)}
-            placeholder={contextSizePlaceholder}
+            value={draft.contextSizeOverride}
+            onChange={(event) => set('contextSizeOverride', event.target.value)}
+            placeholder={contextSize.placeholder}
             inputMode="numeric"
           />
+          {/* "Use detected" drops the manual override so the detected value is
+              the effective one again. Enabled whenever an override exists, even
+              with nothing detected: dropping a stale manual value is the point,
+              and saying the detected size is unknown is more honest than
+              leaving it looking in force (decision 005). */}
+          <button
+            type="button"
+            disabled={!contextSize.hasOverride}
+            onClick={() => set('contextSizeOverride', '')}
+          >
+            Use detected
+          </button>
         </label>
-        {detectionHint && <p className="settings-hint">{detectionHint}</p>}
+        {contextSize.status && <p className="settings-hint">{contextSize.status}</p>}
+        {contextSize.note && <p className="settings-hint">{contextSize.note}</p>}
+        {contextSize.failure && <p className="settings-hint">{contextSize.failure}</p>}
         {probedModelCount !== undefined && (
           <p className="settings-hint">{`The server listed ${probedModelCount} model${
             probedModelCount === 1 ? '' : 's'

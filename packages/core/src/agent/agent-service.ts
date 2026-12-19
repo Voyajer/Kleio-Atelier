@@ -283,8 +283,11 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         ...(loaded.settings.temperature !== undefined
           ? { temperature: loaded.settings.temperature }
           : {}),
-        ...(loaded.settings.contextSize !== undefined
-          ? { contextSize: loaded.settings.contextSize }
+        // A context size reaches the live config ONLY as a manual override
+        // (stage 1.6 item 2). A detected size lives on the connection state and
+        // is never persisted, so it can never override a real server.
+        ...(loaded.settings.contextSizeOverride !== undefined
+          ? { contextSizeOverride: loaded.settings.contextSizeOverride }
           : {}),
         ...(loaded.settings.idleTimeoutSeconds !== undefined
           ? { idleTimeoutSeconds: loaded.settings.idleTimeoutSeconds }

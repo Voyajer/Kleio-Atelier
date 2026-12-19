@@ -1,5 +1,6 @@
 import {
   connectionConfigSchema,
+  migrateLegacyContextSize,
   persistedConfigSchema,
   type ConnectionConfig,
   type PersistedConnectionConfig,
@@ -35,6 +36,11 @@ export type SettingsLoadResult =
  * Anything that fails validation — including a file that carries an `apiKey`
  * key — is treated as corrupt and reported as a problem, never thrown, so the
  * caller can start on the defaults and surface a notice.
+ *
+ * A file written before stage 1.6 item 2 carries `contextSize`; that value is
+ * MIGRATED to `contextSizeOverride` here (decision 005). Zod strips unknown
+ * keys, so without this step an old file would load with no context size at all
+ * and the user's saved value would silently vanish.
  */
 export function toConnectionConfig(raw: unknown): SettingsLoadResult {
   let parsed: unknown = raw;
@@ -51,24 +57,31 @@ export function toConnectionConfig(raw: unknown): SettingsLoadResult {
     }
   }
 
-  const result = persistedConfigSchema.safeParse(parsed);
-  if (!result.success) {
-    return {
-      settingsProblem: {
-        code: 'invalid',
-        message: result.error.issues.map((issue) => issue.message).join('; ') || 'Invalid settings',
-      },
-    };
-  }
-
   // A hand-edited file must never smuggle a key in. Zod's default object
   // behaviour STRIPS unknown keys, so a stray `apiKey` would otherwise be
   // silently accepted and then dropped; detect it in the raw text instead.
+  // This runs BEFORE migration so a file with both a key and a legacy context
+  // size is still refused.
   if (containsApiKey(parsed)) {
     return {
       settingsProblem: {
         code: 'invalid',
         message: 'The settings file must not contain an API key',
+      },
+    };
+  }
+
+  const migrated = migrateLegacyContextSize(parsed);
+  if (!migrated.ok) {
+    return { settingsProblem: { code: 'invalid', message: migrated.reason } };
+  }
+
+  const result = persistedConfigSchema.safeParse(migrated.value);
+  if (!result.success) {
+    return {
+      settingsProblem: {
+        code: 'invalid',
+        message: result.error.issues.map((issue) => issue.message).join('; ') || 'Invalid settings',
       },
     };
   }
@@ -79,7 +92,9 @@ export function toConnectionConfig(raw: unknown): SettingsLoadResult {
       provider: { ...persisted.provider },
       model: persisted.model,
       ...(persisted.temperature !== undefined ? { temperature: persisted.temperature } : {}),
-      ...(persisted.contextSize !== undefined ? { contextSize: persisted.contextSize } : {}),
+      ...(persisted.contextSizeOverride !== undefined
+        ? { contextSizeOverride: persisted.contextSizeOverride }
+        : {}),
       ...(persisted.idleTimeoutSeconds !== undefined
         ? { idleTimeoutSeconds: persisted.idleTimeoutSeconds }
         : {}),
@@ -101,6 +116,11 @@ function containsApiKey(value: unknown): boolean {
 /**
  * The shape written to disk. Takes the live config the core holds and returns
  * only the persistable fields — never the API key.
+ *
+ * A context size is written ONLY when the user set an override (stage 1.6
+ * item 2). A detected size is a reading of one server, not a preference, so it
+ * is never persisted here: doing that is what let a stale 16384 from the fake
+ * server override the real server forever.
  */
 export function toPersistedConfig(config: ConnectionConfig): PersistedConnectionConfig {
   const persisted: PersistedConnectionConfig = {
@@ -113,7 +133,9 @@ export function toPersistedConfig(config: ConnectionConfig): PersistedConnection
     model: config.model,
   };
   if (config.temperature !== undefined) persisted.temperature = config.temperature;
-  if (config.contextSize !== undefined) persisted.contextSize = config.contextSize;
+  if (config.contextSizeOverride !== undefined) {
+    persisted.contextSizeOverride = config.contextSizeOverride;
+  }
   if (config.idleTimeoutSeconds !== undefined) {
     persisted.idleTimeoutSeconds = config.idleTimeoutSeconds;
   }

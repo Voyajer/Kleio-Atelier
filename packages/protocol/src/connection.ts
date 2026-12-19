@@ -29,14 +29,36 @@ export const IDLE_TIMEOUT_DEFAULT_SECONDS = 300;
  */
 export const PROBE_TIMEOUT_SECONDS = 10;
 
+/**
+ * A context window in tokens, as a user-typed override.
+ *
+ * Named so it cannot be confused with the probe's reading: this field exists
+ * ONLY because the user typed a value on purpose (stage 1.6 item 2). Absent
+ * means "use whatever the server reports" — see
+ * {@link effectiveContextSize}. It is never written from a detection.
+ */
+export const contextSizeOverrideSchema = z.number().int().positive();
+
+/**
+ * The legacy field name (stage 1.5 …1.6 item 1) that meant "a context window
+ * in tokens" without saying whether the user chose it or a probe filled it in.
+ * Old settings files on disk carry it, so it is migrated to
+ * `contextSizeOverride` on load — see `migrateLegacyContextSize`.
+ */
+export const LEGACY_CONTEXT_SIZE_KEY = 'contextSize';
+
 export const connectionConfigSchema = z.object({
   provider: providerSettingsSchema,
   /** Model identifier sent to the server. Empty until the user picks one. */
   model: z.string(),
   /** Omitted when blank so the server default applies. */
   temperature: z.number().min(0).max(2).optional(),
-  /** Context window in tokens. Detected where possible, otherwise typed by hand. */
-  contextSize: z.number().int().positive().optional(),
+  /**
+   * Manual override for the context window, in tokens. Present only when the
+   * user typed it; absent means "use the detected size". A detected value lives
+   * on the connection STATE (`detectedContextSize`) and is never persisted.
+   */
+  contextSizeOverride: contextSizeOverrideSchema.optional(),
   /**
    * Seconds of silence allowed before a streaming response is considered
    * stalled (stage 1.5 item 4). The timer RESETS on every chunk, so a slow but
@@ -71,7 +93,8 @@ export const persistedConfigSchema = z.object({
   provider: persistedProviderSchema,
   model: z.string(),
   temperature: z.number().min(0).max(2).optional(),
-  contextSize: z.number().int().positive().optional(),
+  /** See `contextSizeOverride` on the live config: manual only, never detected. */
+  contextSizeOverride: contextSizeOverrideSchema.optional(),
   idleTimeoutSeconds: z
     .number()
     .int()
@@ -79,6 +102,55 @@ export const persistedConfigSchema = z.object({
     .max(IDLE_TIMEOUT_MAX_SECONDS)
     .optional(),
 });
+
+/**
+ * The context window a request should use: the user's manual override if there
+ * is one, otherwise whatever the last probe detected.
+ *
+ * THIS IS THE ONLY PLACE THAT RULE IS WRITTEN (decision 005). Every consumer
+ * that needs an effective context size calls this, so the precedence cannot
+ * drift between the settings form, the core and the UI store. `detected` is the
+ * caller's own reading — this helper never reaches for the network.
+ */
+export function effectiveContextSize(
+  config: { contextSizeOverride?: number | undefined } | undefined,
+  detected: number | undefined,
+): number | undefined {
+  return config?.contextSizeOverride ?? detected;
+}
+
+/**
+ * Migrate a persisted payload that may still carry the legacy `contextSize`
+ * key into the current shape, where a context size is only ever an override.
+ *
+ * The legacy value is kept as an override rather than dropped, because we cannot
+ * know whether the user typed it or an older build filled it in from a probe;
+ * keeping it and labelling it manual is both reversible and visible (decision
+ * 005). A payload with BOTH keys is an error, not a coin toss.
+ *
+ * Returns the input unchanged when there is nothing to migrate.
+ */
+export function migrateLegacyContextSize(
+  payload: unknown,
+): { ok: true; value: unknown } | { ok: false; reason: string } {
+  if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) {
+    return { ok: true, value: payload };
+  }
+  const record: Record<string, unknown> = { ...(payload as Record<string, unknown>) };
+  const legacy = record[LEGACY_CONTEXT_SIZE_KEY];
+  if (legacy === undefined) {
+    return { ok: true, value: record };
+  }
+  delete record[LEGACY_CONTEXT_SIZE_KEY];
+  if (record.contextSizeOverride !== undefined) {
+    return {
+      ok: false,
+      reason: 'The settings file has both contextSize and contextSizeOverride; remove one',
+    };
+  }
+  record.contextSizeOverride = legacy;
+  return { ok: true, value: record };
+}
 
 export const connectionStateSchema = z.object({
   /** True when the last probe reached the server. */

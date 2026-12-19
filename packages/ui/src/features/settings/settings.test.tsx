@@ -3,7 +3,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { IDLE_TIMEOUT_MAX_SECONDS, IDLE_TIMEOUT_MIN_SECONDS } from '@kleio/protocol';
 
-import { draftToConfig, SettingsForm, type Draft } from './SettingsForm.js';
+import {
+  contextSizePresentation,
+  draftToConfig,
+  parseContextSizeOverride,
+  SettingsForm,
+  type Draft,
+} from './SettingsForm.js';
 
 /** A draft with every field present; tests override what they care about. */
 function draft(overrides: Partial<Draft> = {}): Draft {
@@ -11,7 +17,7 @@ function draft(overrides: Partial<Draft> = {}): Draft {
     baseUrl: 'http://localhost:8888/v1',
     model: '',
     temperature: '',
-    contextSize: '',
+    contextSizeOverride: '',
     idleTimeoutSeconds: '',
     ...overrides,
   };
@@ -19,27 +25,60 @@ function draft(overrides: Partial<Draft> = {}): Draft {
 
 describe('draftToConfig', () => {
   it('drops blank fields so the server default applies', () => {
-    const config = draftToConfig(draft({ model: 'qwen3', contextSize: '  ' }));
+    const config = draftToConfig(draft({ model: 'qwen3', contextSizeOverride: '  ' }));
 
     expect('apiKey' in config.provider).toBe(false);
     expect(config.temperature).toBeUndefined();
-    expect(config.contextSize).toBeUndefined();
+    expect(config.contextSizeOverride).toBeUndefined();
     expect(config.model).toBe('qwen3');
   });
 
   it('keeps values that were typed', () => {
     const config = draftToConfig(
-      draft({ model: 'qwen3', temperature: '0.7', contextSize: '8192' }),
+      draft({ model: 'qwen3', temperature: '0.7', contextSizeOverride: '8192' }),
     );
 
     expect('apiKey' in config.provider).toBe(false);
     expect(config.temperature).toBe(0.7);
-    expect(config.contextSize).toBe(8192);
+    expect(config.contextSizeOverride).toBe(8192);
+  });
+
+  /**
+   * Stage 1.6 item 2. A blank field means "use the detected size", which is the
+   * ABSENCE of an override — not a zero, and not a value invented from a probe.
+   */
+  it('treats a blank or unusable context-size field as no override at all', () => {
+    for (const blank of ['', '   ', 'abc', '0', '-5', '1.5']) {
+      expect(
+        draftToConfig(draft({ contextSizeOverride: blank })).contextSizeOverride,
+      ).toBeUndefined();
+    }
+  });
+
+  it('never puts a detected size into the config on the user behalf', () => {
+    // The caller passes the DETECTED value as a prop, never through the draft,
+    // so a config built from a blank draft has no size at all.
+    const config = draftToConfig(draft({ contextSizeOverride: '' }));
+    expect('contextSizeOverride' in config).toBe(false);
+    expect('detectedContextSize' in config).toBe(false);
   });
 
   it('ignores a non-numeric temperature', () => {
     const config = draftToConfig(draft({ temperature: 'abc' }));
     expect(config.temperature).toBeUndefined();
+  });
+
+  it('parseContextSizeOverride reads a typed field or nothing at all', () => {
+    expect(parseContextSizeOverride('8192')).toBe(8192);
+    expect(parseContextSizeOverride(' 8192 ')).toBe(8192);
+    // Blank is "use the detected size" — the ABSENCE of an override.
+    expect(parseContextSizeOverride('')).toBeUndefined();
+    expect(parseContextSizeOverride('  ')).toBeUndefined();
+    // Unusable input is dropped rather than sent as something the core rejects.
+    expect(parseContextSizeOverride('abc')).toBeUndefined();
+    expect(parseContextSizeOverride('0')).toBeUndefined();
+    expect(parseContextSizeOverride('-1')).toBeUndefined();
+    expect(parseContextSizeOverride('1.5')).toBeUndefined();
   });
 
   it('always sends the provider id and type', () => {
@@ -67,6 +106,68 @@ describe('draftToConfig', () => {
       draftToConfig(draft({ idleTimeoutSeconds: String(IDLE_TIMEOUT_MIN_SECONDS - 1) }))
         .idleTimeoutSeconds,
     ).toBeUndefined();
+  });
+});
+
+/**
+ * The wording beside the context-size field, tested without a DOM so the four
+ * cases that must stay distinct are each pinned: detected, manual, manual with
+ * nothing detected, and detection failed with nothing to fall back on.
+ */
+describe('contextSizePresentation', () => {
+  it('says "Detected: N" when there is a detection and no override', () => {
+    const view = contextSizePresentation({
+      typed: undefined,
+      detected: 8192,
+      detectionFailed: false,
+    });
+    expect(view.status).toBe('Detected: 8192');
+    expect(view.hasOverride).toBe(false);
+    expect(view.note).toBeUndefined();
+    expect(view.failure).toBeUndefined();
+  });
+
+  it('says "Using N (manual)" when an override is in effect', () => {
+    const view = contextSizePresentation({ typed: 16384, detected: 8192, detectionFailed: false });
+    expect(view.status).toBe('Using 16384 (manual)');
+    expect(view.hasOverride).toBe(true);
+    // The detection is not hidden, it is just not in force.
+    expect(view.note).toBeUndefined();
+  });
+
+  it('explains itself when an override is in force and nothing was detected', () => {
+    const view = contextSizePresentation({
+      typed: 16384,
+      detected: undefined,
+      detectionFailed: true,
+    });
+    expect(view.status).toBe('Using 16384 (manual)');
+    expect(view.note).toContain("Couldn't detect the context size");
+    // The plain failure line is suppressed: the manual value IS being used.
+    expect(view.failure).toBeUndefined();
+  });
+
+  it('keeps the failure line when nothing was detected and nothing is masking it', () => {
+    const view = contextSizePresentation({
+      typed: undefined,
+      detected: undefined,
+      detectionFailed: true,
+    });
+    expect(view.status).toBeUndefined();
+    expect(view.failure).toBe("Couldn't detect the context size. Enter it manually.");
+    expect(view.hasOverride).toBe(false);
+  });
+
+  it('stays silent when there has simply been no probe yet', () => {
+    // "No probe yet" is NOT "detection failed": the two must not look alike.
+    const view = contextSizePresentation({
+      typed: undefined,
+      detected: undefined,
+      detectionFailed: false,
+    });
+    expect(view.status).toBeUndefined();
+    expect(view.failure).toBeUndefined();
+    expect(view.placeholder).toBe('not detected, type it');
   });
 });
 
@@ -262,10 +363,119 @@ describe('SettingsForm', () => {
     expect(document.querySelector('.probe')?.className).toContain('probe-bad');
   });
 
-  it('fills in a detected context size the user has not typed', () => {
+  /**
+   * Stage 1.6 item 2. The old behaviour filled the FIELD from the probe when it
+   * was empty, which made a detection indistinguishable from a typed value: a
+   * stale 16384 loaded from disk counted as typed and beat the real server for
+   * ever. The field now holds only what the user typed; the detection is shown
+   * beside it and labelled as a detection.
+   */
+  it('shows a detected size as "Detected: N" and never writes it into the field', () => {
     render(<SettingsForm {...baseProps} detectedContextSize={4096} />);
     const field = screen.getByLabelText(/Context size/i) as HTMLInputElement;
-    expect(field.value).toBe('4096');
+    expect(field.value).toBe('');
+    expect(screen.getByText('Detected: 4096')).toBeTruthy();
+  });
+
+  /** The saved config carries the override, so the form starts from it. */
+  const SAVED_WITH_OVERRIDE = {
+    provider: {
+      id: 'unsloth',
+      name: 'Unsloth',
+      type: 'openai-compatible',
+      baseUrl: 'http://x/v1',
+    },
+    model: 'm',
+    contextSizeOverride: 8192,
+  } as const;
+
+  it('labels a typed size as manual and shows it winning over the detection', () => {
+    render(<SettingsForm {...baseProps} config={SAVED_WITH_OVERRIDE} detectedContextSize={4096} />);
+    expect(screen.getByText('Using 8192 (manual)')).toBeTruthy();
+    expect(screen.queryByText('Detected: 4096')).toBeNull();
+  });
+
+  /**
+   * The end-to-end shape of the original bug at the unit level: a form opened
+   * with a saved 8192 (an override) while the server reports 4096. "Use
+   * detected" must hand the effective value back to the server without the user
+   * having to find and clear the field, and the saved config must then carry no
+   * override at all.
+   */
+  it('hands the size back to the server when "Use detected" is clicked', () => {
+    const onSave = vi.fn();
+    render(
+      <SettingsForm
+        {...baseProps}
+        onSave={onSave}
+        detectedContextSize={4096}
+        config={{
+          provider: {
+            id: 'unsloth',
+            name: 'Unsloth',
+            type: 'openai-compatible',
+            baseUrl: 'http://x/v1',
+          },
+          model: 'm',
+          contextSizeOverride: 8192,
+        }}
+      />,
+    );
+
+    // Before: the stale manual value is in force and labelled as such.
+    expect(screen.getByText('Using 8192 (manual)')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Use detected' }));
+
+    // After: the detected value is the effective one, and the field is empty.
+    expect(screen.getByText('Detected: 4096')).toBeTruthy();
+    expect((screen.getByLabelText(/Context size/i) as HTMLInputElement).value).toBe('');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    const saved = onSave.mock.calls[0]?.[0] as
+      | { contextSizeOverride?: number; detectedContextSize?: number }
+      | undefined;
+    // No override invented, and no detection written into the saved config.
+    expect(saved?.contextSizeOverride).toBeUndefined();
+    expect(saved?.detectedContextSize).toBeUndefined();
+  });
+
+  /** The e2e fake server's number, saved as a manual override before item 2. */
+  const SAVED_WITH_STALE_OVERRIDE = {
+    provider: {
+      id: 'unsloth',
+      name: 'Unsloth',
+      type: 'openai-compatible',
+      baseUrl: 'http://x/v1',
+    },
+    model: 'm',
+    contextSizeOverride: 16384,
+  } as const;
+
+  it('keeps "Use detected" available when nothing was detected, so a stale value can still be dropped', () => {
+    render(
+      <SettingsForm
+        {...baseProps}
+        detectedContextSize={undefined}
+        contextSizeDetectionFailed={true}
+        config={SAVED_WITH_STALE_OVERRIDE}
+      />,
+    );
+
+    expect(screen.getByText('Using 16384 (manual)')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Use detected' })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Use detected' }));
+    // The override is gone, so the failure message returns instead of implying
+    // the manual number is still in force.
+    expect(screen.getByText("Couldn't detect the context size. Enter it manually.")).toBeTruthy();
+    expect(screen.queryByText('Using 16384 (manual)')).toBeNull();
+  });
+
+  it('disables "Use detected" when there is no override to clear', () => {
+    render(<SettingsForm {...baseProps} detectedContextSize={4096} />);
+    const button = screen.getByRole('button', { name: 'Use detected' }) as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
   });
 
   it('says detection failed and manual entry is needed when the probe found no size', () => {
@@ -301,13 +511,15 @@ describe('SettingsForm', () => {
             baseUrl: 'http://x/v1',
           },
           model: 'm',
-          contextSize: 2048,
+          contextSizeOverride: 2048,
         }}
         detectedContextSize={4096}
       />,
     );
     const field = screen.getByLabelText(/Context size/i) as HTMLInputElement;
     expect(field.value).toBe('2048');
+    // And the field is still labelled as the manual value it is.
+    expect(screen.getByText('Using 2048 (manual)')).toBeTruthy();
   });
 
   it('edits the idle timeout and shows its bounds', () => {

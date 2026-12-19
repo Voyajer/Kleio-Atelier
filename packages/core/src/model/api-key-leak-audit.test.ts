@@ -432,3 +432,87 @@ describe('AUDIT 4: the transient probe credential', () => {
     expect(JSON.stringify(commandSchema.parse(smuggled))).not.toContain(PROBE_KEY);
   });
 });
+
+/**
+ * Stage 1.6 item 2 adds a MIGRATION step in front of every settings load, and a
+ * migration is a new place a file's contents can be rewritten. Audited here for
+ * the same reason AUDIT 4 exists: the new path must not become a way past the
+ * existing rules.
+ */
+describe('AUDIT 5: the legacy context-size migration', () => {
+  it('does not let a legacy file smuggle a key past the guard', () => {
+    // The key guard runs BEFORE migration, so a file with both a key and a
+    // legacy context size is refused, not migrated and then accepted.
+    const files = [
+      JSON.stringify({
+        provider: {
+          id: 'unsloth',
+          name: 'n',
+          type: 'openai-compatible',
+          baseUrl: BASE,
+          apiKey: KEY,
+        },
+        model: 'm1',
+        contextSize: 16384,
+      }),
+      JSON.stringify({
+        provider: { id: 'unsloth', name: 'n', type: 'openai-compatible', baseUrl: BASE },
+        model: 'm1',
+        contextSize: 16384,
+        extra: { deep: [{ apiKey: KEY }] },
+      }),
+    ];
+    for (const raw of files) {
+      const loaded = toConnectionConfig(raw);
+      expect('settingsProblem' in loaded).toBe(true);
+      const problem = (loaded as { settingsProblem: SettingsLoadProblem }).settingsProblem;
+      expect(problem.message).not.toContain(KEY);
+      expect(problem.message).toContain('API key');
+    }
+  });
+
+  it('never writes a detected context size or the legacy key to disk', async () => {
+    // The core holds the detected value on its connection STATE. Whatever the
+    // state says, the persisted shape has no context-size key unless the user
+    // typed an override. The old file is loaded through the same call the main
+    // process makes, so the migration is in the path being audited.
+    const events: CoreEvent[] = [];
+    const service = createAgentService({
+      emit: (event: CoreEvent): void => {
+        events.push(event);
+      },
+      createClient: (): ModelClient => fakeClient(['m1'], 16384),
+    });
+    const loaded = toConnectionConfig({
+      provider: CONFIG.provider,
+      model: 'm1',
+      contextSize: 16384,
+    });
+    expect('settings' in loaded).toBe(true);
+    if (!('settings' in loaded)) throw new Error('the old file must still load');
+    await service.handle({
+      agentId: 'main',
+      chatId: 'main',
+      type: 'apply-settings',
+      result: loaded,
+    });
+    // A probe of the server reports a size; it must not become a config field.
+    await service.handle({ agentId: 'main', chatId: 'main', type: 'test-connection' });
+
+    const connection = await service.handle({
+      agentId: 'main',
+      chatId: 'main',
+      type: 'get-connection',
+    });
+    const config = (connection as { config?: ConnectionConfig }).config;
+    // The migrated value is an OVERRIDE — labelled as the user's own.
+    expect(config?.contextSizeOverride).toBe(16384);
+
+    const raw = serialiseSettings(toPersistedConfig(config ?? CONFIG));
+    expect(raw).toContain('contextSizeOverride');
+    expect(raw).not.toContain('detectedContextSize');
+    // The legacy name is a read-only migration input; nothing writes it.
+    expect(raw).not.toContain('"contextSize"');
+    expect(JSON.stringify(events)).not.toContain(KEY);
+  });
+});

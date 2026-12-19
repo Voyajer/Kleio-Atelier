@@ -25,7 +25,7 @@ const CONFIG: ConnectionConfig = {
   },
   model: 'qwen3',
   temperature: 0.7,
-  contextSize: 8192,
+  contextSizeOverride: 8192,
 };
 
 let dir: string;
@@ -50,7 +50,7 @@ describe('settings-store (main process)', () => {
       expect(loaded.config.provider.baseUrl).toBe('http://saved:9999/v1');
       expect(loaded.config.model).toBe('qwen3');
       expect(loaded.config.temperature).toBe(0.7);
-      expect(loaded.config.contextSize).toBe(8192);
+      expect(loaded.config.contextSizeOverride).toBe(8192);
     }
   });
 
@@ -147,6 +147,119 @@ describe('settings-store (main process)', () => {
   it('reports a missing file as missing, not a problem', () => {
     const loaded = loadSettings(join(freshDir(), 'does-not-exist.json'));
     expect(loaded.kind).toBe('missing');
+  });
+
+  /**
+   * Stage 1.6 item 2, backwards compatibility. A file on disk written before
+   * this item carries `contextSize`. It MUST still load, and its value must
+   * arrive as a manual override — not be stripped by Zod and not be discarded.
+   * This is the store the real app reads, so the migration is tested on disk.
+   */
+  it('loads a file written before item 2 and keeps its context size as an override', () => {
+    const path = join(freshDir(), 'settings.json');
+    writeFileSync(
+      path,
+      JSON.stringify({
+        provider: {
+          id: 'unsloth',
+          name: 'Unsloth Studio',
+          type: 'openai-compatible',
+          baseUrl: 'http://saved:9999/v1',
+        },
+        model: 'qwen3',
+        temperature: 0.7,
+        contextSize: 16384,
+      }),
+      'utf8',
+    );
+
+    const loaded = loadSettings(path);
+    expect(loaded.kind).toBe('loaded');
+    if (loaded.kind === 'loaded') {
+      // The stale 16384 survives as a MANUAL value, so the UI can label it and
+      // offer "Use detected" — it is not silently thrown away.
+      expect(loaded.config.contextSizeOverride).toBe(16384);
+      expect('contextSize' in loaded.config).toBe(false);
+    }
+  });
+
+  it('writes a current file with contextSizeOverride and never with the legacy key', () => {
+    const path = join(freshDir(), 'settings.json');
+    saveSettings(path, CONFIG);
+
+    const raw = readFileSync(path, 'utf8');
+    expect(raw).toContain('contextSizeOverride');
+    // The legacy name is a read-only migration input; nothing writes it.
+    expect(raw).not.toContain('"contextSize"');
+    // And a detection is never persisted: no detected-shaped key at all.
+    expect(raw).not.toContain('detectedContextSize');
+  });
+
+  it('saves no context size at all when the user never typed one', () => {
+    const path = join(freshDir(), 'settings.json');
+    const { contextSizeOverride: _omitted, ...noOverride } = CONFIG;
+    saveSettings(path, noOverride);
+
+    const raw = readFileSync(path, 'utf8');
+    expect(raw).not.toContain('contextSize');
+    expect(raw).not.toContain('8192');
+
+    const loaded = loadSettings(path);
+    expect(loaded.kind).toBe('loaded');
+    if (loaded.kind === 'loaded') {
+      expect(loaded.config.contextSizeOverride).toBeUndefined();
+    }
+  });
+
+  it('refuses a file that carries both context-size keys rather than guessing', () => {
+    const path = join(freshDir(), 'settings.json');
+    writeFileSync(
+      path,
+      JSON.stringify({
+        provider: {
+          id: 'unsloth',
+          name: 'Unsloth Studio',
+          type: 'openai-compatible',
+          baseUrl: 'http://saved:9999/v1',
+        },
+        model: 'qwen3',
+        contextSize: 16384,
+        contextSizeOverride: 8192,
+      }),
+      'utf8',
+    );
+
+    const loaded = loadSettings(path);
+    expect(loaded.kind).toBe('problem');
+    if (loaded.kind === 'problem') {
+      expect(loaded.problem.message).toContain('both');
+    }
+  });
+
+  it('still refuses a legacy file that also carries an API key', () => {
+    // The migration path must not weaken the key guard (decision 001).
+    const path = join(freshDir(), 'settings.json');
+    writeFileSync(
+      path,
+      JSON.stringify({
+        provider: {
+          id: 'unsloth',
+          name: 'Unsloth Studio',
+          type: 'openai-compatible',
+          baseUrl: 'http://saved:9999/v1',
+          apiKey: 'sk-leak',
+        },
+        model: 'qwen3',
+        contextSize: 16384,
+      }),
+      'utf8',
+    );
+
+    const loaded = loadSettings(path);
+    expect(loaded.kind).toBe('problem');
+    if (loaded.kind === 'problem') {
+      expect(loaded.problem.message).toContain('API key');
+    }
   });
 
   it('overwrites an existing file atomically', () => {
