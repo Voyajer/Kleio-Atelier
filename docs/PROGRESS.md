@@ -1085,3 +1085,111 @@ for one error path, which is now fixed.
     restricted modes, and stubbed fetches — not against a live server, and not by
     clicking through the app. The `--routes` flag was also not exercised from a
     real command line, only through `createFakeServer` in tests.
+
+- Step 1.6-4 (2026-12-19, commit `b3cfae7`): stage 1.6 item 4 — the settings
+  footer stays in view, and the raw-mouse-click report is root-caused rather than
+  worked around. One code commit; this log entry is a second, docs-only commit, as
+  the definition of done requires. Nothing else in stage 1.6 or stage 2 was touched,
+  and no DESIGN.md decision was changed — the sticky footer is a layout fix inside
+  the existing card, not a new design decision, so no `docs/decisions/` file was
+  needed and none was written.
+  - **The raw-click root cause, with the evidence that identified it.** The report
+    (docs/STAGE-1.5-REPORT.md:379-385) was: a raw CDP mouse click on the footer's
+    "Test connection" button landed but did not fire the React handler, while
+    `element.click()` on the same node fired it instantly. That asymmetry is the
+    signature of a HIT-TARGET problem, not a handler problem — raw input goes
+    through real hit testing, `element.click()` does not — so every candidate was
+    checked against the code before anything was changed:
+    1. _Overlay backdrop closing the form on mousedown._ **Ruled out.**
+       `.settings-overlay` has no click, pointerdown or mousedown handler anywhere
+       in the tree (`grep -rn "onMouseDown\|onPointerDown\|stopPropagation\|
+       preventDefault" apps packages` returns only `ChatView.tsx:142`, the
+       composer's Enter key, and `main/index.ts:257`, `will-navigate`). The only
+       way the form closes is the Close button. A raw sequence dispatched on the
+       overlay itself now proves it: no probe, no close, form still mounted.
+    2. _`pointer-events: none` somewhere up the tree._ **Ruled out.** The string
+       `pointer-events` does not appear anywhere in `apps/` or `packages/`
+       (outside a stale `apps/desktop/out/` build artefact), and no inline style
+       is set on the footer or its buttons.
+    3. _The button re-rendered and was replaced between mousedown and click._
+       **Ruled out.** The footer's buttons are stable children of a stable
+       `<footer>`; the click's own state update (`setMessage('Testing…')`) and the
+       arriving probe result both re-render the form, and the button is the SAME
+       node afterwards in both cases.
+    4. _Focus stolen on mousedown._ **Ruled out.** Nothing calls `focus()`,
+       `blur()` or `preventDefault()` on mousedown, and the handler does not read
+       focus. A raw sequence that focuses the button mid-gesture still fires it.
+    5. _React 19 + `createRoot` + StrictMode double-invoking effects._ **Ruled
+       out** as the cause of this symptom: the only effect in the form is the
+       resolution-adoption effect, which writes state and never touches the DOM
+       or the footer's identity, and StrictMode's double-invoke happens at mount,
+       long before a click.
+    6. **What is left, and it is the cause: geometry.** `.settings-form` carried
+       `overflow-y: auto` with the footer as its last child, so the footer was
+       part of the SCROLLED content. On a short window the buttons sat below the
+       fold — measured in the real run at 1100×734: Close at y=738 in a 734px
+       viewport (docs/PROGRESS.md, step 1.5-8). A raw click at the button's old
+       coordinates therefore hit whatever the compositor had at that point, not
+       the button, and no `click` event was ever generated for it. `element.click()`
+       bypasses hit testing entirely, which is exactly why it worked. The two
+       observations are one cause, not two.
+  - **Why jsdom cannot reproduce it, stated plainly.** jsdom 31.3.0 has no layout
+    engine and no hit testing: `document.elementFromPoint` is not implemented
+    (the property is `undefined`, not a function returning null) and every
+    `getBoundingClientRect()` is all zeros. A test here cannot say which node a
+    raw pointer at a coordinate would hit, so it cannot reproduce a pixel overlap
+    and none is claimed. That boundary is ASSERTED in the test file rather than
+    assumed, so if a future jsdom grows hit testing the claim fails loudly instead
+    of silently becoming wrong. What jsdom CAN check — and does — is the DOM half:
+    the buttons are connected, enabled, unblocked, have no intercepting ancestor,
+    and survive the re-renders as the same node.
+  - **The fix, at the cause.** `.settings-form` no longer scrolls: it is a
+    fixed-height (`max-height: 86vh`) flex column of three boxes. A new
+    `.settings-form-fields` div holds every field and is the only thing with
+    `overflow-y: auto` (plus `flex: 1; min-height: 0`, which is what lets it give
+    up space instead of pushing the footer out of the card). The `<footer>` is a
+    SIBLING of that box, not a child of it: `position: sticky; bottom: 0`,
+    `flex-shrink: 0`, opaque `background: var(--panel)`, a top border and
+    `padding-top`. Adjacent flex items cannot overlap, so no field is covered and
+    nothing is painted on top of the buttons — which is the condition the raw
+    click depends on. `position: sticky` is belt-and-braces: with the fields
+    scrolling the footer is already in view, and it stays pinned if the card is
+    ever made shorter than its content again. The component change is the wrapper
+    div only; no field, label, handler or string moved.
+  - **The dead `.settings-actions` rule was left alone**, not deleted: it is
+    unreferenced by the component, but removing it is a cleanup outside this item's
+    scope and the task said not to start other items. Noted here so item 8 or the
+    final pass can take it.
+  - **The regression tests bite, each mutation reverted.** (1) Moving the `<footer>`
+    back inside `.settings-form-fields` failed
+    "puts the fields in a scrolling container with the footer as a distinct
+    sibling" — the one test that pins the arrangement. (2) Putting
+    `overflow-y: auto` back on `.settings-form` failed "scrolls the fields
+    container, not the whole card". (3) Removing `position: sticky`,
+    `flex-shrink: 0` and the opaque background from the footer failed "keeps the
+    footer a non-scrolling sibling pinned to the bottom of the card". Every
+    mutation reverted, `pnpm check` re-run green afterwards.
+  - **Tests:** +11 (325 total in 16 files; the baseline was 314 in 14).
+    settings.test.tsx +1 (the footer/fields arrangement), new
+    settings-pointer.test.tsx +6 (raw pointer sequence, backdrop, pointer-events,
+    node identity across re-renders, and the jsdom-capability assertion), new
+    settings-layout.test.ts +4 (the stylesheet's declarations, read from the real
+    file). No test was weakened, no assertion changed to pass, no `it.skip`, no
+    lint rule disabled, no `any`. The pre-existing structural test was EXTENDED,
+    not loosened: it still asserts one overlay wrapping one card, and now also
+    that the fields live in the scrolling container.
+  - **The stylesheet is tested by reading it, because `ui` may not import it.**
+    DESIGN.md §3 forbids `ui` from importing the desktop renderer, so the CSS
+    assertions live in `apps/desktop/src/renderer/settings-layout.test.ts`, which
+    reads `styles.css` from disk and checks the declarations the arrangement
+    depends on. It is a declaration check, NOT a geometry check.
+  - `pnpm check` passes: typecheck clean, `biome check .` "Checked 85 files",
+    **zero warnings**, **325 tests in 16 files** in ~1.1 s.
+    `Kleio.code-workspace` was NOT committed and NOT touched. **Nothing pushed.**
+  - **Not verified in this environment:** the PIXEL-LEVEL layout. No browser
+    automation is installed (no Playwright, puppeteer, happy-dom, @vitest/browser
+    or cypress) and jsdom computes no geometry, so nothing here proves the footer
+    is where it should be on a short window, that no field is actually uncovered,
+    or that a raw click now fires. The arrangement is correct by construction and
+    pinned structurally; the geometry is for item 9 to drive in the real window.
+    The live Unsloth Studio server was also not probed.
