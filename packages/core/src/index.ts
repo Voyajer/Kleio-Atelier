@@ -29,3 +29,20 @@ export {
   type AgentService,
   type AgentServiceOptions,
 } from './agent/agent-service.js';
+export {
+  createApprovals,
+  type AnswerOutcome,
+  type ApprovalDecision,
+  type Approvals,
+  type ApprovalsOptions,
+  type CancelOutcome,
+  type PendingApproval,
+  type Resolution,
+} from './approvals/approvals.js';
+export {
+  createEchoTool,
+  echoInputSchema,
+  type EchoTool,
+  type EchoToolOptions,
+  type EchoToolResult,
+} from './tools/echo.js';

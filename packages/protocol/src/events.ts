@@ -107,6 +107,32 @@ export const settingsLoadFailedEventSchema = eventBaseSchema.extend({
   problem: settingsLoadProblemSchema,
 });
 
+/**
+ * Stage 2a: the core asks the user to approve a tool action (STAGE-2.md item 4).
+ *
+ * `exactAction` is the literal text that will run if approved; the UI shows it
+ * first and prominently. `justification` is the agent's claim, shown below and
+ * clearly labelled as a claim — permission rules never read it. `expiresAt` is
+ * an epoch-milliseconds deadline or null for "no expiry" (the requesting agent
+ * may set longer, shorter or indefinite; the floor 30 s is the core's rule,
+ * enforced when the request is registered, not here).
+ */
+export const approvalRequestedEventSchema = eventBaseSchema.extend({
+  type: z.literal('approval-requested'),
+  /** Opaque id the `answer-approval` command refers to. Unique per request. */
+  requestId: z.string().min(1),
+  /** The tool asking for approval, e.g. `'echo'`. */
+  tool: z.string().min(1),
+  /** Short human-readable description of what the tool wants to do. */
+  summary: z.string(),
+  /** The literal text that will run if approved. Shown first, prominently. */
+  exactAction: z.string(),
+  /** The agent's claim, labelled as such in the UI. Never read by rules. */
+  justification: z.string().optional(),
+  /** Expiry as epoch milliseconds, or null when the request never expires. */
+  expiresAt: z.number().nullable(),
+});
+
 export const coreEventSchema = z.discriminatedUnion('type', [
   textDeltaEventSchema,
   reasoningDeltaEventSchema,
@@ -115,6 +141,7 @@ export const coreEventSchema = z.discriminatedUnion('type', [
   statusEventSchema,
   messageCompletedEventSchema,
   settingsLoadFailedEventSchema,
+  approvalRequestedEventSchema,
 ]);
 
 export type CoreEvent = z.infer<typeof coreEventSchema>;
@@ -125,3 +152,4 @@ export type ErrorEvent = z.infer<typeof errorEventSchema>;
 export type StatusEvent = z.infer<typeof statusEventSchema>;
 export type MessageCompletedEvent = z.infer<typeof messageCompletedEventSchema>;
 export type SettingsLoadFailedEvent = z.infer<typeof settingsLoadFailedEventSchema>;
+export type ApprovalRequestedEvent = z.infer<typeof approvalRequestedEventSchema>;

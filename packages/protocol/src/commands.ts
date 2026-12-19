@@ -135,6 +135,26 @@ export const setApiKeyCommandSchema = commandBaseSchema.extend({
   purpose: z.enum(['credential', 'probe']).default('credential'),
 });
 
+/**
+ * Stage 2a: the user's answer to a pending approval request (STAGE-2.md item 4).
+ *
+ * - `approve` — the action runs exactly as shown in `exactAction`.
+ * - `deny` — the action is refused; an optional `note` goes back with the refusal.
+ * - `defer` — the request stays pending (expiry also defers, never denies);
+ *   an optional `note` can carry a reason.
+ *
+ * The note is the optional response text delivered with the decision. It is
+ * NEVER read by permission rules (DESIGN.md section 7).
+ */
+export const answerApprovalCommandSchema = commandBaseSchema.extend({
+  type: z.literal('answer-approval'),
+  /** The `requestId` from the `approval-requested` event this answers. */
+  requestId: z.string().min(1),
+  decision: z.enum(['approve', 'deny', 'defer']),
+  /** Optional response note from whoever decides; rules never read it. */
+  note: z.string().optional(),
+});
+
 export const commandSchema = z.discriminatedUnion('type', [
   sendMessageCommandSchema,
   stopCommandSchema,
@@ -146,6 +166,7 @@ export const commandSchema = z.discriminatedUnion('type', [
   resetHistoryCommandSchema,
   applySettingsCommandSchema,
   setApiKeyCommandSchema,
+  answerApprovalCommandSchema,
 ]);
 
 export type Command = z.infer<typeof commandSchema>;
@@ -159,3 +180,4 @@ export type TestConnectionCommand = z.infer<typeof testConnectionCommandSchema>;
 export type ResetHistoryCommand = z.infer<typeof resetHistoryCommandSchema>;
 export type ApplySettingsCommand = z.infer<typeof applySettingsCommandSchema>;
 export type SetApiKeyCommand = z.infer<typeof setApiKeyCommandSchema>;
+export type AnswerApprovalCommand = z.infer<typeof answerApprovalCommandSchema>;

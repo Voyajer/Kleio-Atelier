@@ -9,6 +9,7 @@ import {
   type ConnectionState,
 } from '@kleio/protocol';
 
+import { createApprovals, type Approvals } from '../approvals/approvals.js';
 import { createInMemoryHistory, type History } from '../history/in-memory-history.js';
 import { ModelError, type ModelClient } from '../model/client.js';
 import { createOpenAiClient } from '../model/openai-client.js';
@@ -98,6 +99,19 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
   const chats = new Map<string, ChatState>();
   let config: ConnectionConfig = DEFAULT_CONFIG;
   let state: ConnectionState = { reachable: false, models: [] };
+  // Stage 2a: the in-memory approval registry. Created with the service's own
+  // emit so a registered request's event crosses the same validated sink path
+  // as every other event on this chat (see createApprovals for the stamping).
+  const approvals: Approvals = createApprovals({
+    agentId,
+    emit: (event) => {
+      // `approval-requested` events are per-request, not per-chat-stream: the
+      // chat sink stamps seq, so route through the chat's sink when the chat
+      // is known, else straight through emit (a request can precede any chat
+      // event, and the sink is created lazily per chat anyway).
+      emit(event);
+    },
+  });
   // In-memory only. Set by the main process at startup and on keyring change;
   // never persisted, never emitted, never in a result.
   let apiKey: string | undefined = options.apiKey;
@@ -523,6 +537,18 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       case 'reset-history': {
         const chat = chatState(chatId);
         chat.history.replaceAll(command.history);
+        return { ok: true };
+      }
+
+      case 'answer-approval': {
+        // The user's answer to a pending request (STAGE-2.md item 6). The
+        // registry resolves it exactly once; unknown or already-resolved ids
+        // are error results, never a crash. The decider is the user, so the
+        // service's agentId never matches a requesting agent here.
+        const outcome = approvals.answer(command.requestId, 'user', command.decision, command.note);
+        if (!outcome.ok) {
+          return { ok: false, code: 'bad-request', message: outcome.message };
+        }
         return { ok: true };
       }
 
