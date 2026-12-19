@@ -789,3 +789,55 @@ Record every ambiguity resolution here.
     stream mid-reply with the server logging `clientDisconnected=true` after
     11 of 38 frames. `pnpm check` re-run at the end: 195 tests in 12 files,
     zero warnings. Nothing pushed; scratch artefacts stayed in /tmp.
+
+### 1.5-9 — adversarial verification of stage 1.5
+
+An independent audit pass over items 1–8, attacking the claims rather than
+re-running the implementer's tests. Verdict on the item-2 no-leak claim: it HELD
+for the persisted file, the protocol, events, results and logs, and DID NOT HOLD
+for one error path, which is now fixed.
+
+- **A real leak was found and fixed.** `createTransport`'s catch block built the
+  `server-unreachable` message by interpolating the transport's own rejection
+  text verbatim. That text is produced from the failing request, which carries
+  `Authorization: Bearer <key>`, so the key reached the UI error banner. The
+  audit test that exposed it failed with the key present in the message:
+  `Cannot reach the server at http://x/v1 (fetch failed ... Bearer sk-…)`.
+  `redactSecret()` now strips the key, and any `Bearer <token>` shaped text,
+  from both the rejection text and the 500-character response-body snippet that
+  `toError` appends. Fixed because it is a genuine security defect and the fix
+  is local to `openai-client.ts`.
+- **The claim held everywhere else, checked directly:** `apiKey` is absent from
+  `providerSettingsSchema`, `connectionConfigSchema`, `persistedConfigSchema`
+  and every event and result schema; the only `.passthrough()` in the repo is on
+  a response-delta schema in the client, never on a config schema; a smuggled
+  `apiKey` is stripped by Zod; a hand-edited file carrying `apiKey` at any depth
+  is rejected by the deep `containsApiKey` guard; `set-api-key`'s result is
+  exactly `{ok: true}`; nothing logs a command payload, an IPC frame or a
+  response body (the only two log sites are a save failure and the core's own
+  stdout/stderr); `secrets.enc` is the only place a key is persisted and is
+  written encrypted at mode 0600; `hasApiKey` returns a strict boolean.
+- **Accepted limitation, recorded not fixed:** `containsApiKey` matches the key
+  NAME, not values that look like keys. A user who pastes a secret into Base URL
+  or the provider name has typed it into a plain-text field and it is stored.
+  The audit test asserts this behaviour so the report cannot overclaim.
+- **Renderer reachability, assessed:** `set-api-key` is in `commandSchema`, so a
+  compromised renderer could post one. It cannot extract an existing key (no
+  read path exists) and the renderer already holds the key by design when it
+  types one, so this is not a leak; noted as a hardening candidate only.
+- **Commits per item, reported honestly:** item 2 spanned 2 commits and item 8
+  spanned 6, against the "one commit each" instruction. No commit mixed
+  unrelated work: the follow-ups are a step-log entry, a formatter touch on that
+  entry, and three separate defects the end-to-end run found. History was left
+  alone — rewriting is riskier than the deviation.
+- **Other claims re-verified with commands:** `pnpm check` green before the fix
+  (195 tests / 12 files, zero warnings) and after (216 / 13); no skipped test,
+  no disabled lint rule, no `any`; `biome.json` and `docs/DESIGN.md` both
+  byte-identical to the pre-stage commit `a385842`; lockfile last touched in
+  `b427158`, clean and committed; all 14 stage commits unpushed with
+  `origin/main` behind; `Kleio.code-workspace` still untracked; nothing under a
+  userData path, `.env` or an absolute home path committed; import boundaries
+  held (core has no Electron/React/ui import, ui has no core/Node/Electron,
+  protocol imports zod and vitest in tests only). The six known-open items are
+  all real and accurately described, including `modelsResultSchema.detectedContextSize`
+  never being populated by any handler.

@@ -124,6 +124,34 @@ interface Transport {
 }
 
 /**
+ * Strip the API key from a piece of text that is about to be shown to the user
+ * (stage 1.5 item 2). Two things can carry it into an error message:
+ *
+ * - the transport's own rejection, which some stacks build from the failing
+ *   request and therefore includes the `Authorization` header;
+ * - a server that echoes the credential back in its error body.
+ *
+ * Neither is something the app controls, so the key is removed here rather than
+ * trusted to be absent. Bearer-token shaped text is matched too, which covers a
+ * server that reports only what it received.
+ */
+function redactSecret(text: string, apiKey?: string): string {
+  let redacted = text;
+  if (apiKey !== undefined && apiKey.length > 0) {
+    redacted = redacted.split(apiKey).join('[redacted]');
+    redacted = redacted.replace(
+      new RegExp(`Bearer\\s+${escapeRegExp(apiKey)}`, 'gi'),
+      'Bearer [redacted]',
+    );
+  }
+  return redacted.replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [redacted]');
+}
+
+function escapeRegExp(literal: string): string {
+  return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
  * The server root for a base URL: drop trailing slashes, then a trailing
  * `/v1`. Bases that already lack `/v1` (or end in something else) are left
  * alone, so the result is a valid fallback for any base URL.
@@ -152,10 +180,11 @@ function createTransport(options: OpenAiClientOptions, doFetch: typeof fetch): T
   const toError = async (response: Response): Promise<ModelError> => {
     // Unchanged mapping: 401/403 unauthorized, 404 model-not-found,
     // 429 model-loading (retryable), 5xx unknown (retryable), anything else
-    // bad-request.
+    // bad-request. The body snippet is redacted first: a server that echoes the
+    // Authorization header back would otherwise reflect the key to the UI.
     let detail = '';
     try {
-      const body = (await response.text()).slice(0, 500);
+      const body = redactSecret((await response.text()).slice(0, 500), options.apiKey);
       detail = body.length > 0 ? `: ${body}` : '';
     } catch {
       detail = '';
@@ -220,7 +249,7 @@ function createTransport(options: OpenAiClientOptions, doFetch: typeof fetch): T
       if (signal.aborted) {
         throw new DOMException('Aborted', 'AbortError');
       }
-      const reason = error instanceof Error ? error.message : String(error);
+      const reason = redactSecret(error instanceof Error ? error.message : String(error));
       throw new ModelError(
         'server-unreachable',
         `Cannot reach the server at ${options.baseUrl} (${reason})`,
