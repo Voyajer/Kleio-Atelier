@@ -145,7 +145,12 @@ export class CoreProcess {
     }
 
     if (record.type === 'event') {
-      const parsed = eventEnvelopeSchema.safeParse(message);
+      // The core host posts `{type: 'event', envelope: {event}}`, so the event
+      // lives under `envelope`. Validating the whole message against
+      // `eventEnvelopeSchema` (which is `{event}`) never matched, so EVERY core
+      // event was silently dropped and the UI never saw a single delta — found
+      // by driving the real window against the e2e fake server.
+      const parsed = eventEnvelopeSchema.safeParse((message as { envelope?: unknown }).envelope);
       if (parsed.success) this.onEvent(parsed.data.event);
       return;
     }

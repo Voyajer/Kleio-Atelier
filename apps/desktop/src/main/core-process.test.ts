@@ -88,7 +88,19 @@ describe('CoreProcess', () => {
     await expect(promise).resolves.toEqual({ ok: true });
   });
 
-  it('forwards valid event envelopes to onEvent', () => {
+  /**
+   * Regression test for the dropped-event bug (stage 1.5 item 8, found by
+   * driving the real window against the e2e fake server): the core host posts
+   * `{type: 'event', envelope: {event}}`, so the event lives under `envelope`.
+   * The old code validated the WHOLE message against `eventEnvelopeSchema`
+   * (which is `{event}`), which never matched, so every core event was dropped
+   * and the UI never rendered a single delta.
+   *
+   * This test posts the REAL wire shape the core host produces. The previous
+   * version posted `{type: 'event', event}` — the bare shape — which is why it
+   * passed while the app was broken: it tested a shape nothing sends.
+   */
+  it('forwards a real {type: event, envelope: {event}} message to onEvent', () => {
     core.start();
 
     const event = {
@@ -98,12 +110,30 @@ describe('CoreProcess', () => {
       seq: 1,
       status: 'idle',
     };
-    mockStub.current.emit('message', { type: 'event', event });
+    // Exactly what apps/desktop/src/core-host/index.ts posts.
+    mockStub.current.emit('message', { type: 'event', envelope: { event } });
 
     expect(events).toHaveLength(1);
     // The forwarded event must be a valid CoreEvent per the protocol schema.
     const parsed = coreEventSchema.safeParse(events[0]);
     expect(parsed.success).toBe(true);
+  });
+
+  it('drops a malformed event without throwing', () => {
+    core.start();
+
+    // A bare event (no envelope) must NOT be forwarded — that is the shape the
+    // bug used to accept-and-mangle, and accepting it would hide the next
+    // wire-shape mistake.
+    mockStub.current.emit('message', {
+      type: 'event',
+      event: { type: 'status', agentId: 'main', chatId: 'main', seq: 1, status: 'idle' },
+    });
+    expect(events).toHaveLength(0);
+
+    // An envelope that is not a valid event is dropped too.
+    mockStub.current.emit('message', { type: 'event', envelope: { event: { type: 'nope' } } });
+    expect(events).toHaveLength(0);
   });
 
   /**
