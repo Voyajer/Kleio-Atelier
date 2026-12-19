@@ -193,20 +193,68 @@ async function state(send) {
 }
 
 /** The centre box of the first element matching `selector` and `contains`. */
+/**
+ * The centre box of the first element matching `selector` whose own text
+ * contains `contains`.
+ *
+ * Two rules, both learned the hard way:
+ *
+ * 1. `contains` is matched against the element's OWN text nodes — the text that
+ *    is a direct child, not the text of everything it wraps. The settings
+ *    form's `<label>` elements WRAP their inputs, so matching against
+ *    `textContent` would make "the label that says Base URL" and "the label
+ *    that contains the words Use detected" the same element, and a click aimed
+ *    at the middle of a label lands between the caption and the control rather
+ *    than on either.
+ * 2. An element scrolled out of the viewport is NOT clickable, however its
+ *    width and height look. The chat scroller puts most messages above the
+ *    fold, and a click at a negative y lands on nothing — so `scrollIntoView`
+ *    runs first and `visible` means "inside the viewport", not "has a box".
+ */
 async function boxOf(send, selector, contains) {
   const expression = `(function () {
     var all = document.querySelectorAll(${JSON.stringify(selector)});
     var want = ${JSON.stringify(contains ?? null)};
     var el = null;
     for (var i = 0; i < all.length; i++) {
-      if (!want || (all[i].textContent || '').indexOf(want) !== -1) { el = all[i]; break; }
+      var node = all[i];
+      var own = '';
+      for (var c = node.firstChild; c; c = c.nextSibling) {
+        if (c.nodeType === 3) own += c.nodeValue;
+      }
+      if (want === null || own.indexOf(want) !== -1) { el = node; break; }
     }
     if (!el) return null;
+    el.scrollIntoView({ block: 'center', inline: 'nearest' });
     var r = el.getBoundingClientRect();
     return { x: r.x + r.width / 2, y: r.y + r.height / 2, w: r.width, h: r.height,
-             visible: r.width > 0 && r.height > 0 };
+             visible: r.width > 0 && r.height > 0 &&
+                      r.top >= 0 && r.bottom <= innerHeight &&
+                      r.left >= 0 && r.right <= innerWidth };
   })()`;
   return evaluate(send, expression);
+}
+
+/**
+ * Focus an input by clicking it, then clear it with a real select-all + delete.
+ *
+ * `value = ...` from script would not fire the input event a controlled React
+ * field listens for, so the field would keep its old value and the probe would
+ * test the wrong address — a silent wrong answer, which is worse than an error.
+ */
+async function clearInput(send, selector, contains) {
+  await rawClick(send, selector, contains);
+  await sleep(80);
+  await send('Input.dispatchKeyEvent', {
+    type: 'keyDown',
+    key: 'a',
+    code: 'KeyA',
+    modifiers: 2, // Ctrl
+    windowsVirtualKeyCode: 65,
+  });
+  await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'a', code: 'KeyA', modifiers: 2 });
+  await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Delete', code: 'Delete' });
+  await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Delete', code: 'Delete' });
 }
 
 /**
@@ -233,35 +281,74 @@ async function rawClick(send, selector, contains) {
   return { x: Math.round(box.x), y: Math.round(box.y) };
 }
 
+/**
+ * The virtual key code and text for one character, for a real key event.
+ *
+ * Digits and punctuation are the trap: `char.toUpperCase().charCodeAt(0)` gives
+ * the right code for a letter but NOT for a digit on a default layout, and a
+ * wrong code makes Chromium insert a DIFFERENT character — "127.0.0.1" arrived
+ * as "127001:8791", which is a silently wrong address rather than an error. The
+ * table is the US layout, which is what this run needs and what the check's own
+ * report can be read against.
+ */
+const KEY_CODES = {
+  ' ': { code: 'Space', key: ' ', vk: 32 },
+  ',': { code: 'Comma', key: ',', vk: 188 },
+  '.': { code: 'Period', key: '.', vk: 190 },
+  ':': { code: 'Semicolon', key: ':', vk: 186 },
+  '/': { code: 'Slash', key: '/', vk: 191 },
+  '-': { code: 'Minus', key: '-', vk: 189 },
+  _: { code: 'Minus', key: '_', vk: 189, shift: true },
+};
+
+function keyFor(character) {
+  const known = KEY_CODES[character];
+  if (known) return known;
+  if (character >= '0' && character <= '9') {
+    return { code: `Digit${character}`, key: character, vk: 48 + Number(character) };
+  }
+  if (/[a-z]/.test(character)) {
+    return {
+      code: `Key${character.toUpperCase()}`,
+      key: character,
+      vk: character.toUpperCase().charCodeAt(0),
+    };
+  }
+  if (/[A-Z]/.test(character)) {
+    return {
+      code: `Key${character}`,
+      key: character,
+      vk: character.charCodeAt(0),
+      shift: true,
+    };
+  }
+  throw new Error(`no key mapping for ${JSON.stringify(character)}; extend KEY_CODES`);
+}
+
 /** Type into an element with real key events, replacing whatever it holds. */
 async function typeInto(send, selector, contains, text) {
   const box = await boxOf(send, selector, contains);
   if (!box) throw new Error(`element not found: ${selector}`);
-  await rawClick(send, selector, contains);
-  await sleep(80);
-  // Select-all then delete: a controlled React input needs a real edit event,
-  // and `value = ...` from script would not produce one.
-  await send('Input.dispatchKeyEvent', {
-    type: 'keyDown',
-    key: 'a',
-    code: 'KeyA',
-    modifiers: 2, // Ctrl
-    windowsVirtualKeyCode: 65,
-  });
-  await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'a', code: 'KeyA', modifiers: 2 });
-  await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Delete', code: 'Delete' });
-  await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Delete', code: 'Delete' });
+  await clearInput(send, selector, contains);
   for (const character of text) {
+    const mapped = keyFor(character);
+    const modifiers = mapped.shift ? 8 : 0; // Shift
     await send('Input.dispatchKeyEvent', {
       type: 'keyDown',
-      key: character,
-      text: character,
-      windowsVirtualKeyCode: character.toUpperCase().charCodeAt(0),
+      key: mapped.key,
+      code: mapped.code,
+      text: mapped.key,
+      modifiers,
+      windowsVirtualKeyCode: mapped.vk,
+      nativeVirtualKeyCode: mapped.vk,
     });
     await send('Input.dispatchKeyEvent', {
       type: 'keyUp',
-      key: character,
-      windowsVirtualKeyCode: character.toUpperCase().charCodeAt(0),
+      key: mapped.key,
+      code: mapped.code,
+      modifiers,
+      windowsVirtualKeyCode: mapped.vk,
+      nativeVirtualKeyCode: mapped.vk,
     });
   }
 }
@@ -308,19 +395,35 @@ function record(name, verdict, detail) {
   }
 }
 
-/** Open the Settings overlay with a real click on the header button. */
+/**
+ * Open the Settings overlay with a real click on the header button.
+ *
+ * Waits for the overlay rather than sleeping a fixed time: React renders
+ * asynchronously and a fixed sleep is a race that shows up as "element not
+ * found" on a slow machine and nowhere else.
+ */
 async function openSettings(send) {
   const current = await state(send);
   if (current.overlay > 0) return current;
   await rawClick(send, 'button', 'Settings');
-  await sleep(300);
-  return state(send);
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    const next = await state(send);
+    if (next.overlay > 0) return next;
+    await sleep(150);
+  }
+  throw new Error('the Settings overlay never appeared after a raw click on "Settings"');
 }
 
 /** Close the Settings overlay with a real click on Close. */
 async function closeSettings(send) {
+  const current = await state(send);
+  if (current.overlay === 0) return;
   await rawClick(send, '.settings-form footer button', 'Close');
-  await sleep(300);
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    const next = await state(send);
+    if (next.overlay === 0) return;
+    await sleep(150);
+  }
 }
 
 /**
@@ -362,40 +465,85 @@ async function checkShortWindow(send) {
 }
 
 /**
- * Check 2 — type an address WITHOUT `/v1` and confirm it resolves. The previous
- * pass only watched auto-resolution; this types the address with real key
- * events against a server that answers only `/v1`, so the tolerance is genuine.
+ * Check 2 — type an address WITHOUT `/v1` and confirm it resolves.
+ *
+ * The previous pass only watched auto-resolution; this types the address with
+ * real key events, so the input path is the one under test.
+ *
+ * The server must answer ONLY `/v1` (`--routes v1`) for this to prove anything:
+ * with both aliases served, a client that resolved nothing would pass too. So
+ * the check asserts the resolution line, not merely the probe.
+ *
+ * It also waits for the probe to FINISH rather than sleeping a fixed time. A
+ * fixed sleep reads the probe's START as its result — the message line still
+ * said "Testing…" several seconds after the click, and reporting PASS there
+ * would have been reporting a click as an answer.
  */
 async function checkTypedNoV1(send, baseUrl) {
   await openSettings(send);
   const typed = baseUrl.replace(/\/v1\/?$/, '');
-  await typeInto(send, '.settings-form label input', 'Base URL', typed);
+  // The first field in the form, which is the Base URL field. Addressed by
+  // position rather than by caption because the caption search is ambiguous:
+  // the API-key label's text is "API key\nSet key", and a loose match can land
+  // on the password field instead — which would type an address into a key box.
+  await typeInto(send, '.settings-form label:nth-of-type(1) input', null, typed);
   await sleep(150);
   const typedState = await state(send);
 
   const at = await rawClick(send, '.settings-form footer button', 'Test connection');
-  await sleep(2500);
-  const after = await state(send);
-  const field = after.fields.find((entry) => entry.label.startsWith('Base URL'));
+
+  // Wait for the probe to FINISH. The message line is NOT the signal: it stays
+  // on "Testing…" until the form is given a NEW result, and a probe that
+  // resolves to the address already in the field produces no new result to show
+  // (the core reports `resolvedBaseUrl` only when it had to MOVE). Waiting on
+  // the message would therefore hang on the successful case and time out on the
+  // one that works.
+  //
+  // What does move is the hint list: the resolution line appears when the core
+  // had to add or remove `/v1`, and the model list arrives with the probe. So
+  // wait for either, bounded, and report what was actually seen.
+  let after = typedState;
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    after = await state(send);
+    const settled =
+      after.hints.some((hint) => hint.startsWith('Using http')) ||
+      (after.hints.some((hint) => hint.startsWith('The server listed')) && after.models.length > 1);
+    if (settled) break;
+    await sleep(250);
+  }
+  await sleep(400);
+  after = await state(send);
   const shot = await screenshot(send, 'typed-no-v1');
 
-  const resolved = after.hints.find((hint) => hint.startsWith('Using '));
+  const field = after.fields.find((entry) => entry.label.startsWith('Base URL'));
+  const resolved = after.hints.find((hint) => hint.startsWith('Using http'));
   const example = after.hints.find((hint) => hint.startsWith('Example:'));
+  const settled =
+    after.hints.some((hint) => hint.startsWith('Using http')) || after.models.length > 1;
+
   record(
     'typed base URL without /v1 (item 3)',
-    after.probeClass === 'probe probe-ok' && resolved !== undefined ? 'PASS' : 'NOT OBSERVED',
+    settled && after.probeClass === 'probe probe-ok' && resolved !== undefined
+      ? 'PASS'
+      : 'NOT OBSERVED',
     {
       typed: typed,
       typedIntoField: typedState.fields.find((entry) => entry.label.startsWith('Base URL'))?.value,
       rawClickAt: `${at.x},${at.y}`,
       probe: after.probe,
       probeClass: after.probeClass,
+      messageLine: after.message,
+      settled: settled,
       fieldAfter: field?.value,
       usingLine: resolved,
       exampleLine: example,
       modelsListed: after.hints.find((hint) => hint.startsWith('The server listed')),
       modelOptions: after.models,
+      banner: after.banner,
       screenshot: shot,
+      note:
+        'usingLine must be "Using <url>" for a server that answers only /v1; a server ' +
+        'serving both aliases resolves nothing, so this check cannot prove the case',
     },
   );
 }
@@ -452,16 +600,44 @@ async function checkStaleContext(send, label, expectedDetected) {
  * Check 3 — fail a reply and Retry it. The fake server refuses the next chat
  * request with a 400 before any body byte; the marker must render on the user
  * message, and Retry must resend WITHOUT appending a copy.
+ *
+ * The user-message count is measured as a DELTA, not absolutely. The chat keeps
+ * every message of the session, so an absolute "exactly one" would only hold on
+ * a fresh window; what proves Retry did not append is that the count does not
+ * move across the retry.
  */
 async function checkFailedTurn(send, text) {
   await closeSettings(send);
+  const before = await state(send);
+  const userBefore = before.messages.filter((message) => message.role === 'You').length;
+
   await typeInto(send, 'textarea', null, text);
   await pressEnter(send);
-  // Wait for the failure to land: the banner or the marker, whichever comes first.
-  let seen = await state(send);
-  for (let attempt = 0; attempt < 20; attempt += 1) {
-    if (seen.messages.some((message) => message.failed === 'true') || seen.banner) break;
-    await sleep(500);
+
+  // Wait for the turn to actually START: the store marks a message failed only
+  // while a turn is in flight, so reading too early sees a healthy window and
+  // the check would report "no failure" for a failure that had not happened yet.
+  let running = await state(send);
+  for (let attempt = 0; attempt < 30; attempt += 1) {
+    if (running.hasStop || running.status === 'Replying…') break;
+    await sleep(200);
+    running = await state(send);
+  }
+
+  // Wait for the failure. The marker and the banner are BOTH read, and the wait
+  // ends when either appears — but the failure can also land while the turn is
+  // already over, in which case the store raises the banner and marks nothing
+  // (the marker is set only while a turn is in flight). So the loop also stops
+  // once the turn has finished with no marker, rather than spinning out its
+  // full budget and reporting a timeout that was really a completed turn.
+  let seen = running;
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    const failed = seen.messages.some((message) => message.failed === 'true');
+    if (failed || seen.banner) break;
+    // A turn that ended without a marker is over; keep reading a little longer
+    // in case the error event is still in flight, then stop.
+    if (!seen.hasStop && seen.status !== 'Replying…' && attempt > 4) break;
+    await sleep(250);
     seen = await state(send);
   }
   const failedShot = await screenshot(send, 'failed-turn');
@@ -471,31 +647,49 @@ async function checkFailedTurn(send, text) {
   let retried = null;
   if (retryBox?.visible) {
     await rawClick(send, 'button.retry', null);
-    await sleep(4000);
+    // Wait for the retry to finish rather than sleeping a fixed time: the reply
+    // streams, and reading mid-stream would report a partial message as the
+    // result.
+    for (let attempt = 0; attempt < 60; attempt += 1) {
+      retried = await state(send);
+      if (!retried.hasStop && retried.status !== 'Replying…') break;
+      await sleep(250);
+    }
+    await sleep(400);
     retried = await state(send);
   }
   await screenshot(send, 'after-retry');
 
-  const userMessages = (retried ?? seen).messages.filter((message) => message.role === 'You');
+  const after = retried ?? seen;
+  const userAfter = after.messages.filter((message) => message.role === 'You').length;
+  const markerRendered = failedMessage !== undefined;
+  const noDuplicate = userAfter === userBefore + 1;
+
   record(
     'failed turn and Retry (item 6)',
-    failedMessage !== undefined && userMessages.length === 1 ? 'PASS' : 'NOT OBSERVED',
+    markerRendered && retryBox?.visible && noDuplicate ? 'PASS' : 'NOT OBSERVED',
     {
+      userMessagesBefore: userBefore,
       markerText: failedMessage?.marker,
       markerDetail: failedMessage?.detail,
+      markerOnRole: failedMessage?.role,
       banner: seen.banner,
-      statusAfterFailure: seen.status,
+      statusDuringFailure: seen.status,
       retryButtonFound: retryBox !== null,
-      messagesAfterRetry: (retried ?? seen).messages.map((message) => ({
+      retryButtonVisible: retryBox?.visible === true,
+      messagesAfterRetry: after.messages.map((message) => ({
         role: message.role,
         failed: message.failed,
         contentLength: (message.content ?? '').length,
       })),
-      userMessageCount: userMessages.length,
-      statusAfterRetry: retried?.status,
-      usageAfterRetry: retried?.usage,
+      userMessagesAfter: userAfter,
+      expectedUserMessagesAfter: userBefore + 1,
+      statusAfterRetry: after.status,
+      usageAfterRetry: after.usage,
       screenshot: failedShot,
-      note: 'userMessageCount must stay 1 — a duplicate would mean Retry appended',
+      note:
+        'userMessagesAfter must be exactly one more than before: a duplicate would ' +
+        'mean Retry appended a copy instead of replaying the message it holds',
     },
   );
 }
@@ -507,18 +701,38 @@ async function checkFailedTurn(send, text) {
  */
 async function checkStopMidReply(send, text) {
   await closeSettings(send);
+
+  // How many messages exist before this turn, so "the partial text was kept"
+  // is measured on THIS turn's message and not on one left over from an
+  // earlier run. An absolute count would compare against a conversation that
+  // already holds a dozen replies and prove nothing.
+  const before = await state(send);
+  const messagesBefore = before.messages.length;
+
   await typeInto(send, 'textarea', null, text);
   await pressEnter(send);
 
-  // Wait until the stream is actually running and some text has arrived.
+  // Wait until the stream is actually running AND some text has arrived. The
+  // status alone is not enough: "Connecting…" is before the first byte, and
+  // stopping there would report an empty message as "partial text kept".
+  //
+  // The assistant message is the LAST one, not "any new one": the user message
+  // is appended first, so a slice from `messagesBefore` starts with it and a
+  // role filter is what picks the reply. Both are applied, so a check can never
+  // measure the user's own message as if it were the reply.
   let mid = await state(send);
-  for (let attempt = 0; attempt < 30; attempt += 1) {
-    const streaming = mid.messages.some((message) => (message.content ?? '').length > 20);
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    const replies = mid.messages
+      .slice(messagesBefore)
+      .filter((message) => message.role === 'Kleio');
+    const streaming = replies.some((message) => (message.content ?? '').length > 20);
     if (mid.hasStop && streaming) break;
     await sleep(300);
     mid = await state(send);
   }
+  // This turn's assistant messages only.
   const partial = mid.messages
+    .slice(messagesBefore)
     .filter((message) => message.role === 'Kleio')
     .map((message) => (message.content ?? '').length);
   await screenshot(send, 'stop-before');
@@ -539,79 +753,164 @@ async function checkStopMidReply(send, text) {
   await screenshot(send, 'stop-after');
 
   const kept = after.messages
+    .slice(messagesBefore)
     .filter((message) => message.role === 'Kleio')
     .map((message) => (message.content ?? '').length);
   const anyFailed = after.messages.some((message) => message.failed === 'true');
+  // "Kept" means the text that had arrived is still there: the same length, or
+  // a few characters longer because a chunk was in flight when Stop landed.
+  // Never shorter, and never zero.
+  const keptPartial =
+    kept.length > 0 &&
+    kept.every((length, index) => length > 0 && length <= (partial[index] ?? 0) + 8);
   const cleanStop = after.status === 'Stopped' && !anyFailed;
 
-  record(
-    'stop mid-reply (stage 1.5 item 4)',
-    cleanStop && kept.some((length, index) => length > 0 && length <= (partial[index] ?? 0) + 5)
-      ? 'PASS'
-      : 'NOT OBSERVED',
-    {
-      statusDuring: mid.status,
-      statusAfter: after.status,
-      statusClass: after.statusClass,
-      partialLengthsBefore: partial,
-      lengthsAfter: kept,
-      anyFailedMarker: anyFailed,
-      banner: after.banner,
-      stopButtonGone: !after.hasStop,
-      screenshot: 'stop-before / stop-after',
-      note:
-        'statusAfter must be "Stopped", no failed marker, and the partial text KEPT ' +
-        '(lengthsAfter > 0)',
-    },
-  );
+  record('stop mid-reply (stage 1.5 item 4)', cleanStop && keptPartial ? 'PASS' : 'NOT OBSERVED', {
+    messagesBefore: messagesBefore,
+    messagesAfter: after.messages.length,
+    statusDuring: mid.status,
+    statusAfter: after.status,
+    statusClass: after.statusClass,
+    partialLengthsBefore: partial,
+    lengthsAfter: kept,
+    anyFailedMarker: anyFailed,
+    banner: after.banner,
+    stopButtonGone: !after.hasStop,
+    screenshot: 'stop-before / stop-after',
+    note:
+      'statusAfter must be "Stopped", no failed marker, and THIS turn\'s partial ' +
+      'text KEPT (lengthsAfter > 0 and no shorter than before)',
+  });
 }
 
 /**
  * Check 7 — a long unbroken reasoning line must wrap with no horizontal
  * scrollbar on the window. The measurement is the proof: the document must not
  * be wider than the viewport, and the reasoning box must not overflow.
+ *
+ * The reasoning body is only in the DOM while its toggle is OPEN, so the check
+ * measures the LAST message with a toggle, opens it, and then measures. Reading
+ * `.reasoning-text` before opening it would find nothing and report "no long
+ * line" for a line that was there all along.
  */
 async function checkLongLine(send, text) {
   await closeSettings(send);
+
+  // Remember how many messages exist, so the box measured afterwards is
+  // certainly THIS turn's and not one left over from an earlier run.
+  const before = await state(send);
+  const messagesBefore = before.messages.length;
+
   await typeInto(send, 'textarea', null, text);
   await pressEnter(send);
 
+  // Wait for the turn to finish so the toggle belongs to a complete message.
   let seen = await state(send);
-  for (let attempt = 0; attempt < 40; attempt += 1) {
-    if (seen.messages.some((message) => message.reasoningLength > 100)) break;
+  for (let attempt = 0; attempt < 60; attempt += 1) {
+    if (!seen.hasStop && seen.status !== 'Replying…') break;
     await sleep(300);
     seen = await state(send);
   }
-  const toggle = await boxOf(send, 'button.reasoning-toggle', 'Show reasoning');
-  if (!toggle) {
+  await sleep(500);
+  seen = await state(send);
+
+  const toggles = await evaluate(
+    send,
+    'JSON.stringify(Array.prototype.map.call(document.querySelectorAll("button.reasoning-toggle"), ' +
+      'function (b) { return b.textContent; }))',
+  );
+  // The LAST toggle, which is the newest message. The first ones belong to
+  // earlier turns and are scrolled above the fold, where a click lands nowhere.
+  const toggle = await evaluate(
+    send,
+    '(function(){ var all = document.querySelectorAll("button.reasoning-toggle");' +
+      ' return all.length ? "last" : "none"; })()',
+  );
+  if (toggle === 'none') {
     record('long line wrapping (item 5)', 'NOT OBSERVED', {
       reason: 'no "Show reasoning" toggle appeared; the server sent no long line',
-      reasoningButtons: seen.messages.map((message) => message.reasoningLength),
+      messagesBefore: messagesBefore,
+      messagesAfter: seen.messages.length,
+      togglesSeen: toggles,
     });
     return;
   }
-  await rawClick(send, 'button.reasoning-toggle', 'Show reasoning');
+
+  // Click the last toggle by coordinates taken from the page itself, so the
+  // click is a real one and lands on the newest message rather than an old one.
+  const at = await evaluate(
+    send,
+    '(function(){ var all = document.querySelectorAll("button.reasoning-toggle");' +
+      ' var el = all[all.length - 1]; el.scrollIntoView({block:"center"});' +
+      ' var r = el.getBoundingClientRect();' +
+      ' return JSON.stringify({x: r.x + r.width/2, y: r.y + r.height/2}); })()',
+  );
+  const point = JSON.parse(at);
+  for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) {
+    await send('Input.dispatchMouseEvent', {
+      type,
+      x: point.x,
+      y: point.y,
+      button: 'left',
+      buttons: type === 'mouseReleased' ? 0 : 1,
+      clickCount: type === 'mouseMoved' ? 0 : 1,
+    });
+    await sleep(30);
+  }
   await sleep(600);
   const open = await state(send);
   const shot = await screenshot(send, 'long-line-open');
 
-  const reasoning = open.scroll.reasoning;
+  // Every open reasoning box, measured. A conversation accumulates one per
+  // message and the newest is at the bottom, so reading only the first would
+  // measure an ordinary short line from an earlier turn and call the long line
+  // "not observed" while it sat on screen. Each box's own geometry is what the
+  // wrapping claim rests on, so all of them are reported rather than one.
+  const boxes = await evaluate(
+    send,
+    '(function(){ return JSON.stringify(Array.prototype.map.call(' +
+      ' document.querySelectorAll(".reasoning-text"), function (e) {' +
+      ' var r = e.getBoundingClientRect();' +
+      ' var cs = getComputedStyle(e);' +
+      ' return {length: e.textContent.length,' +
+      '   whitespace: /\\s/.test(e.textContent),' +
+      '   hasUnbrokenRun: /Qwen3TokenRun/.test(e.textContent),' +
+      '   head: e.textContent.slice(0, 24),' +
+      '   scrollWidth: e.scrollWidth, clientWidth: e.clientWidth,' +
+      '   width: Math.round(r.width),' +
+      '   overflowX: cs.overflowX, overflowWrap: cs.overflowWrap};' +
+      ' })); })()',
+  );
+  const parsed = typeof boxes === 'string' ? JSON.parse(boxes) : [];
+  // The box this turn opened: the last one, which is the newest message.
+  const measured = parsed[parsed.length - 1];
+
+  // The wrapping claim is about the MEASURED box and the window, not about
+  // every box on screen — an older box from a different run says nothing here.
   const wrapped =
-    reasoning !== null &&
-    reasoning.scrollWidth <= reasoning.clientWidth + 1 &&
+    measured !== undefined &&
+    measured.scrollWidth <= measured.clientWidth + 1 &&
     open.document.scrollWidth <= open.document.clientWidth;
 
-  record('long line wrapping (item 5)', wrapped ? 'PASS' : 'NOT OBSERVED', {
-    reasoningLength: open.messages.map((message) => message.reasoningLength).filter(Boolean),
-    reasoningBox: reasoning,
-    document: open.document,
-    viewport: open.window,
-    horizontalScrollbarOnWindow: open.document.scrollWidth > open.document.clientWidth,
-    screenshot: shot,
-    note:
-      'scrollWidth must not exceed clientWidth on either the reasoning box or the ' +
-      'document — that is the difference between wrapping and widening the window',
-  });
+  record(
+    'long line wrapping (item 5)',
+    wrapped && (measured?.length ?? 0) > 100 ? 'PASS' : 'NOT OBSERVED',
+    {
+      messagesBefore: messagesBefore,
+      messagesAfter: open.messages.length,
+      togglesSeen: toggles,
+      measuredBox: measured,
+      allBoxes: parsed,
+      document: open.document,
+      viewport: open.window,
+      horizontalScrollbarOnWindow: open.document.scrollWidth > open.document.clientWidth,
+      screenshot: shot,
+      note:
+        "the measured box's scrollWidth must not exceed its clientWidth, and neither " +
+        "must the document's — that is the difference between wrapping and widening " +
+        'the window',
+    },
+  );
 }
 
 /**

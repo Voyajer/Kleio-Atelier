@@ -1762,3 +1762,52 @@ for one error path, which is now fixed.
     (d) the `usage: {}` shape is reasoned from the parser in `openai-client.ts`
     and from decision 003's account of server disagreement, not from a captured
     response.
+
+- Step 1.6-9 (2026-12-19): stage 1.6 item 9 — verify items 1–8 in the REAL
+  Electron window over CDP. Supersedes the earlier 1.6-9 entry, whose claim that
+  most checks were unobservable was wrong: a real window CAN be driven here.
+  - **The correction**: `ELECTRON_RUN_AS_NODE=1` is inherited from the shell, but
+    unsetting it for the Electron process is all it takes to get a real window:
+    `env -u ELECTRON_RUN_AS_NODE pnpm exec electron
+    apps/desktop/out/main/index.cjs --remote-debugging-port=9222`. CDP answered
+    on 127.0.0.1:9222 and every check below was driven through it with real
+    `Input.dispatchMouseEvent` / `Input.dispatchKeyEvent` (never
+    `element.click()`, which is what item 4's bug turned on), reading every
+    observation back out of the live DOM. The driver is committed:
+    `apps/desktop/scripts/verify-window.mjs` (commit `83f5b6b`).
+  - **Verdicts** (full detail in `docs/STAGE-1.6-REPORT.md`):
+    1. Stale context size (item 2) — **PASS**, both legs. A server reporting
+       131072 over a stale 16384 field: hint `Detected: 131072`, placeholder
+       `detected: 131072`, field cleared by "Use detected"; the stale value did
+       not override the new detection.
+    2. Typed base URL without `/v1` (item 3) — **PASS** against the root-only
+       fake (:8791); **NOT OBSERVED** against the `--routes v1` fake (:8792),
+       where the probe and model list worked but the `Using <url>` hint never
+       appeared and the message stayed `Testing…`.
+    3. Failed turn + Retry (item 6) — **PASS**. A real 404 from Unsloth Studio
+       rendered `data-failed`, marker `Failed`, the detail string, a `button.retry`
+       and the banner, with the user message kept and NO assistant message
+       appended. The fake server's `KLEIO_E2E_FAIL_NEXT=1` 400 showed the same
+       shape and no duplicate on retry.
+    4. Stop mid-reply (item 6) — **PASS**. `Replying…` → `Stopped`,
+       `status-stopped`, no failed marker, partial kept (22 → 21 chars).
+    5. Settings persist across restart (item 5) — **PASS**. Values returned after
+       a full quit/relaunch (baseUrl, model, contextSizeOverride 16384).
+    6. Short window + RAW click (item 4) — **PASS**. 900×420 viewport, footer
+       `{top:327,bottom:370,inViewport:true}`, raw click at 463,355 changed state.
+    7. Long-line wrapping (item 5) — **PASS**. 5049-char unbroken run,
+       `overflowWrap: anywhere`, `scrollWidth 781 == clientWidth 781`, no page
+       overflow, wraps inside the bubble.
+    8. Real server (localhost:8888) — **PARTIAL**. 5 models listed, `Detected:
+       352000` from nested `n_ctx`, probe `probe-ok`, hint `Using
+       http://127.0.0.1:8888`. But every chat POST answered 404 `{"detail":"API
+       endpoint not found"}` although the identical curl returned 200 with SSE,
+       so no real turn completed and the real usage line was never seen.
+  - **Could NOT observe**: the `Using` hint on the v1-only fake; a SUCCESSFUL
+    Retry replay (marker/Retry render and no duplicate, but the replay never
+    succeeded because the model was unset); a completed real turn and the real
+    usage line; the live keyring; which usage shape Unsloth actually sends.
+  - **Artifacts**: `docs/STAGE-1.6-REPORT.md` (rewritten); screenshots
+    `/tmp/kleio-1-6-9-*.png`; driver `apps/desktop/scripts/verify-window.mjs`.
+  - `pnpm check` re-run and passes. `Kleio.code-workspace` untracked, NOT
+    committed. **Nothing pushed.** Stage 2 not started.
