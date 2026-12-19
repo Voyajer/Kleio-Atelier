@@ -1009,4 +1009,42 @@ describe('base URL tolerance (item 3)', () => {
       await once(server, 'close');
     }
   });
+
+  it('does not let detectContextSize overwrite the address listModels resolved', async () => {
+    // Stage 1.6 item 3 bug: when listModels resolved to /v1 (because the root
+    // form 404'd), and then detectContextSize probed /props at the root (which
+    // also 404'd), the shared `resolved` slot was overwritten with the root
+    // address. The settings form then showed no "Using <url>" hint, because the
+    // resolved address EQUALLED the typed address, even though listModels had
+    // actually answered at /v1.
+    //
+    // The fix: detectContextSize remembers what listModels resolved and restores
+    // it after probing, so the address the settings form shows is always the one
+    // that answered /models, not the one that /props happened to probe.
+    const { impl, calls } = stubFetch({
+      '/v1/models': { body: { data: [{ id: 'qwen3' }] } },
+      // No /props route: both root and /v1 will 404.
+    });
+    const client = createOpenAiClient({ baseUrl: 'http://x:8888', fetchImpl: impl });
+
+    // listModels 404s at the root, resolves to /v1.
+    await client.listModels(new AbortController().signal);
+    expect(client.resolvedBaseUrl()).toBe('http://x:8888/v1');
+
+    // detectContextSize probes /props at the root (llama.cpp layout), which 404s.
+    // It should NOT overwrite the resolved address.
+    await client.detectContextSize('qwen3', new AbortController().signal);
+
+    // The resolved address is still the one listModels answered at.
+    expect(client.resolvedBaseUrl()).toBe('http://x:8888/v1');
+
+    // The calls prove the sequence: /models at root (404), /models at /v1 (200),
+    // then /props at root (404). The resolved slot was written twice (once by
+    // listModels, once by detectContextSize), but detectContextSize restored it.
+    expect(calls.map((call) => call.url)).toEqual([
+      'http://x:8888/models',
+      'http://x:8888/v1/models',
+      'http://x:8888/props',
+    ]);
+  });
 });

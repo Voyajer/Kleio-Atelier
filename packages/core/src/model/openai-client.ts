@@ -696,12 +696,21 @@ export function createOpenAiClient(options: OpenAiClientOptions): ModelClient {
       // one. The two candidates are the SAME pair item 3 allows (root first
       // because of llama.cpp's layout), and a 404 on the second is the end of
       // it — no further location is tried.
+      //
+      // IMPORTANT: `detectContextSize` must NOT overwrite `resolved.baseUrl` if
+      // it was already set by `listModels`. The /props probe is best-effort and
+      // may not exist on all servers, so the address that answered /models is
+      // the one the settings form should show. This is captured in a local slot
+      // that is only written to the shared `resolved` slot if it was empty.
       void model;
       // Root first: that is where llama.cpp serves /props. A base that already
       // lacks /v1 produces one candidate, so it is probed once, not twice.
       const candidates = [
         ...new Set([withoutV1(options.baseUrl), stripTrailingSlash(options.baseUrl)]),
       ];
+
+      // Remember what listModels resolved, so we do not overwrite it.
+      const resolvedByModels = resolved.baseUrl;
 
       for (const base of candidates) {
         try {
@@ -730,6 +739,13 @@ export function createOpenAiClient(options: OpenAiClientOptions): ModelClient {
           // location; after all candidates fail the caller sees undefined.
         }
       }
+
+      // If listModels already resolved an address, restore it. The /props probe
+      // is best-effort and should not change the address the settings form shows.
+      if (resolvedByModels !== undefined) {
+        resolved.baseUrl = resolvedByModels;
+      }
+
       return undefined;
     },
 
