@@ -186,7 +186,17 @@ button.danger {
   z-index: 10;
 }
 
-/* The form itself is a single card, not a stack of per-child cards. */
+/*
+ * The form itself is a single card, not a stack of per-child cards.
+ *
+ * The card does NOT scroll (stage 1.6 item 4). It used to carry
+ * `overflow-y: auto`, which made the footer part of the scrolling content: on a
+ * short window the buttons fell below the fold and had to be scrolled to, and a
+ * raw click aimed at where they were landed on whatever the compositor had
+ * there instead. Now the card is a fixed-height flex column — header, scrolling
+ * fields, footer — and only the fields scroll, so the buttons are always in the
+ * same place and always hittable.
+ */
 .settings-form {
   background: var(--panel);
   border: 1px solid var(--border);
@@ -194,7 +204,26 @@ button.danger {
   padding: 20px;
   width: min(480px, 90vw);
   max-height: 86vh;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+/*
+ * The fields: the only part that scrolls.
+ *
+ * `min-height: 0` is what lets this box give up space instead of forcing the
+ * card past its max-height — without it a flex item refuses to shrink below its
+ * content and pushes the footer out of the card. `flex: 1` takes the space the
+ * header and the footer leave, so the footer sits at the bottom of the card
+ * rather than immediately after the last field.
+ */
+.settings-form-fields {
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
+  /* The card's own gap no longer separates the fields from the footer, since
+     the footer is no longer a sibling in the same flow as the last field. */
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -227,6 +256,32 @@ button.danger {
   color: var(--text);
   padding: 6px 8px;
   font: inherit;
+}
+
+/*
+ * The footer: sticky inside the card, never scrolled out of view, never
+ * overlapping a field.
+ *
+ * It is a flex item of the card that sits BELOW the scrolling fields, so the
+ * two boxes are adjacent and cannot overlap; the fields end where the footer
+ * begins and nothing is covered. `position: sticky; bottom: 0` is belt and
+ * braces — with the fields scrolling, the footer is already in view — and it
+ * keeps it pinned if the card is ever made shorter than its content again.
+ * `flex-shrink: 0` stops it being squeezed by the fields, and the opaque
+ * background means a field scrolled past cannot show through the buttons.
+ */
+.settings-form footer {
+  position: sticky;
+  bottom: 0;
+  flex-shrink: 0;
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+  background: var(--panel);
+  /* The card's padding is what separates the fields from the footer; without
+     this the buttons would sit flush against the last scrolled field. */
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
 }
 
 .settings-actions {

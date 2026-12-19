@@ -558,13 +558,59 @@ describe('SettingsForm', () => {
     // Exactly one overlay wraps the form.
     expect(document.querySelectorAll('.settings-overlay')).toHaveLength(1);
 
-    // The header, fields and actions are direct children of the form card,
-    // not each wrapped in their own card-like element.
+    // The header, the fields and the actions are direct children of the form
+    // card, not each wrapped in their own card-like element. The fields are now
+    // inside one scrolling container (stage 1.6 item 4) rather than loose
+    // children of the card, which is what lets the card itself stay put.
     const childClasses = Array.from(form?.children ?? []).map((child) => child.className);
-    expect(childClasses).toContain('');
+    expect(childClasses).toContain('settings-form-fields');
     expect(form?.querySelector('header')).not.toBeNull();
     expect(form?.querySelectorAll('label').length).toBeGreaterThan(0);
     expect(form?.querySelector('footer')).not.toBeNull();
+  });
+
+  /**
+   * Stage 1.6 item 4. The card is a flex column of THREE boxes — a fixed
+   * header, a scrolling middle, a fixed footer — and the footer is a SIBLING of
+   * the scrolling box, not a child of it.
+   *
+   * This is the DOM half of the sticky-footer fix. The stylesheet half is
+   * checked in `apps/desktop/src/renderer/settings-layout.test.ts`, which reads
+   * the real CSS; jsdom has no layout engine, so it cannot say where a box ends
+   * up on screen. What it can say is that the arrangement the CSS depends on is
+   * the one the component renders: if the footer were put back inside the
+   * scrolling container, or the fields container removed, this fails.
+   */
+  it('puts the fields in a scrolling container with the footer as a distinct sibling', () => {
+    render(<SettingsForm {...baseProps} />);
+
+    const form = document.querySelector('.settings-form');
+    const fields = form?.querySelector('.settings-form-fields');
+    const footer = form?.querySelector('footer');
+    expect(fields).not.toBeNull();
+    expect(footer).not.toBeNull();
+
+    // Both are direct children of the card, so they are adjacent flex items:
+    // the fields end where the footer begins and neither can cover the other.
+    expect(fields?.parentElement).toBe(form);
+    expect(footer?.parentElement).toBe(form);
+    expect(fields?.nextElementSibling).toBe(footer);
+
+    // The footer is NOT inside the scrolling container — that is the whole fix.
+    // A footer inside it scrolls away with the fields and lands below the fold.
+    expect(footer?.closest('.settings-form-fields')).toBeNull();
+
+    // The header is fixed too, so only the middle moves.
+    expect(form?.querySelector('header')?.parentElement).toBe(form);
+    expect(form?.querySelector('header')?.closest('.settings-form-fields')).toBeNull();
+
+    // Every field is inside the scrolling box, so the box is what scrolls and
+    // nothing is left behind outside it.
+    const labels = Array.from(form?.querySelectorAll('label') ?? []);
+    expect(labels.length).toBeGreaterThan(0);
+    for (const label of labels) {
+      expect(label.closest('.settings-form-fields')).toBe(fields);
+    }
   });
 
   it('shows "No key set." when no key is stored and never a key value', () => {

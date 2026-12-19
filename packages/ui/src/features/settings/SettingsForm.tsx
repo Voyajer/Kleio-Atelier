@@ -414,129 +414,146 @@ export function SettingsForm({
           </span>
         </header>
 
-        <label>
-          Base URL
-          <input
-            value={draft.baseUrl}
-            onChange={(event) => set('baseUrl', event.target.value)}
-            placeholder="http://localhost:8888/v1"
-          />
-        </label>
-        {/* The address the probe actually answered at (stage 1.6 item 3). Shown
+        {/*
+          The fields scroll, and only the fields (stage 1.6 item 4).
+
+          Before this the CARD scrolled (`overflow-y: auto` on `.settings-form`)
+          and the footer was the last thing in it, so on a short window the
+          buttons sat below the fold: the card's own scrollbar was the only way
+          to reach them, and a raw click aimed at where they used to be landed on
+          whatever the compositor had there instead. Scrolling the middle and
+          pinning the footer means the buttons are always where they look, which
+          is the condition a raw click depends on.
+
+          This element is a plain sibling of the sticky footer, not an overlay on
+          top of it: the footer is a flex item of the card below this box, so the
+          two can never overlap and no field is ever covered.
+        */}
+        <div className="settings-form-fields">
+          <label>
+            Base URL
+            <input
+              value={draft.baseUrl}
+              onChange={(event) => set('baseUrl', event.target.value)}
+              placeholder="http://localhost:8888/v1"
+            />
+          </label>
+          {/* The address the probe actually answered at (stage 1.6 item 3). Shown
             only when the core had to add or remove /v1; the resolution itself
             happened in the core, never here — the UI does not fetch. */}
-        {baseUrlInfo.status && <p className="settings-hint">{baseUrlInfo.status}</p>}
-        <p className="settings-hint">{BASE_URL_EXAMPLE}</p>
+          {baseUrlInfo.status && <p className="settings-hint">{baseUrlInfo.status}</p>}
+          <p className="settings-hint">{BASE_URL_EXAMPLE}</p>
 
-        {warning && <p className="settings-warning">{warning}</p>}
+          {warning && <p className="settings-warning">{warning}</p>}
 
-        <label>
-          API key
-          <input
-            type="password"
-            value={keyDraft}
-            onChange={(event) => setKeyDraft(event.target.value)}
-            placeholder={
-              hasApiKey ? 'key set, leave blank to keep' : 'leave blank for a local server'
-            }
-          />
-          <button
-            type="button"
-            disabled={keyDraft.trim().length === 0}
-            onClick={() => {
-              // An empty field means "leave unchanged" — only a non-empty
-              // value is ever sent. Clearing is the explicit Clear key button.
-              const value = keyDraft.trim();
-              if (value.length === 0) return;
-              onSetApiKey(value);
-              setKeyDraft('');
-            }}
-          >
-            Set key
-          </button>
-          {hasApiKey && (
-            <button type="button" onClick={onClearApiKey}>
-              Clear key
+          <label>
+            API key
+            <input
+              type="password"
+              value={keyDraft}
+              onChange={(event) => setKeyDraft(event.target.value)}
+              placeholder={
+                hasApiKey ? 'key set, leave blank to keep' : 'leave blank for a local server'
+              }
+            />
+            <button
+              type="button"
+              disabled={keyDraft.trim().length === 0}
+              onClick={() => {
+                // An empty field means "leave unchanged" — only a non-empty
+                // value is ever sent. Clearing is the explicit Clear key button.
+                const value = keyDraft.trim();
+                if (value.length === 0) return;
+                onSetApiKey(value);
+                setKeyDraft('');
+              }}
+            >
+              Set key
             </button>
-          )}
-        </label>
-        <p className="settings-hint">
-          {hasApiKey ? 'Key set in the system keyring.' : 'No key set.'}
-        </p>
+            {hasApiKey && (
+              <button type="button" onClick={onClearApiKey}>
+                Clear key
+              </button>
+            )}
+          </label>
+          <p className="settings-hint">
+            {hasApiKey ? 'Key set in the system keyring.' : 'No key set.'}
+          </p>
 
-        <label>
-          Model
-          <select value={draft.model} onChange={(event) => set('model', event.target.value)}>
-            <option value="">(pick a model)</option>
-            {models.map((model) => (
-              <option key={model} value={model}>
-                {model}
-              </option>
-            ))}
-          </select>
-          <button type="button" onClick={onRefreshModels}>
-            Refresh models
-          </button>
-        </label>
+          <label>
+            Model
+            <select value={draft.model} onChange={(event) => set('model', event.target.value)}>
+              <option value="">(pick a model)</option>
+              {models.map((model) => (
+                <option key={model} value={model}>
+                  {model}
+                </option>
+              ))}
+            </select>
+            <button type="button" onClick={onRefreshModels}>
+              Refresh models
+            </button>
+          </label>
 
-        <label>
-          Temperature
-          <input
-            value={draft.temperature}
-            onChange={(event) => set('temperature', event.target.value)}
-            placeholder="server default"
-            inputMode="decimal"
-          />
-        </label>
+          <label>
+            Temperature
+            <input
+              value={draft.temperature}
+              onChange={(event) => set('temperature', event.target.value)}
+              placeholder="server default"
+              inputMode="decimal"
+            />
+          </label>
 
-        <label>
-          Context size
-          {/* The field is the MANUAL override, labelled as such: a number here
+          <label>
+            Context size
+            {/* The field is the MANUAL override, labelled as such: a number here
               is what the user typed, never what a probe read (decision 005). */}
-          <input
-            value={draft.contextSizeOverride}
-            onChange={(event) => set('contextSizeOverride', event.target.value)}
-            placeholder={contextSize.placeholder}
-            inputMode="numeric"
-          />
-          {/* "Use detected" drops the manual override so the detected value is
+            <input
+              value={draft.contextSizeOverride}
+              onChange={(event) => set('contextSizeOverride', event.target.value)}
+              placeholder={contextSize.placeholder}
+              inputMode="numeric"
+            />
+            {/* "Use detected" drops the manual override so the detected value is
               the effective one again. Enabled whenever an override exists, even
               with nothing detected: dropping a stale manual value is the point,
               and saying the detected size is unknown is more honest than
               leaving it looking in force (decision 005). */}
-          <button
-            type="button"
-            disabled={!contextSize.hasOverride}
-            onClick={() => set('contextSizeOverride', '')}
-          >
-            Use detected
-          </button>
-        </label>
-        {contextSize.status && <p className="settings-hint">{contextSize.status}</p>}
-        {contextSize.note && <p className="settings-hint">{contextSize.note}</p>}
-        {contextSize.failure && <p className="settings-hint">{contextSize.failure}</p>}
-        {probedModelCount !== undefined && (
-          <p className="settings-hint">{`The server listed ${probedModelCount} model${
-            probedModelCount === 1 ? '' : 's'
-          }.`}</p>
-        )}
+            <button
+              type="button"
+              disabled={!contextSize.hasOverride}
+              onClick={() => set('contextSizeOverride', '')}
+            >
+              Use detected
+            </button>
+          </label>
+          {contextSize.status && <p className="settings-hint">{contextSize.status}</p>}
+          {contextSize.note && <p className="settings-hint">{contextSize.note}</p>}
+          {contextSize.failure && <p className="settings-hint">{contextSize.failure}</p>}
+          {probedModelCount !== undefined && (
+            <p className="settings-hint">{`The server listed ${probedModelCount} model${
+              probedModelCount === 1 ? '' : 's'
+            }.`}</p>
+          )}
 
-        <label>
-          Idle timeout (seconds)
-          <input
-            value={draft.idleTimeoutSeconds}
-            onChange={(event) => set('idleTimeoutSeconds', event.target.value)}
-            placeholder={`default: ${IDLE_TIMEOUT_DEFAULT_SECONDS}`}
-            inputMode="numeric"
-          />
-        </label>
-        <p className="settings-hint">
-          How long the server may stay silent before a reply is treated as stalled. The timer resets
-          on every chunk, so a slow reply is not cut off. Between {IDLE_TIMEOUT_MIN_SECONDS} and{' '}
-          {IDLE_TIMEOUT_MAX_SECONDS} seconds.
-        </p>
+          <label>
+            Idle timeout (seconds)
+            <input
+              value={draft.idleTimeoutSeconds}
+              onChange={(event) => set('idleTimeoutSeconds', event.target.value)}
+              placeholder={`default: ${IDLE_TIMEOUT_DEFAULT_SECONDS}`}
+              inputMode="numeric"
+            />
+          </label>
+          <p className="settings-hint">
+            How long the server may stay silent before a reply is treated as stalled. The timer
+            resets on every chunk, so a slow reply is not cut off. Between{' '}
+            {IDLE_TIMEOUT_MIN_SECONDS} and {IDLE_TIMEOUT_MAX_SECONDS} seconds.
+          </p>
 
-        {message && <p className="settings-message">{message}</p>}
+          {message && <p className="settings-message">{message}</p>}
+        </div>
 
         <footer>
           <button type="button" onClick={test}>
