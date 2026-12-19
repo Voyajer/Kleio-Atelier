@@ -1463,3 +1463,155 @@ for one error path, which is now fixed.
     Unsloth Studio server was probed, and no real mid-stream disconnect was
     observed over a socket — the breaking stream is the in-repo fake's, which
     reproduces the shape but is not a real engine dropping a connection.
+
+- Step 1.6-7 (2026-12-19, commit `c8f7233`): stage 1.6 item 7 — one per-chat
+  `seq` counter, and a failure that lands after Stop reports `stopped`. This
+  closes BOTH remaining open items from docs/STAGE-1.5-REPORT.md: the seq repeat
+  (~:398-401) and the post-Stop error (~:402-403). One code commit; this log
+  entry is a second, docs-only commit. No other stage-1.6 item and no stage-2
+  work was touched, and no DESIGN.md decision was changed — so no
+  `docs/decisions/` file was needed and none was written.
+  - **PART A — the seq counter now has ONE owner.** There were two counters on a
+    single chat's stream, not three that could be merged: `agent-service` stamped
+    a per-chat `seq` (`ChatState.seq` + `nextSeq` + `emitFor`), while `runTurn`
+    kept its OWN `let seq = 0` inside `createTurnEvents` and its events reached
+    the UI through a pass-through emitter that never re-stamped them. One chat's
+    stream therefore interleaved two sequences and REPEATED seq values across
+    turns. The new `packages/core/src/agent/event-seq.ts` owns
+    `createChatEventSink`: one instance per chat, created in `chatState()`
+    (`packages/core/src/agent/agent-service.ts`) and **handed to `runTurn` as
+    `options.sink`**. `runTurn` emits event PAYLOADS and never numbers them, so
+    it cannot start a counter of its own — the counter is structurally unavailable
+    to the turn rather than merely discouraged.
+    - **DESIGN.md §5 is intact.** "The loop only emits events. No global state."
+      The counter is per-chat and INJECTED, never a module-level variable; the
+      module exports a factory, not a counter. Nothing in `core` imports Electron,
+      React or `ui` (§3), and `protocol` still imports Zod only.
+    - **`messageId` no longer derives from `seq`.** It was `msg-${chat.seq + 1}`,
+      which coupled a message id to the event count — any change in how many
+      events a turn emits silently changed the id scheme. It now has its own
+      per-chat `turns` counter (`ChatState.turns`). Unrelated to event ordering,
+      but it had to move because the field it read is gone.
+    - **The tests were re-pointed at the production counter, not loosened.**
+      `run-turn.test.ts`'s `collector()` now builds a REAL `createChatEventSink`
+      whose `forward` parses each event with `coreEventSchema`, so every existing
+      characterisation assertion — the exact `@seq` values in the `fingerprint`
+      strings — is still checked, and against the same code the app runs. A
+      `silentSink()` helper covers the ~15 tests that assert on the model's
+      REQUESTS rather than on events; it is a real sink with nowhere to forward,
+      so events are still numbered and validated.
+  - **The main-process `syntheticSeq` was deliberately LEFT ALONE, and this is a
+    recorded limitation rather than an oversight.** It cannot be routed through
+    the new owner: `CoreProcess.emitSyntheticError` fires when the core is NOT
+    running (`apps/desktop/src/main/core-process.ts`), so there is no core sink
+    to hand it, and it lives in a different process from the core anyway.
+    The consequence is real and I verified it rather than assumed it: the
+    synthetic counter starts at 1 (`++this.syntheticSeq`) while the core's starts
+    at 0, so a synthetic `seq: 1` can coincide with the core's first event on the
+    same chat. I confirmed the collision by running both counters side by side
+    (`[1, 0, 1]`). Nothing reads `seq` today — `chat-store.applyEvent` switches on
+    `type` only, and no dedupe/reorder exists anywhere — so this is not a live
+    defect, and unifying the two needs a scheme that spans the process boundary,
+    which is a protocol change outside this item. Documented in the source of both
+    `event-seq.ts` and `core-process.ts` so the next reader does not have to
+    rediscover it.
+  - **PART B — the stopped-vs-error condition, stated precisely.** The condition
+    is `signal.aborted || isAbortError(error)` → `stopped`, otherwise `error`.
+    `signal.aborted` is the PRIMARY evidence and it wins, because the abort signal
+    IS the user's intent, recorded at the moment they pressed Stop, and it does
+    not depend on how a client happened to reject. `isAbortError` is SECONDARY,
+    kept for a client that aborts its own request (a timeout, or a transport that
+    rejects with an `AbortError`) without the caller's controller ever being
+    aborted. **The race: a GENUINE error that lands after the user pressed Stop is
+    reported `stopped`, because the user's intent wins.** Once the abort is on
+    record there is no way to distinguish "the abort caused this failure" from
+    "the failure coincided with the abort", and the distinction does not matter to
+    a user who asked for the turn to end — reporting an error there would raise a
+    failure banner and a Retry button for a turn they chose to abandon.
+    - **THE IMPORTANT FINDING: the code was already right and the TEST was wrong.**
+      `classifyFailure` has always tested `signal.aborted` FIRST. The test named
+      "a failure that races an abort is reported as an error, not a stop" claimed
+      the opposite in its comment ("the signal flag only turns a failure into a
+      stop when the failure IS the abort") — but it never produced a race at all:
+      `createFakeModel` awaits a macrotask and then throws its `failWith`, so by
+      the time `controller.abort()` ran in the test, the error had already been
+      thrown and `signal.aborted` was still false. The test asserted `error` for a
+      reason that had nothing to do with the race. I proved the real behaviour by
+      writing a throwaway harness that aborts and THEN throws a genuine
+      `ModelError`: the result was `stopped`, with the partial kept in history.
+      So this item did not change the classification logic — it corrected a test
+      that pinned a fiction, and made the condition explicit in the docs.
+    - **Reconciled with item 6 without touching its rule.** Item 6's "a failure
+      drops the partial, a stop keeps it" hangs off the turn's `result`, and
+      `recordReply` returns early only for `result === 'error'`. Because a
+      post-Stop failure now yields `stopped`, the partial is KEPT and no `error`
+      event is emitted — and the UI's failed marker is driven by that event, so no
+      marker appears either. The two rules cannot drift apart because they read
+      the same value. Item 6's own tests were not modified and still pass.
+    - DESIGN.md §5's "Every tool call gets a result, even 'Not run: the user
+      stopped'" is unaffected: stage 1 has no tools, and the stop path still emits
+      its `stopped` status, `turn-finished(reason: stopped)` and trailing status.
+  - **One pinned test I deliberately changed, and one fiction I removed.**
+    `"seq counts within one turn and restarts at 0 on the next call"` asserted the
+    second turn's seq values restart at `[0, 1, 2, 3, 4]` — it pinned the BUG, and
+    its own comment admitted the repeat was "pre-existing … recorded here rather
+    than changed". It is now "TWO turns on one chat share one counter: seq
+    increases, never repeats, no gaps", asserting `[6, 7, 8, 9, 10]` plus the
+    invariant stated independently of the exact counts (a `Set` size check and a
+    strict index-equals-`seq` walk). Nothing else about that test changed: same
+    two turns, same collector, same first-turn expectation. The race test was
+    replaced, not weakened: its halves are now (a) an explicit "an abort with no
+    failure is a stop, and a genuine failure with no abort is an error" test that
+    pins both ENDS of the condition, and (b) "a genuine failure that races a Stop
+    is reported as a STOP, and keeps the partial", which produces the real race
+    with a hand-written `ModelClient` whose generator aborts and then throws.
+  - **The regression tests bite, three mutations, each reverted.** (1) Forcing the
+    sink's counter to reset (`seq = 0` per emit, which reproduces the original
+    per-turn bug) failed **11 tests** across `run-turn.test.ts`, including both
+    new seq tests. (2) Dropping `signal.aborted` from `classifyFailure` so a
+    post-Stop failure reports as an error failed exactly the **2** new Part-B
+    tests — nothing else, which is the evidence that the reclassification is
+    contained. (3) Removing item 6's `result === 'error'` early return in
+    `recordReply` failed **5** tests, so item 6's rule is still independently
+    protected and this item did not make it load-bearing on the new logic. Every
+    mutation reverted; `pnpm check` re-run green afterwards. No `it.skip`, no
+    `biome-ignore`, no disabled rule, no `any`; `git diff` grepped clean for all
+    five.
+  - **`biome.json` was NOT touched.** `noExcessiveCognitiveComplexity` stays at
+    `maxAllowedComplexity: 25` and reports zero warnings. `run-turn.ts` got
+    SHORTER in the hot paths — the `identity()` helper that produced the per-turn
+    seq is gone, replaced by direct `sink.emit` calls, and the file is 303 lines.
+    No threshold was raised to make anything pass.
+  - **Tests:** +6 (**376 total in 18 files**; the baseline was 370 in 18).
+    run-turn 31→33 (two turns share one counter; many events in one turn stay
+    unique and increasing — plus the race test replaced and the two-ends test
+    added, netting +2), agent-service 38→40 (a post-Stop failure is a STOP with
+    the partial kept and no retry recorded; a genuine failure with no abort still
+    marks the failure), chat-store 31→33 (a stopped turn with a partial on screen
+    leaves nothing marked failed; a genuine failure with no stop still marks).
+    No test was weakened or skipped.
+  - **Two honest notes about what I did NOT do.** (1) The service-level post-Stop
+    test drives the abort through the real `stop` command and a hand-written
+    generator, which is stronger than the fake's `failAfterChunks` (that fake
+    cannot interleave a stop) but is still a fake client, not a real socket.
+    (2) The new chat-store test asserts the partial SURVIVED
+    (`content.length > 0`) rather than an exact string, because how many chunks
+    get through before a stop lands is timing; an earlier version asserted
+    `'half'` and failed on a slower run. I changed the ASSERTION to the stable
+    property rather than lengthening the sleep, and the existing deterministic
+    stopped test still pins the exact count.
+  - `pnpm check` passes: typecheck clean, `biome check .` "Checked 88 files",
+    **zero warnings**, **376 tests in 18 files** in ~0.9 s.
+    `Kleio.code-workspace` remains untracked and was NOT committed. **Nothing
+    pushed.**
+  - **Not verified in this environment:** the real GUI, the real keyring and a
+    real engine, for the same sandbox reason as steps 1.6-1 through 1.6-6.
+    Specifically for this item: (a) no live Unsloth Studio server was probed and
+    no real mid-stream disconnect was observed over a socket — the post-Stop
+    failure is produced by a fake client, which reproduces the shape but is not a
+    real connection dropping; (b) the seq invariant is proven over the in-repo
+    fake and the schema-validating sink, never over a real IPC round trip through
+    the Electron main process, so the cross-process `syntheticSeq` collision
+    above is reasoned and unit-demonstrated, not observed in a running app;
+    (c) nothing here drives an Electron window, so no one has clicked Stop in the
+    real UI and watched the partial stay and no marker appear.
