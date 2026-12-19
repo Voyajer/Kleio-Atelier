@@ -22,6 +22,14 @@ export interface StreamUsage {
  * quietly when the signal aborts it.
  */
 export interface ModelClient {
+  /**
+   * The base URL that ANSWERED the last metadata probe (stage 1.6 item 3), or
+   * undefined when none has run yet. A client that had to add or remove `/v1`
+   * reports the form that worked, so the settings form can show "Using <url>"
+   * and the user can save that address. Chat requests never resolve anything, so
+   * this is always the address a PROBE used — never a different one.
+   */
+  resolvedBaseUrl(): string | undefined;
   /** List model ids the server offers. */
   listModels(signal: AbortSignal): Promise<string[]>;
   /**

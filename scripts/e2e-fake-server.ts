@@ -39,6 +39,18 @@
  *   --auth                require a Bearer token and answer 401 without one,
  *                         so the key path (item 2) is observable end to end.
  *                         KLEIO_E2E_AUTH=1
+ *   --routes <both|v1|root>
+ *                         WHICH route aliases this server answers (stage 1.6
+ *                         item 3). The default `both` serves /props, /models
+ *                         and /chat/completions under BOTH the server root and
+ *                         /v1, which cannot express the bug: a base URL with or
+ *                         without /v1 always works. `v1` answers only
+ *                         /v1/props, /v1/models and /v1/chat/completions;
+ *                         `root` answers only /props, /models and
+ *                         /chat/completions. Anything else 404s, so a client
+ *                         that guesses the wrong alias sees the same 404 a real
+ *                         llama.cpp or a proxy would send.
+ *                         KLEIO_E2E_ROUTES=both|v1|root
  *   --quiet               do not log requests.    KLEIO_E2E_QUIET=1
  *
  * Run it with `pnpm e2e:server` and point the app's Base URL at
@@ -51,6 +63,18 @@
 
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 
+/**
+ * Which route aliases the server answers (stage 1.6 item 3).
+ *
+ * `both` is the default and serves every route twice — once at the server root,
+ * once under `/v1` — because that is what a real llama.cpp-plus-proxy setup
+ * looks like and it keeps every existing end-to-end run working. `v1` and `root`
+ * exist because `both` CANNOT express the bug this item fixes: with both aliases
+ * always present, a base URL typed with or without `/v1` works and the client's
+ * one retry is never observable.
+ */
+export type RouteMode = 'both' | 'v1' | 'root';
+
 /** The knobs, all of them settable from the command line or the environment. */
 interface Options {
   port: number;
@@ -62,7 +86,20 @@ interface Options {
   rejectStreamOptions: 'off' | 'once' | 'always';
   /** Require a Bearer token on every route. */
   requireAuth: boolean;
+  /** Which of `/…` and `/v1/…` this server answers. */
+  routes: RouteMode;
   quiet: boolean;
+}
+
+/**
+ * The routes this mode answers, as bare path suffixes (`models`, `props`,
+ * `chat/completions`). Anything outside this list 404s, which is exactly what a
+ * server without that alias does.
+ */
+function routesFor(mode: RouteMode): string[] {
+  if (mode === 'v1') return ['v1/models', 'v1/props', 'v1/chat/completions'];
+  if (mode === 'root') return ['models', 'props', 'chat/completions'];
+  return ['models', 'props', 'chat/completions', 'v1/models', 'v1/props', 'v1/chat/completions'];
 }
 
 /** The Bearer token `--auth` expects. Not a secret: it is a test server. */
@@ -120,6 +157,27 @@ function boolFlag(argv: string[], name: string, env: string): boolean {
   return fromEnv === '1' || fromEnv === 'true';
 }
 
+const ROUTE_MODES: RouteMode[] = ['both', 'v1', 'root'];
+
+/**
+ * Parse `--routes`, falling back to the environment and then to `both`.
+ *
+ * An unrecognised value is an ERROR, not a silent default: a test that meant
+ * `--routes root` and typo'd it must not quietly run in `both` mode, where the
+ * base-URL retry it is trying to observe cannot be told apart from success.
+ * Returns undefined for a caller that has not set the flag at all.
+ */
+function parseRouteMode(argv: string[], env: string): RouteMode | undefined {
+  const raw = flag(argv, '--routes', env);
+  if (raw === undefined) return undefined;
+  if (!ROUTE_MODES.includes(raw as RouteMode)) {
+    throw new Error(
+      `--routes must be one of ${ROUTE_MODES.join(', ')} (got "${raw}"); refusing to guess`,
+    );
+  }
+  return raw as RouteMode;
+}
+
 function parseOptions(argv: string[]): Options {
   const portRaw = flag(argv, '--port', 'KLEIO_E2E_PORT');
   const delayRaw = flag(argv, '--delay', 'KLEIO_E2E_DELAY_MS');
@@ -137,6 +195,7 @@ function parseOptions(argv: string[]): Options {
     chunks: chunksRaw === undefined ? 24 : Number.parseInt(chunksRaw, 10),
     rejectStreamOptions,
     requireAuth: boolFlag(argv, '--auth', 'KLEIO_E2E_AUTH'),
+    routes: parseRouteMode(argv, 'KLEIO_E2E_ROUTES') ?? 'both',
     quiet: boolFlag(argv, '--quiet', 'KLEIO_E2E_QUIET'),
   };
 }
@@ -266,6 +325,21 @@ async function streamReply(
   return { sent, disconnected };
 }
 
+/**
+ * True when `path` (a bare request path, leading slash included) is one of the
+ * routes this mode answers.
+ *
+ * This is the whole of the item-3 capability: with `routes: 'v1'` a request to
+ * `/models` 404s, and with `routes: 'root'` a request to `/v1/models` 404s, so a
+ * client that resolves the base URL correctly is the only one that succeeds.
+ * Without it, both aliases always answered and the resolution could not be told
+ * apart from an accident.
+ */
+function routeIsServed(path: string, mode: RouteMode): boolean {
+  const bare = path.replace(/^\/+/, '');
+  return routesFor(mode).includes(bare);
+}
+
 /** Create the server. Exported so it can be started from a test or a driver. */
 export function createFakeServer(options: Options) {
   let streamOptionsRequests = 0;
@@ -285,12 +359,12 @@ export function createFakeServer(options: Options) {
       return;
     }
 
-    if (method === 'GET' && (url === '/props' || url === '/v1/props')) {
+    if (method === 'GET' && routeIsServed(url, options.routes) && url.endsWith('/props')) {
       json(response, 200, PROPS_BODY);
       return;
     }
 
-    if (method === 'GET' && (url === '/v1/models' || url === '/models')) {
+    if (method === 'GET' && routeIsServed(url, options.routes) && url.endsWith('/models')) {
       json(response, 200, {
         object: 'list',
         data: MODELS.map((id) => ({
@@ -303,7 +377,11 @@ export function createFakeServer(options: Options) {
       return;
     }
 
-    if (method === 'POST' && (url === '/v1/chat/completions' || url === '/chat/completions')) {
+    if (
+      method === 'POST' &&
+      routeIsServed(url, options.routes) &&
+      url.endsWith('/chat/completions')
+    ) {
       void readBody(request)
         .then(async (raw) => {
           let body: Record<string, unknown> = {};
@@ -358,6 +436,7 @@ function main(): void {
   server.listen(options.port, '127.0.0.1', () => {
     console.log(`[fake] Kleio e2e fake server on http://127.0.0.1:${options.port}`);
     console.log(`[fake]   base URL for the app:  http://127.0.0.1:${options.port}/v1`);
+    console.log(`[fake]   routes served: ${options.routes}`);
     console.log(`[fake]   /props at the server root (llama.cpp style), n_ctx=16384`);
     console.log(`[fake]   ${options.chunks} content deltas, ${options.delayMs}ms apart`);
     console.log(`[fake]   reject stream_options: ${options.rejectStreamOptions}`);

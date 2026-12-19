@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   IDLE_TIMEOUT_DEFAULT_SECONDS,
   IDLE_TIMEOUT_MAX_SECONDS,
@@ -94,6 +94,40 @@ export function parseContextSizeOverride(field: string): number | undefined {
   if (field.trim().length === 0) return undefined;
   const value = Number(field);
   return Number.isInteger(value) && value > 0 ? value : undefined;
+}
+
+/**
+ * The fixed example shown under the Base URL field (stage 1.6 item 3). Verbatim:
+ * the user gets one concrete shape to copy, not a list of guesses.
+ */
+export const BASE_URL_EXAMPLE = 'Example: http://localhost:8888/v1';
+
+/**
+ * What the form says beside the Base URL field (stage 1.6 item 3).
+ *
+ * The address is resolved in the CORE — the UI is not allowed to fetch
+ * (DESIGN.md §3) — so the form only ever REPORTS what the probe found. When the
+ * probe had to add or remove `/v1`, the resolved address is adopted into the
+ * draft so that "Using <url>" is true of what Save would send; nothing is
+ * persisted until the user presses Save.
+ */
+export interface BaseUrlPresentation {
+  /** "Using <url>", or undefined while the typed address is the one in use. */
+  status: string | undefined;
+}
+
+/**
+ * Say which address the last probe actually answered at.
+ *
+ * `resolved` comes from the probe (`connectionState.resolvedBaseUrl`). It is
+ * probe OUTPUT, never a user choice: the form shows it and adopts it into the
+ * draft, and only Save turns it into a saved config.
+ */
+export function baseUrlPresentation(input: { resolved: string | undefined }): BaseUrlPresentation {
+  const { resolved } = input;
+  return {
+    status: resolved === undefined || resolved.length === 0 ? undefined : `Using ${resolved}`,
+  };
 }
 
 /** What the form says beside the context-size field. */
@@ -214,24 +248,112 @@ export function SettingsForm({
   const [keyDraft, setKeyDraft] = useState('');
   const [draft, setDraft] = useState<Draft>(() => toDraft(config));
   const [message, setMessage] = useState<string | undefined>(undefined);
+  /**
+   * The address the field held when the last probe was SENT (stage 1.6 item 3).
+   * A probe result is adopted into the field only while the field still holds
+   * that address, so a resolution from an older probe can never overwrite what
+   * the user has typed since.
+   */
+  const [testedFor, setTestedFor] = useState<string | undefined>(undefined);
+  /**
+   * The resolution the last probe reported: the address it answered at, when
+   * that differs from the one it was sent. Undefined means "nothing resolved" —
+   * either no probe yet, or a probe whose address is the one in use, which must
+   * NOT produce a "Using …" line.
+   *
+   * Kept in a ref, not state, because adopting a resolution into the field is
+   * itself an edit: a state value would be read back through the guard below in
+   * the very render it produced, and clearing the stamp on that edit (which is
+   * what makes a user's later typing retire a stale probe) would make the line
+   * disappear the moment it appeared. The ref records the probe's answer once;
+   * it is not cleared by editing, only by the next "Test connection".
+   */
+  const resolution = useRef<string | undefined>(undefined);
+  /**
+   * The resolution to SHOW, as state, so the render after adoption is the one
+   * that paints it. Copied from the ref by the adoption effect below.
+   */
+  const [shownResolution, setShownResolution] = useState<string | undefined>(undefined);
+  /** The probe whose answer is already recorded, so one result is adopted once. */
+  const adopted = useRef<string | undefined>(undefined);
 
   // No effect fills the context-size field from the probe. That was the bug:
   // a stale persisted value counted as "typed" and beat the real server for
   // ever. The field holds ONLY what the user typed, and the detected value is
   // shown beside it (below) through `effectiveContextSize`.
 
-  const set = (field: keyof Draft, value: string): void =>
+  const set = (field: keyof Draft, value: string): void => {
+    // Typing a new address retires any earlier probe result: it described the
+    // address that is no longer in the field (stage 1.6 item 3). The stamp is
+    // cleared so a late answer from that probe is never adopted; the line that
+    // is on screen is cleared with it, so nothing stale stays visible.
+    if (field === 'baseUrl') {
+      setTestedFor(undefined);
+      setShownResolution(undefined);
+    }
     setDraft((previous) => ({ ...previous, [field]: value }));
+  };
 
   /**
    * What the last probe of the form's settings found (stage 1.6 item 1). The
    * existing `probe` / `probe-ok` / `probe-bad` presentation and the
    * `connectionState` fields carry all of it — `reachable`, `models`,
    * `detectedContextSize`, `contextSizeDetectionFailed`, `probeTimedOut`,
-   * `error` — so nothing new is invented here.
+   * `error`, `resolvedBaseUrl` — so nothing new is invented here.
    */
   const probedModels = connectionState?.models ?? [];
   const probedModelCount = connectionState ? probedModels.length : undefined;
+
+  /**
+   * The address the last probe answered at, when that probe is the one about the
+   * address in the field right now (stage 1.6 item 3).
+   *
+   * `testedFor` is what "Test connection" stamped when it sent the draft, so a
+   * probe of an older draft can never put an address on screen for a field the
+   * user has since edited. The core sets `resolvedBaseUrl` only when it had to
+   * MOVE, so a probe that needed no resolution leaves `resolution` undefined and
+   * the form says nothing — the absence of the field is the confirmation, not a
+   * second copy of the address that would make "Using …" appear every time.
+   *
+   * This is how "persist the form that worked" is done without saving behind the
+   * user's back (requirement 2): the field is corrected to the address that
+   * answered and "Using <url>" says so, and NOTHING is written until Save. It is
+   * deliberately NOT an auto-save — the user asked to test, not to persist, and
+   * stage 1.6 item 1 exists to keep "Test connection" side-effect free.
+   */
+  const probeAddress = connectionState?.resolvedBaseUrl;
+  const baseUrlInfo = baseUrlPresentation({ resolved: shownResolution });
+
+  /**
+   * Adopt the arriving probe's resolution: correct the field to the address that
+   * answered and put "Using <url>" on screen, in one batched update.
+   *
+   * Two separate updates would be a bug: the first render after the probe lands
+   * would show "Using <url>" while the field still held the old address, and the
+   * second would fix the field — a flicker, and a Save in between would persist
+   * the address that did NOT answer. One update makes the line and the field
+   * tell the same story from the first paint.
+   *
+   * It is an effect, because the result arrives as a prop after this render;
+   * writing state during a render would be a render loop. The guards make it run
+   * once per probe result — `adopted` remembers what has already been taken in,
+   * so a re-render of the same result is a no-op and the user's next edit is
+   * never fought — and `testedFor` is the check that the probe is about the
+   * address still in the field, so a result for an older draft is dropped rather
+   * than applied to what the user has since typed.
+   *
+   * Nothing here persists (requirement 2 is decided at the Save button, below).
+   */
+  useEffect(() => {
+    if (probeAddress === undefined) return;
+    if (testedFor === undefined) return;
+    if (adopted.current === probeAddress) return;
+    if (draft.baseUrl.trim() !== testedFor) return;
+    adopted.current = probeAddress;
+    resolution.current = probeAddress;
+    setShownResolution(probeAddress);
+    setDraft((previous) => ({ ...previous, baseUrl: probeAddress }));
+  }, [probeAddress, testedFor, draft.baseUrl]);
 
   const contextSize = contextSizePresentation({
     typed: parseContextSizeOverride(draft.contextSizeOverride),
@@ -244,6 +366,10 @@ export function SettingsForm({
       setMessage('Base URL is required.');
       return;
     }
+    // What is saved is what the field holds — which, after a successful test,
+    // is the address that actually answered (requirement 2). No detected value
+    // and no probe output is smuggled in: the address is the user's field, and
+    // the context size follows decision 005's rule (manual only, never detected).
     onSave(draftToConfig(draft));
     setMessage('Saved.');
   };
@@ -252,6 +378,9 @@ export function SettingsForm({
    * Test the connection against WHAT THE FORM HOLDS, not the saved settings
    * (stage 1.6 item 1). A typed key rides along for this probe only and is
    * cleared from the field afterwards, exactly as "Set key" does.
+   *
+   * The resolution itself happens in the CORE (requirement 3): the UI never
+   * fetches, it only sends the draft and reads back what the probe found.
    */
   const test = (): void => {
     if (draft.baseUrl.trim().length === 0) {
@@ -259,6 +388,13 @@ export function SettingsForm({
       return;
     }
     const typedKey = keyDraft.trim();
+    // Stamp which address this probe is about, and clear every trace of the last
+    // one: nothing is shown and nothing is adopted until THIS probe's result
+    // arrives, so a stale answer cannot be mistaken for its answer.
+    setTestedFor(draft.baseUrl.trim());
+    setShownResolution(undefined);
+    resolution.current = undefined;
+    adopted.current = undefined;
     onTest(draftToConfig(draft), typedKey.length > 0 ? typedKey : undefined);
     if (typedKey.length > 0) setKeyDraft('');
     setMessage('Testing…');
@@ -286,6 +422,11 @@ export function SettingsForm({
             placeholder="http://localhost:8888/v1"
           />
         </label>
+        {/* The address the probe actually answered at (stage 1.6 item 3). Shown
+            only when the core had to add or remove /v1; the resolution itself
+            happened in the core, never here — the UI does not fetch. */}
+        {baseUrlInfo.status && <p className="settings-hint">{baseUrlInfo.status}</p>}
+        <p className="settings-hint">{BASE_URL_EXAMPLE}</p>
 
         {warning && <p className="settings-warning">{warning}</p>}
 

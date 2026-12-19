@@ -50,6 +50,8 @@ function stubFetch(status: number, body: string): typeof fetch {
 /** A client that answers without touching the network. */
 function fakeClient(models: string[] = ['m1'], contextSize?: number): ModelClient {
   return {
+    // No probe has run, so there is no resolved address to report (item 3).
+    resolvedBaseUrl: (): string | undefined => undefined,
     listModels: async (): Promise<string[]> => models,
     detectContextSize: async (): Promise<number | undefined> => contextSize,
     stream() {

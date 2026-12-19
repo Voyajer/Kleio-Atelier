@@ -11,7 +11,7 @@ import {
 import { createAgentService } from './agent-service.js';
 import { createFakeModel } from './fake-model.js';
 import { ModelError } from '../model/client.js';
-import { toConnectionConfig } from '../settings/settings-store.js';
+import { toConnectionConfig, toPersistedConfig } from '../settings/settings-store.js';
 
 const base = { agentId: 'main', chatId: 'chat-1' };
 
@@ -748,5 +748,122 @@ describe('context size detection failure reporting', () => {
     expect(state.detectedContextSize).toBe(8192);
     // Success path: no failure flag, so the UI shows the detected value.
     expect(state.contextSizeDetectionFailed).toBeUndefined();
+  });
+});
+
+/**
+ * Stage 1.6 item 3: the probe reports the address that actually ANSWERED, and
+ * reporting it never saves anything by itself.
+ *
+ * "Persist the form that worked" is the settings form's job (requirement 2):
+ * the probe puts the resolved address on the connection state, the form shows
+ * it, and only an explicit Save writes it. These tests pin both halves — the
+ * state carries it, and `onConfigChange` (the only path to the settings file)
+ * is not fired by a probe.
+ */
+describe('the probe reports the address that answered (item 3)', () => {
+  /** A config with the base URL the user typed. */
+  function configWith(baseUrl: string): ConnectionConfig {
+    return {
+      provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl },
+      model: 'm',
+    };
+  }
+
+  it('carries resolvedBaseUrl when the probe had to move to another address', async () => {
+    const events: CoreEvent[] = [];
+    const service = createAgentService({
+      emit: (event) => events.push(event),
+      // The client "answered" at the /v1 form of what was typed.
+      createClient: () =>
+        createFakeModel({ models: ['m'], contextSize: 4096, resolvedBaseUrl: 'http://x/v1' }),
+    });
+
+    const result = await service.handle({
+      ...base,
+      type: 'set-connection',
+      config: configWith('http://x'),
+    });
+
+    expect(result.ok).toBe(true);
+    expect(asSettings(result).state.resolvedBaseUrl).toBe('http://x/v1');
+  });
+
+  it('omits resolvedBaseUrl when the typed address is the one that answered', async () => {
+    // The field must never claim a resolution that did not happen: absent means
+    // "the address you typed is in use", which is the common case.
+    const events: CoreEvent[] = [];
+    const service = createAgentService({
+      emit: (event) => events.push(event),
+      createClient: () => createFakeModel({ models: ['m'], contextSize: 4096 }),
+    });
+
+    const result = await service.handle({
+      ...base,
+      type: 'set-connection',
+      config: configWith('http://x/v1'),
+    });
+
+    expect('resolvedBaseUrl' in asSettings(result).state).toBe(false);
+  });
+
+  it('does not persist the resolved address: a probe never calls onConfigChange', async () => {
+    // Requirement 2, the half that matters: the resolved URL reaches the saved
+    // config only when the user presses Save. A probe that fired the callback
+    // would write the settings file behind the user's back — the same side
+    // effect stage 1.6 item 1 removed.
+    const changes: ConnectionConfig[] = [];
+    const events: CoreEvent[] = [];
+    const service = createAgentService({
+      emit: (event) => events.push(event),
+      createClient: () =>
+        createFakeModel({ models: ['m'], contextSize: 4096, resolvedBaseUrl: 'http://x/v1' }),
+      onConfigChange: (config) => changes.push(config),
+    });
+
+    const result = await service.handle({
+      ...base,
+      type: 'test-connection',
+      config: configWith('http://x'),
+    });
+
+    expect(result.ok).toBe(true);
+    expect(asSettings(result).state.resolvedBaseUrl).toBe('http://x/v1');
+    // Nothing was persisted: the draft probe fired no config change at all.
+    expect(changes).toHaveLength(0);
+    expect(service.getConfig()?.provider.baseUrl).toBe('http://localhost:8888/v1');
+  });
+
+  it('persists the resolved address only when the form sends it back on Save', async () => {
+    // The other half: when the UI adopts the resolved address into the config it
+    // sends to `set-connection`, THAT save is what reaches the file — through
+    // the existing path, with no new persistence rule.
+    const changes: ConnectionConfig[] = [];
+    const events: CoreEvent[] = [];
+    const service = createAgentService({
+      emit: (event) => events.push(event),
+      createClient: () => createFakeModel({ models: ['m'], contextSize: 4096 }),
+      onConfigChange: (config) => changes.push(config),
+    });
+
+    await service.handle({
+      ...base,
+      type: 'set-connection',
+      config: configWith('http://x/v1'),
+    });
+    changes.length = 0;
+
+    // The form, having read `resolvedBaseUrl`, saves the address that worked.
+    await service.handle({
+      ...base,
+      type: 'set-connection',
+      config: configWith('http://x'),
+    });
+
+    expect(changes).toHaveLength(1);
+    expect(changes[0]?.provider.baseUrl).toBe('http://x');
+    // And the persisted shape carries exactly what the user chose.
+    const persisted = toPersistedConfig(changes[0] as ConnectionConfig);
+    expect(persisted.provider.baseUrl).toBe('http://x');
   });
 });

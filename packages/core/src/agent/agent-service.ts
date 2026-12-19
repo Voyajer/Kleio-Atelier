@@ -152,15 +152,25 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
    * Describe a probe that reached the server. `detectedContextSize` absent means
    * the server listed models but reported no usable context size, which the UI
    * renders as "couldn't detect — enter it manually" (DESIGN.md section 4).
+   *
+   * `resolvedBaseUrl` (stage 1.6 item 3) is the address that actually ANSWERED,
+   * reported only when it differs from the one asked for. It is probe OUTPUT:
+   * the UI shows it as "Using <url>" and only the form's Save turns it into a
+   * saved config, so nothing here writes it to disk on its own.
    */
   const reachableState = (
     models: string[],
     detectedContextSize: number | undefined,
+    askedFor: string,
+    resolved: string | undefined,
   ): ConnectionState => ({
     reachable: true,
     models,
     ...(detectedContextSize ? { detectedContextSize } : {}),
     ...(detectedContextSize === undefined ? { contextSizeDetectionFailed: true } : {}),
+    // Absent when nothing moved, so the field never claims a resolution that
+    // did not happen.
+    ...(resolved !== undefined && resolved !== askedFor ? { resolvedBaseUrl: resolved } : {}),
   });
 
   /**
@@ -194,13 +204,17 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     key?: string,
   ): Promise<ConnectionState> => {
     const controller = new AbortController();
+    const askedFor = cfg.provider.baseUrl;
     try {
       const client = clientFor(cfg, key);
       const models = await client.listModels(controller.signal);
       const detectedContextSize = await client
         .detectContextSize(cfg.model, controller.signal)
         .catch(() => undefined);
-      const next = reachableState(models, detectedContextSize);
+      // Read AFTER both probes: the client records the address that answered
+      // last, and both probes share that record, so the model list and the
+      // context size cannot come from two different addresses (item 3).
+      const next = reachableState(models, detectedContextSize, askedFor, client.resolvedBaseUrl());
       if (publish) state = next;
       return next;
     } catch (error) {

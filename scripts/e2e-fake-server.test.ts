@@ -14,6 +14,9 @@ const BASE = `http://127.0.0.1:${PORT}`;
 
 type Options = Parameters<typeof createFakeServer>[0];
 
+/** Servers under test live on these ports; the suite's own is 8799. */
+const TEST_PORTS = [8810, 8811, 8812] as const;
+
 function options(overrides: Partial<Options> = {}): Options {
   return {
     port: PORT,
@@ -21,9 +24,21 @@ function options(overrides: Partial<Options> = {}): Options {
     chunks: 3,
     rejectStreamOptions: 'off',
     requireAuth: false,
+    routes: 'both',
     quiet: true,
     ...overrides,
   };
+}
+
+/** Servers started by the restriction tests, so they can be closed again. */
+const started: ReturnType<typeof createFakeServer>[] = [];
+
+/** Start a server on its own port and return its base URL. */
+async function start(overrides: Partial<Options> = {}, port: number): Promise<string> {
+  const server = createFakeServer(options({ ...overrides, port }));
+  await new Promise<void>((resolve) => server.listen(port, '127.0.0.1', resolve));
+  started.push(server);
+  return `http://127.0.0.1:${port}`;
 }
 
 let server: ReturnType<typeof createFakeServer>;
@@ -34,6 +49,9 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  for (const extra of started) {
+    await new Promise<void>((resolve) => extra.close(() => resolve()));
+  }
   await new Promise<void>((resolve) => server.close(() => resolve()));
 });
 
@@ -247,5 +265,70 @@ describe('the auth mode (item 2 key path)', () => {
     } finally {
       await new Promise<void>((resolve) => server4.close(() => resolve()));
     }
+  });
+});
+
+/**
+ * Stage 1.6 item 3. The base-URL tolerance fix needs a server that CAN answer
+ * 404 for one alias only. With both aliases always served — the default, and
+ * what every test above runs against — a base URL typed with or without `/v1`
+ * always works, so a client that never resolved anything would pass every test
+ * there is. These prove the restriction actually restricts, in both directions,
+ * before any client test relies on it.
+ */
+describe('route restriction modes (item 3)', () => {
+  /** Every metadata route the client knows how to ask for, in both aliases. */
+  const METADATA_ROUTES = [
+    { path: '/v1/models', method: 'GET' },
+    { path: '/models', method: 'GET' },
+    { path: '/v1/props', method: 'GET' },
+    { path: '/props', method: 'GET' },
+  ] as const;
+
+  /** The status of every metadata route, in order, with the bodies drained. */
+  async function statusesOf(base: string): Promise<number[]> {
+    const statuses: number[] = [];
+    for (const route of METADATA_ROUTES) {
+      const response = await fetch(`${base}${route.path}`, { method: route.method });
+      statuses.push(response.status);
+      // Drain: an unread body holds the keep-alive socket open.
+      await response.text();
+    }
+    return statuses;
+  }
+
+  /** The status of one chat request at `path`. */
+  async function postChat(base: string, path: string): Promise<number> {
+    const response = await fetch(`${base}${path}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'x', messages: [], stream: true }),
+    });
+    const status = response.status;
+    await response.text();
+    return status;
+  }
+
+  it('serves ONLY /v1 routes when routes is "v1"', async () => {
+    const base = await start({ routes: 'v1' }, TEST_PORTS[0]);
+    // /v1/models and /v1/props answer; the root aliases 404.
+    expect(await statusesOf(base)).toEqual([200, 404, 200, 404]);
+    expect(await postChat(base, '/v1/chat/completions')).toBe(200);
+    expect(await postChat(base, '/chat/completions')).toBe(404);
+  });
+
+  it('serves ONLY root routes when routes is "root"', async () => {
+    const base = await start({ routes: 'root' }, TEST_PORTS[1]);
+    // The mirror image: the root answers, the /v1 aliases 404.
+    expect(await statusesOf(base)).toEqual([404, 200, 404, 200]);
+    expect(await postChat(base, '/chat/completions')).toBe(200);
+    expect(await postChat(base, '/v1/chat/completions')).toBe(404);
+  });
+
+  it('serves BOTH aliases in the default mode, so the restriction is what changed', async () => {
+    // The control. The same requests that 404 above must succeed here, or the
+    // two cases above would pass for the wrong reason.
+    const base = await start({}, TEST_PORTS[2]);
+    expect(await statusesOf(base)).toEqual([200, 200, 200, 200]);
   });
 });

@@ -175,6 +175,17 @@ export const connectionStateSchema = z.object({
   contextSizeDetectionFailed: z.boolean().optional(),
   /** Set when the probe failed. */
   error: z.string().optional(),
+  /**
+   * The base URL that actually ANSWERED the probe (stage 1.6 item 3), when it is
+   * not the one that was asked for. A client that had to add or remove `/v1`
+   * reports the form that worked here so the settings form can show it and the
+   * user can save it; absent means the address the user typed is the one in use.
+   *
+   * This is probe OUTPUT, like `detectedContextSize` — never a user choice, and
+   * never written into the persisted config on its own (decision 005's rule,
+   * applied to addresses: only the form's Save turns it into a saved config).
+   */
+  resolvedBaseUrl: z.string().optional(),
 });
 
 /**

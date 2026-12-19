@@ -802,3 +802,211 @@ describe('timeouts', () => {
     await expect(client.listModels(new AbortController().signal)).resolves.toEqual(['m']);
   });
 });
+
+/**
+ * Stage 1.6 item 3 — base URL tolerance.
+ *
+ * The user must not have to type the address exactly right. A server that serves
+ * under `/v1` answers `<base>/v1/models`; one that serves at the root answers
+ * `<base>/models`. Before this item a 404 from either was reported as "the
+ * server is broken", because `/models` had no retry at all while `/props` did.
+ *
+ * The rules pinned here:
+ * - on a 404, try the alternative address (`/v1` added or removed) EXACTLY ONCE;
+ * - a 404 on the alternative too is the end of it — no loop, no third guess;
+ * - no other status retries: 401, 403, 429, 5xx, a timeout and an abort all mean
+ *   the address is real and something else is wrong;
+ * - the address that answered is reported by `resolvedBaseUrl()`, and the model
+ *   list and the context probe share that record, so they cannot disagree;
+ * - the CHAT request never resolves anything: decision 003's no-duplicate-output
+ *   boundary is untouched by this item.
+ */
+describe('base URL tolerance (item 3)', () => {
+  /** A stub that answers 200 at `okPath` and 404 everywhere else. */
+  function onlyRoute(okPath: string, body: unknown): ReturnType<typeof stubFetch> {
+    return stubFetch({ [okPath]: { body } });
+  }
+
+  it('resolves a base typed WITHOUT /v1 against a server that serves only /v1', async () => {
+    // The reported bug: `http://localhost:8888` against a /v1 server 404s on
+    // /models and the user is told the server is broken.
+    const { impl, calls } = onlyRoute('/v1/models', { data: [{ id: 'qwen3' }] });
+    const client = createOpenAiClient({ baseUrl: 'http://x:8888', fetchImpl: impl });
+
+    await expect(client.listModels(new AbortController().signal)).resolves.toEqual(['qwen3']);
+    expect(calls.map((call) => call.url)).toEqual([
+      'http://x:8888/models', // tried first, 404
+      'http://x:8888/v1/models', // the one retry, and it answered
+    ]);
+    expect(client.resolvedBaseUrl()).toBe('http://x:8888/v1');
+  });
+
+  it('resolves a base typed WITH /v1 against a server that serves only the root', async () => {
+    // The mirror case: the /v1 the user typed is removed and the retry answers.
+    const { impl, calls } = onlyRoute('/models', { data: [{ id: 'qwen3' }] });
+    const client = createOpenAiClient({ baseUrl: 'http://x:8888/v1', fetchImpl: impl });
+
+    await expect(client.listModels(new AbortController().signal)).resolves.toEqual(['qwen3']);
+    expect(calls.map((call) => call.url)).toEqual([
+      'http://x:8888/v1/models',
+      'http://x:8888/models',
+    ]);
+    expect(client.resolvedBaseUrl()).toBe('http://x:8888');
+  });
+
+  it('makes exactly ONE retry when both addresses 404 — no loop, no third guess', async () => {
+    const { impl, calls } = stubFetch({});
+    const error = await createOpenAiClient({ baseUrl: 'http://x:8888', fetchImpl: impl })
+      .listModels(new AbortController().signal)
+      .catch((cause: unknown) => cause);
+
+    expect((error as ModelError).kind).toBe('model-not-found');
+    // Two requests, and the second is the /v1 form — never /api, /openai, /api/v1.
+    expect(calls.map((call) => call.url)).toEqual([
+      'http://x:8888/models',
+      'http://x:8888/v1/models',
+    ]);
+  });
+
+  it('does not retry when the typed address already answered', async () => {
+    const { impl, calls } = onlyRoute('/v1/models', { data: [{ id: 'qwen3' }] });
+    await createOpenAiClient({ baseUrl: 'http://x:8888/v1', fetchImpl: impl }).listModels(
+      new AbortController().signal,
+    );
+    expect(calls.map((call) => call.url)).toEqual(['http://x:8888/v1/models']);
+  });
+
+  it('does NOT retry a 401, a 403, a 429 or a 5xx — the address is not the problem', async () => {
+    for (const status of [401, 403, 429, 500, 503]) {
+      const { impl, calls } = stubFetch({ '/v1/models': { status, body: {} } });
+      await createOpenAiClient({ baseUrl: 'http://x:8888/v1', fetchImpl: impl })
+        .listModels(new AbortController().signal)
+        .catch(() => undefined);
+      // Exactly one request per failure: no fallback attempt was made.
+      expect(calls.map((call) => call.url)).toEqual(['http://x:8888/v1/models']);
+    }
+  });
+
+  it('does NOT retry a probe timeout — a busy server is not a wrong address', async () => {
+    const impl = (async () => {
+      throw new TypeError('fetch failed');
+    }) as unknown as typeof fetch;
+    const client = createOpenAiClient({ baseUrl: 'http://x:8888', fetchImpl: impl });
+
+    const error = await client
+      .listModels(new AbortController().signal)
+      .catch((cause: unknown) => cause);
+    expect((error as ModelError).kind).toBe('server-unreachable');
+  });
+
+  it('reports the address that answered through resolvedBaseUrl()', async () => {
+    const { impl } = onlyRoute('/models', { data: [{ id: 'qwen3' }] });
+    const client = createOpenAiClient({ baseUrl: 'http://x:8888/v1', fetchImpl: impl });
+
+    // Nothing probed yet: no address to report rather than a guessed one.
+    expect(client.resolvedBaseUrl()).toBeUndefined();
+    await client.listModels(new AbortController().signal);
+    expect(client.resolvedBaseUrl()).toBe('http://x:8888');
+  });
+
+  it('shares one resolved address between the model list and the context probe', async () => {
+    // Requirement 5: the model list must not come from a different address than
+    // the one shown to the user. Both probes record into the same slot.
+    //
+    // A base typed WITH /v1 against a server that serves /props under BOTH
+    // aliases: the model list 404s at the typed base and moves to the root, the
+    // /props probe answers at the root first (llama.cpp's layout), and the
+    // address both report is the SAME one. A client that resolved the two
+    // probes separately would report two different addresses here.
+    const { impl, calls } = stubFetch({
+      '/models': { body: { data: [{ id: 'qwen3' }] } },
+      '/props': { body: llamaCppProps },
+    });
+    const client = createOpenAiClient({ baseUrl: 'http://x:8888/v1', fetchImpl: impl });
+
+    await client.listModels(new AbortController().signal);
+    const afterModels = client.resolvedBaseUrl();
+    await client.detectContextSize('qwen3', new AbortController().signal);
+
+    expect(afterModels).toBe('http://x:8888');
+    expect(calls.map((call) => call.url)).toEqual([
+      'http://x:8888/v1/models', // 404
+      'http://x:8888/models', // the one retry, and it answered
+      'http://x:8888/props', // root first, answered
+    ]);
+    // The context probe did not move the reported address: it is still the one
+    // the model list answered at, which is what the form shows.
+    expect(client.resolvedBaseUrl()).toBe('http://x:8888');
+  });
+
+  it('does NOT retry a chat completion on a 404 (decision 003 is untouched)', async () => {
+    // The duplication guarantee: a chat request is never re-sent at another
+    // address. Only probes/GETs resolve.
+    const { impl, calls } = stubFetch({});
+    const error = await collect(
+      createOpenAiClient({ baseUrl: 'http://x:8888', fetchImpl: impl }),
+      new AbortController().signal,
+    ).catch((cause: unknown) => cause);
+
+    expect((error as ModelError).kind).toBe('model-not-found');
+    expect(calls.map((call) => call.url)).toEqual(['http://x:8888/chat/completions']);
+  });
+
+  it('resolves against a REAL server that serves only /v1 routes', async () => {
+    // The stub proves the branch; this proves it over a real socket, with a real
+    // 404 status line, which is what a llama.cpp or a proxy actually sends.
+    const server = createServer((request, response) => {
+      const url = request.url ?? '/';
+      if (url === '/v1/models') {
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ data: [{ id: 'real-qwen' }] }));
+        return;
+      }
+      response.writeHead(404, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ error: { message: `no route for ${url}` } }));
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (address === null || typeof address === 'string') {
+      throw new Error('test server did not bind a port');
+    }
+    const base = `http://127.0.0.1:${String((address as AddressInfo).port)}`;
+    try {
+      const client = createOpenAiClient({ baseUrl: base });
+      await expect(client.listModels(new AbortController().signal)).resolves.toEqual(['real-qwen']);
+      expect(client.resolvedBaseUrl()).toBe(`${base}/v1`);
+    } finally {
+      server.close();
+      await once(server, 'close');
+    }
+  });
+
+  it('resolves against a REAL server that serves only root routes', async () => {
+    const server = createServer((request, response) => {
+      const url = request.url ?? '/';
+      if (url === '/models') {
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ data: [{ id: 'root-qwen' }] }));
+        return;
+      }
+      response.writeHead(404, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ error: { message: `no route for ${url}` } }));
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (address === null || typeof address === 'string') {
+      throw new Error('test server did not bind a port');
+    }
+    const base = `http://127.0.0.1:${String((address as AddressInfo).port)}`;
+    try {
+      const client = createOpenAiClient({ baseUrl: `${base}/v1` });
+      await expect(client.listModels(new AbortController().signal)).resolves.toEqual(['root-qwen']);
+      expect(client.resolvedBaseUrl()).toBe(base);
+    } finally {
+      server.close();
+      await once(server, 'close');
+    }
+  });
+});

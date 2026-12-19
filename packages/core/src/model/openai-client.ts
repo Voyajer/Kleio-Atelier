@@ -6,6 +6,7 @@ import {
   type ChatMessage,
 } from '@kleio/protocol';
 
+import { baseUrlCandidates, isMissingRoute, stripTrailingSlash, withoutV1 } from './base-url.js';
 import { ModelError, type ModelClient, type StreamChunk, type StreamUsage } from './client.js';
 
 /**
@@ -152,17 +153,66 @@ function escapeRegExp(literal: string): string {
 }
 
 /**
- * The server root for a base URL: drop trailing slashes, then a trailing
- * `/v1`. Bases that already lack `/v1` (or end in something else) are left
- * alone, so the result is a valid fallback for any base URL.
+ * The result of one metadata GET that may have had to move to the alternative
+ * address: the response, and the base URL that produced it.
  */
-function rootOf(baseUrl: string): string {
-  return baseUrl.replace(/\/+$/, '').replace(/\/v1$/, '');
+interface ProbedResponse {
+  response: Response;
+  /** The base URL this response came from — the one that answered. */
+  baseUrl: string;
+}
+
+/**
+ * One metadata GET, with the item-3 tolerance: try the address the user typed,
+ * and on a 404 try the alternative (`/v1` appended, or removed) EXACTLY ONCE.
+ *
+ * Why this is safe and the chat retry is not (decision 003): a GET that 404s
+ * generated nothing, so there is no output to duplicate — the risk that bounds
+ * the chat retry does not exist here. What DOES bound it is the same narrow
+ * trigger: only `isMissingRoute(status)`, so a 401, a 403, a 429, a 5xx, an
+ * abort or a probe timeout is returned as-is and never retried, and a 404 that
+ * the alternative also 404s on is returned as-is too. Two requests maximum,
+ * always; there is no loop.
+ *
+ * The resolved address is recorded in `resolved`, so the model list, the context
+ * probe and the "Using <url>" line can never disagree about which address was
+ * used (item 3, requirement 5).
+ */
+async function getWithTolerance(
+  transport: Transport,
+  path: string,
+  bases: readonly string[],
+  signal: AbortSignal,
+  timeoutMs: number,
+  resolved: { baseUrl: string | undefined },
+): Promise<ProbedResponse> {
+  let first: ProbedResponse | undefined;
+  for (const baseUrl of bases) {
+    const absolute = `${stripTrailingSlash(baseUrl)}${path}`;
+    const { response, status } = await transport.request(
+      absolute,
+      { method: 'GET', headers: transport.headers() },
+      signal,
+      { timeoutMs },
+    );
+    resolved.baseUrl = baseUrl;
+    const probed: ProbedResponse = { response, baseUrl };
+    if (first === undefined) {
+      first = probed;
+      // Not a 404: the address is real, something else is wrong. No retry.
+      if (!isMissingRoute(status)) return probed;
+      continue;
+    }
+    // The alternative answered with a 404 too. Stop — exactly one retry.
+    return probed;
+  }
+  // Unreachable: `bases` always has at least one entry.
+  throw new ModelError('unknown', 'No base URL to probe');
 }
 
 function createTransport(options: OpenAiClientOptions, doFetch: typeof fetch): Transport {
   const url = (path: string): string => {
-    // Absolute URLs (used for the root /props probe) pass through unchanged.
+    // Absolute URLs (the /props and /models probes build their own) pass through.
     if (/^https?:\/\//i.test(path)) return path;
     const base = options.baseUrl.replace(/\/+$/, '');
     return `${base}${path}`;
@@ -597,15 +647,29 @@ export function createOpenAiClient(options: OpenAiClientOptions): ModelClient {
       { timeoutMs: idleTimeoutMs, idleTimeoutMs },
     );
 
+  /**
+   * The base URL that answered the last metadata probe (stage 1.6 item 3).
+   * Shared by `listModels` and `detectContextSize`, which both go through
+   * `getWithTolerance`, so the model list can never come from a different
+   * address than the one the settings form shows.
+   */
+  const resolved: { baseUrl: string | undefined } = { baseUrl: undefined };
+
   return {
+    resolvedBaseUrl: (): string | undefined => resolved.baseUrl,
+
     async listModels(signal: AbortSignal): Promise<string[]> {
       // Probes get the SHORT timeout: /models answers near-instantly on a
       // reachable server, so a slow answer means the server is busy, not down.
-      const { response } = await transport.request(
+      // Item 3: on a 404 this retries ONCE at the alternative address
+      // (`/v1` added or removed) and remembers which one answered.
+      const { response } = await getWithTolerance(
+        transport,
         '/models',
-        { method: 'GET', headers: transport.headers() },
+        baseUrlCandidates(options.baseUrl).filter((base): base is string => base !== undefined),
         signal,
-        { timeoutMs: probeTimeoutMs },
+        probeTimeoutMs,
+        resolved,
       );
       if (!response.ok) throw await transport.toError(response);
       const parsed = modelsResponseSchema.safeParse(await response.json());
@@ -616,31 +680,40 @@ export function createOpenAiClient(options: OpenAiClientOptions): ModelClient {
     },
 
     async detectContextSize(model: string, signal: AbortSignal): Promise<number | undefined> {
-      // llama.cpp serves /props at the SERVER ROOT, not under /v1, so derive the
-      // root from the base URL (drop a trailing /v1) and try <root>/props first.
-      // Servers that do serve /props under the base URL keep working through the
-      // fallback. Best effort overall: proxies may not pass /props through at all
-      // (DESIGN.md section 4), and the UI always allows a manual context size.
+      // llama.cpp serves /props at the SERVER ROOT, not under /v1, so the root
+      // form of the base URL is tried FIRST and the typed form is the fallback.
+      // Servers that do serve /props under the base URL keep working. Best
+      // effort overall: proxies may not pass /props through at all (DESIGN.md
+      // section 4), and the UI always allows a manual context size.
       //
       // Stage 1.5 item 4: each candidate carries the SHORT probe timeout, so a
       // busy server cannot hang the settings UI. A probe timeout is reported as
       // `server-slow` and is NOT swallowed here — the caller needs to know the
       // server was reached but busy, which is different from "no /props".
+      //
+      // Stage 1.6 item 3: this shares `resolved` with `listModels`, so the
+      // address reported for the context size and for the model list is the same
+      // one. The two candidates are the SAME pair item 3 allows (root first
+      // because of llama.cpp's layout), and a 404 on the second is the end of
+      // it — no further location is tried.
       void model;
-      const candidates: string[] = [];
-      for (const base of [rootOf(options.baseUrl), options.baseUrl.replace(/\/+$/, '')]) {
-        const candidate = `${base}/props`;
-        if (!candidates.includes(candidate)) candidates.push(candidate);
-      }
+      // Root first: that is where llama.cpp serves /props. A base that already
+      // lacks /v1 produces one candidate, so it is probed once, not twice.
+      const candidates = [
+        ...new Set([withoutV1(options.baseUrl), stripTrailingSlash(options.baseUrl)]),
+      ];
 
-      for (const candidate of candidates) {
+      for (const base of candidates) {
         try {
-          const { response } = await transport.request(
-            candidate,
-            { method: 'GET', headers: transport.headers() },
+          const probed = await getWithTolerance(
+            transport,
+            '/props',
+            [base],
             signal,
-            { timeoutMs: probeTimeoutMs },
+            probeTimeoutMs,
+            resolved,
           );
+          const { response } = probed;
           if (!response.ok) throw await transport.toError(response);
           const size = readContextSize(await response.json());
           if (size !== undefined) return size;

@@ -1,7 +1,11 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
-import { IDLE_TIMEOUT_MAX_SECONDS, IDLE_TIMEOUT_MIN_SECONDS } from '@kleio/protocol';
+import {
+  IDLE_TIMEOUT_MAX_SECONDS,
+  IDLE_TIMEOUT_MIN_SECONDS,
+  type ConnectionConfig,
+} from '@kleio/protocol';
 
 import {
   contextSizePresentation,
@@ -612,5 +616,182 @@ describe('SettingsForm', () => {
       />,
     );
     expect(screen.getByText(/not a real keyring.*plain text on disk/i)).toBeTruthy();
+  });
+});
+
+/**
+ * Stage 1.6 item 3: the form shows the address that actually answered, and
+ * saves it — but only when the user presses Save.
+ *
+ * The resolution happens in the core (the UI may not fetch, DESIGN.md §3), so
+ * these tests drive the form with a `connectionState` that already carries
+ * `resolvedBaseUrl`, exactly as the core's probe result would.
+ */
+describe('base URL resolution presentation (item 3)', () => {
+  afterEach(cleanup);
+
+  const baseProps = {
+    config: undefined,
+    models: ['qwen3'],
+    detectedContextSize: undefined,
+    connectionState: undefined,
+    contextSizeDetectionFailed: undefined,
+    reachable: false,
+    hasApiKey: false,
+    warning: undefined,
+    onSave: vi.fn(),
+    onTest: vi.fn(),
+    onRefreshModels: vi.fn(),
+    onSetApiKey: vi.fn(),
+    onClearApiKey: vi.fn(),
+    onClose: vi.fn(),
+  };
+
+  /** A connection state as the core's probe would report it. */
+  function stateWith(resolvedBaseUrl?: string) {
+    return {
+      reachable: true,
+      models: ['qwen3'],
+      detectedContextSize: 4096,
+      ...(resolvedBaseUrl === undefined ? {} : { resolvedBaseUrl }),
+    };
+  }
+
+  /** A saved config with the given base URL, typed as the protocol requires. */
+  function configWith(baseUrl: string): ConnectionConfig {
+    return {
+      provider: {
+        id: 'unsloth',
+        name: 'Unsloth Studio',
+        type: 'openai-compatible',
+        baseUrl,
+      },
+      model: 'qwen3',
+    };
+  }
+
+  /**
+   * Render the form as the app renders it and deliver one probe result.
+   *
+   * `onTest` is wired to a callback that supplies the core's answer, which is
+   * what the real app does through the store: the button stamps the address the
+   * probe is about, and the result arrives as a new `connectionState` prop.
+   */
+  function renderProbed(
+    baseUrl: string,
+    resolvedBaseUrl?: string,
+    onSave: (config: ConnectionConfig) => void = vi.fn(),
+  ) {
+    const config = configWith(baseUrl);
+    const view = render(
+      <SettingsForm {...baseProps} onSave={onSave} onTest={vi.fn()} config={config} />,
+    );
+    // Press Test: that is what stamps which address the result belongs to.
+    // Without it the form has no reason to show a resolution.
+    fireEvent.click(screen.getByRole('button', { name: 'Test connection' }));
+    // The core's answer then arrives as a new connectionState prop.
+    view.rerender(
+      <SettingsForm
+        {...baseProps}
+        onSave={onSave}
+        config={config}
+        reachable={true}
+        connectionState={stateWith(resolvedBaseUrl)}
+      />,
+    );
+    return view;
+  }
+
+  it('says "Using <url>" when the probe resolved a different address', () => {
+    // The typed address is the root; the probe answered at /v1.
+    renderProbed('http://localhost:8888', 'http://localhost:8888/v1');
+    expect(screen.getByText('Using http://localhost:8888/v1')).toBeTruthy();
+  });
+
+  it('shows the fixed example line under the Base URL field', () => {
+    render(<SettingsForm {...baseProps} />);
+    expect(screen.getByText('Example: http://localhost:8888/v1')).toBeTruthy();
+  });
+
+  it('says nothing about a resolved address when none was needed', () => {
+    // The common case: the address the user typed is the one in use, so the
+    // form must not claim a resolution that did not happen. The core omits
+    // `resolvedBaseUrl` in that case, and so does this line.
+    renderProbed('http://localhost:8888/v1');
+    expect(screen.queryByText(/^Using /)).toBeNull();
+  });
+
+  it('adopts the resolved address into the field so Save sends what worked', () => {
+    const onSave = vi.fn();
+    const config = configWith('http://localhost:8888');
+    const { rerender } = render(<SettingsForm {...baseProps} onSave={onSave} config={config} />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Test connection' }));
+    // The core's answer arrives as a new connectionState prop, exactly as the
+    // store delivers it.
+    rerender(
+      <SettingsForm
+        {...baseProps}
+        onSave={onSave}
+        config={config}
+        reachable={true}
+        connectionState={stateWith('http://localhost:8888/v1')}
+      />,
+    );
+
+    // The field now holds the address that answered…
+    expect((screen.getByLabelText(/Base URL/i) as HTMLInputElement).value).toBe(
+      'http://localhost:8888/v1',
+    );
+    expect(screen.getByText('Using http://localhost:8888/v1')).toBeTruthy();
+
+    // …and Save sends exactly that. Nothing was saved by the test itself:
+    // requirement 2 is "the settings the user saves reflect the address that
+    // answered", so the write happens on Save and not before.
+    expect(onSave).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect(onSave.mock.calls[0]?.[0].provider.baseUrl).toBe('http://localhost:8888/v1');
+  });
+
+  it('does not adopt a resolution for an address the user has since edited', () => {
+    // A stale resolution must never overwrite what is typed now: the field is
+    // corrected only while it still holds the address the probe was sent.
+    const config = configWith('http://localhost:8888');
+    render(<SettingsForm {...baseProps} config={config} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Test connection' }));
+
+    fireEvent.change(screen.getByLabelText(/Base URL/i), {
+      target: { value: 'http://elsewhere:1234/v1' },
+    });
+
+    expect((screen.getByLabelText(/Base URL/i) as HTMLInputElement).value).toBe(
+      'http://elsewhere:1234/v1',
+    );
+    // The "Using" line described the old address; it is gone with it.
+    expect(screen.queryByText('Using http://localhost:8888/v1')).toBeNull();
+  });
+
+  it('never puts a detected context size into what is saved', () => {
+    // Decision 005's rule, re-checked here because this item touches the same
+    // form: adopting an ADDRESS must not smuggle a DETECTED value along with it.
+    const onSave = vi.fn();
+    renderProbed('http://localhost:8888', 'http://localhost:8888/v1');
+    // (renderProbed renders its own copy; re-render with the spy instead.)
+    cleanup();
+    render(
+      <SettingsForm
+        {...baseProps}
+        onSave={onSave}
+        detectedContextSize={4096}
+        config={configWith('http://localhost:8888')}
+        reachable={true}
+        connectionState={stateWith('http://localhost:8888/v1')}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    const saved = onSave.mock.calls[0]?.[0];
+    expect(saved.contextSizeOverride).toBeUndefined();
+    expect(saved.provider.baseUrl).toBe('http://localhost:8888');
   });
 });

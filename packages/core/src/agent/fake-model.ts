@@ -21,6 +21,12 @@ export interface FakeModelOptions {
   usage?: StreamUsage;
   models?: string[];
   contextSize?: number;
+  /**
+   * What `resolvedBaseUrl()` reports (stage 1.6 item 3). A test that wants to
+   * see the "Using <url>" path set this to the address the fake "answered" at;
+   * left out, the fake reports none, exactly as a client that has not probed.
+   */
+  resolvedBaseUrl?: string;
 }
 
 export interface FakeModel extends ModelClient {
@@ -56,6 +62,8 @@ export function createFakeModel(options: FakeModelOptions = {}): FakeModel {
     get deliveredChunks(): number {
       return deliveredChunks;
     },
+
+    resolvedBaseUrl: (): string | undefined => options.resolvedBaseUrl,
 
     async listModels(signal: AbortSignal): Promise<string[]> {
       if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
