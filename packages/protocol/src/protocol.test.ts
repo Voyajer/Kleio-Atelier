@@ -6,9 +6,11 @@ import { z } from 'zod';
 import {
   commandSchema,
   connectionConfigSchema,
+  connectionStateSchema,
   coreEventSchema,
   effectiveContextSize,
   migrateLegacyContextSize,
+  modelsResultSchema,
   persistedConfigSchema,
   rpcRequestSchema,
   rpcResponseSchema,
@@ -494,5 +496,46 @@ describe('rpc envelope', () => {
 
     const bare = rpcResponseSchema.parse({ id: 5, result: { ok: true } });
     expect(bare.result).toEqual({ ok: true });
+  });
+
+  it('carries NO context size on the list-models result (stage 1.6 item 8)', () => {
+    // `modelsResultSchema` used to declare an optional `detectedContextSize`.
+    // Nothing produced it (agent-service's `list-models` handler returns
+    // `{ok: true, models}`) and nothing read it there — the UI reads the
+    // detected size off the connection STATE
+    // (`connectionStateSchema.detectedContextSize`), which is where probe output
+    // belongs (decision 005). The field is gone from the result schema.
+    //
+    // WHAT THIS PROVES, precisely, because it is easy to overclaim:
+    //  - the declared SHAPE is pinned: `modelsResultSchema` has exactly the keys
+    //    `ok` and `models`. If the field were added back this fails on the key
+    //    list, which is the "would fail if the field came back" requirement;
+    //  - and the union's behaviour is pinned too: a result that DOES carry the
+    //    key has it stripped, so the shape cannot widen silently through the
+    //    most-specific-first union.
+    // It does NOT pretend to prove a runtime absence that no producer can create
+    // any more — the producer simply does not send the field.
+    expect(Object.keys(modelsResultSchema.shape).sort()).toEqual(['models', 'ok']);
+
+    const parsed = rpcResponseSchema.parse({ id: 6, result: { ok: true, models: ['a', 'b'] } });
+    expect(parsed.result).toEqual({ ok: true, models: ['a', 'b'] });
+    expect('detectedContextSize' in parsed.result).toBe(false);
+
+    // A stray key on the wire is stripped rather than passed through, so the
+    // result type and the runtime value cannot drift apart.
+    const withStray = rpcResponseSchema.parse({
+      id: 7,
+      result: { ok: true, models: ['a'], detectedContextSize: 8192 },
+    });
+    expect('detectedContextSize' in withStray.result).toBe(false);
+
+    // The state schema is still the home of the detected size; this test is not
+    // saying the value is gone from the protocol, only that it is not here.
+    const state = connectionStateSchema.parse({
+      reachable: true,
+      models: ['a'],
+      detectedContextSize: 8192,
+    });
+    expect(state.detectedContextSize).toBe(8192);
   });
 });

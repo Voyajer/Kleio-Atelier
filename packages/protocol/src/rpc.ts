@@ -19,10 +19,29 @@ export const settingsResultSchema = z.object({
   state: connectionStateSchema,
 });
 
+/**
+ * The answer to `list-models`: the model ids, and nothing else.
+ *
+ * Stage 1.6 item 8 removed a `detectedContextSize` field that lived here. It was
+ * dead — the only producer (`agent-service`'s `list-models` handler) returned
+ * `{ok: true, models}`, and the detected size the UI reads comes from
+ * `connectionStateSchema.detectedContextSize` on the connection STATE, a
+ * different field on a different schema. A context size is probe output, so it
+ * belongs on the state (decision 005), never on this result.
+ */
+/**
+ * The answer to `list-models`: the model ids, and nothing else.
+ *
+ * Stage 1.6 item 8 removed a `detectedContextSize` field that lived here. It was
+ * dead — the only producer (`agent-service`'s `list-models` handler) returned
+ * `{ok: true, models}`, and the detected size the UI reads comes from
+ * `connectionStateSchema.detectedContextSize` on the connection STATE, a
+ * different field on a different schema. A context size is probe output, so it
+ * belongs on the state (decision 005), never on this result.
+ */
 export const modelsResultSchema = z.object({
   ok: z.literal(true),
   models: z.array(z.string()),
-  detectedContextSize: z.number().int().positive().optional(),
 });
 
 export const stateResultSchema = z.object({
