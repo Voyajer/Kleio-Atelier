@@ -558,6 +558,57 @@ describe('ChatStore failed turns (item 6)', () => {
     expect(state.status).toBe('stopped');
   });
 
+  /**
+   * STAGE 1.6 ITEM 7 — the store's half of the reconciliation.
+   *
+   * The core now reports a failure that lands AFTER a Stop as a STOP, which
+   * means the core emits NO `error` event for it. The store's failed marker is
+   * driven by that event, so the marker cannot appear — and the partial text the
+   * store already painted stays. Pinned here so the interaction cannot be lost:
+   * a stopped turn leaves nothing marked, and a genuine failure with no stop
+   * still marks.
+   *
+   * The existing "a STOPPED reply keeps its partial text and is NOT marked
+   * failed" test above covers the mid-stream stop through the real fake. This
+   * one covers the shape a POST-STOP failure now produces: the turn ends
+   * `stopped` with the partial already on screen and no error anywhere.
+   */
+  it('a stopped turn with a partial on screen leaves nothing marked failed', async () => {
+    // A reply that stops after its first chunk: the partial is painted, the turn
+    // ends `stopped`, and no error event is ever raised for it.
+    const { connection, store } = setup({ replyChunks: ['half', ' more'], chunkDelayMs: 10 });
+
+    await store.send('go');
+    await new Promise((resolve) => setTimeout(resolve, 12));
+    await connection.stop();
+    await store.stop();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    const state = store.getState();
+    // The partial the user saw stays on screen (item 6's stop exception). How
+    // many chunks got through before the stop landed is timing, so this asserts
+    // the partial SURVIVED rather than an exact string — the existing stopped
+    // test above pins the exact-count case with a deterministic delay.
+    const assistant = state.messages.find((message) => message.role === 'assistant');
+    expect(assistant).toBeDefined();
+    expect(assistant?.content.length).toBeGreaterThan(0);
+    // … and nothing is marked failed, so item 7's reclassification does not
+    // produce a failure the user did not cause.
+    expect(state.messages[0]?.failed).toBeUndefined();
+    expect(state.error).toBeUndefined();
+    expect(state.status).toBe('stopped');
+  });
+
+  it('a genuine failure with no stop still marks the message failed', async () => {
+    // The other half: item 6's behaviour is untouched when there is no abort.
+    const store = new ChatStore(flakyConnection(), ids);
+    store.attach();
+
+    await sendAndSettle(store, 'hi');
+
+    expect(store.getState().messages[0]?.failed?.code).toBe('server-unreachable');
+  });
+
   it('an error with no turn in flight does not mark a message failed', async () => {
     // A connection probe raises the same `error` event type. With no turn
     // running it must not mark an unrelated message as failed. The fake's

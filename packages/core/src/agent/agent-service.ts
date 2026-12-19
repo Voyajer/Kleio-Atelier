@@ -1,26 +1,41 @@
 import {
   commandSchema,
   connectionConfigSchema,
-  coreEventSchema,
+  type CoreEvent,
   type ApplySettingsCommand,
   type Command,
   type CommandResult,
   type ConnectionConfig,
   type ConnectionState,
-  type CoreEvent,
 } from '@kleio/protocol';
 
 import { createInMemoryHistory, type History } from '../history/in-memory-history.js';
 import { ModelError, type ModelClient } from '../model/client.js';
 import { createOpenAiClient } from '../model/openai-client.js';
 import { toConnectionConfig } from '../settings/settings-store.js';
+import { createChatEventSink, type EventSeqSink } from './event-seq.js';
 import { runTurn } from './run-turn.js';
 
-/** One chat's worth of state. Stage 1 keeps everything in memory. */
+/**
+ /**
+  * One chat's worth of state. Stage 1 keeps everything in memory.
+  *
+  * `sink` is the ONE owner of this chat's `seq` counter (stage 1.6 item 7). It
+  * replaces the old `seq: number` field plus the `nextSeq`/`emitFor` pair that
+  * stamped a SECOND counter alongside the one `runTurn` kept for itself, which
+  * is why one chat's stream used to interleave two sequences and repeat `seq`
+  * values across turns.
+  *
+  * `turns` is a SEPARATE, per-chat counter for assistant MESSAGE ids. It used to
+  * be read off `seq` (`msg-${chat.seq + 1}`), which coupled two unrelated things:
+  * a message id changed whenever the event count changed. It is not part of the
+  * event ordering work and is kept as its own small counter.
+  */
 interface ChatState {
   history: History;
   controller: AbortController | null;
-  seq: number;
+  sink: EventSeqSink;
+  turns: number;
 }
 
 export interface AgentServiceOptions {
@@ -103,33 +118,26 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
   const chatState = (chatId: string): ChatState => {
     const existing = chats.get(chatId);
     if (existing) return existing;
-    const created: ChatState = { history: createInMemoryHistory(), controller: null, seq: 0 };
+    // ONE sink per chat, created here and handed to `runTurn` too, so every
+    // event on this chat — from the service AND from inside a turn — is numbered
+    // by the same monotonic counter (stage 1.6 item 7).
+    const created: ChatState = {
+      history: createInMemoryHistory(),
+      controller: null,
+      sink: createChatEventSink({ agentId, chatId, forward: emit }),
+      turns: 0,
+    };
     chats.set(chatId, created);
     return created;
   };
 
-  const nextSeq = (chatId: string): number => {
-    const chat = chatState(chatId);
-    chat.seq += 1;
-    return chat.seq;
-  };
-
   /**
-   * Emit an event that already carries its own `type`. The payload is validated
-   * against the protocol schema, so a malformed event fails here instead of
-   * crossing the IPC boundary.
+   * Emit an event that already carries its own `type`. The chat's sink stamps
+   * the identity and the `seq`, and validates the payload against the protocol
+   * schema, so a malformed event fails here instead of crossing IPC.
    */
-  /**
-   * `Omit` does not distribute over a union, so strip the identity fields per
-   * member instead. The result is the event payload without agentId/chatId/seq.
-   */
-  type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
-  type EventPayload = DistributiveOmit<CoreEvent, 'agentId' | 'chatId' | 'seq'>;
-
-  const emitFor = (chatId: string, event: EventPayload): void => {
-    const full = { ...event, agentId, chatId, seq: nextSeq(chatId) };
-    // Validate on the way out: a bad event should fail here, not in the UI.
-    emit(coreEventSchema.parse(full));
+  const emitFor = (chatId: string, event: Parameters<EventSeqSink['emit']>[0]): void => {
+    chatState(chatId).sink.emit(event);
   };
 
   const clientFor = (cfg: ConnectionConfig, key?: string): ModelClient => {
@@ -289,7 +297,8 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       chat.history.append({ role: 'user', content: replayedText });
     }
 
-    const messageId = `msg-${chat.seq + 1}`;
+    chat.turns += 1;
+    const messageId = `msg-${chat.turns}`;
     emitFor(chatId, { type: 'status', status: 'connecting' });
 
     const result = await runTurn({
@@ -297,10 +306,10 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       history: chat.history,
       model: config.model,
       ...(config.temperature !== undefined ? { temperature: config.temperature } : {}),
-      agentId,
-      chatId,
       messageId,
-      emit: (event: CoreEvent) => emit(event),
+      // The chat's ONE sink, not a fresh emitter: the turn's events and the
+      // service's events share a single per-chat counter (item 7).
+      sink: chat.sink,
       signal: controller.signal,
     });
 

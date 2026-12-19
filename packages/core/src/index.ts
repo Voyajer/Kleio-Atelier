@@ -1,4 +1,10 @@
 export { runTurn, type RunTurnOptions, type TurnResult } from './agent/run-turn.js';
+export {
+  createChatEventSink,
+  type ChatEventSinkOptions,
+  type EventPayload,
+  type EventSeqSink,
+} from './agent/event-seq.js';
 export { createFakeModel, type FakeModel, type FakeModelOptions } from './agent/fake-model.js';
 export {
   serialiseSettings,

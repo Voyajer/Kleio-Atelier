@@ -584,6 +584,102 @@ describe('failed turns and retry (item 6)', () => {
     expect(finished?.type === 'turn-finished' ? finished.reason : null).toBe('stopped');
   });
 
+  /**
+   * STAGE 1.6 ITEM 7 — a failure that lands AFTER the user pressed Stop is a
+   * STOP, not a failure.
+   *
+   * This is the interaction with item 6 the task called out. Item 6's rule is
+   * "a failure drops the partial, a stop keeps it", keyed off the turn's result.
+   * Reclassifying a post-Stop failure as a stop therefore has to keep the
+   * partial AND leave the user message unmarked — otherwise the user gets a
+   * failure banner and a Retry button for a turn they chose to abandon.
+   *
+   * The service is the right place to prove it, because the "failed" marker the
+   * UI shows is driven by an `error` EVENT, and "is this a retryable failure"
+   * is decided by the service's `failedTurns` memory.
+   */
+  it('a genuine failure after a Stop is a STOP: partial kept, no failure, no retry', async () => {
+    const events: CoreEvent[] = [];
+    // A model that delivers one chunk, signals that it is mid-reply, waits for
+    // the test to press Stop, and THEN raises a GENUINE connection failure. Not
+    // an AbortError: a real error that merely coincided with the stop.
+    //
+    // The ordering is the real one, not a simulation: the abort comes from the
+    // `stop` command itself, through the controller the service owns, so by the
+    // time the error is thrown `signal.aborted` is genuinely true.
+    let firstChunkSeen: () => void = () => undefined;
+    const firstChunk = new Promise<void>((resolve) => {
+      firstChunkSeen = resolve;
+    });
+    const client = createFakeModel({ textChunks: ['Hello'] });
+    const stopping: typeof client = {
+      ...client,
+      async *stream(
+        request: Parameters<typeof client.stream>[0],
+        signal: AbortSignal,
+      ): AsyncGenerator<
+        ReturnType<typeof client.stream> extends AsyncGenerator<infer T> ? T : never,
+        undefined
+      > {
+        yield { kind: 'text', text: 'half' };
+        firstChunkSeen();
+        void request;
+        void signal;
+        // Fail for real once the turn has been stopped.
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        throw new ModelError('server-unreachable', 'Connection dropped mid-reply', true);
+      },
+    };
+    const service = createAgentService({
+      emit: (event) => events.push(event),
+      createClient: () => stopping,
+    });
+    await service.handle({ ...base, type: 'set-connection', config: CONFIG });
+
+    const running = service.handle({ ...base, type: 'send-message', text: 'go' });
+    await firstChunk;
+    // THE STOP, through the real command path — before the failure lands.
+    await service.handle({ ...base, type: 'stop' });
+    await running;
+
+    // (1) No `error` EVENT, so the UI raises no banner and marks nothing failed.
+    expect(events.filter((event) => event.type === 'error')).toHaveLength(0);
+    const finished = events.find((event) => event.type === 'turn-finished');
+    expect(finished?.type === 'turn-finished' ? finished.reason : null).toBe('stopped');
+
+    // (2) The partial is KEPT (item 6's stop exception), not dropped.
+    const state = asState(await service.handle({ ...base, type: 'get-state' }));
+    const assistant = state.history.filter((message) => message.role === 'assistant');
+    expect(assistant).toHaveLength(1);
+    expect(assistant[0]?.content).toBe('half');
+
+    // (3) And it is NOT remembered as a failed turn, so the next send is a NEW
+    // message rather than a replay of the stopped one.
+    const next = await service.handle({ ...base, type: 'send-message', text: 'different' });
+    expect(next.ok).toBe(true);
+    const after = asState(await service.handle({ ...base, type: 'get-state' }));
+    expect(after.history.filter((message) => message.role === 'user')).toHaveLength(2);
+  });
+
+  it('a failed turn with NO abort still marks the failure: item 6 preserved', async () => {
+    // The other half, at the service level: a genuine failure with no abort
+    // stays a FAILURE. An `error` event is raised (which is what drives the UI's
+    // failed marker) and the partial is dropped.
+    const { service, events } = setupFlaky();
+    await service.handle({ ...base, type: 'set-connection', config: CONFIG });
+    // The probe above raised its own `error` event with the same fake client, so
+    // count only what the TURN raised.
+    const beforeTurn = events.filter((event) => event.type === 'error').length;
+
+    await service.handle({ ...base, type: 'send-message', text: 'hi' });
+
+    const errors = events.filter((event) => event.type === 'error').slice(beforeTurn);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]?.type === 'error' ? errors[0].code : null).toBe('server-unreachable');
+    const state = asState(await service.handle({ ...base, type: 'get-state' }));
+    expect(state.history).toEqual([{ role: 'user', content: 'hi' }]);
+  });
+
   it('the second send while a turn is running is refused, not queued twice', async () => {
     // The existing "one chat at a time" rule, re-asserted on the retry path:
     // while a turn is in flight a second send is refused, so a retry cannot

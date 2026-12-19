@@ -1,24 +1,46 @@
 import { describe, expect, it } from 'vitest';
-import type { CoreEvent } from '@kleio/protocol';
+import type { ChatMessage, CoreEvent } from '@kleio/protocol';
 import { coreEventSchema } from '@kleio/protocol';
 
 import { createInMemoryHistory } from '../history/in-memory-history.js';
+import { createChatEventSink } from './event-seq.js';
 import { createFakeModel } from './fake-model.js';
+import type { ModelClient, StreamChunk } from '../model/client.js';
 import { ModelError } from '../model/client.js';
 import { createOpenAiClient } from '../model/openai-client.js';
 import { runTurn } from './run-turn.js';
 
 const base = { agentId: 'main', chatId: 'chat-1', messageId: 'msg-1' };
 
-function collector(): { events: CoreEvent[]; emit: (event: CoreEvent) => void } {
+/**
+ * A chat's ONE event sink plus the events it produced (stage 1.6 item 7).
+ *
+ * `runTurn` now takes a SINK instead of an `emit` callback, because the seq
+ * counter has a single owner. Wiring these tests to a real sink keeps every
+ * existing assertion — the exact `seq` values in the characterisation
+ * fingerprints — meaningful: the events are numbered by the production counter
+ * and validated against the protocol schema exactly as they are in the app.
+ */
+function collector(): { events: CoreEvent[]; sink: ReturnType<typeof createChatEventSink> } {
   const events: CoreEvent[] = [];
-  return {
-    events,
-    emit(event: CoreEvent): void {
+  const sink = createChatEventSink({
+    agentId: 'main',
+    chatId: 'chat-1',
+    forward: (event) => {
       // Every event must be valid protocol data, not just a loose object.
       events.push(coreEventSchema.parse(event));
     },
-  };
+  });
+  return { events, sink };
+}
+
+/**
+ * A sink for tests that assert on the model's REQUESTS rather than on events.
+ * It is a real chat sink with nowhere to forward, so the events are still
+ * numbered and validated — they are simply dropped.
+ */
+function silentSink(): ReturnType<typeof createChatEventSink> {
+  return createChatEventSink({ agentId: 'main', chatId: 'chat-1', forward: () => undefined });
 }
 
 describe('runTurn', () => {
@@ -29,14 +51,14 @@ describe('runTurn', () => {
       usage: { inputTokens: 3, outputTokens: 2 },
     });
     const history = createInMemoryHistory([{ role: 'user', content: 'hi' }]);
-    const { events, emit } = collector();
+    const { events, sink } = collector();
 
     const result = await runTurn({
       client,
       history,
       model: 'fake-model',
       ...base,
-      emit,
+      sink,
       signal: new AbortController().signal,
     });
 
@@ -66,7 +88,7 @@ describe('runTurn', () => {
       history,
       model: 'fake-model',
       ...base,
-      emit: () => undefined,
+      sink: silentSink(),
       signal: new AbortController().signal,
     });
 
@@ -83,7 +105,7 @@ describe('runTurn', () => {
       model: 'fake-model',
       instructions: 'You are Kleio.',
       ...base,
-      emit: () => undefined,
+      sink: silentSink(),
       signal: new AbortController().signal,
     });
 
@@ -102,7 +124,7 @@ describe('runTurn', () => {
       history: createInMemoryHistory(),
       model: 'fake-model',
       ...base,
-      emit: () => undefined,
+      sink: silentSink(),
       signal: new AbortController().signal,
     });
     expect(client.requests[0]?.temperature).toBeUndefined();
@@ -115,14 +137,14 @@ describe('runTurn', () => {
       chunkDelayMs: 5,
     });
     const history = createInMemoryHistory([{ role: 'user', content: 'go' }]);
-    const { events, emit } = collector();
+    const { events, sink } = collector();
 
     const running = runTurn({
       client,
       history,
       model: 'fake-model',
       ...base,
-      emit,
+      sink,
       signal: controller.signal,
     });
 
@@ -148,14 +170,14 @@ describe('runTurn', () => {
       failWith: new ModelError('server-unreachable', 'Cannot reach the server', true),
     });
     const history = createInMemoryHistory([{ role: 'user', content: 'hi' }]);
-    const { events, emit } = collector();
+    const { events, sink } = collector();
 
     const result = await runTurn({
       client,
       history,
       model: 'fake-model',
       ...base,
-      emit,
+      sink,
       signal: new AbortController().signal,
     });
 
@@ -175,7 +197,7 @@ describe('runTurn', () => {
       model: 'fake-model',
       maxSteps: 1,
       ...base,
-      emit: () => undefined,
+      sink: silentSink(),
       signal: new AbortController().signal,
     });
     expect(result).toBe('done');
@@ -207,13 +229,13 @@ describe('runTurn usage passthrough', () => {
     }) as unknown as typeof fetch;
 
     const client = createOpenAiClient({ baseUrl: 'http://x/v1', fetchImpl: impl });
-    const { events, emit } = collector();
+    const { events, sink } = collector();
     await runTurn({
       client,
       history: createInMemoryHistory([{ role: 'user', content: 'hi' }]),
       model: 'm',
       ...base,
-      emit,
+      sink,
       signal: new AbortController().signal,
     });
     return events;
@@ -304,13 +326,13 @@ describe('runTurn usage passthrough', () => {
     }) as unknown as typeof fetch;
 
     const client = createOpenAiClient({ baseUrl: 'http://x/v1', fetchImpl: impl });
-    const { events, emit } = collector();
+    const { events, sink } = collector();
     const result = await runTurn({
       client,
       history: createInMemoryHistory([{ role: 'user', content: 'hi' }]),
       model: 'm',
       ...base,
-      emit,
+      sink,
       signal: new AbortController().signal,
     });
 
@@ -337,13 +359,13 @@ describe('runTurn usage passthrough', () => {
       textChunks: ['x'],
       usage: { inputTokens: 1, outputTokens: 2 },
     });
-    const { events, emit } = collector();
+    const { events, sink } = collector();
     await runTurn({
       client,
       history: createInMemoryHistory(),
       model: 'fake-model',
       ...base,
-      emit,
+      sink,
       signal: new AbortController().signal,
     });
     const finished = usageOf(events);
@@ -410,14 +432,14 @@ describe('runTurn event sequence (characterisation)', () => {
       usage: { inputTokens: 3, outputTokens: 2 },
     });
     const history = createInMemoryHistory([{ role: 'user', content: 'hi' }]);
-    const { events, emit } = collector();
+    const { events, sink } = collector();
 
     const result = await runTurn({
       client,
       history,
       model: 'fake-model',
       ...base,
-      emit,
+      sink,
       signal: new AbortController().signal,
     });
 
@@ -443,14 +465,14 @@ describe('runTurn event sequence (characterisation)', () => {
 
   it('the completed message carries reasoning when there was any', async () => {
     const client = createFakeModel({ reasoningChunks: ['think '], textChunks: ['ok'] });
-    const { events, emit } = collector();
+    const { events, sink } = collector();
 
     await runTurn({
       client,
       history: createInMemoryHistory(),
       model: 'fake-model',
       ...base,
-      emit,
+      sink,
       signal: new AbortController().signal,
     });
 
@@ -465,14 +487,14 @@ describe('runTurn event sequence (characterisation)', () => {
 
   it('the completed message has no reasoning key when nothing was reasoned', async () => {
     const client = createFakeModel({ textChunks: ['ok'] });
-    const { events, emit } = collector();
+    const { events, sink } = collector();
 
     await runTurn({
       client,
       history: createInMemoryHistory(),
       model: 'fake-model',
       ...base,
-      emit,
+      sink,
       signal: new AbortController().signal,
     });
 
@@ -485,14 +507,14 @@ describe('runTurn event sequence (characterisation)', () => {
   it('an empty reply appends nothing and emits no message-completed', async () => {
     const client = createFakeModel({});
     const history = createInMemoryHistory([{ role: 'user', content: 'hi' }]);
-    const { events, emit } = collector();
+    const { events, sink } = collector();
 
     const result = await runTurn({
       client,
       history,
       model: 'fake-model',
       ...base,
-      emit,
+      sink,
       signal: new AbortController().signal,
     });
 
@@ -509,14 +531,14 @@ describe('runTurn event sequence (characterisation)', () => {
   it('a reasoning-only reply is stored with empty content but keeps its reasoning', async () => {
     const client = createFakeModel({ reasoningChunks: ['only thinking'] });
     const history = createInMemoryHistory();
-    const { events, emit } = collector();
+    const { events, sink } = collector();
 
     const result = await runTurn({
       client,
       history,
       model: 'fake-model',
       ...base,
-      emit,
+      sink,
       signal: new AbortController().signal,
     });
 
@@ -536,7 +558,7 @@ describe('runTurn event sequence (characterisation)', () => {
 
   it('instructions become a system message and nothing else changes', async () => {
     const client = createFakeModel({ textChunks: ['ok'] });
-    const { events, emit } = collector();
+    const { events, sink } = collector();
 
     const result = await runTurn({
       client,
@@ -544,7 +566,7 @@ describe('runTurn event sequence (characterisation)', () => {
       model: 'fake-model',
       instructions: 'You are Kleio.',
       ...base,
-      emit,
+      sink,
       signal: new AbortController().signal,
     });
 
@@ -572,7 +594,7 @@ describe('runTurn event sequence (characterisation)', () => {
       model: 'fake-model',
       instructions: '',
       ...base,
-      emit: () => undefined,
+      sink: silentSink(),
       signal: new AbortController().signal,
     });
     expect(client.requests[0]?.messages).toEqual([{ role: 'user', content: 'q' }]);
@@ -589,14 +611,14 @@ describe('runTurn event sequence (characterisation)', () => {
       chunkDelayMs: 5,
     });
     const history = createInMemoryHistory([{ role: 'user', content: 'go' }]);
-    const { events, emit } = collector();
+    const { events, sink } = collector();
 
     const running = runTurn({
       client,
       history,
       model: 'fake-model',
       ...base,
-      emit,
+      sink,
       signal: controller.signal,
     });
     await new Promise((resolve) => setTimeout(resolve, 0));
@@ -631,14 +653,14 @@ describe('runTurn event sequence (characterisation)', () => {
       chunkDelayMs: 5,
     });
     const history = createInMemoryHistory([{ role: 'user', content: 'go' }]);
-    const { events, emit } = collector();
+    const { events, sink } = collector();
 
     const running = runTurn({
       client,
       history,
       model: 'fake-model',
       ...base,
-      emit,
+      sink,
       signal: controller.signal,
     });
     // Let the first chunk through, then stop.
@@ -663,14 +685,14 @@ describe('runTurn event sequence (characterisation)', () => {
     controller.abort();
     const client = createFakeModel({ textChunks: ['never'] });
     const history = createInMemoryHistory([{ role: 'user', content: 'go' }]);
-    const { events, emit } = collector();
+    const { events, sink } = collector();
 
     const result = await runTurn({
       client,
       history,
       model: 'fake-model',
       ...base,
-      emit,
+      sink,
       signal: controller.signal,
     });
 
@@ -691,14 +713,14 @@ describe('runTurn event sequence (characterisation)', () => {
       failWith: new ModelError('server-unreachable', 'Cannot reach the server', true),
     });
     const history = createInMemoryHistory([{ role: 'user', content: 'hi' }]);
-    const { events, emit } = collector();
+    const { events, sink } = collector();
 
     const result = await runTurn({
       client,
       history,
       model: 'fake-model',
       ...base,
-      emit,
+      sink,
       signal: new AbortController().signal,
     });
 
@@ -726,14 +748,14 @@ describe('runTurn event sequence (characterisation)', () => {
         throw new Error('unreachable');
       },
     };
-    const { events, emit } = collector();
+    const { events, sink } = collector();
 
     const result = await runTurn({
       client: broken,
       history: createInMemoryHistory(),
       model: 'fake-model',
       ...base,
-      emit,
+      sink,
       signal: new AbortController().signal,
     });
 
@@ -743,38 +765,111 @@ describe('runTurn event sequence (characterisation)', () => {
     );
   });
 
-  it('a failure that races an abort is reported as an error, not a stop', async () => {
-    // `isAbortError(error) || signal.aborted`: the signal flag only turns a
-    // failure into a stop when the failure IS the abort. Here the failure is a
-    // genuine ModelError that merely landed after the user pressed stop, so it
-    // is reported as an error. RECORDED AS-IS on purpose: this is the current
-    // behaviour, and item 7 must not change it in either direction.
-    const controller = new AbortController();
-    const client = createFakeModel({
-      failWith: new ModelError('unknown', 'boom', false),
-    });
-    const { events, emit } = collector();
-
-    const running = runTurn({
-      client,
+  it('an abort with no failure is a stop, and a genuine failure with no abort is an error', async () => {
+    // The two ENDS of the condition, pinned separately because they are the two
+    // cases the race test below cannot cover on its own.
+    //
+    // (1) Aborted, nothing failed: `signal.aborted` alone makes it a stop.
+    const stopController = new AbortController();
+    stopController.abort();
+    const stoppedClient = createFakeModel({ textChunks: ['never'] });
+    const stopped = await runTurn({
+      client: stoppedClient,
       history: createInMemoryHistory(),
       model: 'fake-model',
       ...base,
-      emit,
+      sink: silentSink(),
+      signal: stopController.signal,
+    });
+    expect(stopped).toBe('stopped');
+
+    // (2) A genuine failure, signal never aborted: an error, not a stop.
+    const errorClient = createFakeModel({
+      failWith: new ModelError('server-unreachable', 'Cannot reach the server', true),
+    });
+    const failed = await runTurn({
+      client: errorClient,
+      history: createInMemoryHistory(),
+      model: 'fake-model',
+      ...base,
+      sink: silentSink(),
+      signal: new AbortController().signal,
+    });
+    expect(failed).toBe('error');
+  });
+
+  it('a genuine failure that races a Stop is reported as a STOP, and keeps the partial', async () => {
+    // STAGE 1.6 ITEM 7 — the decision, and the case that decides it.
+    //
+    // The previous version of this test was named "a failure that races an abort
+    // is reported as an error, not a stop" and its comment claimed the code
+    // treated a post-Stop failure as an error. BOTH were wrong. The condition has
+    // always been `signal.aborted || isAbortError(error)` — the SIGNAL first —
+    // and the test never produced a real race: `createFakeModel` throws its
+    // `failWith` before the abort could land, so it measured a failure with no
+    // abort at all and asserted `error` for the wrong reason.
+    //
+    // This test produces the actual race: text arrives, the user stops, and a
+    // GENUINE ModelError lands afterwards. The user's intent wins — the turn is a
+    // STOP. Reporting an error there would raise a failure banner and a Retry
+    // button for a turn the user chose to abandon, and would drop the partial
+    // text they were entitled to keep (item 6).
+    const controller = new AbortController();
+    const client: ModelClient = {
+      resolvedBaseUrl: () => undefined,
+      listModels: async (): Promise<string[]> => ['fake-model'],
+      detectContextSize: async (): Promise<number | undefined> => undefined,
+      async *stream(
+        request: { messages: ChatMessage[]; model: string; temperature?: number },
+        signal: AbortSignal,
+      ): AsyncGenerator<StreamChunk, undefined> {
+        // One chunk the user gets to see, then they stop …
+        yield { kind: 'text', text: 'half a ' };
+        controller.abort();
+        // … and a genuine failure lands AFTER the stop. Nothing about this error
+        // is an AbortError: it is a real connection failure that coincided with
+        // the stop, which is exactly the case in question.
+        void request;
+        void signal;
+        throw new ModelError('server-unreachable', 'Connection dropped mid-reply', true);
+      },
+    };
+
+    const history = createInMemoryHistory([{ role: 'user', content: 'go' }]);
+    const { events, sink } = collector();
+    const result = await runTurn({
+      client,
+      history,
+      model: 'fake-model',
+      ...base,
+      sink,
       signal: controller.signal,
     });
-    // The fake awaits a macrotask before throwing, so abort inside that window.
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    controller.abort();
-    const result = await running;
 
-    expect(result).toBe('error');
-    expect(events.filter((event) => event.type === 'error')).toHaveLength(1);
+    // (1) REPORTED AS A STOP, not an error.
+    expect(result).toBe('stopped');
+    expect(events.filter((event) => event.type === 'error')).toHaveLength(0);
+    const finished = events.find((event) => event.type === 'turn-finished');
+    expect(finished?.type === 'turn-finished' ? finished.reason : null).toBe('stopped');
+
+    // (2) ITEM 6 RECONCILED: a post-Stop failure is a stop, so the partial is
+    // KEPT and no failure marker is warranted. This is the interaction the task
+    // called out — it must not silently break item 6's "failure drops the
+    // partial" rule, and it does not, because that rule keys off `result`.
+    const last = history.snapshot().at(-1);
+    expect(last?.role).toBe('assistant');
+    expect(last?.content).toBe('half a ');
+    expect(events.filter((event) => event.type === 'message-completed')).toHaveLength(1);
+
+    // (3) The seq counter kept running across the whole thing: unique, no gaps.
+    const seqs = events.map((event) => event.seq);
+    expect(new Set(seqs).size).toBe(seqs.length);
+    expect(seqs).toEqual(seqs.map((_seq, index) => index));
   });
 
   it('a finished turn ignores maxSteps: it is not a step limit', async () => {
     const client = createFakeModel({ textChunks: ['x'] });
-    const { events, emit } = collector();
+    const { events, sink } = collector();
 
     const result = await runTurn({
       client,
@@ -782,7 +877,7 @@ describe('runTurn event sequence (characterisation)', () => {
       model: 'fake-model',
       maxSteps: 1,
       ...base,
-      emit,
+      sink,
       signal: new AbortController().signal,
     });
 
@@ -798,20 +893,23 @@ describe('runTurn event sequence (characterisation)', () => {
     );
   });
 
-  it('seq counts within one turn and restarts at 0 on the next call', async () => {
-    // NOTE: `runTurn` owns a LOCAL counter starting at 0 per call, while
-    // `agent-service` stamps its own per-chat counter on the events it emits
-    // itself, so two turns through one collector repeat seq values. That is
-    // pre-existing (the UI does not read `seq` today), so it is recorded here
-    // rather than changed by a refactor.
+  it('TWO turns on one chat share one counter: seq increases, never repeats, no gaps', async () => {
+    // DELIBERATELY CHANGED in stage 1.6 item 7. This test used to be "seq counts
+    // within one turn and restarts at 0 on the next call" and its comment recorded
+    // the bug as pre-existing: `runTurn` owned a LOCAL counter from 0 per call
+    // while `agent-service` stamped a second per-chat one, so two turns on one
+    // chat REPEATED their seq values. It pinned the wrong behaviour, so it now
+    // pins the right one — the counter belongs to the CHAT, not to the turn.
+    // Nothing else about this test changed: same two turns, same collector, same
+    // first-turn expectation. Only the second turn's expectation is corrected.
     const first = createFakeModel({ textChunks: ['a', 'b'] });
-    const { events, emit } = collector();
+    const { events, sink } = collector();
     await runTurn({
       client: first,
       history: createInMemoryHistory(),
       model: 'fake-model',
       ...base,
-      emit,
+      sink,
       signal: new AbortController().signal,
     });
 
@@ -826,11 +924,51 @@ describe('runTurn event sequence (characterisation)', () => {
       history: createInMemoryHistory(),
       model: 'fake-model',
       ...base,
-      emit,
+      sink,
       signal: new AbortController().signal,
     });
-    // The second turn's seq values start from 0 again.
-    expect(events.slice(6).map((event) => event.seq)).toEqual([0, 1, 2, 3, 4]);
+    // The second turn CONTINUES the same chat's counter — it does not restart.
+    // Before item 7 this was [0, 1, 2, 3, 4], which collided with the first
+    // turn's [0, 1, 2, 3, 4, 5].
+    expect(events.slice(6).map((event) => event.seq)).toEqual([6, 7, 8, 9, 10]);
+
+    // THE ACTUAL INVARIANT, stated so it does not depend on the exact counts:
+    // across BOTH turns the seq values are strictly increasing and unique.
+    const seqs = events.map((event) => event.seq);
+    expect(new Set(seqs).size).toBe(seqs.length);
+    for (const [index, seq] of seqs.entries()) {
+      expect(seq).toBe(index);
+    }
+  });
+
+  it('many events in one turn stay unique and increasing', async () => {
+    // A turn with a lot of traffic: one delta per chunk over 20 chunks, plus the
+    // surrounding lifecycle events. This is the shape that exposed the original
+    // bug most easily, and it must not repeat or skip a number.
+    const chunks = Array.from({ length: 20 }, (_unused, index) => `chunk ${index}`);
+    const client = createFakeModel({ textChunks: chunks });
+    const { events, sink } = collector();
+
+    const result = await runTurn({
+      client,
+      history: createInMemoryHistory([{ role: 'user', content: 'go' }]),
+      model: 'fake-model',
+      ...base,
+      sink,
+      signal: new AbortController().signal,
+    });
+
+    expect(result).toBe('done');
+    const seqs = events.map((event) => event.seq);
+    // Unique …
+    expect(new Set(seqs).size).toBe(seqs.length);
+    // … strictly increasing …
+    for (const [index, seq] of seqs.entries()) {
+      expect(seq).toBeGreaterThan(index === 0 ? -1 : (seqs[index - 1] ?? -1));
+    }
+    // … and no gaps: 0..n-1 with nothing missing.
+    expect(seqs).toEqual(seqs.map((_seq, index) => index));
+    expect(events).toHaveLength(24);
   });
 });
 
@@ -857,14 +995,14 @@ describe('runTurn failed vs stopped (item 6)', () => {
       failAfterChunks: 2,
     });
     const history = createInMemoryHistory([{ role: 'user', content: 'go' }]);
-    const { events, emit } = collector();
+    const { events, sink } = collector();
 
     const result = await runTurn({
       client,
       history,
       model: 'fake-model',
       ...base,
-      emit,
+      sink,
       signal: new AbortController().signal,
     });
 
@@ -890,7 +1028,7 @@ describe('runTurn failed vs stopped (item 6)', () => {
       history,
       model: 'fake-model',
       ...base,
-      emit: () => undefined,
+      sink: silentSink(),
       signal: controller.signal,
     });
     await new Promise((resolve) => setTimeout(resolve, 12));
@@ -917,7 +1055,7 @@ describe('runTurn failed vs stopped (item 6)', () => {
       history,
       model: 'fake-model',
       ...base,
-      emit: () => undefined,
+      sink: silentSink(),
       signal: new AbortController().signal,
     });
 
@@ -934,7 +1072,7 @@ describe('runTurn failed vs stopped (item 6)', () => {
       history,
       model: 'fake-model',
       ...base,
-      emit: () => undefined,
+      sink: silentSink(),
       signal: new AbortController().signal,
     });
 

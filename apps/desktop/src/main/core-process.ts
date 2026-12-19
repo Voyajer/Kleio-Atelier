@@ -199,6 +199,14 @@ export class CoreProcess {
   /**
    * Emit a synthetic error CoreEvent so the renderer's error banner shows it.
    * Uses a monotonic counter for seq to satisfy the schema.
+   *
+   * KNOWN LIMITATION (stage 1.6 item 7): this is a SEPARATE counter from the
+   * core's per-chat one in packages/core/src/agent/event-seq.ts, and it cannot
+   * be merged. It fires precisely when the core is NOT running, so there is no
+   * core sink to route it through, and it lives in a different process anyway.
+   * A synthetic `seq` of 1 can therefore coincide with the core's first event on
+   * the same chat. Nothing reads `seq` today, so this is recorded rather than
+   * fixed here; unifying it is a protocol-level change.
    */
   private emitSyntheticError(message: string): void {
     const errorEvent: CoreEvent = {

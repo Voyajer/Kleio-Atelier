@@ -1,8 +1,9 @@
-import type { ChatMessage, CoreEvent, ErrorCode } from '@kleio/protocol';
+import type { ChatMessage, ErrorCode } from '@kleio/protocol';
 
 import type { ModelClient, StreamChunk, StreamUsage } from '../model/client.js';
 import { isAbortError, ModelError } from '../model/client.js';
 import type { History } from '../history/in-memory-history.js';
+import type { EventSeqSink } from './event-seq.js';
 
 /** How a turn ended. Mirrors `turn-finished` in the protocol. */
 export type TurnResult = 'done' | 'stopped' | 'error' | 'step-limit';
@@ -14,11 +15,16 @@ export interface RunTurnOptions {
   temperature?: number;
   /** System instructions prepended to the history for this request only. */
   instructions?: string;
-  agentId: string;
-  chatId: string;
   messageId: string;
-  /** Emits protocol events. The loop never touches global state. */
-  emit: (event: CoreEvent) => void;
+  /**
+   * The ONE place that stamps this chat's identity and `seq` (stage 1.6 item 7,
+   * DESIGN.md §5 "The loop only emits events. No global state."). The turn emits
+   * payloads and never numbers them itself: an earlier version kept `let seq = 0`
+   * in this module's closure, so a chat's stream interleaved two counters and
+   * repeated `seq` values across turns. Passing the sink IN is what keeps the
+   * counter per-chat and handed in rather than global.
+   */
+  sink: EventSeqSink;
   signal: AbortSignal;
   /** Stage 1 has no tools, so the limit exists only to prove the shape. */
   maxSteps?: number;
@@ -44,10 +50,11 @@ interface TurnOutput {
 /**
  * The events one turn can emit, one method per event shape.
  *
- * The `seq` counter is per turn and starts at 0, so it lives in this closure
- * rather than at module scope — DESIGN.md section 5: "The loop only emits
- * events. No global state." One method per event is also what keeps every
- * helper in this module down to a single responsibility.
+ * The `seq` is stamped by the SINK the turn was handed (stage 1.6 item 7), so
+ * this layer cannot number its own events — which is exactly the bug the sink
+ * closes. DESIGN.md section 5: "The loop only emits events. No global state."
+ * One method per event is also what keeps every helper in this module down to
+ * a single responsibility.
  */
 interface TurnEvents {
   /** The turn is about to talk to the model. */
@@ -67,43 +74,38 @@ interface TurnEvents {
 }
 
 /**
- * Build this turn's emitters over a single shared `seq` counter.
- * Each method owns exactly one event, so no caller has to know how a `seq` is
- * produced or which fields an event shape carries.
+ * Build this turn's emitters over the chat's ONE sink.
+ *
+ * Each method owns exactly one event and carries no `seq` of its own: the sink
+ * stamps the identity and the number, so every event on this chat — including
+ * the ones from inside this turn — shares a single monotonic counter (stage
+ * 1.6 item 7).
  */
 function createTurnEvents(options: RunTurnOptions): TurnEvents {
-  const { agentId, chatId, messageId, emit } = options;
-  let seq = 0;
-  /** The identity every event carries, with this turn's sequence number. */
-  const identity = (): { agentId: string; chatId: string; seq: number } => ({
-    agentId,
-    chatId,
-    seq: seq++,
-  });
+  const { messageId, sink } = options;
 
   return {
     streaming(): void {
-      emit({ type: 'status', ...identity(), status: 'streaming' });
+      sink.emit({ type: 'status', status: 'streaming' });
     },
     stopped(): void {
-      emit({ type: 'status', ...identity(), status: 'stopped' });
+      sink.emit({ type: 'status', status: 'stopped' });
     },
     failed(code: ErrorCode, message: string, retryable: boolean): void {
-      emit({ type: 'error', ...identity(), code, message, retryable });
+      sink.emit({ type: 'error', code, message, retryable });
     },
     textDelta(text: string): void {
-      emit({ type: 'text-delta', ...identity(), messageId, text });
+      sink.emit({ type: 'text-delta', messageId, text });
     },
     reasoningDelta(text: string): void {
-      emit({ type: 'reasoning-delta', ...identity(), messageId, text });
+      sink.emit({ type: 'reasoning-delta', messageId, text });
     },
     messageCompleted(message: CompletedMessage): void {
-      emit({ type: 'message-completed', ...identity(), message });
+      sink.emit({ type: 'message-completed', message });
     },
     finished(result: TurnResult, usage: StreamUsage | undefined): void {
-      emit({
+      sink.emit({
         type: 'turn-finished',
-        ...identity(),
         messageId,
         reason: result,
         // Absent stays absent, never zeros (DESIGN.md section 4).
@@ -111,7 +113,7 @@ function createTurnEvents(options: RunTurnOptions): TurnEvents {
       });
     },
     trailingStatus(result: TurnResult): void {
-      emit({ type: 'status', ...identity(), status: result === 'stopped' ? 'stopped' : 'idle' });
+      sink.emit({ type: 'status', status: result === 'stopped' ? 'stopped' : 'idle' });
     },
   };
 }
@@ -132,19 +134,36 @@ function initialMessages(history: History, instructions?: string): ChatMessage[]
 /**
  * Decide how a failed turn ended and emit what the user must see.
  *
- * An abort is a stop the user asked for, so it is not an error. The signal is
- * checked alongside the error type because a client may reject quietly when it
- * was aborted rather than with an `AbortError`.
+ * STAGE 1.6 ITEM 7 — the condition, stated precisely, and why:
+ *
+ *     `signal.aborted || isAbortError(error)`  →  STOPPED
+ *     otherwise                                →  ERROR
+ *
+ * `signal.aborted` is the PRIMARY evidence and it wins. The abort signal is the
+ * user's intent, recorded at the moment they pressed Stop; it does not depend on
+ * how the client happened to reject. `isAbortError` is the SECONDARY evidence,
+ * kept for a client that aborts its own request without the caller's controller
+ * ever being aborted — a timeout, or a transport that rejects with an
+ * `AbortError` of its own.
+ *
+ * THE RACE, and the decision: a GENUINE error that lands AFTER the user pressed
+ * Stop is reported as `stopped`, because the user's intent wins. The abort is
+ * already on record, so there is no way to tell "the abort caused this failure"
+ * from "the failure coincided with the abort" — and the distinction does not
+ * matter to the user, who asked for the turn to end. Reporting an error there
+ * would show a failure banner and a Retry button for a turn the user chose to
+ * abandon, and would drop the partial text they were allowed to keep.
  *
  * The result is also what decides history persistence (stage 1.6 item 6): a
- * stop keeps whatever the model had produced — the user asked for the stop, so
- * the partial text is real content — while an ERROR drops it. `runTurn` reads
- * the returned value and passes it to `recordReply`, which must not store a
- * partial assistant message for a failed turn: the model would otherwise see a
- * half reply next to the user message it is asked to answer again.
+ * STOP keeps whatever the model had produced — the user asked for the stop, so
+ * the partial text is real content — while an ERROR drops it. Because a
+ * post-Stop failure is now a stop, the partial is KEPT and no failure is
+ * reported; `recordReply` hangs off the same value, so the two rules cannot
+ * drift apart.
  */
 function classifyFailure(error: unknown, signal: AbortSignal, events: TurnEvents): TurnResult {
-  if (isAbortError(error) || signal.aborted) {
+  // Order matters for readability only: both operands are side-effect free.
+  if (signal.aborted || isAbortError(error)) {
     events.stopped();
     return 'stopped';
   }
@@ -235,6 +254,11 @@ function recordReply(
  * Emit the two closing events: `turn-finished`, then the status that ends the
  * turn lifecycle. An error has already spoken for itself through the error
  * event, so it gets no trailing status.
+ *
+ * A stop gets its trailing `stopped` status from here and ONLY from here
+ * (stage 1.6 item 7): `agent-service`'s `stop` command reports the stop to the
+ * user immediately, so the loop must not add a second, later one for the same
+ * stop.
  */
 function closeTurn(result: TurnResult, output: TurnOutput, events: TurnEvents): void {
   events.finished(result, output.usage);
