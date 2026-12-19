@@ -64,7 +64,7 @@ Record every ambiguity resolution here.
     `isEncryptionAvailable`; `secrets.ts` uses the async variants and caches decrypted keys.
 12. **Backend probe script.** `apps/desktop/scripts/backend-probe.cjs` prints the real
     `safeStorage` backend. Run it with `env -u ELECTRON_RUN_AS_NODE pnpm exec electron
-    apps/desktop/scripts/backend-probe.cjs` (the sandbox sets `ELECTRON_RUN_AS_NODE=1`, which
+apps/desktop/scripts/backend-probe.cjs` (the sandbox sets `ELECTRON_RUN_AS_NODE=1`, which
     makes the binary behave like plain node and `require('electron')` return a string).
 
 ## Step log
@@ -168,7 +168,7 @@ Record every ambiguity resolution here.
   regression test round-trips every payload field through the union.
 - Bugfix 6 (2026-12-18, commit 01a1812): zod's `jitless: true` ran too late.
   The renderer CSP (`script-src 'self'`, no unsafe-eval) blocks the `new
-  Function` codegen zod 4 uses for object fast paths; every schema parse in
+Function` codegen zod 4 uses for object fast paths; every schema parse in
   the renderer threw "Code generation from strings disallowed". The
   `z.config` call lived in `packages/protocol/src/index.ts`, but ESM/bundle
   evaluation order runs the re-exported schema modules BEFORE the index body,
@@ -207,7 +207,7 @@ Record every ambiguity resolution here.
     path passed in anyway and would duplicate the load logic in two places; the
     main-process arrangement keeps one owner, one write path and one load path.
   - **Persisted shape (no API key, by design):** `{provider: {id, name, type,
-    baseUrl}, model, temperature?, contextSize?}` — `persistedConfigSchema` in
+baseUrl}, model, temperature?, contextSize?}` — `persistedConfigSchema` in
     `packages/protocol/src/connection.ts`. There is deliberately NO `apiKey`
     field: DESIGN.md section 4 puts keys in the keyring, and stage 1.5 item 2
     moves it there, so the persisted type never carries one. A file that contains
@@ -220,7 +220,7 @@ Record every ambiguity resolution here.
   - **Corrupt/unreadable file:** never fatal. Main reports the problem; the core
     keeps its defaults and emits a `settings-load-failed` event
     (`{type, agentId, chatId, seq, problem: {code: 'unreadable'|'invalid',
-    message}}`) which `ChatStore` surfaces in the existing error banner. Chosen
+message}}`) which `ChatStore` surfaces in the existing error banner. Chosen
     as an event rather than a field on a command result so the command-result
     union keeps its most-specific-first ordering untouched.
   - **Validation:** everything read from the file goes through
@@ -518,7 +518,7 @@ Record every ambiguity resolution here.
     - **Absent stays absent (DESIGN.md §4):** `readUsage` returns `undefined`
       when the wire sent no `usage` or one with neither counter, so
       `turn-finished.usage` is absent rather than `{inputTokens: 0,
-      outputTokens: 0}`. Nothing substitutes zeros anywhere.
+outputTokens: 0}`. Nothing substitutes zeros anywhere.
     - **Path verified end to end:** client → `readSseStream` return value →
       `runTurn` → `turn-finished`. `run-turn.ts` needed NO change — it already
       spread `step.value` when present and item 5's array change did not disturb
@@ -526,7 +526,7 @@ Record every ambiguity resolution here.
       warning (30 vs 25) is untouched; item 7.
     - **UI:** the event now carries data the UI did not previously see.
       `ChatStore` records it as `lastUsage` (`{messageId, inputTokens?,
-      outputTokens?}`) for the later tokens-and-costs milestone; `ChatView`
+outputTokens?}`) for the later tokens-and-costs milestone; `ChatView`
       renders no token counts. Deliberate: the requirement was "pass usage
       through to turn-finished", and inventing a display for unverified numbers
       is not this item. `fake-connection.ts` gained an optional `usage` so the
@@ -887,3 +887,59 @@ for one error path, which is now fixed.
   - `pnpm check` re-run before committing: 216 tests in 13 files, zero warnings.
     `Kleio.code-workspace` still untracked and untouched. **Nothing pushed
     (AGENTS.md rule 11). Stage 2 not started.**
+- Step 1.6-1 (2026-12-18, commit `0b940d6`): stage 1.6 item 1 — "Test connection
+  must test the form, not the saved settings". One code commit; this log entry and
+  the new decision file are a second, docs-only commit, as the definition of done
+  requires. Nothing else in stage 1.6 or stage 2 was touched.
+  - **Where the change lives.** Protocol: `draftConfigSchema`
+    (an alias of `connectionConfigSchema` — a draft _is_ a config, so no parallel
+    schema) and `type DraftConnectionConfig` in `packages/protocol/src/commands.ts`,
+    an optional `config` on `testConnectionCommandSchema`, and a `purpose`
+    discriminator on `setApiKeyCommandSchema` (`'credential'` by default, so every
+    existing sender is unchanged; `'probe'` for a key typed for one probe). Core:
+    `runProbe(chatId, cfg, publish, key?)` in `packages/core/src/agent/agent-service.ts`
+    writes state only when told to, so a draft probe (`publish: false`) leaves both
+    the live config and `connectionState` alone; `clientFor(cfg, key?)` takes the
+    probe key as a parameter, held in a separate in-memory `probeApiKey` slot and
+    consumed once. UI: `draftToConfig(draft)` is what the Test button sends
+    (`packages/ui/src/features/settings/SettingsForm.tsx`), the store sends the
+    draft and updates `connectionState`/`models` but deliberately not `config`
+    (`packages/ui/src/state/chat-store.ts`). Desktop: a new `kleio:set-probe-secret`
+    IPC channel forwards a typed key to the core with `purpose: 'probe'` and never
+    calls `setSecret()` (`apps/desktop/src/main/index.ts`).
+  - **The trail for the next item, since item 2 splits detected vs override context
+    size and item 3 adds base-URL resolution:** the draft is threaded exactly once,
+    `SettingsForm.test()` → `store.testConnection(config)` →
+    `testConnectionCommandSchema.config` → `agent-service.testConnection()`. It is
+    never merged into saved state anywhere, so nothing downstream needs unwinding
+    when the two later items land.
+  - **Decision 001 was NOT amended.** A typed key must authenticate the probe but
+    must not ride the command channel, so it goes out of band and is discarded:
+    new file `docs/decisions/004-probe-credential.md`, which records the four
+    alternatives I rejected (key on the command, key in the persisted config,
+    keyring write for a probe, a second IPC surface that stores) and states
+    explicitly that decision 001 stands.
+  - **The regression test bites.** I forced the old "always probe the saved config"
+    branch back in and exactly one test failed — "probes the DRAFT base URL and
+    model, not the saved config" (typed `http://typed:9999/v1`, saved
+    `http://saved:8888/v1`) — then restored the file and re-ran clean. The weak
+    test that used to sit at `settings.test.tsx:128-138` is replaced by seven tests,
+    including the typed-but-different-base-URL case and a "nothing was persisted"
+    assertion (`onConfigChange` is not called by a test).
+  - **Presentation reuses the existing fields.** Reachable / model list / detected
+    context size or "couldn't detect" all come from the existing `probe`,
+    `probe-ok`, `probe-bad` handling and `connectionState` fields; the only new UI
+    is a model-count hint line. No schema was added beside the old one.
+  - **Tests:** +30 (246 total in 13 files; the baseline was 216). Protocol +6,
+    agent-service +6, leak audit +6 (a new "AUDIT 4: the transient probe credential"
+    block, plus the draft row in the `COMMANDS` audit table), chat-store +5,
+    settings form +6, core-process +1. No test was weakened or skipped.
+  - `pnpm check` passes: typecheck clean, `biome check .` "Checked 79 files",
+    **zero warnings**, **246 tests in 13 files** in ~0.9 s.
+    `Kleio.code-workspace` was NOT committed and NOT touched. **Nothing pushed.**
+  - **Not verified in this environment:** the real GUI and the real keyring. The
+    sandbox cannot drive Electron's window (the `ELECTRON_RUN_AS_NODE=1`
+    limitation carried over from step 1.5-8), so the probe path is proven through
+    the fake connection and unit tests, and `apps/desktop/src/main/secrets.ts` is
+    only exercised by the live app as before. No live server was probed either;
+    the draft probe was exercised against the in-repo fake server shapes.
