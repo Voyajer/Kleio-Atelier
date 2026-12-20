@@ -564,6 +564,133 @@ describe('events', () => {
     // for a client to reconcile its banner against.
     expect(() => coreEventSchema.parse({ ...base, seq: 7, type: 'approval-cancelled' })).toThrow();
   });
+
+  /**
+   * Stage 2b item 5: the tool-call events the loop emits so the UI can render
+   * collapsed, expandable tool lines. The started event says what is about to
+   * run; the finished event says how it ended, with the full input/output text
+   * the UI shows (as plain text only) when the line is expanded.
+   */
+  describe('tool-call events (stage 2b item 5)', () => {
+    it('parses a tool-call-started event with the call id, tool and summary', () => {
+      const parsed = coreEventSchema.parse({
+        ...base,
+        seq: 10,
+        type: 'tool-call-started',
+        callId: 'call-1',
+        tool: 'echo',
+        summary: 'text="hi"',
+        arguments: '{"text":"hi"}',
+      });
+      expect(parsed.type).toBe('tool-call-started');
+      if (parsed.type !== 'tool-call-started') throw new Error('unreachable');
+      expect(parsed.callId).toBe('call-1');
+      expect(parsed.tool).toBe('echo');
+      expect(parsed.summary).toBe('text="hi"');
+      expect(parsed.arguments).toBe('{"text":"hi"}');
+    });
+
+    it('accepts an empty callId and an empty summary on tool-call-started', () => {
+      // A server that sends no call id still produces a call the UI must show,
+      // and a tool with no meaningful input still has an empty digest.
+      const parsed = coreEventSchema.parse({
+        ...base,
+        seq: 11,
+        type: 'tool-call-started',
+        callId: '',
+        tool: 'hang',
+        summary: '',
+        arguments: '',
+      });
+      expect(parsed.type).toBe('tool-call-started');
+    });
+
+    it('rejects a tool-call-started event with no tool name', () => {
+      expect(() =>
+        coreEventSchema.parse({
+          ...base,
+          seq: 12,
+          type: 'tool-call-started',
+          callId: 'call-1',
+          tool: '',
+          summary: '',
+          arguments: '',
+        }),
+      ).toThrow();
+    });
+
+    it('parses a tool-call-finished event for every registry status', () => {
+      const statuses = [
+        'ok',
+        'error',
+        'invalid-arguments',
+        'not-run',
+        'denied',
+        'deferred',
+        'stopped',
+      ] as const;
+      for (const [index, status] of statuses.entries()) {
+        const parsed = coreEventSchema.parse({
+          ...base,
+          seq: 20 + index,
+          type: 'tool-call-finished',
+          callId: 'call-1',
+          tool: 'echo',
+          status,
+          arguments: '{"text":"hi"}',
+          output: 'the text that went back',
+        });
+        expect(parsed.type).toBe('tool-call-finished');
+        if (parsed.type !== 'tool-call-finished') throw new Error('unreachable');
+        expect(parsed.status).toBe(status);
+        expect(parsed.output).toBe('the text that went back');
+      }
+    });
+
+    it('rejects an unknown tool-call status', () => {
+      expect(() =>
+        coreEventSchema.parse({
+          ...base,
+          seq: 30,
+          type: 'tool-call-finished',
+          callId: 'call-1',
+          tool: 'echo',
+          status: 'probably-fine',
+          arguments: '',
+          output: '',
+        }),
+      ).toThrow();
+    });
+
+    it('allows an empty call id but requires a status', () => {
+      // The call id is display-correlation data, not identity: an empty id is
+      // legal (a server that sends none), so the event still parses. What is
+      // NOT legal is a missing status — there is nothing to reconcile against.
+      expect(() =>
+        coreEventSchema.parse({
+          ...base,
+          seq: 31,
+          type: 'tool-call-finished',
+          callId: '',
+          tool: 'echo',
+          status: 'ok',
+          arguments: '',
+          output: '',
+        }),
+      ).not.toThrow();
+      expect(() =>
+        coreEventSchema.parse({
+          ...base,
+          seq: 32,
+          type: 'tool-call-finished',
+          callId: 'call-1',
+          tool: 'echo',
+          arguments: '',
+          output: '',
+        }),
+      ).toThrow();
+    });
+  });
 });
 
 describe('rpc envelope', () => {

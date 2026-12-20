@@ -219,6 +219,53 @@ export const approvalExpiredEventSchema = eventBaseSchema.extend({
   justification: z.string().optional(),
 });
 
+/**
+ * Stage 2b item 5: a tool call the model asked for, starting now.
+ *
+ * The loop emits this BEFORE it runs the call, so the UI can show the call
+ * as pending/running while it happens. Carries the call's own id (the
+ * server's, so a client can match the finished event to it), the tool name,
+ * and a SHORT SUMMARY of the input — a key-value digest, not the full
+ * arguments. The full arguments text travels on both events for the
+ * expandable detail, where the UI keeps the untrusted-data framing honest:
+ * tool input and output are rendered as plain text only, never as HTML.
+ */
+export const toolCallStartedEventSchema = eventBaseSchema.extend({
+  type: z.literal('tool-call-started'),
+  /** The server's call id. Empty when the server sent none. */
+  callId: z.string(),
+  /** The tool name the model asked for. */
+  tool: z.string().min(1),
+  /** One-line digest of the key input (e.g. `text="hi"`). May be empty. */
+  summary: z.string(),
+  /** The raw arguments text the model sent. Display only, plain text. */
+  arguments: z.string(),
+});
+
+/**
+ * Stage 2b item 5: how one tool call ended.
+ *
+ * `status` is the `ToolCallResult` status the registry reported
+ * (`ok | error | invalid-arguments | not-run | denied | deferred | stopped`);
+ * the UI derives `pending`/`running` from the started event before this one
+ * arrives. The finished event carries the FULL input and output text for the
+ * expandable detail. The output is untrusted data: the UI renders it as
+ * plain text only, never as HTML, consistent with message rendering.
+ */
+export const toolCallFinishedEventSchema = eventBaseSchema.extend({
+  type: z.literal('tool-call-finished'),
+  /** The same call id the started event carried. */
+  callId: z.string(),
+  /** The tool name that was asked for (even when no tool was found). */
+  tool: z.string().min(1),
+  /** How the call ended. Mirrors the registry's ToolCallResult status. */
+  status: z.enum(['ok', 'error', 'invalid-arguments', 'not-run', 'denied', 'deferred', 'stopped']),
+  /** The raw arguments text the model sent (full input, for the detail). */
+  arguments: z.string(),
+  /** The text that went back to the model (full output, for the detail). */
+  output: z.string(),
+});
+
 export const coreEventSchema = z.discriminatedUnion('type', [
   textDeltaEventSchema,
   reasoningDeltaEventSchema,
@@ -230,6 +277,8 @@ export const coreEventSchema = z.discriminatedUnion('type', [
   approvalRequestedEventSchema,
   approvalExpiredEventSchema,
   approvalCancelledEventSchema,
+  toolCallStartedEventSchema,
+  toolCallFinishedEventSchema,
 ]);
 
 export type CoreEvent = z.infer<typeof coreEventSchema>;
@@ -243,3 +292,5 @@ export type SettingsLoadFailedEvent = z.infer<typeof settingsLoadFailedEventSche
 export type ApprovalRequestedEvent = z.infer<typeof approvalRequestedEventSchema>;
 export type ApprovalExpiredEvent = z.infer<typeof approvalExpiredEventSchema>;
 export type ApprovalCancelledEvent = z.infer<typeof approvalCancelledEventSchema>;
+export type ToolCallStartedEvent = z.infer<typeof toolCallStartedEventSchema>;
+export type ToolCallFinishedEvent = z.infer<typeof toolCallFinishedEventSchema>;
