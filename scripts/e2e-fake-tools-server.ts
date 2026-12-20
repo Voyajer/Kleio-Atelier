@@ -38,19 +38,20 @@
  *             text and answers with a text reply. Observing whether the model
  *             "sees" the refusal is the check's job, not the server's.
  *
- *   stop      The FIRST request streams one echo tool call, then goes SLOW:
- *             after the tool-call frames it keeps the stream open with a
- *             keep-alive comment every `--delay` ms, indefinitely, until the
- *             client disconnects (the user pressed Stop). A second request,
- *             if one ever arrives, streams a text reply. This gives the
- *             emergency-stop check a multi-step turn to interrupt: the model
- *             asked for a tool, the tool phase is waiting on an approval, and
- *             the stream is still open.
+ *   stop      A TWO-CALL multi-step turn: the FIRST request streams one echo
+ *             tool call and ends its stream; the SECOND request (after the
+ *             tool result and the user's approval) streams a SECOND echo tool
+ *             call and ends; the THIRD request streams the follow-up text.
+ *             Every stream ends after its frames, because the loop only
+ *             reaches the tool phase (and its approval banner) once a stream
+ *             has ended — a held-open stream would never get there. The
+ *             emergency-stop check interrupts the approval wait of the SECOND
+ *             call: a genuine mid-turn window of a multi-step turn.
  *
  * Flags (or the KLEIO_E2E_TOOLS_* env var of the same name):
  *
  *   --port <n>            listen port.                       KLEIO_E2E_TOOLS_PORT (default 8792)
- *   --delay <ms>          pause between chunks / keep-alive. KLEIO_E2E_TOOLS_DELAY_MS (default 150)
+ *   --delay <ms>          pause between chunks.            KLEIO_E2E_TOOLS_DELAY_MS (default 150)
  *   --scenario <name>     approve | deny | stop.             KLEIO_E2E_TOOLS_SCENARIO (default approve)
  *   --text <text>         the text the echo tool call echoes. KLEIO_E2E_TOOLS_TEXT
  *                         (default "hello from the fake model")
@@ -429,50 +430,17 @@ async function streamFrames(
 }
 
 /**
- * The `stop` scenario's open tail: after the tool-call frames, keep the
- * stream alive with an SSE comment every `delayMs` until the client leaves.
- * A comment line (`: keep-alive`) is valid SSE and is ignored by the client's
- * parser, so the stream stays open without emitting anything the loop could
- * mistake for content. This is the "long stream" the emergency-stop check
- * interrupts.
- */
-async function streamOpenTail(
-  response: ServerResponse,
-  delayMs: number,
-): Promise<{ ticks: number; disconnected: boolean }> {
-  let disconnected = false;
-  response.on('close', () => {
-    disconnected = true;
-  });
-  let ticks = 0;
-  while (!disconnected && !response.writableEnded && !response.destroyed) {
-    try {
-      response.write(': keep-alive\n\n');
-    } catch {
-      disconnected = true;
-      break;
-    }
-    ticks += 1;
-    await sleep(delayMs);
-  }
-  if (!response.writableEnded && !response.destroyed) {
-    try {
-      response.end();
-    } catch {
-      /* already gone */
-    }
-  }
-  return { ticks, disconnected };
-}
-
-/**
  * The `stop` scenario's two-call multi-step turn, by tool-result count:
  *   0 (fresh):      the model asks for echo call #1; this stream ENDS after
  *                   the frames, because the loop must see the call complete
  *                   before it can run it.
  *   1:              the model asks for echo call #2 — the loop is now mid
- *                   multi-step turn, and this stream HOLDS OPEN (open tail),
- *                   so the turn is genuinely in flight when Stop lands.
+ *                   multi-step turn. This stream ALSO ends after the frames:
+ *                   the loop only announces a tool call once the stream that
+ *                   carried it has ENDED (drainStream waits for the body), so
+ *                   a held-open stream would never reach the tool phase at
+ *                   all. The emergency stop cuts the APPROVAL WAIT of call #2
+ *                   — a genuine mid-turn window of a multi-step turn.
  *   2 or more:      the follow-up text, if the stop never happened.
  */
 async function streamStopScenario(
@@ -500,15 +468,11 @@ async function streamStopScenario(
       response,
       buildSecondToolCallFrames('call-e2e-echo-2', argsPayload),
       options.delayMs,
-      false,
     );
     log(
       `stop step 2 (call #2) finished: sent=${outcome.sent} ` +
-        `disconnected=${String(outcome.disconnected)}; holding the stream open`,
+        `disconnected=${String(outcome.disconnected)}`,
     );
-    if (outcome.disconnected) return;
-    const tail = await streamOpenTail(response, options.delayMs);
-    log(`open tail ended: ticks=${tail.ticks} disconnected=${String(tail.disconnected)}`);
     return;
   }
   const outcome = await streamFrames(
@@ -601,7 +565,8 @@ export function createFakeToolsServer(options: Options) {
           //     loop is now mid multi-step turn, and call #2's approval is the
           //     window the emergency stop cuts;
           //   request 3 (2 tool results): the follow-up text, if the stop never
-          //     happened.
+          //     happened. Both tool-call streams END after their frames: the
+          //     loop only reaches the tool phase once a stream has ended.
           if (options.scenario === 'stop') {
             await streamStopScenario(response, options, toolResultCount, sawRefusal, log);
             return;

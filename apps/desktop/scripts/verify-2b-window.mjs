@@ -750,38 +750,113 @@ async function checkDeny(send, baseUrl) {
  * The user hits Stop mid-turn: the UI reports stopped, no zombie banner, and
  * the tool line shows stopped status.
  */
+/**
+ * Real click on the LAST tool-call toggle (expand THIS turn's line, so an
+ * earlier run's line is not measured). Returns the click point or null.
+ */
+async function clickLastToolToggle(send) {
+  const present = await evaluate(
+    send,
+    '(function(){ var all = document.querySelectorAll(".tool-call-toggle");' +
+      ' return all.length ? "last" : "none"; })()',
+  );
+  if (present !== 'last') return null;
+  const point = JSON.parse(
+    await evaluate(
+      send,
+      '(function(){ var all = document.querySelectorAll(".tool-call-toggle");' +
+        ' var el = all[all.length - 1]; el.scrollIntoView({block:"center"});' +
+        ' var r = el.getBoundingClientRect();' +
+        ' return JSON.stringify({x: r.x + r.width/2, y: r.y + r.height/2}); })()',
+    ),
+  );
+  for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) {
+    await send('Input.dispatchMouseEvent', {
+      type,
+      x: point.x,
+      y: point.y,
+      button: 'left',
+      buttons: type === 'mouseReleased' ? 0 : 1,
+      clickCount: type === 'mouseMoved' ? 0 : 1,
+    });
+    await sleep(30);
+  }
+  return { x: Math.round(point.x), y: Math.round(point.y) };
+}
+
+/**
+ * Check 3 — the EMERGENCY STOP mid a multi-step turn. The fake server's
+ * `stop` scenario is a two-call turn: request 1 streams echo call #1 (whose
+ * stream ENDS so the loop can run it), request 2 streams echo call #2 and
+ * HOLDS ITS STREAM OPEN. The flow observed here:
+ *   banner #1 (call #1)  -> real click Approve -> banner drops, call #1 ok
+ *   the loop asks again  -> banner #2 (call #2, a DIFFERENT request id) with
+ *     call #1 line ok + call #2 line pending = a genuine mid-turn window
+ *   real click Stop      -> status Stopped, no zombie banner, the LAST tool
+ *     line shows stopped.
+ */
 async function checkStop(send, baseUrl) {
   await configureFakeServer(send, baseUrl);
 
   const before = await state(send);
   const messagesBefore = before.messages.length;
 
-  // Send. The fake server streams the tool call and holds the stream open;
-  // the loop reaches the approval wait. The terminal state for this wait is
-  // the banner appearing (the turn is multi-step and mid-flight).
-  const atBanner = await sendAndWait(send, 'Please echo the test phrase.', {
-    stopWhen: (s) => s.approvals.length > 0 && s.hasStop,
+  // Send. The turn is multi-step; wait for the FIRST approval banner.
+  const atBanner1 = await sendAndWait(send, 'Please echo the test phrase.', {
+    stopWhen: (s) => s.approvals.length > 0,
     timeoutMs: 20000,
   });
-  const shotMidTurn = await screenshot(send, '11-stop-mid-turn');
 
-  if (atBanner.approvals.length === 0) {
+  if (atBanner1.approvals.length === 0) {
     record('emergency stop mid multi-step turn (2b done-when)', 'FAIL', {
-      reason: 'the approval banner never appeared; the turn never reached the tool phase',
-      status: atBanner.status,
-      banner: atBanner.banner,
-      screenshot: shotMidTurn,
+      reason: 'the first approval banner never appeared; the turn never reached the tool phase',
+      status: atBanner1.status,
+      banner: atBanner1.banner,
+      screenshot: await screenshot(send, '11-stop-mid-turn'),
     });
     return;
   }
+  const requestId1 = atBanner1.approvals[0].requestId;
 
-  const toolPending = atBanner.toolCalls.some((call) => call.status === 'pending');
+  // Real click on Approve for call #1, so the loop can run it and come back
+  // to the model (request 2) — the multi-step part of the turn.
+  const approveAt = await rawClick(send, '.approval-approve', null);
+
+  // Wait for the SECOND banner (call #2): a NEW request id, and the tool
+  // lines should now show call #1 finished + call #2 pending.
+  let atBanner2 = atBanner1;
+  const deadline = Date.now() + 25000;
+  while (Date.now() < deadline) {
+    const current = await state(send);
+    const second =
+      current.approvals.length > 0 &&
+      current.approvals[0].requestId !== requestId1 &&
+      current.hasStop;
+    if (second) {
+      atBanner2 = current;
+      break;
+    }
+    await sleep(300);
+  }
+  await sleep(400);
+  atBanner2 = await state(send);
+  const shotMidTurn = await screenshot(send, '11-stop-mid-turn');
+
+  const secondBannerShown =
+    atBanner2.approvals.length > 0 && atBanner2.approvals[0].requestId !== requestId1;
+  const firstLineOk = atBanner2.toolCalls.some((c) => c.status === 'ok');
+  const secondLinePending = atBanner2.toolCalls.some((c) => c.status === 'pending');
+
   const stopBox = await boxOf(send, 'button.stop', null);
   if (!stopBox?.visible) {
     record('emergency stop mid multi-step turn (2b done-when)', 'NOT OBSERVED', {
       reason: 'the Stop button never appeared mid-turn; the turn finished or never started',
-      hasStop: atBanner.hasStop,
-      status: atBanner.status,
+      secondBannerShown,
+      firstLineOk,
+      secondLinePending,
+      hasStop: atBanner2.hasStop,
+      status: atBanner2.status,
+      toolCalls: atBanner2.toolCalls,
       screenshot: shotMidTurn,
     });
     return;
@@ -789,39 +864,12 @@ async function checkStop(send, baseUrl) {
 
   // Real click on Stop, mid-turn.
   const stopAt = await rawClick(send, 'button.stop', null);
-  await sleep(1200);
+  await sleep(1500);
   const after = await state(send);
   const shotAfter = await screenshot(send, '12-stop-after');
 
-  // Expand THIS turn's tool line to observe its stopped status. The line is
-  // the LAST one (the transcript keeps every line of the session).
-  const lastToggle = await evaluate(
-    send,
-    '(function(){ var all = document.querySelectorAll(".tool-call-toggle");' +
-      ' return all.length ? "last" : "none"; })()',
-  );
-  if (lastToggle === 'last') {
-    const point = JSON.parse(
-      await evaluate(
-        send,
-        '(function(){ var all = document.querySelectorAll(".tool-call-toggle");' +
-          ' var el = all[all.length - 1]; el.scrollIntoView({block:"center"});' +
-          ' var r = el.getBoundingClientRect();' +
-          ' return JSON.stringify({x: r.x + r.width/2, y: r.y + r.height/2}); })()',
-      ),
-    );
-    for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) {
-      await send('Input.dispatchMouseEvent', {
-        type,
-        x: point.x,
-        y: point.y,
-        button: 'left',
-        buttons: type === 'mouseReleased' ? 0 : 1,
-        clickCount: type === 'mouseMoved' ? 0 : 1,
-      });
-      await sleep(30);
-    }
-  }
+  // Expand THIS turn's tool line to observe its stopped status.
+  const expandAt = await clickLastToolToggle(send);
   await sleep(300);
   const expanded = await state(send);
   const shotExpanded = await screenshot(send, '13-stop-tool-line');
@@ -831,13 +879,29 @@ async function checkStop(send, baseUrl) {
   const noZombieBanner = after.approvals.length === 0;
   const stoppedStatus = after.status === 'Stopped';
   const stoppedLine = toolLine?.status === 'stopped';
+  const stoppedOutput = (toolLine?.output ?? '').includes('the user stopped');
   const noFailedMarker = !after.messages.some((m) => m.failed === true);
   const noErrorBanner = after.banner === null;
 
-  const passed = noZombieBanner && stoppedStatus && stoppedLine && noFailedMarker && noErrorBanner;
+  const passed =
+    secondBannerShown &&
+    firstLineOk &&
+    secondLinePending &&
+    noZombieBanner &&
+    stoppedStatus &&
+    stoppedLine &&
+    stoppedOutput &&
+    noFailedMarker &&
+    noErrorBanner;
 
   record('emergency stop mid multi-step turn (2b done-when)', passed ? 'PASS' : 'FAIL', {
-    toolLinePendingBeforeStop: toolPending,
+    firstBanner: { requestId: requestId1, tool: atBanner1.approvals[0].tool },
+    approveClickAt: `${approveAt.x},${approveAt.y}`,
+    secondBannerShown,
+    secondBannerRequestId: atBanner2.approvals[0]?.requestId ?? null,
+    firstLineOk,
+    secondLinePending,
+    toolCallsAtSecondBanner: atBanner2.toolCalls,
     stopClickAt: `${stopAt.x},${stopAt.y}`,
     statusAfter: after.status,
     statusClassAfter: after.statusClass,
@@ -845,7 +909,8 @@ async function checkStop(send, baseUrl) {
     toolLine: {
       status: toolLine?.status,
       statusLabel: toolLine?.statusLabel,
-      output: (toolLine?.output ?? '').slice(0, 120),
+      output: (toolLine?.output ?? '').slice(0, 160),
+      expandClickAt: expandAt ? `${expandAt.x},${expandAt.y}` : null,
     },
     failedMarker: after.messages.some((m) => m.failed === true),
     errorBanner: after.banner,
@@ -854,8 +919,10 @@ async function checkStop(send, baseUrl) {
     messagesAfter: after.messages.length,
     screenshots: [shotMidTurn, shotAfter, shotExpanded],
     note:
-      'PASS requires: status Stopped after Stop, no approval banner left (no ' +
-      'zombie), tool line status stopped, no failed marker and no error banner',
+      'PASS requires: a second banner (call #2, new request id) after approving ' +
+      'call #1 with call #1 line ok and call #2 line pending, then status ' +
+      'Stopped after Stop, no zombie banner, last tool line stopped with the ' +
+      'stop note, no failed marker and no error banner',
   });
 }
 

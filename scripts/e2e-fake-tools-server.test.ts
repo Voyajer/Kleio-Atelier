@@ -261,11 +261,11 @@ describe('the stop scenario', () => {
     expect(text).not.toContain(': keep-alive');
   });
 
-  it('streams call #2 then holds the stream open until the client leaves', async () => {
+  it('streams call #2 and ends it normally on the second request', async () => {
     const base = await start({ scenario: 'stop', delayMs: 20 });
-    const controller = new AbortController();
     // The history carries ONE tool result, so this is the loop's SECOND model
-    // call mid multi-step turn — the window the emergency stop cuts.
+    // call mid multi-step turn — its approval wait is the window the
+    // emergency stop cuts.
     const messages = [
       { role: 'user', content: 'say something' },
       { role: 'assistant', content: '' },
@@ -275,44 +275,17 @@ describe('the stop scenario', () => {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'm', messages, stream: true }),
-      signal: controller.signal,
     });
     expect(response.ok).toBe(true);
-    const reader = response.body?.getReader();
-    expect(reader).toBeDefined();
-    if (!reader) return;
-
-    // Read frames until the second tool-call frames arrive, then keep reading:
-    // the stream must STAY OPEN (a keep-alive comment arrives, and the body
-    // does not end) until the client leaves. This is the regression the
-    // emergency stop depends on: the server used to end the response after
-    // the frames, so the "long stream" never existed and Stop cut nothing.
-    const decoder = new TextDecoder();
-    let seen = '';
-    let sawKeepAlive = false;
-    let bodyEndedEarly = false;
-    const deadline = Date.now() + 5000;
-    while (Date.now() < deadline) {
-      const { value, done } = await reader.read();
-      if (done) {
-        bodyEndedEarly = true;
-        break;
-      }
-      seen += decoder.decode(value, { stream: true });
-      if (seen.includes(': keep-alive')) {
-        sawKeepAlive = true;
-        break;
-      }
-    }
-    expect(seen).toContain('"name":"echo"');
-    expect(seen).toContain('call-e2e-echo-2');
-    expect(seen).toContain('tool_calls');
-    // The stream was held open: a keep-alive comment arrived and the body did
-    // not end on its own before the client left.
-    expect(sawKeepAlive).toBe(true);
-    expect(bodyEndedEarly).toBe(false);
-    controller.abort();
-    await reader.cancel().catch(() => undefined);
+    const text = await response.text();
+    expect(text).toContain('"name":"echo"');
+    expect(text).toContain('call-e2e-echo-2');
+    expect(text).toContain('tool_calls');
+    // The SECOND stream also ENDS by itself: the loop only reaches the tool
+    // phase (and its approval banner) once the stream that carried the call
+    // has ended, so a held-open stream would never get the turn to the
+    // mid-turn window the emergency stop needs to cut.
+    expect(text).not.toContain(': keep-alive');
   });
 
   it('answers the third request (two tool results) with the follow-up text', async () => {
