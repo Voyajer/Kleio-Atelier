@@ -1,4 +1,4 @@
-# Decision 009: a deferred approval stays visible and re-answerable (stage 2a defect 2)
+# Decision 009: a deferred approval stays visible, and Dismiss drops it (stage 2a defect 2; stage 2b fix 3)
 
 ## Context
 
@@ -61,30 +61,46 @@ close enough to a design question to be worth writing down.
 
 - **Protocol** (`approvalRequestedEventSchema`): an optional `deferred` boolean.
   Optional, so an older sender keeps its meaning. Absent means false.
+- **Protocol** (`answerApprovalCommandSchema`): a `dismiss` decision (stage 2b
+  fix 3). It is not a permission decision — the request was already deferred, so
+  dismissing drops it rather than approving or denying anything.
 - **Core** (`approvals.ts`): a `defer` records `deferred: true` on the request
   the core still holds and re-emits that request's own `approval-requested`
   event — the SAME channel a pause/resume announcement already travels. No new
   event type, so no new client contract, and the re-emit is what tells a client
   "still pending, and you deferred it".
+- **Core** (`approvals.ts`, stage 2b fix 3): `dismiss` resolves the caller with a
+  "not run" outcome and forgets the request, so no late approval can ever land
+  and no zombie pending request survives. Expiry now resolves the caller with
+  `defer` AND keeps the request pending as a deferred, caller-settled record
+  (timer disarmed) — approve/deny/defer are refused on it, and only `dismiss`
+  may act, dropping the record.
 - **UI store** (`chat-store.ts`): `answerApproval()` no longer drops the banner
-  for `defer`; it drops it for `approve` and `deny`, which the core resolves at
-  that instant. A re-emit updates the deadline, the pause state and the
-  deferral flag in place, and preserves the note the user typed.
-- **Banner** (`ApprovalBanner.tsx`): a deferred request keeps its Approve and
-  Deny buttons and gains a line saying the deferral landed and that a decision
-  is still wanted. `data-deferred` on the fieldset is the hook the tests and any
-  CSS key off.
+  for `defer`; it drops it for `approve`, `deny` and `dismiss`, which the core
+  resolves and forgets at that instant. `approval-expired` no longer drops the
+  banner: the core keeps the request pending as deferred and re-announces it,
+  which switches the banner to the Dismiss-only state. A re-emit updates the
+  deadline, the pause state and the deferral flag in place.
+- **Banner** (`ApprovalBanner.tsx`): a deferred request shows a **Dismiss button
+  only** — no Approve, no Deny, no Defer — plus a note telling the user to ask
+  the agent to try again if they still want the action. The response-note field
+  is hidden (there is no decision left to annotate). `data-deferred` on the
+  fieldset is the hook the tests and any CSS key off.
 
 ## What this is NOT
 
-- It is **not** a way to make an approval disappear. Only `approve`, `deny`,
-  the core's expiry (`approval-expired`) and an emergency stop
-  (`approval-cancelled`) remove a banner, and each of those corresponds to the
-  core no longer holding the request.
-- It is **not** an auto-approve or a skip. A deferred request still needs a real
-  decision from a real decider, and the agent still cannot decide its own.
+- It is **not** a way to make an approval disappear while it is still answerable.
+  A request that is still being considered keeps its Approve/Deny/Defer buttons.
+  A banner is removed only when the core no longer holds the request: `approve`,
+  `deny`, `dismiss` (the user drops a deferred request), or an emergency stop
+  (`approval-cancelled`). Expiry no longer removes a banner — it defers, and the
+  request stays visible as a deferred record the user can dismiss.
+- It is **not** an auto-approve or a skip. Dismissing a deferred request grants
+  nothing; it only drops the request so a late approval can never land. The agent
+  still cannot decide its own request.
 - It does **not** change the timer. Expiry still defers on the core's own
-  schedule; a deferred request keeps its deadline and can still expire again.
+  schedule and never denies; the deferred request keeps its (now disarmed)
+  deadline as a record.
 
 ## Consequences
 
@@ -93,8 +109,15 @@ close enough to a design question to be worth writing down.
   without a new event type.
 - The `deferred` flag is a DISPLAY fact. It never resolves a request, never
   grants anything and is never read by a permission rule.
-- Tests: the registry proves the re-emit and that the caller is still waiting
-  (`approvals.test.ts`); the store proves the banner survives a defer and is
-  re-answerable (`chat-store.test.ts`); the view proves the buttons stay
-  reachable and the note appears (`chat-view.test.tsx`). None of these were
-  exercised in a real window at the time of writing.
+- A deferred request whose caller already resolved (expiry) is a RECORD, not a
+  permission: approve/deny/defer are refused on it, and only `dismiss` drops it.
+  This is what makes "dismiss after expiry" meaningful — the core still holds the
+  record, so dismissing it actually removes something.
+- Tests: the registry proves the re-emit, that a user deferral leaves the caller
+  waiting, that expiry keeps a caller-settled record, and that `dismiss` drops it
+  (`approvals.test.ts`); the tool registry proves a dismissed call reports "not
+  run" and never runs (`tools.test.ts`); the store proves the banner survives a
+  defer, that `approval-expired` no longer drops it, and that `dismiss` drops it
+  (`chat-store.test.ts`); the view proves the deferred banner shows Dismiss only
+  (`chat-view.test.tsx`). None of these were exercised in a real window at the
+  time of writing.

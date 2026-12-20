@@ -1,9 +1,11 @@
 # Stage 2b report — tool system and loop
 
-**Scope**: STAGE-2.md **Part 2b only, items 1–5 plus the done-when**. Part 2c was
-**not started** — no terminal manager, no file tools, no working folder. Nothing
-was pushed. This report replaces any earlier draft of this file; every claim was
-re-checked against the code, the git log and the run that produced it.
+**Scope**: STAGE-2.md **Part 2b only, items 1–5 plus the done-when**, plus a
+**fix pass** (`3399f71`, code) that hardened the
+three review findings below. Part 2c was **not started** — no terminal manager,
+no file tools, no working folder. Nothing was pushed. This report replaces any
+earlier draft of this file; every claim was re-checked against the code, the git
+log and the run that produced it.
 
 ## 1. What was asked, and what this report covers
 
@@ -209,6 +211,94 @@ real window.
 
 ---
 
+## 3a. The fix pass (`3399f71`) — three review findings, fixed and re-verified
+
+After the original 2b commits and report (`c68e9ab`), a review pass found three
+findings. All three are now fixed, tested and re-verified in the real window.
+
+### 3a.1 Tool calls are now part of the conversation
+
+Before the fix, the loop sent tool results back as unpaired user-role text and
+never told the model, in the continued conversation, which calls produced them —
+a malformed conversation for any server that pairs results against calls.
+
+- **Protocol** (`packages/protocol/src/messages.ts`): `chatToolCallSchema`
+  (`messages.ts:19–25`) and three optional fields on `chatMessageSchema`
+  (`messages.ts:36–41`) — `tool_calls` on an assistant message, `tool_call_id`
+  and `name` on the `role: "tool"` result messages. `ChatMessage` IS the wire
+  shape, so these serialize as-is into the POST body.
+- **Loop** (`packages/core/src/agent/run-turn.ts`):
+  `buildAssistantToolCallsMessage` (`run-turn.ts:415–422`) builds the assistant
+  message with its `tool_calls`; it is pushed **before** any tool result
+  (`run-turn.ts:476`), so a throw in the phase drops the whole buffer,
+  assistant message included. `buildToolResultMessage` (`run-turn.ts:430–437`)
+  makes each result a `role: "tool"` message carrying `tool_call_id` and `name`
+  — not user text. `turnScopedId` (`run-turn.ts:448–450`) substitutes a
+  deterministic `call-<step>-<index>` id when a server sends no call id, so
+  every result still pairs back by id. `recordPhaseMessages`
+  (`run-turn.ts:554–558`) records the assistant message, the tool results and
+  any approval note into the persisted history — at the stop point
+  (`run-turn.ts:532`) and on completion (`run-turn.ts:543`) — so the **next
+  turn's request sees them**.
+- **The approval note keeps its delivery**: still a separate marked user-role
+  message AFTER the tool result (`run-turn.ts:525–527`) — fix 1 changed the
+  result shape, not the note convention.
+- **Fake server** (`scripts/e2e-fake-tools-server.ts`): step-2 requests are now
+  structurally validated and a malformed conversation is rejected with a clear
+  NON-STREAMING **HTTP 400** and a JSON reason code
+  (`e2e-fake-tools-server.ts:639–643`):
+  `tool-result-without-assistant-tool-calls` (a tool result with no preceding
+  assistant tool_calls message, `:425`), `tool-message-missing-tool-call-id`
+  (`:432`), `tool-call-id-matches-no-assistant-tool-call` (`:436`). Two
+  parallel calls in one assistant message pair back by id and are accepted.
+
+### 3a.2 Envelope hardening — the envelope cannot be escaped
+
+- **`neutraliseDelimiters`** (`packages/core/src/tools/envelope.ts:71–75`)
+  replaces every **case-insensitive** occurrence of the envelope open/close
+  delimiter lines (`envelope.ts:27, 30`) inside tool output — including inside a
+  longer line, via `removeAllCaseInsensitive` (`envelope.ts:55–69`) — before the
+  body is wrapped (`envelope.ts:92–96`). The safety property: after wrapping,
+  the FIRST and LAST occurrences of the delimiter lines in the produced text are
+  exactly the ones `untrustedEnvelope` emitted (`envelope.ts:32–37`), so forged
+  body lines can neither end nor restart the envelope. `isUntrustedEnvelope`
+  (`envelope.ts:99–101`) stays reliable for the same reason.
+- **Why neutralisation, not random per-call delimiters** (`envelope.ts:39–49`):
+  the transformation stays one pure, deterministic function whose output can be
+  compared byte for byte — a byte-stable envelope across history, retries and
+  tests — and tampered-with markers stay visibly marked as
+  `[neutralised envelope-… delimiter]` instead of vanishing behind an unguessable
+  token. Random delimiters would break history/retry consistency and make
+  `isUntrustedEnvelope` unverifiable.
+
+### 3a.3 Dismiss-only deferred banner
+
+A deferred request is no longer re-answerable: the call has already returned to
+the model, so a late approval is meaningless and a zombie pending request is
+worse than dropping it. The full rationale is **decision 009, amended in place**
+(`docs/decisions/009-deferred-approval-stays-visible.md`).
+
+- **Protocol**: `dismiss` is a fourth decision in
+  `answerApprovalCommandSchema` (`packages/protocol/src/commands.ts:177`), with
+  the "not a permission decision" rationale documented beside it
+  (`commands.ts:162–166`).
+- **Core** (`packages/core/src/approvals/approvals.ts`): `dismiss` is
+  **resolve-and-forget** — it resolves the waiting caller with a "not run"
+  outcome and drops the request (`approvals.ts:102–106, 204–211, 275`); expiry
+  now leaves a caller-settled deferred record on which only `dismiss` may act.
+- **Registry** (`packages/core/src/tools/tools.ts:349–362`): a dismissed call
+  reports `status: 'not-run'` with the output
+  `"Not run: the user dismissed this deferred request. Ask the agent to try
+  again if you still want this action."` — honest, and actionable for the model.
+- **UI**: `ApprovalBanner.tsx` shows a **Dismiss button only** when deferred
+  (`ApprovalBanner.tsx:115–116, 163, 184–188`; the note field is hidden — there
+  is no decision left to annotate), `chat-store.ts` drops the banner on `dismiss`
+  (`chat-store.ts:711–721`) while keeping it for `defer`, `ChatView.tsx` threads
+  the decision through (`ChatView.tsx:17`). The echo tool reports the outcome as
+  `dismissed` (`echo.ts:35, 112–116`).
+
+---
+
 ## 4. Real-window verification (CDP, built app)
 
 ### 4.1 How the model was wired — the fake, not the real server
@@ -226,11 +316,24 @@ mechanism `apps/desktop/scripts/verify-window.mjs` uses for the stage-1.6.9 chec
 no config file was hand-edited and the app's own resolution path (`chatBaseUrl`, decisions
 006/007) was exercised.
 
-### 4.2 The three scenarios — all PASS
+### 4.2 The three scenarios — all PASS (and re-run after the fix pass)
 
 The verification script is `apps/desktop/scripts/verify-2b-window.mjs` (commit `d4f7c28`);
 it launches the built app under `DISPLAY=:1` with `--remote-debugging-port`, drives it
 over CDP, and screenshots each state into `/tmp/kleio-2b-shots/`.
+
+**The three scenarios were re-run against the fix-pass code (`3399f71`) and all
+three PASS again** — same approve / deny / stop behaviour, now with the tool-call
+conversation shape, the hardened envelope and the dismiss-only banner in place.
+Evidence: 13 screenshots in `/tmp/kleio-2b-fixpass-shots/` (same 13 states as the
+original run, listing in §4.3) plus driver logs
+`/tmp/kleio-2b-fixpass-driver-{approve,deny,stop}.log` and fake-server logs
+`/tmp/kleio-2b-fixpass-server.log` and `/tmp/kleio-2b-fixpass-server-stop.log`.
+The fake server's new structural validation **accepted every step-2 request in
+all three runs: 0 rejections** (`grep -c REJECTED` = 0 in both server logs) —
+the app's new wire shape is well-formed by construction. As before, each scenario
+runs in a **fresh app session and a fresh fake-server instance** (fresh port), so
+no cross-scenario state leaks.
 
 | Scenario                                                                                | What was observed                                                                                                                                                                                                                                                                                                                                                   | Result |
 | --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------ |
@@ -240,8 +343,8 @@ over CDP, and screenshots each state into `/tmp/kleio-2b-shots/`.
 
 ### 4.3 Evidence
 
-Screenshots in `/tmp/kleio-2b-shots/` (13 PNG files, from the three scenario runs — the
-actual listing of the directory, verbatim):
+Original run: `/tmp/kleio-2b-shots/` (13 PNG files plus run logs). Fix-pass re-run:
+`/tmp/kleio-2b-fixpass-shots/` (13 PNG files, verbatim listing):
 
 ```
 kleio-2b-01-banner-before.png          approve: banner before deciding
@@ -263,6 +366,14 @@ The directory also holds the run logs (`fake-tools-approve.log`,
 `fake-tools-deny.log`, `fake-tools-stop.log`, `stop-run2..6.log`, `electron*.log`,
 `pnpm-check-final.log`, `pids.txt`, `biome-full.log`) — evidence of the server-side
 observations quoted above and of the re-verification runs mentioned in §4.4.
+
+The fix-pass re-run's evidence lives alongside, in `/tmp/`:
+`kleio-2b-fixpass-driver-approve.log`, `kleio-2b-fixpass-driver-deny.log`,
+`kleio-2b-fixpass-driver-stop.log` (the CDP driver per scenario),
+`kleio-2b-fixpass-server.log` and `kleio-2b-fixpass-server-stop.log` (the fake
+server per run; both show **0 `REJECTED` lines** — the new structural validation
+accepted every step-2 request), and the 13 PNGs listed above. The `pnpm check`
+output for the fix-pass code is pasted verbatim in §8.
 
 ### 4.4 The verification subtask's honest notes — including one dishonest PASS, found and fixed
 
@@ -298,23 +409,26 @@ observations quoted above and of the re-verification runs mentioned in §4.4.
 
 ## 5. Known limitations and leftovers — specific, not softened
 
-1. **`tools.run()` cognitive-complexity warning: 45** (warn-level). This is a
-   **pre-existing configuration** (the repo's biome complexity budget was already warn-only
-   for this module family); the extraction commits (`f197b8e`) kept the parser under
-   budget, and `tools.run`'s linear §6 order was deliberately kept readable rather than
-   split into pieces that would obscure the order the design fixes. Reported, not silenced.
+1. **`tools.run()` cognitive-complexity warning: 48** (warn-level; it was 45 before the
+   fix pass added the dismiss branch). This is a **pre-existing configuration** (the repo's
+   biome complexity budget was already warn-only for this module family); the extraction
+   commits (`f197b8e`) kept the parser under budget, and `tools.run`'s linear §6 order was
+   deliberately kept readable rather than split into pieces that would obscure the order
+   the design fixes. Reported, not silenced.
 2. **The guidance queue has no UI enqueue path.** Mid-turn `send-message` is rejected at
    the front door by BOTH the store and the core (stage-1 decision 8's one-chat-at-a-time
    rule). Wiring `queueGuidance` to the UI would change `send-message` semantics — a
    design-adjacent change that belongs to a decided behaviour, not to 2b. The core-side
    hook (`takeGuidance`, drained at every step boundary) is built and tested; the UI
    wiring was deliberately NOT done in 2b.
-3. **Parallel tool calls are indistinguishable when the server sends no call ids.** The
-   wire format keys fragment buffering on `index`, but if a server omits `id`, two
-   parallel calls arrive with empty ids and the loop cannot match results to calls beyond
-   arrival order. This is a **wire limitation**, documented in a test in
-   `tool-call-deltas.probe.test.ts` (the test pins that the client does the best it can
-   with the ids it was given); fixing it needs a server-side convention.
+3. ~~Parallel tool calls are indistinguishable when the server sends no call ids.~~
+   **RESOLVED by fix 1** (§3a.1): `turnScopedId` (`run-turn.ts:448–450`) substitutes a
+   deterministic `call-<step>-<index>` id when a server sends no call id, so parallel
+   calls pair back to their results by id even on an id-less server; a test in
+   `run-turn-tools.test.ts` ("TWO PARALLEL calls in one assistant message pair back to
+   the model by id") pins it. The wire-level limitation (the client cannot invent ids the
+   server never sent, per `tool-call-deltas.probe.test.ts`) remains true at the client
+   boundary but no longer breaks result pairing in the loop.
 4. **Desktop `syntheticSeq` cross-process collision remains** (`apps/desktop/src/main/core-process.ts`).
    The main process's own counter for the "core is not running" synthetic event cannot be
    routed through the core's per-chat sink — different process, fires exactly when the
@@ -330,7 +444,7 @@ observations quoted above and of the re-verification runs mentioned in §4.4.
 
 ## 6. Commits for 2b (verified against `git log --oneline`)
 
-From `git log`, oldest → newest, all on `main`, HEAD `a53c3d9`:
+From `git log`, oldest → newest, all on `main`:
 
 | Commit    | Subject                                                                                                                                |
 | --------- | -------------------------------------------------------------------------------------------------------------------------------------- |
@@ -354,9 +468,14 @@ From `git log`, oldest → newest, all on `main`, HEAD `a53c3d9`:
 | `18de0ad` | fix(stage-2b): tools fake server actually holds the stop stream open                                                                   |
 | `b5a39bf` | fix(stage-2b): stop scenario becomes a two-call multi-step turn                                                                        |
 | `a53c3d9` | fix(stage-2b): stop scenario cuts the approval wait, not a held-open stream                                                            |
+| `c68e9ab` | docs(stage-2b): the stage 2b report and progress update                                                                                |
+| `3399f71` | fix(stage-2b): tool calls join the conversation, envelope hardening, dismiss-only deferred banner                                      |
+| *(docs commit)* | docs(stage-2b): fix-pass report update, decision 009 amendment, progress entry                                                         |
 
-All twenty hashes in the task list match the actual `git log` output exactly; no
-corrections were needed.
+All twenty original hashes in the task list match the actual `git log` output exactly;
+no corrections were needed. The fix-pass code commit `3399f71` carries the three
+fixes (§3a) across 18 code/test files; decision 009's amendment, this report and
+the PROGRESS.md entry travel in the docs commit.
 
 ---
 
@@ -364,19 +483,49 @@ corrections were needed.
 
 Test count progression across 2b, as recorded by `vitest run` at each stage:
 
-**518 → 536 → 583 → 613 → 624** across **30 test files**, all passing, none skipped.
+**518 → 536 → 583 → 613 → 624 → 641** across **30 test files**, all passing, none
+skipped.
 
-The final count of **624 tests in 30 files** is what `pnpm check` reports at HEAD
-`a53c3d9` before this report's own commit. The full `pnpm check` output, run for this
-report, is pasted verbatim in §8.
+The fix pass added **17 tests** (624 → 641), in the new/changed test areas:
+
+- **Fake-server structural validation** (`scripts/e2e-fake-tools-server.test.ts`,
+  "step-2 request validation (stage 2b fix 1)" — 5 tests): rejects a tool result
+  with no assistant tool_calls message, a result whose `tool_call_id` matches no
+  preceding call, and a result with no `tool_call_id`; accepts two parallel calls
+  paired back by id; accepts a fresh turn with the approve/deny/stop scenarios
+  intact.
+- **run-turn tool-conversation tests** (`packages/core/src/agent/run-turn-tools.test.ts`,
+  "tool calls are part of the conversation (stage 2b fix 1)" — 5 tests): the
+  assistant tool_calls message precedes the results on the wire; the result is a
+  `role: "tool"` message carrying `tool_call_id`, not user text; **two parallel
+  calls in one assistant message pair back to the model by id**; the assistant
+  message and results are in the persisted history; an approve note is recorded
+  too, after the result.
+- **Envelope escape tests** (same file, note-delivery describe — 2 tests): tool
+  output containing the closing delimiter line cannot escape the envelope, and a
+  **case-variant** delimiter line inside the body is neutralised too.
+- **Dismiss tests**: approvals registry (`approvals.test.ts` — dismiss drops a
+  deferred request and resolves the waiting caller; dismiss on a non-deferred
+  request still drops it; a second answer is already-resolved, not a crash; plus
+  the two expiry-record tests updated for the caller-settled shape), registry
+  (`tools.test.ts` — a dismissed deferred call reports "not run" and never runs),
+  echo tool (`echo.test.ts` — reports `dismissed`).
+- **Dismiss-only banner tests** (`chat-store.test.ts` — approval-expired keeps the
+  banner and the deferred re-emit makes it Dismiss-only; keeps the banner after a
+  defer, and dismiss drops it; `chat-view.test.tsx` — shows a Dismiss button only
+  after a defer, and dismiss drops the banner).
+
+The final count of **641 tests in 30 files** is what `pnpm check` reports at HEAD
+`3399f71` (the fix-pass code commit). The full `pnpm check` output, run on the
+fix-pass code, is pasted verbatim in §8.
 
 ---
 
 ## 8. Final `pnpm check` — complete output
 
-Run from the repo root for this report, at the docs commit that carries this file.
-Pasted in full, verbatim (ANSI colour codes stripped for readability; the vitest
-per-file lines, counts and duration are unmodified):
+Run from the repo root on the fix-pass code (HEAD `3399f71`), before the docs commit
+that carries this file. Pasted in full, verbatim (ANSI colour codes stripped for
+readability; the vitest per-file lines, counts and duration are unmodified):
 
 ```
 $ pnpm run typecheck && pnpm run lint && pnpm run test
@@ -384,7 +533,7 @@ $ tsc -b && tsc -p tsconfig.tools.json
 $ biome check .
 packages/core/src/tools/tools.ts:241:11 lint/complexity/noExcessiveCognitiveComplexity ━━━━━━━━━━━━━
 
-  ! Excessive complexity of 45 detected (max: 25).
+  ! Excessive complexity of 48 detected (max: 25).
 
     239 │     },
     240 │
@@ -393,78 +542,79 @@ packages/core/src/tools/tools.ts:241:11 lint/complexity/noExcessiveCognitiveComp
     242 │       const base = { callId: call.id, toolName: call.name };
     243 │       log(`tools.run: start ${call.name} (${call.id || 'no-id'})`);
 
-  i Please refactor this function to reduce its complexity score from 45 to the max allowed complexity 25.
+  i Please refactor this function to reduce its complexity score from 48 to the max allowed complexity 25.
 
 
-Checked 127 files in 26ms. No fixes applied.
+Checked 127 files in 44ms. No fixes applied.
 Found 1 warning.
 $ vitest run
 
  RUN  v5.1.2 /home/jon/Documents/Code/Kleio-Atelier
 
+ ✓ apps/desktop/src/main/control-socket.test.ts (4 tests) 11ms
+ ✓ packages/core/src/tools/tool-summary.test.ts (7 tests) 4ms
+ ✓ apps/desktop/src/renderer/settings-layout.test.ts (4 tests) 5ms
  ✓ packages/core/src/history/in-memory-history.test.ts (5 tests) 5ms
- ✓ apps/desktop/src/renderer/settings-layout.test.ts (4 tests) 4ms
- ✓ apps/desktop/src/main/control-socket.test.ts (4 tests) 9ms
- ✓ apps/desktop/src/renderer/chat-layout.test.ts (8 tests) 9ms
- ✓ packages/core/src/tools/tool-summary.test.ts (7 tests) 6ms
- ✓ packages/core/src/model/base-url.test.ts (8 tests) 8ms
- ✓ apps/desktop/src/main/tray.test.ts (8 tests) 12ms
- ✓ packages/core/src/settings/settings-store.test.ts (19 tests) 10ms
- ✓ packages/core/src/agent/event-seq.test.ts (7 tests) 9ms
- ✓ packages/core/src/tools/echo.test.ts (5 tests) 15ms
- ✓ packages/protocol/src/protocol.test.ts (46 tests) 19ms
- ✓ packages/core/src/approvals/approvals.test.ts (30 tests) 35ms
- ✓ apps/desktop/src/main/core-process.test.ts (14 tests) 17ms
- ✓ packages/core/src/model/tool-call-deltas.probe.test.ts (13 tests) 43ms
- ✓ apps/desktop/src/main/settings-store.test.ts (13 tests) 12ms
- ✓ packages/core/src/tools/tools.test.ts (22 tests) 42ms
- ✓ packages/core/src/model/api-key-leak-audit.test.ts (33 tests) 39ms
- ✓ packages/core/src/agent/dev-approval-scenario.test.ts (10 tests) 49ms
- ✓ packages/core/src/agent/run-turn.test.ts (33 tests) 86ms
- ✓ packages/core/src/agent/run-turn-tools.test.ts (19 tests) 126ms
- ✓ packages/core/src/agent/agent-service.test.ts (55 tests) 162ms
- ✓ scripts/e2e-fake-server.test.ts (25 tests) 433ms
- ✓ packages/core/src/model/openai-client.test.ts (56 tests) 578ms
- ✓ scripts/e2e-fake-tools-server.test.ts (11 tests) 668ms
- ✓ packages/ui/src/features/settings/secret-backend.test.tsx (9 tests) 88ms
- ✓ packages/ui/src/features/settings/settings-pointer.test.tsx (6 tests) 102ms
- ✓ packages/ui/src/features/settings/settings.test.tsx (59 tests) 233ms
- ✓ packages/ui/src/features/chat/chat-view.test.tsx (34 tests) 243ms
- ✓ packages/ui/src/state/chat-store.test.ts (51 tests) 385ms
- ✓ apps/desktop/src/core-host/core-host.test.ts (10 tests) 1956ms
+ ✓ packages/core/src/model/base-url.test.ts (8 tests) 7ms
+ ✓ apps/desktop/src/renderer/chat-layout.test.ts (8 tests) 7ms
+ ✓ apps/desktop/src/main/tray.test.ts (8 tests) 15ms
+ ✓ packages/core/src/settings/settings-store.test.ts (19 tests) 11ms
+ ✓ packages/core/src/agent/event-seq.test.ts (7 tests) 8ms
+ ✓ packages/core/src/tools/echo.test.ts (6 tests) 17ms
+ ✓ apps/desktop/src/main/core-process.test.ts (14 tests) 19ms
+ ✓ packages/protocol/src/protocol.test.ts (46 tests) 20ms
+ ✓ packages/core/src/approvals/approvals.test.ts (33 tests) 36ms
+ ✓ packages/core/src/tools/tools.test.ts (23 tests) 43ms
+ ✓ apps/desktop/src/main/settings-store.test.ts (13 tests) 15ms
+ ✓ packages/core/src/model/tool-call-deltas.probe.test.ts (13 tests) 54ms
+ ✓ packages/core/src/model/api-key-leak-audit.test.ts (33 tests) 49ms
+ ✓ packages/core/src/agent/dev-approval-scenario.test.ts (10 tests) 56ms
+ ✓ packages/core/src/agent/run-turn.test.ts (33 tests) 99ms
+ ✓ packages/core/src/agent/agent-service.test.ts (55 tests) 134ms
+ ✓ packages/core/src/agent/run-turn-tools.test.ts (26 tests) 169ms
+ ✓ scripts/e2e-fake-server.test.ts (25 tests) 385ms
+ ✓ packages/core/src/model/openai-client.test.ts (56 tests) 562ms
+ ✓ scripts/e2e-fake-tools-server.test.ts (16 tests) 736ms
+ ✓ packages/ui/src/features/settings/settings-pointer.test.tsx (6 tests) 187ms
+ ✓ packages/ui/src/features/settings/secret-backend.test.tsx (9 tests) 158ms
+ ✓ packages/ui/src/state/chat-store.test.ts (51 tests) 398ms
+ ✓ packages/ui/src/features/settings/settings.test.tsx (59 tests) 334ms
+ ✓ packages/ui/src/features/chat/chat-view.test.tsx (34 tests) 339ms
+ ✓ apps/desktop/src/core-host/core-host.test.ts (10 tests) 2357ms
    ✓ dev approvals scenario (built host) (3)
-     ✓ listens on nothing when KLEIO_DEV_TOOLS_PORT is unset — no way in 320ms
-     ✓ refuses and emits nothing when the port is set but the gate is not 311ms
+     ✓ listens on nothing when KLEIO_DEV_TOOLS_PORT is unset — no way in 321ms
+     ✓ refuses and emits nothing when the port is set but the gate is not 319ms
      ✓ emits approval-requested through the real registry when both locks are open 608ms
 
  Test Files  30 passed (30)
-      Tests  624 passed (624)
-   Start at  21:51:31
-   Duration  2.12s (tests 50%, environment 25%, import 18%, transform 6%, worker 1%)
+      Tests  641 passed (641)
+   Start at  14:29:25
+   Duration  2.52s (tests 51%, import 20%, environment 20%, transform 7%, worker 1%)
 ```
 
 Notes on the output:
 
 - **Typecheck clean** (`tsc -b && tsc -p tsconfig.tools.json` produced no errors).
 - **Biome: 127 files checked, 0 errors, 1 warning.** The warning is the
-  `tools.run()` cognitive complexity 45 recorded in §5 leftover 1 — a warn-level rule,
-  pre-existing configuration, not silenced. The FIRST run of this check failed on
-  markdown table formatting in this very report file; fixed with `biome check --write
-  docs/STAGE-2B-REPORT.md` (formatting only, no content change) and re-run green, the
-  same honest cycle the 2a report went through.
-- **624 tests in 30 files, 0 failures, none skipped.** The three "dev approvals
-  scenario (built host)" tests are the nested subtests of `core-host.test.ts` and are
-  included in its count of 10 (as in the 2a report).
+  `tools.run()` cognitive complexity **48** (was 45 before the fix pass's dismiss
+  branch — §5 leftover 1) — a warn-level rule, pre-existing configuration, not
+  silenced. This run passed first time; no formatting fixes were needed.
+- **641 tests in 30 files, 0 failures, none skipped.** The known-flaky "gives
+  message ids from a stable scheme" test passed in this run and was not touched.
+  The three "dev approvals scenario (built host)" tests are the nested subtests of
+  `core-host.test.ts` and are included in its count of 10 (as in the 2a report).
 - Exit code 0.
 
 ---
 
 ## 9. Housekeeping
 
-- **Nothing was pushed.** `AGENTS.md` says never push; no push was made.
+- **Nothing was pushed.** `AGENTS.md` says never push; no push was made — including
+  for the fix pass.
 - **Part 2c was not started.** STAGE-2.md is explicit: "Do not start the next part until
   the user says go." The next step is the user's go-ahead for 2c.
-- **No production code was changed to produce this report** beyond what the 2b subtasks
-  themselves committed. The only files touched for this report are the two docs files.
+- The fix pass touched only code/test files (`3399f71`) and the three docs files
+  this commit carries (this report, `docs/PROGRESS.md`, decision 009). No build
+  artifacts, no `/tmp` evidence, nothing else was staged or committed.
 - `Kleio.code-workspace` remains untracked and was not committed.
 - No secrets or user data were committed.

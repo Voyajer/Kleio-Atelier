@@ -2168,6 +2168,53 @@ for one error path, which is now fixed.
     (the multi-step contract); the timer showing `paused` in screenshots is the
     2a note-field auto-focus behaviour.
 
+- Step 2b-fixpass (2026-12-20, commits `3399f71` code, and the
+  accompanying docs commit): the three review findings from the 2b fix pass, fixed, tested and
+  re-verified in the real window. Test count ran 624 → **641** across the same 30
+  files, all passing, none skipped.
+  - **Fix 1 — tool calls join the conversation**: `chatToolCallSchema` +
+    optional `tool_calls`/`tool_call_id`/`name` on `chatMessageSchema`
+    (`protocol/messages.ts`); the assistant tool_calls message is pushed BEFORE
+    the results, results go back as `role: "tool"` messages carrying
+    `tool_call_id`, and the phase records into history so the next turn sees
+    them (`run-turn.ts`: `buildAssistantToolCallsMessage`,
+    `buildToolResultMessage`, `turnScopedId`, `recordPhaseMessages`). The
+    approval note stays a separate marked user-role message after the result.
+    The fake tools server now structurally validates step-2 requests and rejects
+    malformed conversations with HTTP 400 reason codes
+    (`tool-result-without-assistant-tool-calls`,
+    `tool-message-missing-tool-call-id`,
+    `tool-call-id-matches-no-assistant-tool-call`).
+  - **Fix 2 — envelope hardening**: `neutraliseDelimiters` (`tools/envelope.ts`)
+    replaces every case-insensitive occurrence of the envelope open/close
+    delimiter lines inside tool output, so forged lines can neither end nor
+    restart the envelope. Neutralisation was chosen over random per-call
+    delimiters to keep the envelope byte-stable across history, retries and
+    `isUntrustedEnvelope` checks.
+  - **Fix 3 — dismiss-only deferred banner**: `dismiss` decision in the protocol
+    (`commands.ts`), approvals registry resolves-and-forgets on dismiss
+    (`approvals.ts`), `tools.ts` reports "Not run: the user dismissed this
+    deferred request. Ask the agent to try again if you still want this action.",
+    and `ApprovalBanner` shows Dismiss only when deferred (chat-store drops the
+    banner on dismiss). **Decision 009 amended in place**: the call has already
+    returned to the model, so a late approval is meaningless and a zombie
+    pending request is worse than dropping it.
+  - **Real-window re-verification**: the three scenarios (approve / deny / stop)
+    were re-run against the fix-pass code and all PASS. Evidence: 13 screenshots
+    in `/tmp/kleio-2b-fixpass-shots/` plus driver logs
+    `/tmp/kleio-2b-fixpass-driver-{approve,deny,stop}.log` and fake-server logs
+    `/tmp/kleio-2b-fixpass-server{,-stop}.log`. The fake server's new structural
+    validation accepted every step-2 request: **0 rejections**. As before, each
+    scenario runs in a fresh app session and fresh server instance.
+  - **Known limitations adjusted**: the "parallel calls indistinguishable without
+    server call ids" limitation is resolved by fix 1 (`turnScopedId` substitutes
+    deterministic `call-<step>-<index>` when a server sends no id); the
+    `tools.run()` complexity warning is now 48 (was 45), still warn-level and
+    reported, not silenced.
+  - `pnpm run check` green at HEAD: typecheck clean, biome 0 errors / 1 known
+    warning, 641 tests in 30 files. Full output in `STAGE-2B-REPORT.md` §8.
+  - **Nothing pushed. Part 2c is NOT started.**
+
 - Step 2b-report (2026-12-19): `docs/STAGE-2B-REPORT.md` written (overwriting any
   earlier draft) and this file updated.
   - **Report structure** (modelled on the 2a report): (1) what was asked; (2) what
