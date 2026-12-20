@@ -1,3 +1,5 @@
+import { z } from 'zod';
+
 import {
   APPROVAL_TIMEOUT_DEFAULT_SECONDS,
   commandSchema,
@@ -19,12 +21,19 @@ import {
   isDevToolsEnabled,
   type DevToolsEnv,
 } from './dev-approval-scenario.js';
+import { createGuidance, type Guidance } from './guidance.js';
 import { createInMemoryHistory, type History } from '../history/in-memory-history.js';
 import { ModelError, type ModelClient } from '../model/client.js';
 import { createOpenAiClient } from '../model/openai-client.js';
 import { toConnectionConfig } from '../settings/settings-store.js';
 import { createChatEventSinkRegistry, type EventSeqSink } from './event-seq.js';
 import { runTurn } from './run-turn.js';
+import {
+  createToolRegistry,
+  defineTool,
+  type ToolDefinition,
+  type ToolRegistry,
+} from '../tools/tools.js';
 
 /**
  /**
@@ -46,6 +55,19 @@ interface ChatState {
   controller: AbortController | null;
   sink: EventSeqSink;
   turns: number;
+  /**
+   * The chat's tool registry (stage 2b carry-over 2: the REAL approvals
+   * registry is the production path). Created lazily with the chat's state,
+   * like the sink, so a chat that never gets tools pays nothing for them.
+   */
+  tools: ToolRegistry | null;
+  /**
+   * The chat's guidance queue (STAGE-2.md 2b item 2). The UI has no way to
+   * enqueue yet (the tool-call UI is item 5, deliberately not built here), so
+   * in stage 2b the queue stays empty and `takeGuidance` simply returns none —
+   * the loop's step-boundary hook is wired and proven at the loop level.
+   */
+  guidance: Guidance;
 }
 
 export interface AgentServiceOptions {
@@ -78,6 +100,15 @@ export interface AgentServiceOptions {
    * memory only; the core never persists it.
    */
   apiKey?: string;
+  /**
+   * Extra tools a turn's model request advertises and its tool phase can run
+   * (stage 2b item 2). The `echo` tool is ALWAYS advertised — it is the stage
+   * default-trust tool that proves the whole path (STAGE-2.md 2a item 8) and
+   * the production path for a tool that asks. `tools` extends it; a definition
+   * with the same name as an existing tool is refused at creation, never
+   * silently replaced.
+   */
+  tools?: ToolDefinition[];
 }
 
 export interface AgentService {
@@ -135,6 +166,30 @@ const DEFAULT_CONFIG: ConnectionConfig = {
   },
   model: '',
 };
+
+/**
+ * The `echo` tool as a loop definition (stage 2b carry-over 3: the echo tool
+ * runs through the REAL loop). It is the stage-2a item-8 tool expressed as a
+ * `defineTool`: `approval` is left at the default `'always'`, so a call to it
+ * goes through the REAL approvals registry in the exact order DESIGN.md §6
+ * fixes — validate, ask, wait, run — and the echoed text is delivered to the
+ * model as untrusted data.
+ *
+ * `createEchoTool` (the stage-2a requester) is kept as-is for the double-
+ * locked dev scenario (decision 008): this definition is the PRODUCTION path
+ * for the same tool, not a second implementation of the request — both travel
+ * through the same `approvals.request()`.
+ */
+function echoToolDefinition(): ToolDefinition {
+  return defineTool({
+    name: 'echo',
+    description: 'Echo the given text back to the user',
+    input: z.object({ text: z.string().min(1, 'Nothing to echo') }),
+    async run(input: { text: string }) {
+      return input.text;
+    },
+  });
+}
 
 /**
  * Ties commands to the turn runner. Deliberately small: stage 1 has one provider,
@@ -225,9 +280,41 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       controller: null,
       sink: sinks.sinkFor(chatId),
       turns: 0,
+      // The tool registry is created lazily (see toolsFor) so a chat that never
+      // gets tools pays nothing for them; the guidance queue is created here,
+      // per chat, so the loop's step-boundary hook is per chat by construction.
+      tools: null,
+      guidance: createGuidance(),
     };
     chats.set(chatId, created);
     return created;
+  };
+
+  /**
+   * The chat's tool registry, created on first use (stage 2b carry-over 2: the
+   * REAL approvals registry is the production path). The echo tool is ALWAYS
+   * in the set — it is the stage default-trust tool (STAGE-2.md 2a item 8) and
+   * proves the whole path through the real loop; `options.tools` extends it
+   * without ever replacing it. Duplicate names are refused at creation, never
+   * silently replaced (createToolRegistry's own check).
+   *
+   * Every tool in the registry asks before running (the stage default trust,
+   * DESIGN.md addendum) and travels through `createToolRegistry` → the real
+   * approvals registry → `approvals.request()` — the same path the dev scenario
+   * and the tests use. There is no bypass: nothing on this path answers an
+   * approval, and the agent can never be its own decider (the registry refuses
+   * a decider id equal to the requesting agent).
+   */
+  const toolsFor = (chatId: string): ToolRegistry => {
+    const chat = chatState(chatId);
+    if (chat.tools !== null) return chat.tools;
+    chat.tools = createToolRegistry({
+      tools: [echoToolDefinition(), ...(options.tools ?? [])],
+      approvals,
+      chatId,
+      agentId,
+    });
+    return chat.tools;
   };
 
   /**
@@ -462,6 +549,15 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       // service's events share a single per-chat counter (item 7).
       sink: chat.sink,
       signal: controller.signal,
+      // Stage 2b item 2: the tools are part of the turn — advertised in every
+      // model request and run through the real registry in the tool phase
+      // (carry-over 2: the REAL approvals registry is the production path).
+      tools: toolsFor(chatId),
+      // Stage 2b item 2: the guidance/queue hook, per chat. The UI has no
+      // enqueue path yet (item 5 is deliberately not built here), so the
+      // queue stays empty and the hook returns none — the loop's step-boundary
+      // behaviour is wired and proven at the loop level.
+      takeGuidance: chat.guidance.takeGuidance,
     });
 
     chat.controller = null;

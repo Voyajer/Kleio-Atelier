@@ -13,6 +13,7 @@ import { createAgentService } from './agent-service.js';
 import { createFakeModel } from './fake-model.js';
 import { ModelError } from '../model/client.js';
 import { createApprovals } from '../approvals/approvals.js';
+import { NOTE_MARKER_LINE } from '../tools/note-marker.js';
 import { toConnectionConfig, toPersistedConfig } from '../settings/settings-store.js';
 
 const base = { agentId: 'main', chatId: 'chat-1' };
@@ -1496,5 +1497,157 @@ describe('the approval deadline comes from settings (stage 2a gap 4)', () => {
     expect(expiresAt).not.toBeNull();
     // The floor, not five seconds.
     expect((expiresAt ?? 0) - before).toBeGreaterThanOrEqual(30 * 1000);
+  });
+});
+
+/**
+ * Stage 2b carry-over 2 and 3: the REAL approvals registry is the production
+ * path, and the echo tool runs through it inside the REAL multi-step loop.
+ *
+ * These tests drive `send-message` with a scripted fake model that asks for
+ * the `echo` tool, then answer the request through the REAL command path
+ * (`answer-approval`) — exactly the path a UI click takes. Nothing here
+ * bypasses the registry: the request is registered by `createToolRegistry`
+ * over the service's own `approvals`, and the answer comes from the command
+ * handler, not from the test reaching into internals.
+ */
+describe('the production tool path (stage 2b carry-over 2 and 3)', () => {
+  /** The connection config the tests send; the model is always the fake. */
+  const CONFIG = {
+    provider: { id: 'p', name: 'p', type: 'openai-compatible' as const, baseUrl: 'http://x/v1' },
+    model: 'fake-model',
+  };
+
+  /** The request the fake model asks for, in every test below. */
+  const ECHO_CALL = { id: 'call-1', name: 'echo', arguments: '{"text":"hello from the model"}' };
+
+  /** Wait until a pending approval exists (the request is registered during the turn). */
+  async function waitForPending(service: ReturnType<typeof createAgentService>) {
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      const [request] = service.pendingApprovals();
+      if (request !== undefined) return request;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    throw new Error('no approval request became pending');
+  }
+
+  /** Answer the pending request through the real command path. */
+  async function answer(
+    service: ReturnType<typeof createAgentService>,
+    decision: 'approve' | 'deny',
+    note?: string,
+  ): Promise<void> {
+    const request = await waitForPending(service);
+    const answered = await service.handle({
+      ...base,
+      type: 'answer-approval',
+      requestId: request.requestId,
+      decision,
+      ...(note !== undefined ? { note } : {}),
+    });
+    expect(answered.ok).toBe(true);
+  }
+
+  it('the echo tool is advertised and a turn can ask for it', async () => {
+    const events: CoreEvent[] = [];
+    const client = createFakeModel({
+      steps: [{ toolCalls: [ECHO_CALL] }, { textChunks: ['The tool echoed it.'] }],
+    });
+    const service = createAgentService({
+      emit: (event) => events.push(event),
+      createClient: () => client,
+      agentId: 'main',
+    });
+    await service.handle({ ...base, type: 'set-connection', config: CONFIG });
+
+    // The registry is real: the request it registers is visible through the
+    // service's own read-only view, BEFORE anyone answers it.
+    const running = service.handle({ ...base, type: 'send-message', text: 'echo that' });
+    const request = await waitForPending(service);
+    expect(request.tool).toBe('echo');
+    // The registry's exactAction is the validated input, serialised: the literal
+    // text that would run, exactly as the approval UI shows it.
+    expect(request.exactAction).toContain('hello from the model');
+
+    await answer(service, 'approve');
+    await running;
+
+    // The tools were advertised in every model request, with the zod-derived schema.
+    expect(client.requests[0]?.tools?.map((tool) => tool.name)).toEqual(['echo']);
+    const schema = client.requests[0]?.tools?.[0]?.parameters;
+    expect(schema).toMatchObject({ type: 'object' });
+    expect(JSON.stringify(schema)).toContain('text');
+
+    // The turn finished, and the approval request crossed the real event path.
+    const finished = events.find((event) => event.type === 'turn-finished');
+    expect(finished?.type === 'turn-finished' ? finished.reason : null).toBe('done');
+    expect(events.some((event) => event.type === 'approval-requested')).toBe(true);
+  });
+
+  it('an approve with a note delivers the note as a marked user-role message AFTER the result', async () => {
+    const events: CoreEvent[] = [];
+    const client = createFakeModel({
+      steps: [{ toolCalls: [ECHO_CALL] }, { textChunks: ['Done — and noted.'] }],
+    });
+    const service = createAgentService({
+      emit: (event) => events.push(event),
+      createClient: () => client,
+      agentId: 'main',
+    });
+    await service.handle({ ...base, type: 'set-connection', config: CONFIG });
+
+    const running = service.handle({ ...base, type: 'send-message', text: 'echo that' });
+    await answer(service, 'approve', 'yes, but differently next time');
+    await running;
+
+    const secondRequest = client.requests[1];
+    // The note is a SEPARATE marked user-role message (STAGE-2.md 2a item 7):
+    // the marker line leads the content, the note text follows.
+    const noteMessage = secondRequest?.messages.find((message) =>
+      message.content.startsWith(NOTE_MARKER_LINE),
+    );
+    expect(noteMessage?.role).toBe('user');
+    expect(noteMessage?.content).toContain('yes, but differently next time');
+    // And it comes AFTER the tool result, not inside it: the result message is
+    // the untrusted envelope, and the marker does not appear in any tool output.
+    const resultIndex = secondRequest?.messages.findIndex((message) =>
+      message.content.includes('hello from the model'),
+    );
+    const noteIndex = secondRequest?.messages.findIndex((message) =>
+      message.content.startsWith(NOTE_MARKER_LINE),
+    );
+    expect(resultIndex).toBeGreaterThanOrEqual(0);
+    expect(noteIndex).toBeGreaterThan(resultIndex ?? -1);
+    const resultMessage = secondRequest?.messages[resultIndex ?? -1];
+    expect(resultMessage?.content).not.toContain(NOTE_MARKER_LINE);
+  });
+
+  it('a deny with a note rides with the refusal — no action, no note message', async () => {
+    const events: CoreEvent[] = [];
+    const client = createFakeModel({
+      steps: [{ toolCalls: [ECHO_CALL] }, { textChunks: ['Understood.'] }],
+    });
+    const service = createAgentService({
+      emit: (event) => events.push(event),
+      createClient: () => client,
+      agentId: 'main',
+    });
+    await service.handle({ ...base, type: 'set-connection', config: CONFIG });
+
+    const running = service.handle({ ...base, type: 'send-message', text: 'echo that' });
+    await answer(service, 'deny', 'never mind');
+    await running;
+
+    const secondRequest = client.requests[1];
+    // The refusal carries the note; a denial has no action, so there is NO
+    // separate marked note message (the note never rides as a user-role marker).
+    const refusal = secondRequest?.messages.find((message) => message.content.includes('denied'));
+    expect(refusal?.content).toContain('never mind');
+    expect(
+      secondRequest?.messages.some((message) => message.content.startsWith(NOTE_MARKER_LINE)),
+    ).toBe(false);
+
+    const finished = events.find((event) => event.type === 'turn-finished');
+    expect(finished?.type === 'turn-finished' ? finished.reason : null).toBe('done');
   });
 });

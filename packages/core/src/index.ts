@@ -1,4 +1,9 @@
-export { runTurn, type RunTurnOptions, type TurnResult } from './agent/run-turn.js';
+export {
+  DEFAULT_MAX_STEPS,
+  runTurn,
+  type RunTurnOptions,
+  type TurnResult,
+} from './agent/run-turn.js';
 export {
   createDevApprovalScenario,
   isDevToolsEnabled,
@@ -15,7 +20,13 @@ export {
   type EventPayload,
   type EventSeqSink,
 } from './agent/event-seq.js';
-export { createFakeModel, type FakeModel, type FakeModelOptions } from './agent/fake-model.js';
+export {
+  createFakeModel,
+  type FakeModel,
+  type FakeModelOptions,
+  type FakeModelStep,
+} from './agent/fake-model.js';
+export { createGuidance, type Guidance } from './agent/guidance.js';
 export {
   serialiseSettings,
   toConnectionConfig,
@@ -31,7 +42,9 @@ export {
   type ModelClient,
   type ModelErrorKind,
   type StreamChunk,
+  type StreamRequest,
   type StreamUsage,
+  type ToolSpec,
 } from './model/client.js';
 export { createOpenAiClient, type OpenAiClientOptions } from './model/openai-client.js';
 export {
@@ -56,3 +69,19 @@ export {
   type EchoToolOptions,
   type EchoToolResult,
 } from './tools/echo.js';
+export {
+  TOOL_DEFAULT_TIMEOUT_MS,
+  TOOL_OUTPUT_MAX_CHARS,
+  TOOL_TRIM_KEEP_CHARS,
+  createToolRegistry,
+  defineTool,
+  type ToolCall,
+  type ToolCallResult,
+  type ToolContext,
+  type ToolDefinition,
+  type ToolRegistry,
+  type ToolRegistryOptions,
+  type ToolRunResult,
+} from './tools/tools.js';
+export { NOTE_MARKER_LINE, noteMessageBody, stripNoteMarker } from './tools/note-marker.js';
+export { isUntrustedEnvelope, untrustedEnvelope } from './tools/envelope.js';

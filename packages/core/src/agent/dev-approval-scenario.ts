@@ -13,15 +13,24 @@ declare const process: { readonly env: Record<string, string | undefined> };
 
 /**
  * Stage 2a gap fix — a DEV-ONLY way to exercise the approvals path end to end
- * in the real app, without starting Part 2b.
+ * in the real app.
  *
  * WHAT THIS IS
  *
  * A tiny hook that emits ONE tool call (to the echo tool) through the REAL
  * approvals registry, so a pending approval becomes visible in the real UI
- * banner. It exists because stage 2a has no `tools.run` pipeline yet (that is
- * part 2b), and without some way to produce a request the approvals UI can
- * never be seen in a running app.
+ * banner. It was built while stage 2a had no `tools.run` pipeline, and without
+ * some way to produce a request the approvals UI could never be seen in a
+ * running app.
+ *
+ * SINCE PART 2B THIS IS WINDOW-TESTING ONLY. The real production path for a
+ * tool call is `createAgentService` → `createToolRegistry` → this same
+ * `approvals.request()` — every chat turn now advertises the echo tool and
+ * runs calls through the real loop (see agent-service.ts). This scenario stays
+ * double-locked (decision 008) because it is the ONE place that can emit a
+ * pending approval WITHOUT a model running: it proves the request path in the
+ * real window with no server, no model and no turn. That is a dev tool, not a
+ * production path, and it must stay that way.
  *
  * It is deliberately NOT the part 2b machinery. There is no `defineTool`, no
  * `tools.run` ordering, no multi-step loop, no `maxSteps`, no `takeGuidance`,
