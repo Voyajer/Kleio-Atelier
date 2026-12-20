@@ -263,8 +263,12 @@ export function ChatView({
           and the store holds one flat list per chat. */}
       {state.toolCalls.length > 0 && (
         <div className="tool-calls" data-testid="tool-calls">
-          {state.toolCalls.map((call, index) => (
-            <ToolCallLine key={`${call.callId}:${call.tool}:${index}`} call={call} />
+          {state.toolCalls.map((call) => (
+            // The key is position in the transcript: call ids may repeat (a
+            // server that sends none), and the store appends in arrival order,
+            // so the index is the only stable identity for a line. A finished
+            // event updates the line in place; the list order never changes.
+            <ToolCallLine key={call.key} call={call} />
           ))}
         </div>
       )}

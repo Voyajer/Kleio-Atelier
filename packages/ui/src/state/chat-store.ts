@@ -134,6 +134,13 @@ export interface PendingApprovalUi {
  * output is untrusted data and is never rendered as HTML.
  */
 export interface ToolCallUi {
+  /**
+   * The line's stable identity in the transcript: its position, stamped when
+   * the line was created. Call ids may repeat (a server that sends none), so
+   * the view keys on this instead — the list only ever appends, and a finished
+   * event updates the line in place, so the position never changes under it.
+   */
+  key: number;
   /** The server's call id. Empty when the server sent none. */
   callId: string;
   /** The tool name the model asked for. */
@@ -476,6 +483,9 @@ export class ChatStore {
           break;
         }
         const call: ToolCallUi = {
+          // One past the current length: the list only appends, so this is
+          // the line's position and stays stable for its whole life.
+          key: this.state.toolCalls.length,
           callId: event.callId,
           tool: event.tool,
           summary: event.summary,

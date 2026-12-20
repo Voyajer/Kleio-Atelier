@@ -1179,6 +1179,7 @@ describe('ChatStore tool calls (stage 2b item 5)', () => {
     emit(started());
     expect(store.getState().toolCalls).toEqual([
       {
+        key: 0,
         callId: 'c1',
         tool: 'echo',
         summary: 'text="hi"',
@@ -1191,6 +1192,7 @@ describe('ChatStore tool calls (stage 2b item 5)', () => {
     emit(finished());
     expect(store.getState().toolCalls).toEqual([
       {
+        key: 0,
         callId: 'c1',
         tool: 'echo',
         summary: 'text="hi"',
