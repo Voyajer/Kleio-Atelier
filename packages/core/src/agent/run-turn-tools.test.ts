@@ -100,6 +100,34 @@ function registryWithThrowingRun(throwCallIds: Set<string>): ToolRegistry {
 }
 
 /**
+ * Wrap a real registry so `run` throws an AbortError AFTER the underlying
+ * registry resolved, when the call is in `throwCallIds` and the signal is
+ * aborted (stage 2b fix pass 3). This is the contract violation where a
+ * throw escapes `tools.run` on a stopped phase: `classifyToolPhaseFailure`
+ * classifies it as a stop, and the THROWING call itself must still get its
+ * "Not run: the user stopped." message. The real registry never throws by
+ * contract (tools.ts), so the wrapper simulates the same violation
+ * `registryWithThrowingRun` does — gated on the abort, and thrown AFTER the
+ * registry's own result so the abort is genuinely recorded first.
+ */
+function withThrowingRunAfterAbort(
+  registry: ToolRegistry,
+  throwCallIds: Set<string>,
+): ToolRegistry {
+  const realRun = registry.run;
+  return {
+    ...registry,
+    async run(call, signal) {
+      const result = await realRun.call(registry, call, signal);
+      if (throwCallIds.has(call.id) && signal.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      return result;
+    },
+  };
+}
+
+/**
  * The assistant messages' text content, used to count how many times a
  * marker string was recorded (stage 2b fix 2: the step's text must appear
  * EXACTLY ONCE when the turn ends in the tool phase).
@@ -525,6 +553,158 @@ describe('recordReply does not double-record the tool phase step text (stage 2b 
       .snapshot()
       .filter((message) => message.role === 'assistant' && message.tool_calls === undefined);
     expect(bareAssistant).toHaveLength(0);
+  });
+});
+
+/**
+ * Stage 2b fix pass 3, item 1: `toolPhaseRan` must describe the LAST step
+ * only. A turn that runs tools in step 1 and answers with plain text in step
+ * 2 (result 'done') must still STORE the final answer — the pre-fix flag was
+ * never reset between steps, so `recordReply` skipped the append and the
+ * final text never reached the history. The MODEL-phase stop case in step 2
+ * keeps its pinned "the partial is kept" behaviour for the same reason.
+ */
+describe('a tool phase in an earlier step does not swallow the final reply (stage 2b fix 3)', () => {
+  it('tools in step 1, final TEXT in step 2: the history ends with that answer, exactly once', async () => {
+    const { registry, approvals } = registryFor([echoTool()]);
+    const client = createFakeModel({
+      steps: [
+        {
+          toolCalls: [{ id: 'c1', name: 'echo', arguments: '{"text":"hi"}' }],
+        },
+        { textChunks: ['MARKER-FINAL: the answer after the tool.'] },
+      ],
+    });
+    const history = createInMemoryHistory([{ role: 'user', content: 'go' }]);
+
+    const running = runTurn({
+      client,
+      history,
+      model: 'fake-model',
+      tools: registry,
+      ...base,
+      sink: collector().sink,
+      signal: new AbortController().signal,
+    });
+    // Answer the step-1 approval so the turn can reach step 2.
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      const pending = approvals.pending();
+      if (pending.length > 0) {
+        for (const request of pending) {
+          approvals.answer(request.requestId, 'user', 'approve');
+        }
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    const result = await running;
+
+    expect(result).toBe('done');
+    // The final answer IS stored: the history ENDS with it.
+    const snapshot = history.snapshot();
+    expect(snapshot.at(-1)).toEqual({
+      role: 'assistant',
+      content: 'MARKER-FINAL: the answer after the tool.',
+    });
+    // And it appears EXACTLY ONCE — not duplicated on the tool_calls message
+    // (which carried step 1's empty text) and not appended twice.
+    const markerHits = assistantTexts(history).filter((text) => text.includes('MARKER-FINAL'));
+    expect(markerHits).toHaveLength(1);
+  });
+
+  it('tools in step 1, the stream STOPS mid-text in step 2: the partial is in the history', async () => {
+    const controller = new AbortController();
+    const { registry, approvals } = registryFor([echoTool()]);
+    // THE REGRESSION THIS PINS: step 1 runs a tool phase, step 2 streams
+    // text and is then stopped mid-stream. `toolPhaseRan` describes the LAST
+    // step only (the fix-pass-3 reset), so step 2 — which ended in the MODEL
+    // phase — leaves it false and `recordReply` keeps the partial, exactly
+    // as the pinned model-phase stop in run-turn.test.ts. Without the reset
+    // the stale true would swallow the partial and the history would end
+    // with the tool result only.
+    //
+    // The fake's `hangAfterChunks` is global, so the mid-stream stop is
+    // scripted with a wrapping stream (the agent-service.test.ts pattern):
+    // step 2's stream yields 'MARKER-PARTIAL' and then hangs until the
+    // abort, which ends the model request — classified as stopped. Step 1
+    // completes first (its approval is answered), so the abort can only
+    // land in step 2's model stream; step 2 never reaches a tool phase.
+    const scripted = createFakeModel({
+      steps: [
+        {
+          toolCalls: [{ id: 'c1', name: 'echo', arguments: '{"text":"hi"}' }],
+        },
+        { textChunks: ['MARKER-PARTIAL'] },
+      ],
+    });
+    let streamCalls = 0;
+    const client: typeof scripted = {
+      ...scripted,
+      async *stream(request, signal) {
+        streamCalls += 1;
+        const usage = yield* scripted.stream(request, signal);
+        if (streamCalls === 1) return usage;
+        // Step 2's stream: the chunk was already yielded by the script
+        // above; now hang until the abort ends it (the pinned
+        // "stop keeps the partial" shape from run-turn.test.ts).
+        await new Promise<never>((_resolve, reject) => {
+          const onAbort = (): void => {
+            reject(new DOMException('Aborted', 'AbortError'));
+          };
+          if (signal.aborted) {
+            onAbort();
+            return;
+          }
+          signal.addEventListener('abort', onAbort, { once: true });
+        });
+        return usage;
+      },
+    };
+    const history = createInMemoryHistory([{ role: 'user', content: 'go' }]);
+
+    const running = runTurn({
+      client,
+      history,
+      model: 'fake-model',
+      tools: registry,
+      ...base,
+      sink: collector().sink,
+      signal: controller.signal,
+    });
+    // Answer the step-1 approval so the turn reaches step 2's stream.
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      const pending = approvals.pending();
+      if (pending.length > 0) {
+        for (const request of pending) {
+          approvals.answer(request.requestId, 'user', 'approve');
+        }
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    // Wait until step 2's stream has delivered its chunk, then stop mid-
+    // stream: the abort ends the model request, which classifies as stopped.
+    // (Step 1's stream delivered its tool-call chunk; step 2's delivers the
+    // text chunk. The wrapper's counter sees the second `stream()` call —
+    // `deliveredChunks` is a live getter over the inner fake's counter, and
+    // the wrapper's own closure counter is the reliable signal here.)
+    const deadline = Date.now() + 4000;
+    while (streamCalls < 2 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    expect(streamCalls).toBe(2);
+    // Give step 2's stream a moment to deliver its chunk and reach the
+    // hang, then stop — the abort lands inside the model stream.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    controller.abort();
+    const result = await running;
+
+    expect(result).toBe('stopped');
+    // The partial IS in the history — the earlier step's tool phase did not
+    // swallow it — and exactly once.
+    const markerHits = assistantTexts(history).filter((text) => text.includes('MARKER-PARTIAL'));
+    expect(markerHits).toHaveLength(1);
+    // No error event: a stop keeps the partial, it is not a failure.
   });
 });
 
@@ -1349,6 +1529,91 @@ describe('post-Stop failure in the tool phase (stage 2b item 4, second half)', (
     // And the turn closed as an error, exactly once.
     const finished = events.find((event) => event.type === 'turn-finished');
     expect(finished?.type === 'turn-finished' ? finished.reason : null).toBe('error');
+  });
+
+  it('a THROW out of the tool phase AFTER the abort: every id still gets a result (stage 2b fix 3)', async () => {
+    // The gap this pins: when `tools.run` itself THROWS on a stopped phase,
+    // the throwing call's own id used to be left with NO tool message — the
+    // skipped-call records covered only the calls AFTER it. DESIGN.md §5:
+    // "Every tool call gets a result, even 'Not run: the user stopped'."
+    const controller = new AbortController();
+    // Two parallel calls: call-a is approved and RUNS to completion; call-b
+    // is still waiting on its approval when the stop lands, and its wrapper
+    // then throws an AbortError after the registry resolved its own stop
+    // result — a throw escaping `tools.run` for the SECOND call, which is
+    // the exact gap this test pins.
+    const { registry: baseRegistry, approvals } = registryFor([echoTool()]);
+    const registry = withThrowingRunAfterAbort(baseRegistry, new Set(['call-b']));
+    const client = createFakeModel({
+      steps: [
+        {
+          toolCalls: [
+            { id: 'call-a', name: 'echo', arguments: '{"text":"aaa"}' },
+            { id: 'call-b', name: 'echo', arguments: '{"text":"bbb"}' },
+          ],
+        },
+        { textChunks: ['never reached'] },
+      ],
+    });
+    const history = createInMemoryHistory([{ role: 'user', content: 'go' }]);
+    const { events, sink } = collector();
+
+    const running = runTurn({
+      client,
+      history,
+      model: 'fake-model',
+      tools: registry,
+      ...base,
+      sink,
+      signal: controller.signal,
+    });
+    // Answer call-a's approval the moment it appears (its exactAction
+    // carries "aaa"); call-b's request stays pending until the stop lands.
+    let answeredA = false;
+    for (let attempt = 0; attempt < 100 && !answeredA; attempt += 1) {
+      for (const request of approvals.pending()) {
+        if (request.exactAction.includes('aaa')) {
+          approvals.answer(request.requestId, 'user', 'approve');
+          answeredA = true;
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    expect(answeredA).toBe(true);
+    // Wait until call-a's result is on its way out (the loop moved on to
+    // call-b, which is now inside its approval wait), then stop.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    controller.abort();
+    const result = await running;
+
+    // The turn ends as a stop, with NO error event (stage 2b item 4).
+    expect(result).toBe('stopped');
+    expect(events.filter((event) => event.type === 'error')).toHaveLength(0);
+    const finished = events.find((event) => event.type === 'turn-finished');
+    expect(finished?.type === 'turn-finished' ? finished.reason : null).toBe('stopped');
+
+    // EVERY id in the assistant tool_calls message got exactly one
+    // role:"tool" message — including the THROWING call — in the same
+    // order as the tool_calls message.
+    const snapshot = history.snapshot();
+    const assistantIndex = snapshot.findIndex(
+      (message) => message.role === 'assistant' && message.tool_calls !== undefined,
+    );
+    expect(assistantIndex).toBeGreaterThanOrEqual(0);
+    expect(snapshot[assistantIndex]?.tool_calls?.map((call) => call.id)).toEqual([
+      'call-a',
+      'call-b',
+    ]);
+    const toolMessages = snapshot.filter((message) => message.role === 'tool');
+    expect(toolMessages).toHaveLength(2);
+    expect(toolMessages[0]?.tool_call_id).toBe('call-a');
+    expect(toolMessages[0]?.name).toBe('echo');
+    // call-a ran to completion before the stop: its real (enveloped) result.
+    expect(toolMessages[0]?.content).toContain('aaa');
+    expect(toolMessages[1]?.tool_call_id).toBe('call-b');
+    expect(toolMessages[1]?.name).toBe('echo');
+    // The THROWING call got the "not run" message too — no orphaned id.
+    expect(toolMessages[1]?.content).toBe('Not run: the user stopped.');
   });
 });
 

@@ -20,7 +20,10 @@
  *
  * - approve:  fake model calls the echo tool -> approval banner -> real click
  *   on Approve with a note typed in the note field -> tool result line ->
- *   model continues and a follow-up message renders -> turn finishes.
+ *   model continues and a follow-up message renders -> turn finishes. THEN
+ *   (stage 2b fix pass 3) a SECOND user message is sent: its turn's model
+ *   request must carry the first turn's final answer in its history — proven
+ *   from the fake server's request-content log, not from the UI.
  * - deny:     same start -> real click on Deny with a note -> the model sees
  *   the refusal (observed honestly: what the loop does next) and the note is
  *   reflected in the refusal the model receives.
@@ -439,11 +442,92 @@ async function sendAndWait(send, text, { stopWhen, timeoutMs = 30000 } = {}) {
 }
 
 /**
+ * Stage 2b fix pass 3 — the SECOND message of the approve check. Item 1's fix
+ * made the turn STORE its final answer (toolPhaseRan is reset per step, so
+ * recordReply no longer skips the append after a step-1 tool phase). A new
+ * user message therefore makes the app send a request whose history MUST
+ * carry that answer. The fake server answers a fresh turn with the echo tool
+ * call again, so this turn goes through the same approve flow; the PROOF that
+ * the answer rode along is in the fake server's request-content log (the
+ * `chat request #N message[k] assistant: "..."` lines), not in the UI.
+ */
+async function sendSecondMessageApprove(send) {
+  const marker = `SECOND-MESSAGE-${Date.now() % 1000000}`;
+  const atBanner2 = await sendAndWait(send, marker, {
+    stopWhen: (s) => s.approvals.length > 0,
+    timeoutMs: 20000,
+  });
+  const shotSecondBanner = await screenshot(send, '05b-second-message-banner');
+
+  if (atBanner2.approvals.length === 0) {
+    record('approve: second message after the tool turn (stage 2b fix 3)', 'FAIL', {
+      reason: "the approval banner never appeared for the second message's tool call",
+      marker,
+      status: atBanner2.status,
+      banner: atBanner2.banner,
+      screenshot: shotSecondBanner,
+    });
+    return;
+  }
+
+  // Real click on Approve (no note needed for this turn), then wait for the
+  // second turn to FINISH: status settled and a new assistant reply beyond
+  // the second user message.
+  await rawClick(send, '.approval-approve', null);
+  const beforeSecond = await state(send);
+  let current2 = await state(send);
+  const deadline2 = Date.now() + 30000;
+  while (Date.now() < deadline2) {
+    current2 = await state(send);
+    const finished2 =
+      current2.status !== 'Replying…' &&
+      current2.status !== 'Connecting…' &&
+      current2.messages
+        .slice(beforeSecond.messages.length)
+        .some((m) => m.role === 'assistant' && (m.content?.length ?? 0) > 0);
+    if (finished2 || current2.banner) break;
+    await sleep(300);
+  }
+  await sleep(400);
+  current2 = await state(send);
+  const shotSecondFinish = await screenshot(send, '05c-second-turn-finished');
+
+  const secondFollowUp = current2.messages
+    .slice(beforeSecond.messages.length)
+    .filter((m) => m.role === 'assistant')
+    .map((m) => m.content ?? '');
+  const secondPassed =
+    current2.status !== 'Replying…' &&
+    current2.status !== 'Connecting…' &&
+    secondFollowUp.length > 0 &&
+    (secondFollowUp[secondFollowUp.length - 1] ?? '').length > 0;
+
+  record(
+    'approve: second message after the tool turn (stage 2b fix 3)',
+    secondPassed ? 'PASS' : 'FAIL',
+    {
+      marker,
+      statusAfter: current2.status,
+      errorBanner: current2.banner,
+      assistantReplies: secondFollowUp,
+      messagesBefore: beforeSecond.messages.length,
+      messagesAfter: current2.messages.length,
+      screenshots: [shotSecondBanner, shotSecondFinish],
+      note:
+        "PASS requires: the second message's turn reached the tool call (banner), " +
+        'Approve was clicked and the turn finished with a follow-up reply. The ' +
+        "proof that the FIRST turn's final answer rode in the request is in the " +
+        "fake server's request-content log (quoted in the report), not in the UI.",
+    },
+  );
+}
+
+/**
  * Check 1 — the APPROVE path. A turn where the fake model calls the echo tool
  * (which always asks approval): the banner shows, the user clicks Approve with
  * a note typed in the note field, the tool result appears (collapsed line,
  * expandable), the model continues and a follow-up message renders, and the
- * turn finishes.
+ * turn finishes. Then (stage 2b fix pass 3) the SECOND-message step runs.
  */
 async function checkApprove(send, baseUrl) {
   await configureFakeServer(send, baseUrl);
@@ -598,6 +682,10 @@ async function checkApprove(send, baseUrl) {
       'banner dropped after Approve, follow-up assistant message rendered, ' +
       'turn finished (status not Replying), tool line ok and expandable with the echoed text',
   });
+
+  // Stage 2b fix pass 3: the SECOND-message step (the proof it carries the
+  // first turn's final answer is in the fake server's request-content log).
+  await sendSecondMessageApprove(send);
 }
 
 /**

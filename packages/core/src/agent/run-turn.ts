@@ -553,6 +553,17 @@ async function runToolPhase(
       // too — `signal.aborted` is true on this path — but the explicit return
       // keeps the classification's decision local and readable.
       if (outcome === 'stopped') {
+        // Stage 2b fix pass 3: a THROWING call never got a result — the throw
+        // escaped `tools.run` before one existed — so on a stopped phase it is
+        // given the same "not run" message the skipped calls get. Recording it
+        // here (and starting the skipped-run at index + 1) keeps EVERY id in
+        // the assistant tool_calls message paired with exactly one result, in
+        // order. The no-abort branch below is untouched: an error phase
+        // records nothing, pinned by its own test.
+        const call = output.toolCalls[index];
+        if (call !== undefined) {
+          messages.push(buildSkippedToolMessage(index, call, step));
+        }
         recordSkippedToolCalls(messages, output, step, index + 1);
         recordPhaseMessages(history, messages);
         return { messages, result: 'stopped', ran: true };
@@ -672,13 +683,21 @@ export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
   let result: TurnResult = 'done';
   // Stage 2b fix 2: whether the LAST step that produced tool calls had its
   // tool phase actually run. When it did, the step's text already rides on
-  // the recorded assistant tool_calls message, so `recordReply` must not
-  // append it a second time. Reset before every tool phase, so a later
-  // step that ends without one (a model-phase stop or error) keeps the
-  // existing "the partial is kept" behaviour.
+  // on the recorded assistant tool_calls message, so `recordReply` must not
+  // append it a second time. Reset at the START of every step, so it is true
+  // only when the turn actually ENDED inside a tool phase: a later step that
+  // ends without one (a plain text reply, a model-phase stop or error) keeps
+  // the existing "the reply is kept" behaviour.
   let toolPhaseRan = false;
 
   for (let step = 0; step < maxSteps; step += 1) {
+    // Stage 2b fix pass 3: the flag describes the LAST step only. Without this
+    // reset, a turn that ran tools in step 1 and answered with plain text in
+    // step 2 still had `toolPhaseRan === true` at the end, so `recordReply`
+    // skipped the append and the final answer was never stored. Resetting at
+    // the top of every iteration covers every path out of the loop (the early
+    // stop, the `done` break, the step-limit exit) with one statement.
+    toolPhaseRan = false;
     // The first model call always happens, even when the signal was already
     // aborted before the turn started: the client's own abort check reports
     // the stop through `classifyFailure`, which is the pinned behaviour

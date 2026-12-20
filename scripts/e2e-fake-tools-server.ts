@@ -146,6 +146,18 @@ const REPORTED_CONTEXT_SIZE = 16384;
 /** The echo text when `--text` was not given. */
 export const DEFAULT_ECHO_TEXT = 'hello from the fake model';
 
+/**
+ * The approval-note marker line's distinctive prefix (mirrors
+ * `NOTE_MARKER_LINE` in `packages/core/src/tools/note-marker.ts`). The fake
+ * server cannot import it — it runs under Node's type stripping, which resolves
+ * import specifiers literally — so the prefix is duplicated here, the same
+ * deliberate duplication the `/props` body above uses. It identifies the ONE
+ * user-role message the loop injects MID-phase (the approval note), so a
+ * request whose LAST message is such a note is "continue this turn", not a new
+ * turn (see the fresh-turn rule in `inspectHistory`).
+ */
+const NOTE_MARKER_PREFIX = '>>> kleio-approval-note:';
+
 /** Read one flag, falling back to the environment. */
 function flag(argv: string[], name: string, env: string): string | undefined {
   const index = argv.indexOf(name);
@@ -453,17 +465,52 @@ function recordToolMessageProblem(message: WireMessage, scan: HistoryScan): void
   }
 }
 
+/**
+ * One line per request message for the request log: the role, the content
+ * (whitespace-collapsed and truncated so a long tool envelope stays one
+ * line), and — for an assistant message — the ids of its tool_calls. This is
+ * what lets a real-window run PROVE what the conversation carried: e.g. that
+ * the second turn's request includes the first turn's final assistant answer
+ * (stage 2b fix pass 3). The log is dev-only output of a dev-only fake
+ * server; the traffic is scripted and local, so there are no secrets to hide.
+ */
+function describeHistory(raw: string): string[] {
+  let body: { messages?: WireMessage[] };
+  try {
+    body = JSON.parse(raw) as { messages?: WireMessage[] };
+  } catch {
+    return ['(unparseable body)'];
+  }
+  return (body.messages ?? []).map((message) => {
+    const role = message.role ?? '?';
+    const content = (message.content ?? '').replace(/\s+/g, ' ').trim();
+    const shown = content.length > 200 ? `${content.slice(0, 197)}...` : content;
+    const calls =
+      message.tool_calls !== undefined && message.tool_calls.length > 0
+        ? ` tool_calls=[${message.tool_calls.map((call) => call.id ?? '?').join(', ')}]`
+        : '';
+    return `${role}: "${shown}"${calls}`;
+  });
+}
+
 function inspectHistory(raw: string): {
   hasToolResult: boolean;
   sawRefusal: boolean;
   toolResultCount: number;
   rejection: string | undefined;
+  freshTurn: boolean;
 } {
   let body: { messages?: WireMessage[] };
   try {
     body = JSON.parse(raw) as { messages?: WireMessage[] };
   } catch {
-    return { hasToolResult: false, sawRefusal: false, toolResultCount: 0, rejection: undefined };
+    return {
+      hasToolResult: false,
+      sawRefusal: false,
+      toolResultCount: 0,
+      rejection: undefined,
+      freshTurn: true,
+    };
   }
   const scan: HistoryScan = {
     hasToolResult: false,
@@ -494,11 +541,28 @@ function inspectHistory(raw: string): {
       }
     }
   }
+  // Stage 2b fix pass 3: FRESH-TURN detection for a SECOND user message sent
+  // after a completed tool turn. Fix 1 made the loop persist the whole
+  // conversation (the assistant tool_calls message, the tool results, the final
+  // reply), so a request for a genuinely NEW turn still carries the PREVIOUS
+  // turn's tool results. The old "!hasToolResult" rule therefore answered such
+  // a request with the follow-up text instead of a fresh tool call — the
+  // freshTurn=false trap the second fix pass hit in the real window (§4.5).
+  // The correct signal is structural: a request is FRESH when its LAST message
+  // is a genuine user message. The one user-role message the loop injects
+  // mid-phase is the approval note, so a trailing note means "continue this
+  // turn". An empty history is a fresh turn (the scripted tests send one).
+  const messages = body.messages ?? [];
+  const last = messages.at(-1);
+  const lastIsUser = last?.role === 'user';
+  const lastIsNote = lastIsUser && (last?.content ?? '').startsWith(NOTE_MARKER_PREFIX);
+  const freshTurn = messages.length === 0 || (lastIsUser && !lastIsNote);
   return {
     hasToolResult: scan.hasToolResult,
     sawRefusal: scan.sawRefusal,
     toolResultCount: scan.toolResultCount,
     rejection: scan.rejection,
+    freshTurn,
   };
 }
 
@@ -663,7 +727,18 @@ export function createFakeToolsServer(options: Options) {
       void readBody(request)
         .then(async (raw) => {
           chatRequests += 1;
-          const { hasToolResult, sawRefusal, toolResultCount, rejection } = inspectHistory(raw);
+          const { sawRefusal, toolResultCount, rejection, freshTurn } = inspectHistory(raw);
+          // Stage 2b fix pass 3: log the request's MESSAGE HISTORY — one line
+          // per message, role + content (+ tool_call ids) — so a real-window
+          // run can PROVE what the conversation carried: e.g. that the second
+          // turn's request includes the first turn's final assistant answer.
+          // Logged before the validation so even a rejected request shows its
+          // contents. Dev-only output of a dev-only fake server; the traffic
+          // is scripted and local, so there are no secrets to hide.
+          const history = describeHistory(raw);
+          for (const [index, line] of history.entries()) {
+            log(`chat request #${chatRequests} message[${index}] ${line}`);
+          }
           // Stage 2b fix 1: a step-2 request (one carrying a tool result)
           // whose conversation is malformed — no assistant tool_calls, a tool
           // result pairing to no call, or an assistant tool_call id with no
@@ -681,13 +756,15 @@ export function createFakeToolsServer(options: Options) {
             });
             return;
           }
-          // A FRESH turn: the request's history carries neither a tool result
-          // nor a refusal, so this is the model's first ask and it streams the
-          // tool call. A LATER request (the loop came back with the tool
-          // result or the refusal) streams the follow-up text. Decided from
-          // the request, never from server state, so a second run of the app
+          // A FRESH turn: the request's LAST message is a genuine user message
+          // (the structural rule in `inspectHistory`), so this is the model's
+          // first ask for THIS turn and it streams the tool call — including a
+          // SECOND user message after a completed tool turn, whose history
+          // still carries the previous turn's tool results. A LATER request
+          // (the loop came back mid-phase with the tool result, the refusal or
+          // the approval note) streams the follow-up text. Decided from the
+          // request, never from server state, so a second run of the app
           // against the same server is answered correctly.
-          const freshTurn = !hasToolResult && !sawRefusal;
           log(
             `chat request #${chatRequests}: scenario=${options.scenario} ` +
               `freshTurn=${String(freshTurn)} toolResults=${String(toolResultCount)} ` +
