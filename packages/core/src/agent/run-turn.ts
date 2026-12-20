@@ -405,9 +405,11 @@ async function runToolPhase(
     // imitate a user note.
     messages.push({ role: 'user', content: result.output });
     // The user's note rides as its own marked user-role message, AFTER the
-    // tool result (STAGE-2.md 2a item 7). A deny note also rides inside the
-    // refusal text; the separate message is the deliver-after-action path.
-    if (result.note !== undefined && (result.status === 'ok' || result.status === 'denied')) {
+    // tool result (STAGE-2.md 2a item 7: "An approve note is delivered after
+    // the tool result in a clearly separate user-role message"). Only a call
+    // that RAN gets a note message: a denial has no action, so its note rides
+    // with the refusal text instead (the registry keeps `note` unset there).
+    if (result.note !== undefined && result.status === 'ok') {
       messages.push({ role: 'user', content: noteMessageBody(result.note) });
     }
     if (signal.aborted) return { messages, result: 'stopped' };
@@ -443,7 +445,9 @@ export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
     // (stage 1.6: "abort before any chunk: stopped with nothing stored").
     // From the SECOND step on, a turn that is already stopped does not call
     // the model again — the stop is final and re-calling would only produce
-    // a second, contradictory lifecycle.
+    // a second, contradictory lifecycle. A tool result that landed AFTER the
+    // stop is checked too (stage 2b item 4): the loop does not run another
+    // model step on a stopped turn.
     if (step > 0 && signal.aborted) {
       result = 'stopped';
       break;
@@ -482,6 +486,9 @@ export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
       result = toolPhase.result;
       break;
     }
+    // A stop that landed DURING the tool phase (the tool itself completed or
+    // failed after the user pressed Stop) ends the turn here: no second model
+    // call, and the result is the stop, never an error (stage 2b item 4).
     if (signal.aborted) {
       result = 'stopped';
       break;
@@ -491,6 +498,12 @@ export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
   if (result === 'done' && output.toolCalls.length > 0 && !signal.aborted) {
     // The loop ran out of steps while the model was still asking for tools.
     result = 'step-limit';
+  }
+  // A turn that ended on a stop is a stop, whatever the step bookkeeping says:
+  // the user's intent wins (stage 2b item 4, the model-phase rule applied to
+  // the whole turn).
+  if (result !== 'error' && result !== 'stopped' && signal.aborted) {
+    result = 'stopped';
   }
 
   recordReply(history, output, events, messageId, result);

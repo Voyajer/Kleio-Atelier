@@ -120,7 +120,10 @@ describe('defineTool / tools.run — the DESIGN.md §6 order', () => {
     const result = await running;
     expect(result.status).toBe('denied');
     expect(result.output).toContain('denied');
-    expect(result.note).toBe('not this one');
+    // The note rides WITH the refusal text (STAGE-2.md 2a item 7). The `note`
+    // field stays unset: the loop delivers a note as a marked message AFTER an
+    // ACTION, and a denial never ran — there is no action for it to follow.
+    expect(result.note).toBeUndefined();
     expect(result.output).toContain('not this one');
     expect(result.requestId).toBe('approval-1');
   });
@@ -128,21 +131,20 @@ describe('defineTool / tools.run — the DESIGN.md §6 order', () => {
   it('2c. a deferred call reports it is still pending and does not run', async () => {
     const { registry, approvals } = setup([echoTool()]);
     // `defer` leaves the request pending, so the registry's promise does not
-    // settle; the tool path must not hang on it. Answer with deny afterwards
-    // is NOT what happens here — the defer branch returns immediately with a
-    // deferred result because the registry resolves deferrals to the caller
-    // (see approvals.answer: defer does NOT resolve the wait). To keep the
-    // test honest about that, drive it through expiry-free defer + later deny.
+    // settle; the tool path must not hang on it. A later deny ends the wait:
+    // the deferred state was transient and the user's final answer is what
+    // the call reports.
     const running = registry.run(call('echo', '{"text":"hi"}'), new AbortController().signal);
     approvals.answer('approval-1', 'user', 'defer', 'think about it');
     approvals.answer('approval-1', 'user', 'deny', 'never mind');
 
     const result = await running;
     // The wait settled on the DENY (the defer kept it pending, the deny ended
-    // it), so the result is the denial — the deferred state was transient and
-    // the user's final answer is what the call reports.
+    // it), so the result is the denial — and the note rides with the refusal
+    // text, not the `note` field (a denial never ran; see 2b).
     expect(result.status).toBe('denied');
-    expect(result.note).toBe('never mind');
+    expect(result.note).toBeUndefined();
+    expect(result.output).toContain('never mind');
   });
 
   it('2d. expiry defers: the call reports pending, never denied', async () => {

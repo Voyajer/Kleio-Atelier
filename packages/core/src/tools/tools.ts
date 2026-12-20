@@ -112,12 +112,20 @@ export interface ToolCallResult {
   /**
    * The text that goes back to the model: the envelooped output on success,
    * a readable explanation on every other path. Always non-empty.
+   *
+   * On the `ok` path the text is wrapped in the untrusted-data envelope
+   * (envelope.ts), with the note marker stripped first — tool output is DATA,
+   * never instructions. On every other path the text is the registry's own
+   * readable explanation (a denial, an invalid-arguments note, a stop); it is
+   * not enveloped, because it was written by the core, not produced by a tool.
    */
   output: string;
   /**
-   * The user's note, when the decision carried one. The loop delivers an
-   * approve/deny note as a separate marked user-role message AFTER this
-   * result (STAGE-2.md 2a item 7); a deny note also rides along in `output`.
+   * The user's note, when the decision carried one. The loop delivers the note
+   * as a separate marked user-role message AFTER this result (STAGE-2.md 2a
+   * item 7). It is delivered ONLY for a call that RAN (`status: 'ok'`): a
+   * denial never runs, so its note rides with the refusal text instead —
+   * there is no action for a note to follow.
    */
   note?: string;
   /** The approval request id, when this call went through the registry. */
@@ -281,6 +289,15 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
       // The agent can never answer its own request: the registry's `answer()`
       // refuses a decider id equal to the requesting agent, and nothing on
       // this path calls `answer()` at all — only the UI command path does.
+      //
+      // The approve note (when the decision carried one) is captured here and
+      // rides on the result: the loop delivers it as a marked user-role
+      // message AFTER the tool result (STAGE-2.md 2a item 7: "An approve note
+      // is delivered after the tool result in a clearly separate user-role
+      // message"). A deny note is NOT captured: the refusal carries it, and a
+      // denial has no action for a note to follow.
+      let approveNote: string | undefined;
+      let approvalRequestId: string | undefined;
       if ((tool.approval ?? 'always') === 'always') {
         const summary = `Run tool "${tool.name}": ${tool.description}`;
         log(`tools.run: ${call.name} requesting approval`);
@@ -299,15 +316,19 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
           // later answer; either way the call does not run.
           return { ...base, status: 'stopped', output: STOPPED_TEXT };
         }
+        approvalRequestId = decision.requestId;
         if (decision.decision === 'deny') {
           log(`tools.run: ${call.name} denied by the user`);
+          // The refusal carries the note (STAGE-2.md 2a item 7: "A deny note
+          // goes back with the refusal"). `note` stays unset on purpose: the
+          // loop delivers a note as a marked message AFTER an ACTION, and a
+          // denial has no action — the note belongs to the refusal text only.
           return {
             ...base,
             status: 'denied',
             output: `The user denied this action.${
               decision.note !== undefined ? ` Their note: ${decision.note}` : ''
             }`,
-            ...(decision.note !== undefined ? { note: decision.note } : {}),
             requestId: decision.requestId,
           };
         }
@@ -326,6 +347,7 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
           };
         }
         // approve: fall through and run, exactly as shown.
+        approveNote = decision.note;
         log(`tools.run: ${call.name} approved by the user`);
       }
 
@@ -350,7 +372,13 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
         // the note marker stripped first (note-marker.ts / envelope.ts).
         const output = untrustedEnvelope(trimOutput(resultToText(raw), maxOutputChars));
         log(`tools.run: ${call.name} finished (${output.length} chars)`);
-        return { ...base, status: 'ok', output };
+        return {
+          ...base,
+          status: 'ok',
+          output,
+          ...(approveNote !== undefined ? { note: approveNote } : {}),
+          ...(approvalRequestId !== undefined ? { requestId: approvalRequestId } : {}),
+        };
       } catch (error) {
         // (5) A tool error is a readable result, never a throw across the wire.
         const message = error instanceof Error ? error.message : String(error);
