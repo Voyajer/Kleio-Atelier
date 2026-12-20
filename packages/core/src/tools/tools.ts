@@ -1,0 +1,425 @@
+import { z } from 'zod';
+
+import type { Approvals } from '../approvals/approvals.js';
+import { untrustedEnvelope } from './envelope.js';
+
+/**
+ * The tool system (STAGE-2.md 2b item 1; DESIGN.md §6).
+ *
+ * `defineTool({ name, description, input, approval, run })` declares a tool;
+ * `tools.run(call, signal)` executes one model-asked call in the order
+ * DESIGN.md §6 fixes:
+ *
+ *  1. find the tool and validate the input with zod;
+ *  2. approval — a tool that requires one goes through the REAL approvals
+ *     registry and waits for the user's answer (approve / deny / defer /
+ *     expire);
+ *  3. the timeout and the stop signal;
+ *  4. trim the output, keeping start and end;
+ *  5. readable errors — every call gets a result, including "Not run: the
+ *     user stopped" and invalid arguments; tool errors are returned as text
+ *     to the model, never thrown;
+ *  6. log every step.
+ *
+ * Everything tool output passes back to the model is wrapped in the
+ * untrusted-data envelope (envelope.ts), with the approval-note marker
+ * stripped from it first (note-marker.ts), so tool output can never imitate
+ * a user note.
+ *
+ * No global state (DESIGN.md §5): the registry is created by `createToolRegistry`
+ * with the approvals registry, chat and agent id handed IN. The production
+ * path is `createAgentService` → this registry; there is no test-only or
+ * dev-only bypass (see dev-approval-scenario.ts, which is window-testing
+ * only and double-locked).
+ */
+
+/** Default ceiling for one tool run, in milliseconds. Documented constant: DESIGN.md gives no number. */
+export const TOOL_DEFAULT_TIMEOUT_MS = 5 * 60 * 1000;
+
+/** Default output cap, in characters. DESIGN.md §6 says "trim output (keep start and end)" without a number; this is the documented constant. */
+export const TOOL_OUTPUT_MAX_CHARS = 8000;
+
+/** How much of the head/tail of an over-cap output is kept, in characters each. */
+export const TOOL_TRIM_KEEP_CHARS = 2000;
+
+/** A tool call as the model expressed it (the loop's shape, decision 010). */
+export interface ToolCall {
+  /** The server's call id, when it sent one. */
+  id: string;
+  /** The tool name the model asked for. */
+  name: string;
+  /** The raw arguments text. May be empty (a no-argument call) or malformed. */
+  arguments: string;
+  /** Set by the client when the arguments text did not parse as JSON. */
+  malformedArguments?: boolean;
+}
+
+/** What a tool's `run` may return. A string is the output; an object is passed through as JSON. */
+export type ToolRunResult = string | Record<string, unknown>;
+
+/** What the tool was asked to do, and the context it may use. */
+export interface ToolContext {
+  /** The chat the call belongs to. */
+  chatId: string;
+  /** The agent that asked for the call. The tool can never be its own decider. */
+  agentId: string;
+  /** The call's id, so a tool can correlate its own request. */
+  callId: string;
+  /**
+   * The approval registry, for a tool that asks. Handed in per call rather
+   * than captured at definition time, so one registry serves every chat.
+   */
+  approvals: Approvals;
+  /**
+   * Wait for a promise, bounded by the run timeout and resolved early (with
+   * a cancellation) when the stop signal aborts. Every wait inside `run`
+   * MUST go through this — a bare `await` would ignore the stop signal.
+   */
+  wait<T>(promise: Promise<T>, cancellation: T): Promise<T>;
+}
+
+/** One declared tool (DESIGN.md §6's `defineTool` shape). */
+export interface ToolDefinition<I = z.ZodType> {
+  /** Unique name the model calls this tool by. */
+  name: string;
+  /** What the tool does, advertised to the model. */
+  description: string;
+  /** Zod schema for the tool's input. Validated before anything else runs. */
+  input: I;
+  /**
+   * Whether the tool requires a user approval before running. Stage 2
+   * default trust (DESIGN.md addendum): everything asks at first, so tools
+   * default to asking; a tool that genuinely needs no permission sets
+   * `approval: 'never'` and says why.
+   */
+  approval?: 'always' | 'never';
+  /**
+   * Run the tool. Receives the VALIDATED input (zod's inferred type) and
+   * the context. May throw; `tools.run` turns any throw into a readable
+   * error result (DESIGN.md §6: tool errors are returned as text).
+   */
+  run(input: z.infer<I>, ctx: ToolContext): Promise<ToolRunResult>;
+}
+
+/** The outcome of one `tools.run` call. Every call gets exactly one of these. */
+export interface ToolCallResult {
+  /** The call id, so the loop can match results to calls. */
+  callId: string;
+  /** The tool name that was asked for (even when no tool was found). */
+  toolName: string;
+  /** How the call ended. */
+  status: 'ok' | 'error' | 'invalid-arguments' | 'not-run' | 'denied' | 'deferred' | 'stopped';
+  /**
+   * The text that goes back to the model: the envelooped output on success,
+   * a readable explanation on every other path. Always non-empty.
+   */
+  output: string;
+  /**
+   * The user's note, when the decision carried one. The loop delivers an
+   * approve/deny note as a separate marked user-role message AFTER this
+   * result (STAGE-2.md 2a item 7); a deny note also rides along in `output`.
+   */
+  note?: string;
+  /** The approval request id, when this call went through the registry. */
+  requestId?: string;
+}
+
+/** A tool registry: the tools a chat's loop may call, and the one entry point to run them. */
+export interface ToolRegistry {
+  /** Every declared tool, by name. A copy. */
+  definitions(): ToolDefinition[];
+  /**
+   * The tools advertised to the model: name, description and the
+   * zod-derived JSON schema (DESIGN.md §5: tools wired into the model
+   * request). Pure data — it never runs anything.
+   */
+  advertised(): Array<{ name: string; description: string; parameters: Record<string, unknown> }>;
+  /**
+   * Run ONE model-asked call. Never throws: every path — unknown tool,
+   * invalid arguments, denied approval, expiry, defer, stop, timeout, a
+   * throwing tool — resolves with a `ToolCallResult`.
+   */
+  run(call: ToolCall, signal: AbortSignal): Promise<ToolCallResult>;
+}
+
+export interface ToolRegistryOptions {
+  /** The tools this registry may run. Fixed per chat in stage 2b. */
+  tools: ToolDefinition[];
+  /** The REAL approvals registry (stage 2b carry-over 2: production path). */
+  approvals: Approvals;
+  /** Chat the registry serves. */
+  chatId: string;
+  /** The agent the registry serves. Tools can never be their own decider. */
+  agentId: string;
+  /** Per-run ceiling in ms. Defaults to TOOL_DEFAULT_TIMEOUT_MS. */
+  timeoutMs?: number;
+  /** Output cap in characters. Defaults to TOOL_OUTPUT_MAX_CHARS. */
+  maxOutputChars?: number;
+  /** Where every step is logged (item 1 step 6). Defaults to a no-op. */
+  log?: (line: string) => void;
+}
+
+/**
+ * Declare a tool. A pure builder — it validates nothing at definition time
+ * beyond the shape, because a definition is data the registry holds.
+ */
+export function defineTool<I extends z.ZodType>(definition: ToolDefinition<I>): ToolDefinition<I> {
+  return definition;
+}
+
+/** Parse a tool call's arguments text. Empty is `{}`; malformed is a failure with the raw text. */
+function parseArguments(call: ToolCall): { ok: true; value: unknown } | { ok: false; raw: string } {
+  if (call.arguments.length === 0) return { ok: true, value: {} };
+  if (call.malformedArguments === true) return { ok: false, raw: call.arguments };
+  try {
+    return { ok: true, value: JSON.parse(call.arguments) };
+  } catch {
+    return { ok: false, raw: call.arguments };
+  }
+}
+
+/** Turn whatever a tool returned into the text that goes to the model. */
+function resultToText(result: ToolRunResult): string {
+  return typeof result === 'string' ? result : JSON.stringify(result, null, 2);
+}
+
+/**
+ * Trim an over-cap output, keeping the start and the end (DESIGN.md §6).
+ * The middle is replaced by one line that says what happened and how much
+ * was cut, so the model knows there is more and can ask for it.
+ */
+function trimOutput(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const keep = Math.min(TOOL_TRIM_KEEP_CHARS, Math.floor(maxChars / 2));
+  const head = text.slice(0, keep);
+  const tail = text.slice(text.length - keep);
+  const cut = text.length - keep * 2;
+  return `${head}\n[... ${cut} characters trimmed — output exceeded ${maxChars} characters ...]\n${tail}`;
+}
+
+/** The readable "not run" text for a call the signal stopped (DESIGN.md §5). */
+const STOPPED_TEXT = 'Not run: the user stopped.';
+
+/**
+ * Create the tool registry. One per chat's turn; it holds the definitions
+ * and the approvals registry they were built with, and runs calls through
+ * the DESIGN.md §6 order.
+ */
+export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
+  const tools = new Map<string, ToolDefinition>();
+  for (const tool of options.tools) {
+    if (tools.has(tool.name)) {
+      throw new Error(`duplicate tool name: ${tool.name}`);
+    }
+    tools.set(tool.name, tool);
+  }
+  const timeoutMs = options.timeoutMs ?? TOOL_DEFAULT_TIMEOUT_MS;
+  const maxOutputChars = options.maxOutputChars ?? TOOL_OUTPUT_MAX_CHARS;
+  const log = options.log ?? (() => undefined);
+
+  const registry: ToolRegistry = {
+    definitions(): ToolDefinition[] {
+      return [...tools.values()];
+    },
+
+    advertised() {
+      return [...tools.values()].map((tool) => ({
+        name: tool.name,
+        description: tool.description,
+        parameters: z.toJSONSchema(tool.input, { io: 'input' }) as Record<string, unknown>,
+      }));
+    },
+
+    async run(call: ToolCall, signal: AbortSignal): Promise<ToolCallResult> {
+      const base = { callId: call.id, toolName: call.name };
+      log(`tools.run: start ${call.name} (${call.id || 'no-id'})`);
+
+      // (3, early) The stop signal is checked before anything else: a call
+      // the user stopped must not validate, ask or run.
+      if (signal.aborted) {
+        log(`tools.run: ${call.name} not run — signal already aborted`);
+        return { ...base, status: 'stopped', output: STOPPED_TEXT };
+      }
+
+      // (1) Find the tool.
+      const tool = tools.get(call.name);
+      if (tool === undefined) {
+        log(`tools.run: ${call.name} not found`);
+        return {
+          ...base,
+          status: 'error',
+          output: `Tool "${call.name}" does not exist. Available tools: ${
+            [...tools.keys()].join(', ') || '(none)'
+          }.`,
+        };
+      }
+
+      // (1) Validate the input. Malformed arguments are a result, not a throw.
+      const parsedArgs = parseArguments(call);
+      if (!parsedArgs.ok) {
+        log(`tools.run: ${call.name} invalid arguments (malformed)`);
+        return {
+          ...base,
+          status: 'invalid-arguments',
+          output: `Invalid arguments for "${call.name}": the arguments text is not valid JSON. Raw text: ${parsedArgs.raw}`,
+        };
+      }
+      const validated = tool.input.safeParse(parsedArgs.value);
+      if (!validated.success) {
+        const issues = validated.error.issues.map((issue) => issue.message).join('; ');
+        log(`tools.run: ${call.name} input rejected: ${issues}`);
+        return {
+          ...base,
+          status: 'invalid-arguments',
+          output: `Invalid arguments for "${call.name}": ${issues}`,
+        };
+      }
+
+      // (2) Approval — the REAL registry, waited on through the stop signal.
+      // A tool that requires approval gets a request; the user's answer
+      // (approve / deny / defer / expire / cancel) decides what happens next.
+      // The agent can never answer its own request: the registry's `answer()`
+      // refuses a decider id equal to the requesting agent, and nothing on
+      // this path calls `answer()` at all — only the UI command path does.
+      if ((tool.approval ?? 'always') === 'always') {
+        const summary = `Run tool "${tool.name}": ${tool.description}`;
+        log(`tools.run: ${call.name} requesting approval`);
+        const settled = options.approvals.request({
+          chatId: options.chatId,
+          agentId: options.agentId,
+          tool: tool.name,
+          summary,
+          exactAction: resultToText(validated.data as Record<string, unknown>),
+          justification: `The agent asked to run "${tool.name}"`,
+        });
+        const decision = await waitForSettled(settled, signal, timeoutMs, log, call.name);
+        if (decision === undefined) {
+          // The signal aborted while waiting: the request is cancelled by the
+          // registry's own cancelAll (emergency stop) or left pending for a
+          // later answer; either way the call does not run.
+          return { ...base, status: 'stopped', output: STOPPED_TEXT };
+        }
+        if (decision.decision === 'deny') {
+          log(`tools.run: ${call.name} denied by the user`);
+          return {
+            ...base,
+            status: 'denied',
+            output: `The user denied this action.${
+              decision.note !== undefined ? ` Their note: ${decision.note}` : ''
+            }`,
+            ...(decision.note !== undefined ? { note: decision.note } : {}),
+            requestId: decision.requestId,
+          };
+        }
+        if (decision.decision === 'defer') {
+          // Expiry defers, never denies (DESIGN.md §7): the call reports it is
+          // still pending and the loop continues with unrelated work.
+          log(`tools.run: ${call.name} deferred (still pending)`);
+          return {
+            ...base,
+            status: 'deferred',
+            output: `This action is still waiting for the user's decision (deferred, not denied).${
+              decision.note !== undefined ? ` Their note: ${decision.note}` : ''
+            }`,
+            ...(decision.note !== undefined ? { note: decision.note } : {}),
+            requestId: decision.requestId,
+          };
+        }
+        // approve: fall through and run, exactly as shown.
+        log(`tools.run: ${call.name} approved by the user`);
+      }
+
+      // (3) The run itself, bounded by the timeout and the stop signal.
+      try {
+        const ctx: ToolContext = {
+          chatId: options.chatId,
+          agentId: options.agentId,
+          callId: call.id,
+          approvals: options.approvals,
+          wait: <T>(promise: Promise<T>, cancellation: T): Promise<T> =>
+            waitForSettled(promise, signal, timeoutMs, log, call.name).then(
+              (value): T => value ?? cancellation,
+            ),
+        };
+        log(`tools.run: ${call.name} running`);
+        const raw = await waitOrAbort(tool.run(validated.data, ctx), signal);
+        if (raw === undefined) {
+          return { ...base, status: 'stopped', output: STOPPED_TEXT };
+        }
+        // (4) Trim, keeping start and end. (5) Wrap as untrusted data, with
+        // the note marker stripped first (note-marker.ts / envelope.ts).
+        const output = untrustedEnvelope(trimOutput(resultToText(raw), maxOutputChars));
+        log(`tools.run: ${call.name} finished (${output.length} chars)`);
+        return { ...base, status: 'ok', output };
+      } catch (error) {
+        // (5) A tool error is a readable result, never a throw across the wire.
+        const message = error instanceof Error ? error.message : String(error);
+        log(`tools.run: ${call.name} failed: ${message}`);
+        return {
+          ...base,
+          status: 'error',
+          output: `Tool "${call.name}" failed: ${message}`,
+        };
+      }
+    },
+  };
+
+  return registry;
+}
+
+/**
+ * Wait for an approval decision, bounded by the timeout and the stop signal.
+ *
+ * Resolves `undefined` when the signal aborts first — the caller reports
+ * "Not run: the user stopped". A timeout resolves `undefined` too: the
+ * request stays pending in the registry (expiry defers, never denies) and
+ * the call reports it could not wait for an answer.
+ */
+async function waitForSettled<T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+  timeoutMs: number,
+  log: (line: string) => void,
+  toolName: string,
+): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => {
+          log(`tools.run: ${toolName} approval wait timed out after ${timeoutMs}ms`);
+          resolve(undefined);
+        }, timeoutMs);
+      }),
+      new Promise<undefined>((resolve) => {
+        const onAbort = (): void => resolve(undefined);
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+/**
+ * Run a tool's `run`, resolved early when the signal aborts. `undefined`
+ * means the stop signal won: the caller reports "Not run: the user stopped".
+ */
+async function waitOrAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T | undefined> {
+  return Promise.race([
+    promise,
+    new Promise<undefined>((resolve) => {
+      const onAbort = (): void => resolve(undefined);
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }),
+  ]);
+}
