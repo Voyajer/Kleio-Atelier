@@ -366,7 +366,15 @@ interface WireMessage {
  *       the call is a malformed conversation and is rejected;
  *  (ii) every `role: "tool"` message's `tool_call_id` MUST match the `id` of
  *       an entry in a PRECEDING assistant `tool_calls` array — a result that
- *       pairs to no call is rejected.
+ *       pairs to no call is rejected;
+ *  (iii) every `id` in an assistant `tool_calls` array MUST be answered by a
+ *       `role: "tool"` message carrying that `tool_call_id` somewhere in the
+ *       request — an orphaned call id is rejected. This is the INVERSE of
+ *       (ii), added with the stage 2b fix 1 second pass: `run-turn.ts` now
+ *       gives EVERY tool_call id a result before the next model call —
+ *       including "Not run: the user stopped." for calls the user skipped —
+ *       so an orphaned id means that invariant regressed, and a request
+ *       carrying one is rejected instead of silently continued.
  *
  * A rejection is a clear NON-STREAMING error response (400 + a JSON body
  * carrying a distinct reason string the driver/tests assert on), never an
@@ -384,11 +392,15 @@ interface HistoryScan {
   rejection: string | undefined;
   /** Ids from assistant tool_calls arrays seen SO FAR, for rule (ii). */
   knownCallIds: Set<string>;
+  /** Ids answered by a role:"tool" message seen SO FAR, for rule (iii). */
+  answeredCallIds: Set<string>;
 }
 
 /**
- * Fold one message into the scan state: collect assistant call ids, count
- * tool results, remember a refusal, and apply validation rules (i) and (ii).
+ * Fold one message into the scan state: collect assistant call ids, collect
+ * the ids answered by tool results, count tool results, remember a refusal,
+ * and apply validation rules (i) and (ii). Rule (iii) is a pass AFTER the
+ * fold (see `inspectHistory`), because it compares the two collected sets.
  * Mutates `scan` in place; kept separate from `inspectHistory` so the
  * per-message logic stays readable and small.
  */
@@ -407,6 +419,10 @@ function scanMessage(message: WireMessage, scan: HistoryScan): void {
   if (role === 'tool') {
     scan.hasToolResult = true;
     scan.toolResultCount += 1;
+    const answeredId = message.tool_call_id;
+    if (typeof answeredId === 'string' && answeredId.length > 0) {
+      scan.answeredCallIds.add(answeredId);
+    }
     recordToolMessageProblem(message, scan);
   }
 
@@ -456,9 +472,27 @@ function inspectHistory(raw: string): {
     sawToolCalls: false,
     rejection: undefined,
     knownCallIds: new Set<string>(),
+    answeredCallIds: new Set<string>(),
   };
   for (const message of body.messages ?? []) {
     scanMessage(message, scan);
+  }
+  // Rule (iii), a pass AFTER the fold: every assistant tool_call id must have
+  // been answered by a role:"tool" message somewhere in the request. The loop
+  // (`run-turn.ts`) records a result for EVERY id before the next model call —
+  // including "Not run: the user stopped." for calls the user stopped — so an
+  // orphaned id means that invariant regressed and the request is rejected.
+  // The comparison is over the WHOLE history, not just the last tool_calls
+  // message: in a well-formed history every assistant tool_calls message is
+  // answered before the next assistant message, so a whole-history check is
+  // both correct and strict.
+  if (scan.rejection === undefined) {
+    for (const callId of scan.knownCallIds) {
+      if (!scan.answeredCallIds.has(callId)) {
+        scan.rejection = 'assistant-tool-call-without-result';
+        break;
+      }
+    }
   }
   return {
     hasToolResult: scan.hasToolResult,
@@ -631,11 +665,11 @@ export function createFakeToolsServer(options: Options) {
           chatRequests += 1;
           const { hasToolResult, sawRefusal, toolResultCount, rejection } = inspectHistory(raw);
           // Stage 2b fix 1: a step-2 request (one carrying a tool result)
-          // whose conversation is malformed — no assistant tool_calls, or a
-          // tool result pairing to no call — is REJECTED with a clear
-          // non-streaming error and a distinct reason string. The check runs
-          // BEFORE any stream starts, so a rejected request never produces a
-          // half-written SSE body.
+          // whose conversation is malformed — no assistant tool_calls, a tool
+          // result pairing to no call, or an assistant tool_call id with no
+          // tool result — is REJECTED with a clear non-streaming error and a
+          // distinct reason string. The check runs BEFORE any stream starts,
+          // so a rejected request never produces a half-written SSE body.
           if (rejection !== undefined) {
             log(`chat request #${chatRequests}: REJECTED — ${rejection}`);
             json(response, 400, {

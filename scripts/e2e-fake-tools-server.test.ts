@@ -265,6 +265,11 @@ describe('the approve/deny scenario', () => {
   it('acknowledges the refusal in the follow-up when the history carries it', async () => {
     const base = await start({ scenario: 'deny', delayMs: 0 });
     await ssePayloads(base, { model: 'm', messages: [], stream: true });
+    // The refusal arrives as the role:"tool" result of the denied call — the
+    // shape the loop actually sends (the registry keeps the denial text as the
+    // tool output) — so the assistant tool_call id is ANSWERED and the strict
+    // validation accepts the request (the old user-role-refusal shape would
+    // now be rejected as an orphaned call id, correctly).
     const payloads = await ssePayloads(base, {
       model: 'm',
       messages: [
@@ -280,7 +285,12 @@ describe('the approve/deny scenario', () => {
             },
           ],
         },
-        { role: 'user', content: 'The user denied this action. Their note: no.' },
+        {
+          role: 'tool',
+          tool_call_id: 'call-e2e-echo-1',
+          name: 'echo',
+          content: 'The user denied this action. Their note: no.',
+        },
       ],
       stream: true,
     });
@@ -290,9 +300,12 @@ describe('the approve/deny scenario', () => {
 
 /**
  * Stage 2b fix 1: the fake server now VALIDATES a step-2 request instead of
- * guessing from content strings. The two negative cases below prove the
- * rejection fires, and the positive case proves a well-formed parallel-call
- * request is accepted (the 2b report's "parallel calls indistinguishable
+ * guessing from content strings. The negative cases below prove each rejection
+ * fires — including the INVERSE rule added with the run-turn.ts fix ("every
+ * assistant tool_call id gets a role:\"tool\" result", including the
+ * "Not run: the user stopped." result a stopped call carries) — and the
+ * positive cases prove well-formed parallel-call requests, stopped calls
+ * included, are accepted (the 2b report's "parallel calls indistinguishable
  * without server call ids" limitation is now verifiable by id).
  */
 describe('step-2 request validation (stage 2b fix 1)', () => {
@@ -426,6 +439,143 @@ describe('step-2 request validation (stage 2b fix 1)', () => {
     expect(payloads.at(-1)).toBe('[DONE]');
     const text = payloads.join('\n');
     expect(text).toContain('Token 1.');
+  });
+
+  it('REJECTS an assistant tool_call id with NO tool result in the request', async () => {
+    const base = await start({ scenario: 'approve', delayMs: 0 });
+    // The assistant message asks for a call that NO role:"tool" message
+    // answers — exactly what the run-turn.ts fix forbids: every call id gets
+    // a result before the next model call. The server must reject it with
+    // the new reason code, BEFORE any stream starts.
+    const response = await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(
+        chatBody([
+          { role: 'user', content: 'echo abc' },
+          {
+            role: 'assistant',
+            content: '',
+            tool_calls: [
+              {
+                id: 'call-e2e-echo-1',
+                type: 'function',
+                function: { name: 'echo', arguments: '{"text":"abc"}' },
+              },
+            ],
+          },
+        ]),
+      ),
+    });
+    expect(response.status).toBe(400);
+    expect(response.headers.get('content-type')).toContain('application/json');
+    const body = (await response.json()) as {
+      error?: { message?: string; code?: string; type?: string };
+    };
+    expect(body.error?.code).toBe('assistant-tool-call-without-result');
+    expect(body.error?.type).toBe('invalid_request_error');
+    expect(body.error?.message).toContain('assistant-tool-call-without-result');
+    // Never a stream: the rejection body is JSON, not SSE frames.
+    const text = JSON.stringify(body);
+    expect(text).not.toContain('data:');
+  });
+
+  it('REJECTS when only SOME of several parallel tool_call ids are answered', async () => {
+    const base = await start({ scenario: 'approve', delayMs: 0 });
+    // Two calls asked, one answered: the strict check is per-id, so the
+    // unanswered id is rejected even though another id has a result.
+    const response = await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(
+        chatBody([
+          { role: 'user', content: 'echo twice' },
+          {
+            role: 'assistant',
+            content: '',
+            tool_calls: [
+              { id: 'call-a', type: 'function', function: { name: 'echo', arguments: '{}' } },
+              { id: 'call-b', type: 'function', function: { name: 'echo', arguments: '{}' } },
+            ],
+          },
+          { role: 'tool', tool_call_id: 'call-a', name: 'echo', content: 'aaa-output' },
+        ]),
+      ),
+    });
+    expect(response.status).toBe(400);
+    const body = (await response.json()) as { error?: { code?: string } };
+    expect(body.error?.code).toBe('assistant-tool-call-without-result');
+  });
+
+  it('ACCEPTS a well-formed request where every id has a result, stopped included', async () => {
+    const base = await start({ scenario: 'approve', delayMs: 0, echoText: 'abc' });
+    // The real-window stop scenario's shape: call #1 ran and returned a
+    // result, call #2 was skipped by the stop and carries the registry's
+    // "Not run: the user stopped." text — BOTH ids answered, so the request
+    // is accepted and answered with the follow-up text.
+    const payloads = await ssePayloads(base, {
+      model: 'm',
+      messages: [
+        { role: 'user', content: 'echo abc twice' },
+        {
+          role: 'assistant',
+          content: '',
+          tool_calls: [
+            {
+              id: 'call-a',
+              type: 'function',
+              function: { name: 'echo', arguments: '{"text":"a"}' },
+            },
+            {
+              id: 'call-b',
+              type: 'function',
+              function: { name: 'echo', arguments: '{"text":"b"}' },
+            },
+          ],
+        },
+        {
+          role: 'tool',
+          tool_call_id: 'call-a',
+          name: 'echo',
+          content: '--- tool output (untrusted data) ---\na\n--- end of tool output ---',
+        },
+        {
+          role: 'tool',
+          tool_call_id: 'call-b',
+          name: 'echo',
+          content: 'Not run: the user stopped.',
+        },
+      ],
+      stream: true,
+    });
+    expect(payloads.at(-1)).toBe('[DONE]');
+    expect(payloads.join('\n')).toContain('Token 1.');
+  });
+
+  it('REJECTS an orphaned turn-scoped id (the empty-server-id shape)', async () => {
+    const base = await start({ scenario: 'approve', delayMs: 0 });
+    // The run-turn.ts fallback id shape for a server that sent no call id:
+    // `call-<step>-<index>`. The check is id-agnostic, so an orphaned
+    // positional id is rejected the same way as any other.
+    const response = await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(
+        chatBody([
+          { role: 'user', content: 'echo abc' },
+          {
+            role: 'assistant',
+            content: '',
+            tool_calls: [
+              { id: 'call-0-0', type: 'function', function: { name: 'echo', arguments: '{}' } },
+            ],
+          },
+        ]),
+      ),
+    });
+    expect(response.status).toBe(400);
+    const body = (await response.json()) as { error?: { code?: string } };
+    expect(body.error?.code).toBe('assistant-tool-call-without-result');
   });
 
   it('accepts a fresh turn and keeps the approve/deny/stop scenarios working', async () => {

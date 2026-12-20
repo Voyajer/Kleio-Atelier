@@ -320,6 +320,15 @@ async function drainStream(
  *   partial text is their own doing and is real content (the existing pinned
  *   behaviour, unchanged).
  *
+ * `toolPhaseRan` (stage 2b fix 2): a turn that ENDED in the tool phase has
+ * already recorded the step's text — it rides as the `content` of the
+ * assistant tool_calls message `runToolPhase` appended. Storing it AGAIN here
+ * would double the text, so the reply is NOT stored a second time; the
+ * `message-completed` event still fires with the step's text (the live UI
+ * bubble keeps what it streamed — `finishMessage` overwrites content from
+ * this event), while the persisted history keeps the text exactly once, on
+ * the tool_calls message.
+ *
  * The reasoning is kept on the completed message even when the content is
  * empty, so a reasoning-only turn is not lost.
  */
@@ -329,6 +338,7 @@ function recordReply(
   events: TurnEvents,
   messageId: string,
   result: TurnResult,
+  toolPhaseRan: boolean,
 ): void {
   if (result === 'error') {
     return;
@@ -336,7 +346,9 @@ function recordReply(
   if (output.text.length === 0 && output.reasoning.length === 0) {
     return;
   }
-  history.append({ role: 'assistant', content: output.text });
+  if (!toolPhaseRan) {
+    history.append({ role: 'assistant', content: output.text });
+  }
   events.messageCompleted({
     id: messageId,
     role: 'assistant',
@@ -437,6 +449,31 @@ function buildToolResultMessage(call: ToolCall, result: ToolCallResult): ChatMes
 }
 
 /**
+ * The "not run" text for a call the user stopped BEFORE it ever reached the
+ * registry. It is the registry's own `STOPPED_TEXT` (tools.ts), duplicated
+ * here because the loop cannot import a private constant — the strings must
+ * match so every "not run" result reads the same.
+ */
+const STOPPED_TEXT = 'Not run: the user stopped.';
+
+/**
+ * The `role: "tool"` message for a call the user stopped BEFORE it ran
+ * (stage 2b fix 1, second pass): EVERY id in the assistant tool_calls message
+ * gets a result message, so no id is orphaned when the signal aborts
+ * mid-phase and the loop never reaches the remaining calls. The text is the
+ * registry's own stop text, so a call stopped by the registry and a call
+ * skipped by the loop read the same to the model.
+ */
+function buildSkippedToolMessage(index: number, call: ToolCall, step: number): ChatMessage {
+  return {
+    role: 'tool',
+    content: STOPPED_TEXT,
+    tool_call_id: turnScopedId(step, index, call.id),
+    name: call.name,
+  };
+}
+
+/**
  * Build a turn-scoped message, filling in an id the server never sent.
  *
  * A real server always sends a call id; the empty-id case is the known wire
@@ -463,10 +500,10 @@ async function runToolPhase(
   output: TurnOutput,
   events: TurnEvents,
   step: number,
-): Promise<{ messages: ChatMessage[]; result: TurnResult | undefined }> {
+): Promise<{ messages: ChatMessage[]; result: TurnResult | undefined; ran: boolean }> {
   const { tools, signal, history } = options;
   const messages: ChatMessage[] = [];
-  if (tools === undefined) return { messages, result: undefined };
+  if (tools === undefined) return { messages, result: undefined, ran: false };
 
   // (a) The assistant message WITH its tool_calls goes in BEFORE any tool
   // result, so the model sees the calls it made in the conversation it is
@@ -483,8 +520,13 @@ async function runToolPhase(
   // The messages are buffered in `messages` and appended at the two points
   // below, never before, so an early return drops them cleanly.
   let phaseError = false;
+  // The call index the loop is on: either the call that is about to run, or
+  // — after a stop — the first call that was NEVER reached. The stop path
+  // uses it to append a "not run" result for every skipped call, so no id in
+  // the assistant tool_calls message is orphaned (stage 2b fix 1).
+  let index = 0;
 
-  for (let index = 0; index < output.toolCalls.length; index += 1) {
+  for (; index < output.toolCalls.length; index += 1) {
     const call = output.toolCalls[index];
     if (call === undefined) continue;
     const callId = turnScopedId(step, index, call.id);
@@ -505,7 +547,22 @@ async function runToolPhase(
       // `tools.run` never throws by contract; if it does anyway (stage 2b item
       // 4), a post-Stop failure is still a STOP, never an error.
       const outcome = classifyToolPhaseFailure(error, signal, createTurnEvents(options));
-      if (outcome === 'stopped') return { messages, result: 'stopped' };
+      // A post-Stop failure is a stop: the calls that had already completed
+      // are recorded (with their "not run" results for the never-reached
+      // ones), then the turn stops. The stop check below would catch this
+      // too — `signal.aborted` is true on this path — but the explicit return
+      // keeps the classification's decision local and readable.
+      if (outcome === 'stopped') {
+        recordSkippedToolCalls(messages, output, step, index + 1);
+        recordPhaseMessages(history, messages);
+        return { messages, result: 'stopped', ran: true };
+      }
+      // Stage 2b fix 3: a THROW out of the tool phase (no abort) ends the
+      // turn as an error, mirroring the model phase's error path: the error
+      // event was already emitted by the classification, nothing is recorded
+      // for the phase (the buffer is discarded — the model phase's "an error
+      // stores nothing" rule), and the phase returns `'error'` so `runTurn`
+      // breaks out of the loop instead of making another model call.
       phaseError = true;
       break;
     }
@@ -529,8 +586,15 @@ async function runToolPhase(
       // A stop that landed mid-phase: record the calls that had already
       // completed, then stop. The buffered messages hold the assistant
       // tool_calls message plus every completed result and note, in order.
+      // The calls AFTER this one were never reached, so no result message
+      // exists for them — append a "not run" result for each, in order, so
+      // EVERY id in the assistant tool_calls message gets one (stage 2b
+      // fix 1: no orphaned tool_call ids). The current call DID reach
+      // `tools.run` and got the registry's own stop text, so it is not
+      // skipped and gets no duplicate here.
+      recordSkippedToolCalls(messages, output, step, index + 1);
       recordPhaseMessages(history, messages);
-      return { messages, result: 'stopped' };
+      return { messages, result: 'stopped', ran: true };
     }
   }
 
@@ -543,7 +607,36 @@ async function runToolPhase(
     recordPhaseMessages(history, messages);
   }
 
-  return { messages, result: undefined };
+  // Stage 2b fix 3: a throw out of the tool phase (no abort) ends the turn
+  // as an error — the error event was already emitted, the buffer was not
+  // recorded, and `runTurn` must not make another model call.
+  if (phaseError) {
+    return { messages, result: 'error', ran: true };
+  }
+
+  return { messages, result: undefined, ran: true };
+}
+
+/**
+ * Append a "not run" result message for every call from `fromIndex` on — the
+ * calls the loop never reached because the user stopped. The text is the
+ * registry's own stop text and the message carries the call's id and name,
+ * so every id in the assistant tool_calls message gets a `role: "tool"`
+ * message, in order (stage 2b fix 1). The messages are pushed onto the
+ * buffered phase only — the caller's `recordPhaseMessages` persists the
+ * whole buffer, so appending here too would double-record them.
+ */
+function recordSkippedToolCalls(
+  messages: ChatMessage[],
+  output: TurnOutput,
+  step: number,
+  fromIndex: number,
+): void {
+  for (let index = fromIndex; index < output.toolCalls.length; index += 1) {
+    const call = output.toolCalls[index];
+    if (call === undefined) continue;
+    messages.push(buildSkippedToolMessage(index, call, step));
+  }
 }
 
 /**
@@ -577,6 +670,13 @@ export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
   let messages = initialMessages(history, options.instructions);
   const output: TurnOutput = { text: '', reasoning: '', toolCalls: [], usage: undefined };
   let result: TurnResult = 'done';
+  // Stage 2b fix 2: whether the LAST step that produced tool calls had its
+  // tool phase actually run. When it did, the step's text already rides on
+  // the recorded assistant tool_calls message, so `recordReply` must not
+  // append it a second time. Reset before every tool phase, so a later
+  // step that ends without one (a model-phase stop or error) keeps the
+  // existing "the partial is kept" behaviour.
+  let toolPhaseRan = false;
 
   for (let step = 0; step < maxSteps; step += 1) {
     // The first model call always happens, even when the signal was already
@@ -621,6 +721,7 @@ export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
     }
 
     const toolPhase = await runToolPhase(options, output, events, step);
+    toolPhaseRan = toolPhase.ran;
     messages = [...messages, ...toolPhase.messages];
     if (toolPhase.result !== undefined) {
       result = toolPhase.result;
@@ -646,7 +747,7 @@ export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
     result = 'stopped';
   }
 
-  recordReply(history, output, events, messageId, result);
+  recordReply(history, output, events, messageId, result, toolPhaseRan);
   closeTurn(result, output, events);
   return result;
 }
