@@ -43,7 +43,12 @@ async function collect(client: ModelClient, signal: AbortSignal): Promise<string
   for (;;) {
     const step = await stream.next();
     if (step.done) break;
-    out.push(`${step.value.kind}:${step.value.text}`);
+    // Stage 2b (decision 010): a tool-call chunk has no `text` field, so it
+    // is rendered by kind. These tests never ask for a tool-call stream —
+    // the tool-call tests below assert on chunks directly — but the helper
+    // must still typecheck against the extended `StreamChunk` union.
+    const value = step.value;
+    out.push(value.kind === 'tool-call' ? `tool-call:${value.name}` : `${value.kind}:${value.text}`);
   }
   return out;
 }
@@ -384,7 +389,10 @@ describe('usage reporting', () => {
         usage = step.value;
         break;
       }
-      chunks.push(`${step.value.kind}:${step.value.text}`);
+      const value = step.value;
+      chunks.push(
+        value.kind === 'tool-call' ? `tool-call:${value.name}` : `${value.kind}:${value.text}`,
+      );
     }
     expect(chunks).toEqual(['text:hi']);
     expect(usage).toEqual({ inputTokens: 11, outputTokens: 7 });

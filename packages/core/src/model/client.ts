@@ -2,10 +2,35 @@ import { z } from 'zod';
 
 import type { ChatMessage } from '@kleio/protocol';
 
-/** One chunk coming off the wire. */
+/**
+ * One chunk coming off the wire.
+ *
+ * Stage 2b item 3 (decision 010): a `tool-call` chunk is emitted ONCE PER
+ * COMPLETED CALL by the client, with the fully concatenated `arguments` string.
+ * The per-fragment buffering that produces it lives inside the client
+ * (`openai-client.ts`), keyed by the delta's `index`, so nothing downstream
+ * ever sees fragments.
+ *
+ * `malformedArguments` marks the case the client cannot promise JSON for:
+ * the server sent `arguments` that did not parse. The RAW text is always
+ * preserved either way — the client hands the loop the facts, the loop owns
+ * the verdict (DESIGN.md §6 / STAGE-2.md item 1: every call gets a result,
+ * invalid calls are skipped correctly). It is never thrown and never dropped.
+ */
 export const streamChunkSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('text'), text: z.string() }),
   z.object({ kind: z.literal('reasoning'), text: z.string() }),
+  z.object({
+    kind: z.literal('tool-call'),
+    /** The server's call id, when it sent one. Empty string when it did not. */
+    id: z.string(),
+    /** The tool name the model asked for. */
+    name: z.string(),
+    /** The full concatenated arguments text — possibly not valid JSON. */
+    arguments: z.string(),
+    /** True when the concatenated arguments did not parse as JSON. */
+    malformedArguments: z.boolean(),
+  }),
 ]);
 
 export type StreamChunk = z.infer<typeof streamChunkSchema>;

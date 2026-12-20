@@ -38,6 +38,28 @@ const chatChunkSchema = z.object({
             content: z.string().nullish(),
             reasoning: z.string().nullish(),
             reasoning_content: z.string().nullish(),
+            // Stage 2b item 3 (decision 010): streamed tool-call deltas.
+            // `arguments` arrives as PARTIAL JSON fragments across chunks;
+            // the buffering below concatenates them per `index` and emits a
+            // call only once it is complete. Anything unrecognised inside a
+            // delta is still ignored rather than guessed.
+            tool_calls: z
+              .array(
+                z.object({
+                  // Present on the OpenAI-compatible format the real server
+                  // speaks. Optional here so a nonconforming server degrades
+                  // to arrival-order handling instead of dropping the call.
+                  index: z.number().int().optional(),
+                  id: z.string().nullish(),
+                  function: z
+                    .object({
+                      name: z.string().nullish(),
+                      arguments: z.string().nullish(),
+                    })
+                    .nullish(),
+                }),
+              )
+              .nullish(),
           })
           .passthrough(),
         finish_reason: z.string().nullish(),
@@ -53,6 +75,62 @@ const chatChunkSchema = z.object({
     })
     .optional(),
 });
+
+/**
+ * One streamed `delta.tool_calls` entry, before buffering (decision 010).
+ * `key` is the stream-local buffer identity: the wire `index` when the server
+ * sent one, otherwise a negative synthetic key in arrival order (negative so
+ * it can never collide with a real index, which is a non-negative integer).
+ */
+interface ToolCallFragment {
+  key: number;
+  id?: string;
+  name?: string;
+  arguments?: string;
+}
+
+/** The concatenation state for ONE tool call, keyed by its fragment `key`. */
+interface ToolCallBuffer {
+  id: string;
+  name: string;
+  arguments: string;
+}
+
+/** True when parsed tool-call arguments are a JSON object (not a bare string, array or null). */
+function isJsonObject(value: unknown): boolean {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Turn one buffered tool call into the chunk the loop receives (decision 010).
+ *
+ * The RAW concatenated `arguments` are always preserved, parseable or not.
+ * When they do not parse as a JSON object the chunk is marked
+ * `malformedArguments: true` — the client hands the loop the FACTS and the
+ * loop owns the verdict (every call still gets a result). An empty arguments
+ * string is the OpenAI shape for a no-argument call and is NOT malformed; the
+ * loop treats it as `{}`.
+ */
+function completedToolCall(buffer: ToolCallBuffer): StreamChunk {
+  const malformed =
+    buffer.arguments.length > 0 && !isJsonObject(tryJsonSafely(buffer.arguments));
+  return {
+    kind: 'tool-call',
+    id: buffer.id,
+    name: buffer.name,
+    arguments: buffer.arguments,
+    malformedArguments: malformed,
+  };
+}
+
+/** JSON.parse that returns undefined instead of throwing, for the malformed check. */
+function tryJsonSafely(payload: string): unknown {
+  try {
+    return JSON.parse(payload);
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * `stream_options` asks the server to report token usage in the final chunk
@@ -468,18 +546,29 @@ function readUsage(raw: UsageWire | undefined): StreamUsage | undefined {
  * - appended to the `[DONE]` marker itself (`[DONE] {"usage":{...}}`);
  * - on the last content chunk, alongside a delta.
  */
-function parseChunk(payload: string): { chunks: StreamChunk[]; usage?: StreamUsage } {
+function parseChunk(
+  payload: string,
+  // Counter object, mutated across the stream so index-less fragments get
+  // unique keys that can never collide with a real (non-negative) index.
+  syntheticKey: { value: number },
+): {
+  chunks: StreamChunk[];
+  /** Tool-call fragments to concatenate; never chunks on their own. */
+  fragments: ToolCallFragment[];
+  usage?: StreamUsage;
+} {
   if (isDonePayload(payload)) {
     // `[DONE]` alone carries nothing; `[DONE] {json}` may carry the usage.
     const rest = payload.slice(DONE_MARKER.length).trim();
     const usage = rest.length > 0 ? readUsage(asUsageWire(tryJson(rest))) : undefined;
-    return usage ? { chunks: [], usage } : { chunks: [] };
+    return usage ? { chunks: [], fragments: [], usage } : { chunks: [], fragments: [] };
   }
   const parsed = chatChunkSchema.safeParse(tryJson(payload));
-  if (!parsed.success) return { chunks: [] };
+  if (!parsed.success) return { chunks: [], fragments: [] };
 
   const choice = parsed.data.choices?.[0];
   const chunks: StreamChunk[] = [];
+  const fragments: ToolCallFragment[] = [];
 
   if (choice) {
     const reasoning = choice.delta.reasoning ?? choice.delta.reasoning_content ?? undefined;
@@ -490,10 +579,86 @@ function parseChunk(payload: string): { chunks: StreamChunk[]; usage?: StreamUsa
     if (text !== undefined && text.length > 0) {
       chunks.push({ kind: 'text', text });
     }
+    // Stage 2b item 3 (decision 010): tool-call deltas are BUFFERED, not
+    // chunked — `parseChunk` only extracts the fragments; the per-`index`
+    // concatenation and the emit-once-complete rule live in `readSseStream`.
+    for (const entry of choice.delta.tool_calls ?? []) {
+      // The wire `index` distinguishes parallel calls and is never guessed
+      // from arrival order. Without one, a synthetic negative key in arrival
+      // order keeps the call buffered instead of dropping it (decision 010
+      // requires the call to SURFACE, malformed included). The counter keeps
+      // decreasing across the whole stream, so two index-less fragments never
+      // share a buffer.
+      const key = entry.index ?? syntheticKey.value;
+      if (entry.index === undefined) syntheticKey.value -= 1;
+      fragments.push({
+        key,
+        ...(entry.id !== undefined && entry.id !== null && entry.id.length > 0
+          ? { id: entry.id }
+          : {}),
+        ...(entry.function?.name !== undefined && entry.function?.name !== null
+          ? { name: entry.function.name }
+          : {}),
+        ...(entry.function?.arguments !== undefined && entry.function?.arguments !== null
+          ? { arguments: entry.function.arguments }
+          : {}),
+      });
+    }
   }
 
   const usage = readUsage(parsed.data.usage);
-  return usage ? { chunks, usage } : { chunks };
+  return usage ? { chunks, fragments, usage } : { chunks, fragments };
+}
+
+/**
+ * Concatenate one chunk's tool-call fragments into its buffers (decision 010).
+ *
+ * A fragment carries only what it has: `id`/`name` typically arrive on the
+ * first fragment of a call, `arguments` fragments follow. A fragment for an
+ * unknown key opens a buffer; a known key extends it.
+ */
+function bufferFragments(
+  buffers: Map<number, ToolCallBuffer>,
+  fragments: ToolCallFragment[],
+): void {
+  for (const fragment of fragments) {
+    const existing = buffers.get(fragment.key);
+    if (existing === undefined) {
+      buffers.set(fragment.key, {
+        id: fragment.id ?? '',
+        name: fragment.name ?? '',
+        arguments: fragment.arguments ?? '',
+      });
+      continue;
+    }
+    if (fragment.id !== undefined) existing.id = fragment.id;
+    if (fragment.name !== undefined) existing.name = fragment.name;
+    if (fragment.arguments !== undefined) existing.arguments += fragment.arguments;
+  }
+}
+
+/**
+ * Finish every still-buffered tool call, in `index` order (decision 010).
+ *
+ * Called when the stream ends ([DONE], end of body, or a `finish_reason`)
+ * and — for a well-behaved server — implicitly when later deltas carry no
+ * more fragments for an index. A buffer that never received any fragment is
+ * not a call and is dropped; an ABORTED stream must not emit partial calls,
+ * and the abort path in `readSseStream` simply never calls this.
+ */
+function flushToolCallBuffers(buffers: Map<number, ToolCallBuffer>): StreamChunk[] {
+  const keys = [...buffers.keys()].sort((a, b) => a - b);
+  const chunks: StreamChunk[] = [];
+  for (const key of keys) {
+    const buffer = buffers.get(key);
+    // A buffer with neither a name nor arguments was never a real call.
+    if (buffer === undefined || (buffer.name.length === 0 && buffer.arguments.length === 0)) {
+      continue;
+    }
+    chunks.push(completedToolCall(buffer));
+  }
+  buffers.clear();
+  return chunks;
 }
 
 /**
@@ -503,18 +668,46 @@ function parseChunk(payload: string): { chunks: StreamChunk[]; usage?: StreamUsa
  */
 function consumeLine(
   line: string,
-  state: { usage: StreamUsage | undefined },
+  state: {
+    usage: StreamUsage | undefined;
+    /** Per-`index` concatenation state for streamed tool calls (decision 010). */
+    toolCalls: Map<number, ToolCallBuffer>;
+    /** Counter for index-less fragments; keeps decreasing across the stream. */
+    syntheticKey: { value: number };
+    /** Set when a delta carried a `finish_reason` — the calls are complete. */
+    finished: boolean;
+  },
 ): { chunks: StreamChunk[]; done: boolean } {
   if (line.length === 0 || line.startsWith(':')) return { chunks: [], done: false };
   if (!line.startsWith('data:')) return { chunks: [], done: false };
 
   const payload = line.slice(5).trim();
-  const parsed = parseChunk(payload);
+  const parsed = parseChunk(payload, state.syntheticKey);
   // Record usage BEFORE the chunk early-return: a server may attach the usage
   // to the last content chunk, and dropping it there would lose the count.
   if (parsed.usage) state.usage = parsed.usage;
-  if (parsed.chunks.length > 0) return { chunks: parsed.chunks, done: false };
+  // Tool-call fragments are buffered, never yielded as chunks (decision 010).
+  bufferFragments(state.toolCalls, parsed.fragments);
+  // A `finish_reason` delta says the model is done calling tools, so every
+  // buffered call is complete and is emitted now, in `index` order.
+  const chunks = [...parsed.chunks];
+  if (!state.finished && finishReasonOf(payload) !== undefined) {
+    state.finished = true;
+    chunks.push(...flushToolCallBuffers(state.toolCalls));
+  }
+  if (chunks.length > 0) return { chunks, done: false };
   return { chunks: [], done: isDonePayload(payload) };
+}
+
+/**
+ * The `finish_reason` of a data payload, when it carries one. Parsed with a
+ * minimal shape on purpose: the value is only used as "present or absent",
+ * never inspected, so nothing here can fail on an unusual server spelling.
+ */
+function finishReasonOf(payload: string): string | undefined {
+  const parsed = chatChunkSchema.safeParse(tryJson(payload));
+  if (!parsed.success) return undefined;
+  return parsed.data.choices?.[0]?.finish_reason ?? undefined;
 }
 
 /**
@@ -539,7 +732,12 @@ async function* readSseStream(
   }
 
   const decoder = new TextDecoder();
-  const state: { usage: StreamUsage | undefined } = { usage: undefined };
+  const state: {
+    usage: StreamUsage | undefined;
+    toolCalls: Map<number, ToolCallBuffer>;
+    syntheticKey: { value: number };
+    finished: boolean;
+  } = { usage: undefined, toolCalls: new Map(), syntheticKey: { value: -1 }, finished: false };
 
   // Idle-timeout plumbing. `stalled` is set only by our own timer, so the
   // catch below can tell a stall apart from a user abort.
@@ -584,8 +782,22 @@ async function* readSseStream(
         for (const chunk of consumed.chunks) {
           yield chunk;
         }
-        if (consumed.done) return state.usage;
+        if (consumed.done) {
+          // [DONE] ends the stream: any call still buffered is complete (the
+          // server sent no more fragments), so it is emitted now — in index
+          // order. An ABORT takes the catch path below and never gets here,
+          // which is what keeps a partial call from being emitted as complete
+          // (decision 010, the abort obligation).
+          for (const chunk of flushToolCallBuffers(state.toolCalls)) {
+            yield chunk;
+          }
+          return state.usage;
+        }
       }
+    }
+    // End of body without [DONE]: same completion rule as above.
+    for (const chunk of flushToolCallBuffers(state.toolCalls)) {
+      yield chunk;
     }
   } catch (error) {
     if (stalled) {

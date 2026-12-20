@@ -43,6 +43,12 @@ interface CompletedMessage {
 interface TurnOutput {
   text: string;
   reasoning: string;
+  /**
+   * Tool calls the model asked for, in completion order (decision 010: the
+   * client emits each call once, fully concatenated). Stage 2b's tool phase
+   * runs these through `tools.run`; until then they are collected here.
+   */
+  toolCalls: Extract<StreamChunk, { kind: 'tool-call' }>[];
   /** The stream's return value: `undefined` when the server reported no usage. */
   usage: StreamUsage | undefined;
 }
@@ -181,11 +187,22 @@ function classifyFailure(error: unknown, signal: AbortSignal, events: TurnEvents
 /**
  * Record one chunk and stream it on. Text and reasoning are accumulated
  * separately so the UI can paint while the model is still talking.
+ *
+ * Stage 2b: a `tool-call` chunk is NOT streamed to the UI and NOT accumulated
+ * as text. The loop's tool phase owns completed calls (they arrive from the
+ * client already concatenated, decision 010); accumulating one here would
+ * either crash on the missing `text` field or leak raw JSON into the reply.
+ * For now it is recorded on the output and ignored — the tool phase in the
+ * next step collects them properly.
  */
 function applyChunk(chunk: StreamChunk, output: TurnOutput, events: TurnEvents): void {
   if (chunk.kind === 'text') {
     output.text += chunk.text;
     events.textDelta(chunk.text);
+    return;
+  }
+  if (chunk.kind === 'tool-call') {
+    output.toolCalls.push(chunk);
     return;
   }
   output.reasoning += chunk.text;
@@ -284,7 +301,7 @@ export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
   // failure while snapshotting the history cannot emit a streaming status.
   const messages = initialMessages(history, options.instructions);
   events.streaming();
-  const output: TurnOutput = { text: '', reasoning: '', usage: undefined };
+  const output: TurnOutput = { text: '', reasoning: '', toolCalls: [], usage: undefined };
   let result: TurnResult = 'done';
 
   try {
