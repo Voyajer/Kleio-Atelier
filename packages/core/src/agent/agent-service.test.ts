@@ -1247,6 +1247,76 @@ describe('emergency stop (stage 2a item 2)', () => {
 });
 
 /**
+ * Stage 2b item 4: the per-chat `seq` counter is owned in ONE place and EVERY
+ * core event is stamped through it — including the approval events, which used
+ * to be built with a hardcoded `seq: 0` and bypassed the counter. This proves
+ * the wiring at the SERVICE level: a real turn and a real approval request on
+ * one chat share one monotonic counter and interleave in emission order.
+ */
+describe('one per-chat seq counter across turn and approval events (stage 2b item 4)', () => {
+  function configWith(url: string) {
+    return {
+      provider: { id: 'p', name: 'p', type: 'openai-compatible' as const, baseUrl: url },
+      model: 'm',
+    };
+  }
+
+  it('a turn and an approval request on one chat share one counter, in emission order', async () => {
+    const events: CoreEvent[] = [];
+    const service = createAgentService({
+      emit: (event) => events.push(event),
+      createClient: () => createFakeModel({ textChunks: ['ok'] }),
+      env: { KLEIO_DEV_TOOLS: '1' },
+      agentId: 'main',
+    });
+
+    await service.handle({
+      ...base,
+      type: 'set-connection',
+      config: configWith('http://x/v1'),
+    });
+    // A real turn: status(connecting), then the turn's events.
+    await service.handle({ ...base, type: 'send-message', text: 'hi' });
+    // A real approval request on the SAME chat, through the real registry.
+    const requested = await service.runDevApprovalScenario('chat-1');
+    expect(requested.ok).toBe(true);
+
+    // Every event on this chat is numbered by the one counter: unique, no gaps,
+    // and the only 0 is the chat's genuine first event (the connecting status).
+    const seqs = events.map((event) => event.seq);
+    expect(new Set(seqs).size).toBe(seqs.length);
+    for (const [index, seq] of seqs.entries()) {
+      expect(seq).toBe(index);
+    }
+    // The approval event is present and stamped — NOT the hardcoded 0 it used
+    // to carry while bypassing the sink.
+    const approval = events.find((event) => event.type === 'approval-requested');
+    expect(approval).toBeDefined();
+    expect(approval?.seq).toBeGreaterThan(0);
+  });
+
+  it('an approval event on a chat that has no turn yet is still numbered from 0', async () => {
+    // A request can precede any chat event; the sink is created lazily, so the
+    // first event on that chat is still a valid, numbered event — not a bypass.
+    const events: CoreEvent[] = [];
+    const service = createAgentService({
+      emit: (event) => events.push(event),
+      createClient: () => createFakeModel(),
+      env: { KLEIO_DEV_TOOLS: '1' },
+      agentId: 'main',
+    });
+
+    const requested = await service.runDevApprovalScenario('fresh-chat');
+    expect(requested.ok).toBe(true);
+
+    const approval = events.find((event) => event.type === 'approval-requested');
+    expect(approval).toBeDefined();
+    expect(approval?.chatId).toBe('fresh-chat');
+    expect(approval?.seq).toBe(0);
+  });
+});
+
+/**
  * Stage 2a gap 4: the approval deadline is a user preference (DESIGN.md §7:
  * "Default 5 minutes, adjustable"), and until now the only value it could take
  * was the hard-coded one inside `createAgentService`. The deadline a request is

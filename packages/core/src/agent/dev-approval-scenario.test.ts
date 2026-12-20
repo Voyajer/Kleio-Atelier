@@ -1,9 +1,10 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 
 import { describe, expect, it } from 'vitest';
-import type { CoreEvent } from '@kleio/protocol';
+import { coreEventSchema, type CoreEvent } from '@kleio/protocol';
 
 import { createApprovals } from '../approvals/approvals.js';
+import { createChatEventSinkRegistry } from './event-seq.js';
 import { createAgentService } from './agent-service.js';
 import { createDevApprovalScenario, isDevToolsEnabled } from './dev-approval-scenario.js';
 import { createFakeModel } from './fake-model.js';
@@ -26,8 +27,16 @@ import { createFakeModel } from './fake-model.js';
 /** A registry whose events land in an array, with timers the tests drive. */
 function setupRegistry(agentId = 'main') {
   const events: CoreEvent[] = [];
+  // Stage 2b item 4: a REAL per-chat sink stamps and validates the events, so
+  // what these tests assert on is exactly what production emits.
+  const sinks = createChatEventSinkRegistry({
+    agentId,
+    forward: (event) => {
+      events.push(coreEventSchema.parse(event));
+    },
+  });
   const approvals = createApprovals({
-    emit: (event) => events.push(event),
+    emit: (chatId, event) => sinks.sinkFor(chatId).emit(event),
     agentId,
     // The tests answer or cancel before any deadline passes, so a stub timer
     // pair keeps them fast and deterministic (same choice as echo.test.ts).

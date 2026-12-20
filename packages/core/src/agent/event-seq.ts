@@ -79,3 +79,51 @@ export function createChatEventSink(options: ChatEventSinkOptions): EventSeqSink
     },
   };
 }
+
+/**
+ * Stage 2b item 4: the registry of per-chat sinks, so EVERY core-emitted event
+ * is stamped through the one owner of a chat's `seq`.
+ *
+ * Before this, only the events the agent service emitted itself and the ones
+ * `runTurn` emitted through its handed-in sink went through a counter. The
+ * approvals registry built its events with a hardcoded `seq: 0` and handed
+ * them straight to the service's raw `emit`, so approval-requested / expired /
+ * cancelled events carried a fake number and bypassed the counter entirely —
+ * approval and turn events on one chat did NOT interleave in true emission
+ * order (the limitation recorded in docs/STAGE-2A-REPORT.md §7).
+ *
+ * The registry hands out ONE sink per chat and memoises it, so a turn's sink
+ * and an approval event for the same chat are numbered by the same counter
+ * and arrive in emission order. Sinks are created LAZILY: an event for a chat
+ * that has no state yet (a request can precede any chat event) still gets a
+ * numbered, validated event instead of bypassing the scheme.
+ *
+ * The counter itself still lives in exactly one place — `createChatEventSink`
+ * above — and per chat; this registry only guarantees one sink per chat.
+ */
+export interface ChatEventSinkRegistry {
+  /** The chat's sink, created on first use. */
+  sinkFor(chatId: string): EventSeqSink;
+}
+
+export function createChatEventSinkRegistry(options: {
+  /** The agent id stamped on every event (DESIGN.md §5). */
+  agentId: string;
+  /** Where stamped events go. The desktop host forwards them over IPC. */
+  forward: (event: CoreEvent) => void;
+}): ChatEventSinkRegistry {
+  const sinks = new Map<string, EventSeqSink>();
+  return {
+    sinkFor(chatId: string): EventSeqSink {
+      const existing = sinks.get(chatId);
+      if (existing) return existing;
+      const created = createChatEventSink({
+        agentId: options.agentId,
+        chatId,
+        forward: options.forward,
+      });
+      sinks.set(chatId, created);
+      return created;
+    },
+  };
+}

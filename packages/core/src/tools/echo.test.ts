@@ -1,15 +1,25 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 
 import { describe, expect, it } from 'vitest';
+import { coreEventSchema } from '@kleio/protocol';
 
 import { createApprovals } from '../approvals/approvals.js';
+import { createChatEventSinkRegistry } from '../agent/event-seq.js';
 import { createEchoTool } from './echo.js';
 
 function setup() {
+  // Stage 2b item 4: a REAL per-chat sink stamps and validates the events the
+  // tool's approval path emits, exactly as production does.
   const events: Array<{ type: string; requestId?: string; exactAction?: string }> = [];
+  const sinks = createChatEventSinkRegistry({
+    agentId: 'main',
+    forward: (event) => {
+      const parsed = coreEventSchema.parse(event);
+      events.push(parsed as { type: string; requestId?: string; exactAction?: string });
+    },
+  });
   const approvals = createApprovals({
-    emit: (event) =>
-      events.push(event as { type: string; requestId?: string; exactAction?: string }),
+    emit: (chatId, event) => sinks.sinkFor(chatId).emit(event),
     agentId: 'main',
     // The core owns the expiry timer, so the registry requires the host to
     // supply timer functions. These tests answer/cancel before any deadline

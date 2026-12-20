@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { CoreEvent } from '@kleio/protocol';
+import { coreEventSchema, type CoreEvent } from '@kleio/protocol';
 
+import { createChatEventSinkRegistry } from '../agent/event-seq.js';
 import { createApprovals, type Approvals } from './approvals.js';
 
 /**
@@ -27,8 +28,18 @@ function setup(options: { defaultTimeoutMs?: number; minTimeoutMs?: number } = {
   vi.useFakeTimers();
   vi.setSystemTime(start);
 
+  // Stage 2b item 4: route the registry's events through a REAL per-chat sink,
+  // so the events these tests see are stamped (chatId, seq) and validated by
+  // the protocol schema exactly as in production — the approval events are no
+  // longer built with a hardcoded seq.
+  const sinks = createChatEventSinkRegistry({
+    agentId: 'main',
+    forward: (event) => {
+      events.push(coreEventSchema.parse(event));
+    },
+  });
   const approvals = createApprovals({
-    emit: (event) => events.push(event),
+    emit: (chatId, event) => sinks.sinkFor(chatId).emit(event),
     agentId: 'main',
     // The registry requires the host to supply timer functions (core has no DOM
     // lib). Here we hand it the FAKE timer pair via vitest's global timers, so
@@ -673,5 +684,101 @@ describe('core-owned deadline (stage 2a gap fix)', () => {
     // Past the deadline: no stray defer event for a cancelled request.
     advance(60_000);
     expect(approvals.pending()).toHaveLength(0);
+  });
+});
+
+/**
+ * Stage 2b item 4: approval events go through the per-chat `seq` sink instead
+ * of stamping a hardcoded 0. The `setup()` above routes the registry's events
+ * through a REAL `createChatEventSinkRegistry`, so the `seq` values asserted
+ * here are the ones production emits — the same counter a turn's events use.
+ */
+describe('approval events are stamped through the per-chat seq sink (stage 2b item 4)', () => {
+  it('stamps a registration event with the chat counter, never a hardcoded 0', () => {
+    const { approvals, events } = setup();
+    void approvals
+      .request({ chatId: 'chat-1', tool: 'echo', summary: 's', exactAction: 'a' })
+      .catch(() => undefined);
+
+    const requested = events.find((event) => event.type === 'approval-requested');
+    expect(requested?.type === 'approval-requested').toBe(true);
+    if (requested?.type !== 'approval-requested') throw new Error('expected a request event');
+    // The FIRST event on a fresh chat is seq 0 — the existing scheme's first
+    // value (event-seq.ts starts at -1 and increments before emitting).
+    expect(requested.seq).toBe(0);
+    expect(requested.chatId).toBe('chat-1');
+  });
+
+  it('no approval event ever carries seq 0 by accident after the first', () => {
+    const { approvals, events } = setup();
+    void approvals
+      .request({ chatId: 'chat-1', tool: 'echo', summary: 'one', exactAction: 'a' })
+      .catch(() => undefined);
+    void approvals
+      .request({ chatId: 'chat-1', tool: 'echo', summary: 'two', exactAction: 'b' })
+      .catch(() => undefined);
+
+    // Every event on this chat is numbered by the one counter: unique, and the
+    // only 0 is the chat's genuine first event.
+    const seqs = events.map((event) => event.seq);
+    expect(new Set(seqs).size).toBe(seqs.length);
+    expect(seqs.filter((seq) => seq === 0)).toHaveLength(1);
+    for (const [index, seq] of seqs.entries()) {
+      expect(seq).toBe(index);
+    }
+  });
+
+  it('interleaves with turn events in true emission order on one counter', () => {
+    // A turn event and an approval event on the SAME chat must share one
+    // monotonic counter and arrive in the order they were emitted. The sink is
+    // built directly here (the service wires it the same way) so the test is
+    // not dependent on running a real turn.
+    const events: CoreEvent[] = [];
+    const sinks = createChatEventSinkRegistry({
+      agentId: 'main',
+      forward: (event) => events.push(coreEventSchema.parse(event)),
+    });
+    const approvals = createApprovals({
+      emit: (chatId, event) => sinks.sinkFor(chatId).emit(event),
+      agentId: 'main',
+      scheduleTimer: () => undefined,
+      cancelTimer: () => undefined,
+    });
+
+    // 1. a turn event (status) — the service's own event, through the sink.
+    sinks.sinkFor('chat-1').emit({ type: 'status', status: 'connecting' });
+    // 2. an approval request — now stamped through the SAME sink.
+    void approvals
+      .request({ chatId: 'chat-1', tool: 'echo', summary: 's', exactAction: 'a' })
+      .catch(() => undefined);
+    // 3. another turn event after the approval.
+    sinks.sinkFor('chat-1').emit({ type: 'status', status: 'streaming' });
+    // 4. the approval expires (defer) — also through the sink.
+    // (No finite deadline is armed by the stub timer, so cancel instead to get
+    // a third approval event through the same counter.)
+    approvals.cancelAll();
+
+    const types = events.map((event) => event.type);
+    expect(types).toEqual(['status', 'approval-requested', 'status', 'approval-cancelled']);
+    // One counter, strictly increasing, no gaps, no repeats — across the mixed
+    // turn/approval stream. This is the invariant the hardcoded seq: 0 broke.
+    const seqs = events.map((event) => event.seq);
+    expect(seqs).toEqual([0, 1, 2, 3]);
+  });
+
+  it('keeps each chat on its own counter — approval events do not cross chats', () => {
+    const { approvals, events } = setup();
+    void approvals
+      .request({ chatId: 'chat-1', tool: 'echo', summary: 'one', exactAction: 'a' })
+      .catch(() => undefined);
+    void approvals
+      .request({ chatId: 'chat-2', tool: 'echo', summary: 'two', exactAction: 'b' })
+      .catch(() => undefined);
+
+    const chat1 = events.filter((event) => event.chatId === 'chat-1');
+    const chat2 = events.filter((event) => event.chatId === 'chat-2');
+    // Each chat starts at 0 independently; neither is stamped 0 "by accident".
+    expect(chat1.map((event) => event.seq)).toEqual([0]);
+    expect(chat2.map((event) => event.seq)).toEqual([0]);
   });
 });

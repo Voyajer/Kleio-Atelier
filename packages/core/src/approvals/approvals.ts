@@ -1,4 +1,10 @@
-import type { ApprovalRequestedEvent, CoreEvent } from '@kleio/protocol';
+import type {
+  ApprovalCancelledEvent,
+  ApprovalExpiredEvent,
+  ApprovalRequestedEvent,
+} from '@kleio/protocol';
+
+import type { DistributiveOmit } from '../agent/event-seq.js';
 
 /**
  * Stage 2a gap fix: pending approval requests, held IN MEMORY (STAGE-2.md item 6),
@@ -43,6 +49,19 @@ import type { ApprovalRequestedEvent, CoreEvent } from '@kleio/protocol';
  * them via `ApprovalsOptions`, and tests inject fake timers the same way.
  */
 export type TimerHandle = unknown;
+
+/**
+ * Stage 2b item 4: an approval event's own fields, with the two identity
+ * fields the chat's sink stamps (`chatId` and `seq`) removed. The per-request
+ * `agentId` is KEPT, because a request can belong to a different agent than the
+ * service's default and the UI attributes the banner from it — the sink stamps
+ * `chatId` and `seq` only. This is why the registry still builds a near-full
+ * event rather than a bare payload: only the numbering moves out of it.
+ */
+export type ApprovalEventPayload = DistributiveOmit<
+  ApprovalRequestedEvent | ApprovalExpiredEvent | ApprovalCancelledEvent,
+  'chatId' | 'seq'
+>;
 
 /** A pending request, as registered by the module. */
 export interface PendingApproval {
@@ -100,8 +119,21 @@ export interface CancelOutcome {
 }
 
 export interface ApprovalsOptions {
-  /** Where the `approval-requested` event goes when a request is registered. */
-  emit: (event: CoreEvent) => void;
+  /**
+   * Where an approval event goes, stamped through the chat's ONE `seq` sink
+   * (stage 2b item 4). The registry builds the event's own fields — including
+   * the PER-REQUEST `agentId`, which the UI reads to attribute the banner —
+   * but never numbers it: the host hands each event to the chat's sink, which
+   * stamps `agentId`, `chatId` and `seq` and validates it against the protocol.
+   *
+   * Before this the registry built a full event with a hardcoded `seq: 0` and
+   * the service passed it straight to the raw `emit`, so approval events
+   * bypassed the per-chat counter and did not interleave with turn events in
+   * true emission order. The first argument is the chat the event belongs to,
+   * so the host can pick the right sink even though one registry serves every
+   * chat.
+   */
+  emit: (chatId: string, event: ApprovalEventPayload) => void;
   /** Chat identity used when emitting the request event. */
   agentId: string;
   /**
@@ -253,13 +285,14 @@ export function createApprovals(options: ApprovalsOptions): Approvals {
 
   const emitRequest = (entry: PendingEntry): void => {
     const request = entry.request;
-    const event: ApprovalRequestedEvent = {
+    // Stage 2b item 4: the event's own fields only. `chatId` and `seq` are NOT
+    // set here — the host hands this to the chat's ONE sink, which stamps the
+    // real per-chat `seq` (and validates it). The per-request `agentId` IS set,
+    // because a request can belong to a different agent than the service default
+    // and the UI attributes the banner from it.
+    const event: ApprovalEventPayload = {
       type: 'approval-requested',
       agentId: request.agentId,
-      chatId: request.chatId,
-      // `seq` is stamped by the chat's sink downstream; this payload is the
-      // event's own fields only.
-      seq: 0,
       requestId: request.requestId,
       tool: request.tool,
       summary: request.summary,
@@ -275,7 +308,7 @@ export function createApprovals(options: ApprovalsOptions): Approvals {
       // indistinguishable from the registration event.
       deferred: request.deferred,
     };
-    options.emit(event);
+    options.emit(request.chatId, event);
   };
 
   /**
@@ -337,18 +370,17 @@ export function createApprovals(options: ApprovalsOptions): Approvals {
       decision: 'defer',
       note: 'expired: deferred by the core, never denied',
     };
-    const event: CoreEvent = {
+    // Stage 2b item 4: stamped through the chat's sink like every other event.
+    const event: ApprovalEventPayload = {
       type: 'approval-expired',
       agentId: request.agentId,
-      chatId: request.chatId,
-      seq: 0,
       requestId: request.requestId,
       tool: request.tool,
       summary: request.summary,
       exactAction: request.exactAction,
       ...(request.justification !== undefined ? { justification: request.justification } : {}),
     };
-    options.emit(event);
+    options.emit(request.chatId, event);
     entry.resolve(decision);
   };
 
@@ -363,18 +395,17 @@ export function createApprovals(options: ApprovalsOptions): Approvals {
    * the event and then answers cannot answer a request the core still holds.
    */
   const emitCancelled = (request: PendingApproval): void => {
-    const event: CoreEvent = {
+    // Stage 2b item 4: stamped through the chat's sink like every other event.
+    const event: ApprovalEventPayload = {
       type: 'approval-cancelled',
       agentId: request.agentId,
-      chatId: request.chatId,
-      seq: 0,
       requestId: request.requestId,
       tool: request.tool,
       summary: request.summary,
       exactAction: request.exactAction,
       ...(request.justification !== undefined ? { justification: request.justification } : {}),
     };
-    options.emit(event);
+    options.emit(request.chatId, event);
   };
 
   const resolveAndForget = (requestId: string, decision: ApprovalDecision): void => {

@@ -9,7 +9,9 @@ export {
 } from './agent/dev-approval-scenario.js';
 export {
   createChatEventSink,
+  createChatEventSinkRegistry,
   type ChatEventSinkOptions,
+  type ChatEventSinkRegistry,
   type EventPayload,
   type EventSeqSink,
 } from './agent/event-seq.js';

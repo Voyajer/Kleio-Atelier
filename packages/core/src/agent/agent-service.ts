@@ -23,7 +23,7 @@ import { createInMemoryHistory, type History } from '../history/in-memory-histor
 import { ModelError, type ModelClient } from '../model/client.js';
 import { createOpenAiClient } from '../model/openai-client.js';
 import { toConnectionConfig } from '../settings/settings-store.js';
-import { createChatEventSink, type EventSeqSink } from './event-seq.js';
+import { createChatEventSinkRegistry, type EventSeqSink } from './event-seq.js';
 import { runTurn } from './run-turn.js';
 
 /**
@@ -145,6 +145,13 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
   const emit = options.emit;
   const agentId = options.agentId ?? 'main';
   const chats = new Map<string, ChatState>();
+  // Stage 2b item 4: the ONE registry of per-chat `seq` sinks. Every core event
+  // — the service's own, a turn's, and every approval event — is stamped
+  // through the sink this hands out for the chat, so one chat's stream has a
+  // single monotonic counter and approval and turn events interleave in true
+  // emission order. The counter itself still lives in exactly one place
+  // (createChatEventSink); this registry only guarantees one sink per chat.
+  const sinks = createChatEventSinkRegistry({ agentId, forward: emit });
   let config: ConnectionConfig = DEFAULT_CONFIG;
   let state: ConnectionState = { reachable: false, models: [] };
   // Stage 2a: the in-memory approval registry. Created with the service's own
@@ -175,12 +182,12 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
 
   const approvals: Approvals = createApprovals({
     agentId,
-    emit: (event) => {
-      // `approval-requested` / `approval-expired` events are per-request, not
-      // per-chat-stream: the chat sink stamps seq, so route through the chat's
-      // sink when the chat is known, else straight through emit (a request can
-      // precede any chat event, and the sink is created lazily per chat).
-      emit(event);
+    // Stage 2b item 4: approval events are stamped through the chat's ONE sink,
+    // not passed straight to the raw emit with a hardcoded seq. The registry
+    // creates the sink lazily, so a request that precedes any chat event still
+    // gets a numbered, validated event on the same counter as the rest.
+    emit: (chatId, event) => {
+      sinks.sinkFor(chatId).emit(event);
     },
     scheduleTimer: (delayMs, callback) => setTimeout(callback, delayMs),
     cancelTimer: (handle) => {
@@ -208,13 +215,15 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
   const chatState = (chatId: string): ChatState => {
     const existing = chats.get(chatId);
     if (existing) return existing;
-    // ONE sink per chat, created here and handed to `runTurn` too, so every
-    // event on this chat — from the service AND from inside a turn — is numbered
-    // by the same monotonic counter (stage 1.6 item 7).
+    // ONE sink per chat, from the registry, handed to `runTurn` too, so every
+    // event on this chat — from the service, from inside a turn AND from the
+    // approvals registry — is numbered by the same monotonic counter (stage
+    // 1.6 item 7, extended by stage 2b item 4). The registry memoises it, so a
+    // sink created here is the SAME one an approval event for this chat uses.
     const created: ChatState = {
       history: createInMemoryHistory(),
       controller: null,
-      sink: createChatEventSink({ agentId, chatId, forward: emit }),
+      sink: sinks.sinkFor(chatId),
       turns: 0,
     };
     chats.set(chatId, created);
