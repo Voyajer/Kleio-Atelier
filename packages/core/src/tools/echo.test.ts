@@ -78,6 +78,24 @@ describe('echo tool', () => {
     expect(result.status).toBe('denied');
   });
 
+  /**
+   * Stage 2b fix 3 (decision 009): a deferred request dismissed by the user makes
+   * the core drop it, so the tool resolves with `dismissed` and the action did
+   * not run.
+   */
+  it('reports dismissed when the user dismisses a deferred request', async () => {
+    const { approvals, tool } = setup();
+    const running = tool.run({ text: 'later' });
+    approvals.answer('approval-1', 'user', 'defer', 'think about it');
+    approvals.answer('approval-1', 'user', 'dismiss');
+
+    const result = await running;
+    expect(result.status).toBe('dismissed');
+    expect(result.output).toBeUndefined();
+    expect(result.requestId).toBe('approval-1');
+    expect(approvals.isPending('approval-1')).toBe(false);
+  });
+
   it('reports cancelled when the emergency stop cancels the request', async () => {
     const { approvals, tool } = setup();
     const running = tool.run({ text: 'stopped' });

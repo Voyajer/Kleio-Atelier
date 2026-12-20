@@ -4,7 +4,7 @@ import type { PendingApprovalUi } from '../../state/chat-store.js';
 
 export interface ApprovalBannerProps {
   approval: PendingApprovalUi;
-  onAnswer: (decision: 'approve' | 'deny' | 'defer') => void;
+  onAnswer: (decision: 'approve' | 'deny' | 'defer' | 'dismiss') => void;
   onNoteChange: (note: string) => void;
   /**
    * Stage 2a gap fix: ask the CORE to pause the countdown (focus/hover detected).
@@ -112,6 +112,10 @@ export function ApprovalBanner({
     onAnswer('defer');
   };
 
+  const handleDismiss = (): void => {
+    onAnswer('dismiss');
+  };
+
   return (
     <fieldset
       className={`approval-banner${approval.deferred ? ' approval-deferred' : ''}`}
@@ -130,15 +134,15 @@ export function ApprovalBanner({
         </span>
       </div>
 
-      {/* Stage 2a defect 2: a deferral is a STATE OF A PENDING REQUEST, not an
-          answer. DESIGN.md §7 says expiry defers and never denies, and the core's
-          `answer()` leaves a deferred request pending, so the banner stays and
-          stays re-answerable. Saying so on the banner is what makes that legible:
-          without it a deferred request looks exactly like one still being
-          considered, and the user cannot tell whether their Defer landed. */}
+      {/* Stage 2b fix 3 (decision 009): once a request is DEFERRED — the user
+          clicked Defer, or the core's timer expired and deferred it — the tool
+          call has already returned to the model, so a late approval is
+          meaningless. The banner therefore offers a Dismiss button ONLY and says
+          what to do next. Dismissing makes the core drop the pending request, so
+          no zombie permission survives. */}
       {approval.deferred && (
         <p className="approval-deferred-note" data-testid="approval-deferred-note">
-          Deferred — still waiting for your decision. Approve or Deny whenever you are ready.
+          This request has been deferred. Ask the agent to try again if you still want this action.
         </p>
       )}
 
@@ -155,45 +159,62 @@ export function ApprovalBanner({
         </div>
       )}
 
-      <div className="approval-note-field">
-        <label htmlFor={`note-${approval.requestId}`}>Response note (optional):</label>
-        <textarea
-          id={`note-${approval.requestId}`}
-          ref={noteRef}
-          value={approval.note}
-          onChange={(event) => onNoteChange(event.target.value)}
-          onFocus={handleNoteFocus}
-          onBlur={handleNoteBlur}
-          placeholder="Add a note to send with your decision…"
-          rows={2}
-        />
-      </div>
+      {/* Stage 2b fix 3: a deferred request has no decision left to annotate —
+          the only action is Dismiss — so the response-note field is hidden. */}
+      {!approval.deferred && (
+        <div className="approval-note-field">
+          <label htmlFor={`note-${approval.requestId}`}>Response note (optional):</label>
+          <textarea
+            id={`note-${approval.requestId}`}
+            ref={noteRef}
+            value={approval.note}
+            onChange={(event) => onNoteChange(event.target.value)}
+            onFocus={handleNoteFocus}
+            onBlur={handleNoteBlur}
+            placeholder="Add a note to send with your decision…"
+            rows={2}
+          />
+        </div>
+      )}
 
       <div className="approval-buttons">
-        <button
-          type="button"
-          className="approval-approve"
-          onClick={handleApprove}
-          aria-label="Approve this action"
-        >
-          Approve
-        </button>
-        <button
-          type="button"
-          className="approval-deny"
-          onClick={handleDeny}
-          aria-label="Deny this action"
-        >
-          Deny
-        </button>
-        <button
-          type="button"
-          className="approval-defer"
-          onClick={handleDefer}
-          aria-label="Defer this approval"
-        >
-          Defer
-        </button>
+        {approval.deferred ? (
+          <button
+            type="button"
+            className="approval-dismiss"
+            onClick={handleDismiss}
+            aria-label="Dismiss this deferred request"
+          >
+            Dismiss
+          </button>
+        ) : (
+          <>
+            <button
+              type="button"
+              className="approval-approve"
+              onClick={handleApprove}
+              aria-label="Approve this action"
+            >
+              Approve
+            </button>
+            <button
+              type="button"
+              className="approval-deny"
+              onClick={handleDeny}
+              aria-label="Deny this action"
+            >
+              Deny
+            </button>
+            <button
+              type="button"
+              className="approval-defer"
+              onClick={handleDefer}
+              aria-label="Defer this approval"
+            >
+              Defer
+            </button>
+          </>
+        )}
       </div>
     </fieldset>
   );

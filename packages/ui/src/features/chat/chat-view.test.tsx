@@ -23,7 +23,7 @@ function renderChat(
     onStop?: () => void;
     onAnswerApproval?: (
       requestId: string,
-      decision: 'approve' | 'deny' | 'defer',
+      decision: 'approve' | 'deny' | 'defer' | 'dismiss',
       note?: string,
     ) => void;
     onUpdateApprovalNote?: (requestId: string, note: string) => void;
@@ -260,12 +260,13 @@ describe('ChatView approval banner (stage 2a gap fix)', () => {
   }
 
   /**
-   * Stage 2a defect 2, at the VIEW level: a deferred request is still pending in
-   * the core, so its banner must stay on screen, say that it was deferred, and
-   * keep Approve and Deny reachable. A banner that vanishes on Defer makes a
-   * safety-relevant action the user cannot see.
+   * Stage 2b fix 3 (decision 009), at the VIEW level: once a request is DEFERRED
+   * the tool call has already returned to the model, so the banner shows a
+   * Dismiss button ONLY — no Approve, no Deny, no Defer — plus a note telling the
+   * user to ask the agent to try again. Dismissing sends the dismiss command and
+   * drops the banner.
    */
-  it('keeps the banner visible and re-answerable after a defer', async () => {
+  it('shows a Dismiss button only after a defer, and dismiss drops the banner', async () => {
     // The store's defer path keeps the banner; the CORE is what marks the request
     // deferred, so the event the core sends after a defer is what arrives here —
     // the same re-emit `approval-requested` a pause/resume uses.
@@ -328,19 +329,20 @@ describe('ChatView approval banner (stage 2a gap fix)', () => {
       expect(liveStore.getState().pendingApprovals).toHaveLength(1);
     });
 
-    // The banner is still there...
+    // The banner is still there, marked deferred...
     const banner = screen.getByRole('group', { name: 'Approval request for echo' });
     expect(banner.getAttribute('data-deferred')).toBe('true');
-    // ...it says the deferral landed...
-    expect(screen.getByTestId('approval-deferred-note').textContent).toContain('Deferred');
-    // ...and the decision buttons are still reachable, so it is re-answerable.
-    expect(screen.getByRole('button', { name: 'Approve this action' })).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Deny this action' })).toBeTruthy();
+    // ...it says what to do next...
+    expect(screen.getByTestId('approval-deferred-note').textContent).toContain('deferred');
+    // ...and it offers a Dismiss button ONLY: no Approve, no Deny, no Defer.
+    expect(screen.getByRole('button', { name: 'Dismiss this deferred request' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Approve this action' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Deny this action' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Defer this approval' })).toBeNull();
 
-    // Clicking Approve now answers the SAME request, which is what "re-answerable"
-    // means: the id is still the one the core holds.
-    fireEvent.click(screen.getByRole('button', { name: 'Approve this action' }));
-    expect(onAnswer).toHaveBeenCalledWith('approval-1', 'approve', '');
+    // Clicking Dismiss sends the dismiss command for the SAME request.
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss this deferred request' }));
+    expect(onAnswer).toHaveBeenCalledWith('approval-1', 'dismiss', '');
     unsubscribe();
   });
 

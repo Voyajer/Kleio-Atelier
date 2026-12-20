@@ -339,35 +339,133 @@ function buildSecondToolCallFrames(callId: string, argsPayload: string): string[
 }
 
 /**
- * Decide whether the request's history already carries a tool result, and
- * whether it carries the DENIAL text rather than a successful echo. The loop
- * puts every tool result in a user-role message (run-turn.ts), so this is a
- * plain scan of the request body.
+ * One message as the request body carries it — the subset this server reads.
+ * Deliberately structural rather than string-scanning: the validation below
+ * checks the WIRE SHAPE (assistant `tool_calls`, `role: "tool"` with a
+ * matching `tool_call_id`), not whether some content string happens to look
+ * like a tool result.
  */
+interface WireMessage {
+  role?: string;
+  content?: string;
+  tool_calls?: Array<{ id?: string; function?: { name?: string; arguments?: string } }>;
+  tool_call_id?: string;
+  name?: string;
+}
+
+/**
+ * Decide whether the request's history already carries a tool result, and
+ * whether it carries the DENIAL text rather than a successful echo.
+ *
+ * Stage 2b fix 1: a step-2 request (one that already has a tool result, i.e.
+ * NOT a fresh turn) must be VALIDATED, not guessed at. The validation rules,
+ * stated precisely:
+ *
+ *  (i)  there MUST be an assistant message carrying a non-empty `tool_calls`
+ *       array — a tool result without the assistant message that asked for
+ *       the call is a malformed conversation and is rejected;
+ *  (ii) every `role: "tool"` message's `tool_call_id` MUST match the `id` of
+ *       an entry in a PRECEDING assistant `tool_calls` array — a result that
+ *       pairs to no call is rejected.
+ *
+ * A rejection is a clear NON-STREAMING error response (400 + a JSON body
+ * carrying a distinct reason string the driver/tests assert on), never an
+ * SSE stream. The scenario behaviour (approve / deny / stop) is unchanged:
+ * a valid request is answered exactly as before.
+ */
+/** What one pass over the request's messages produced. */
+interface HistoryScan {
+  hasToolResult: boolean;
+  sawRefusal: boolean;
+  toolResultCount: number;
+  /** True once an assistant message with a non-empty tool_calls was seen. */
+  sawToolCalls: boolean;
+  /** First validation failure, if any (see the rules above). */
+  rejection: string | undefined;
+  /** Ids from assistant tool_calls arrays seen SO FAR, for rule (ii). */
+  knownCallIds: Set<string>;
+}
+
+/**
+ * Fold one message into the scan state: collect assistant call ids, count
+ * tool results, remember a refusal, and apply validation rules (i) and (ii).
+ * Mutates `scan` in place; kept separate from `inspectHistory` so the
+ * per-message logic stays readable and small.
+ */
+function scanMessage(message: WireMessage, scan: HistoryScan): void {
+  const role = message.role ?? '';
+  const content = message.content ?? '';
+
+  if (role === 'assistant' && Array.isArray(message.tool_calls) && message.tool_calls.length > 0) {
+    scan.sawToolCalls = true;
+    for (const call of message.tool_calls) {
+      const id = call.id;
+      if (typeof id === 'string' && id.length > 0) scan.knownCallIds.add(id);
+    }
+  }
+
+  if (role === 'tool') {
+    scan.hasToolResult = true;
+    scan.toolResultCount += 1;
+    recordToolMessageProblem(message, scan);
+  }
+
+  if (content.includes('The user denied this action.')) scan.sawRefusal = true;
+}
+
+/**
+ * Validation rules (i) and (ii) for one `role: "tool"` message. The FIRST
+ * failure wins and is recorded once; later messages cannot overwrite it.
+ */
+function recordToolMessageProblem(message: WireMessage, scan: HistoryScan): void {
+  if (scan.rejection !== undefined) return;
+  // (i) A tool result with no assistant tool_calls message BEFORE it is a
+  // malformed conversation.
+  if (!scan.sawToolCalls) {
+    scan.rejection = 'tool-result-without-assistant-tool-calls';
+    return;
+  }
+  // (ii) The result's tool_call_id must match a PRECEDING assistant
+  // tool_calls id.
+  const callId = message.tool_call_id;
+  if (typeof callId !== 'string' || callId.length === 0) {
+    scan.rejection = 'tool-message-missing-tool-call-id';
+    return;
+  }
+  if (!scan.knownCallIds.has(callId)) {
+    scan.rejection = 'tool-call-id-matches-no-assistant-tool-call';
+  }
+}
+
 function inspectHistory(raw: string): {
   hasToolResult: boolean;
   sawRefusal: boolean;
   toolResultCount: number;
+  rejection: string | undefined;
 } {
-  let body: { messages?: Array<{ role?: string; content?: string }> };
+  let body: { messages?: WireMessage[] };
   try {
-    body = JSON.parse(raw) as { messages?: Array<{ role?: string; content?: string }> };
+    body = JSON.parse(raw) as { messages?: WireMessage[] };
   } catch {
-    return { hasToolResult: false, sawRefusal: false, toolResultCount: 0 };
+    return { hasToolResult: false, sawRefusal: false, toolResultCount: 0, rejection: undefined };
   }
-  const messages = body.messages ?? [];
-  let hasToolResult = false;
-  let sawRefusal = false;
-  let toolResultCount = 0;
-  for (const message of messages) {
-    const content = message.content ?? '';
-    if (content.includes('--- tool output (untrusted data')) {
-      hasToolResult = true;
-      toolResultCount += 1;
-    }
-    if (content.includes('The user denied this action.')) sawRefusal = true;
+  const scan: HistoryScan = {
+    hasToolResult: false,
+    sawRefusal: false,
+    toolResultCount: 0,
+    sawToolCalls: false,
+    rejection: undefined,
+    knownCallIds: new Set<string>(),
+  };
+  for (const message of body.messages ?? []) {
+    scanMessage(message, scan);
   }
-  return { hasToolResult, sawRefusal, toolResultCount };
+  return {
+    hasToolResult: scan.hasToolResult,
+    sawRefusal: scan.sawRefusal,
+    toolResultCount: scan.toolResultCount,
+    rejection: scan.rejection,
+  };
 }
 
 /**
@@ -531,7 +629,24 @@ export function createFakeToolsServer(options: Options) {
       void readBody(request)
         .then(async (raw) => {
           chatRequests += 1;
-          const { hasToolResult, sawRefusal, toolResultCount } = inspectHistory(raw);
+          const { hasToolResult, sawRefusal, toolResultCount, rejection } = inspectHistory(raw);
+          // Stage 2b fix 1: a step-2 request (one carrying a tool result)
+          // whose conversation is malformed — no assistant tool_calls, or a
+          // tool result pairing to no call — is REJECTED with a clear
+          // non-streaming error and a distinct reason string. The check runs
+          // BEFORE any stream starts, so a rejected request never produces a
+          // half-written SSE body.
+          if (rejection !== undefined) {
+            log(`chat request #${chatRequests}: REJECTED — ${rejection}`);
+            json(response, 400, {
+              error: {
+                message: `fake tools server rejected the request: ${rejection}`,
+                type: 'invalid_request_error',
+                code: rejection,
+              },
+            });
+            return;
+          }
           // A FRESH turn: the request's history carries neither a tool result
           // nor a refusal, so this is the model's first ask and it streams the
           // tool call. A LATER request (the loop came back with the tool

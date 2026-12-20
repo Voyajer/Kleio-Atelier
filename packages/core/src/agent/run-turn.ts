@@ -398,6 +398,58 @@ function advertisedTools(tools: ToolRegistry): ToolSpec[] {
 }
 
 /**
+ * The assistant message a tool-asking model step must append BEFORE its tool
+ * results (stage 2b fix: "tool calls are part of the conversation").
+ *
+ * Serialised in the real OpenAI shape: an assistant message carrying a
+ * `tool_calls` array whose entries are `{ id, type: 'function',
+ * function: { name, arguments } }`. `ChatMessage` IS the wire shape — the
+ * OpenAI client puts `messages` straight into the POST body — so this
+ * message goes out exactly as built.
+ *
+ * The model's own text rides along as `content` (empty string when the step
+ * was pure tool calls, which is legal on the wire). When the server sent no
+ * call ids, deterministic positional ids (`call-<step>-<index>`) are
+ * substituted so every result can still pair back to its call by id.
+ */
+function buildAssistantToolCallsMessage(output: TurnOutput, step: number): ChatMessage {
+  const tool_calls = output.toolCalls.map((call, index) => ({
+    id: turnScopedId(step, index, call.id),
+    type: 'function' as const,
+    function: { name: call.name, arguments: call.arguments },
+  }));
+  return { role: 'assistant', content: output.text, tool_calls };
+}
+
+/**
+ * One tool result as a `role: "tool"` message carrying `tool_call_id` (and
+ * the tool `name`) — NOT as user-role text. The content stays the registry's
+ * own text, which on the success path is already inside the untrusted-data
+ * envelope (envelope.ts); fix 2 makes that envelope impossible to escape.
+ */
+function buildToolResultMessage(call: ToolCall, result: ToolCallResult): ChatMessage {
+  return {
+    role: 'tool',
+    content: result.output,
+    tool_call_id: call.id,
+    name: result.toolName,
+  };
+}
+
+/**
+ * Build a turn-scoped message, filling in an id the server never sent.
+ *
+ * A real server always sends a call id; the empty-id case is the known wire
+ * limitation the 2b report recorded ("parallel calls indistinguishable
+ * without server call ids"). Deterministic positional ids keep that case
+ * working without inventing randomness: `call-<step>-<index>` is unique
+ * within the step and stable across the request, the history and the retry.
+ */
+function turnScopedId(step: number, index: number, serverId: string): string {
+  return serverId !== '' ? serverId : `call-${step}-${index}`;
+}
+
+/**
  * Turn one model-asked tool call into the message the model sees next.
  *
  * Every call gets a result (DESIGN.md §5 / STAGE-2.md item 1): the registry's
@@ -410,14 +462,34 @@ async function runToolPhase(
   options: RunTurnOptions,
   output: TurnOutput,
   events: TurnEvents,
+  step: number,
 ): Promise<{ messages: ChatMessage[]; result: TurnResult | undefined }> {
-  const { tools, signal } = options;
+  const { tools, signal, history } = options;
   const messages: ChatMessage[] = [];
   if (tools === undefined) return { messages, result: undefined };
 
-  for (const call of output.toolCalls) {
+  // (a) The assistant message WITH its tool_calls goes in BEFORE any tool
+  // result, so the model sees the calls it made in the conversation it is
+  // continued in. It is the FIRST message of the buffered phase (d) — a
+  // throw in the phase drops the whole buffer, assistant message included,
+  // matching the model phase's "an error stores nothing" rule.
+  messages.push(buildAssistantToolCallsMessage(output, step));
+
+  // (d) History recording follows the turn's own rules: a phase that ends in
+  // an error (a throw) records NOTHING for the phase (stage 1.6 item 6: an
+  // error drops the partial), a stop records the calls that had already
+  // completed (the same exception `recordReply` keeps for a stopped reply's
+  // partial text), and a completed phase records everything in wire order.
+  // The messages are buffered in `messages` and appended at the two points
+  // below, never before, so an early return drops them cleanly.
+  let phaseError = false;
+
+  for (let index = 0; index < output.toolCalls.length; index += 1) {
+    const call = output.toolCalls[index];
+    if (call === undefined) continue;
+    const callId = turnScopedId(step, index, call.id);
     const callSpec: ToolCall = {
-      id: call.id,
+      id: callId,
       name: call.name,
       arguments: call.arguments,
       ...(call.malformedArguments ? { malformedArguments: call.malformedArguments } : {}),
@@ -434,24 +506,55 @@ async function runToolPhase(
       // 4), a post-Stop failure is still a STOP, never an error.
       const outcome = classifyToolPhaseFailure(error, signal, createTurnEvents(options));
       if (outcome === 'stopped') return { messages, result: 'stopped' };
-      throw error;
+      phaseError = true;
+      break;
     }
     events.toolCallFinished(callSpec, result);
-    // The tool's own text, marked as untrusted data. The envelope already
-    // stripped the note marker from it (envelope.ts), so no tool output can
-    // imitate a user note.
-    messages.push({ role: 'user', content: result.output });
-    // The user's note rides as its own marked user-role message, AFTER the
-    // tool result (STAGE-2.md 2a item 7: "An approve note is delivered after
-    // the tool result in a clearly separate user-role message"). Only a call
-    // that RAN gets a note message: a denial has no action, so its note rides
-    // with the refusal text instead (the registry keeps `note` unset there).
+    // (b) The tool's own text, marked as untrusted data, goes back as a
+    // `role: "tool"` message carrying `tool_call_id` — the shape the model
+    // pairs its call against. The envelope already stripped the note marker
+    // from it (envelope.ts), so no tool output can imitate a user note.
+    const resultMessage = buildToolResultMessage(callSpec, result);
+    messages.push(resultMessage);
+    // The user's note keeps its current delivery: a SEPARATE marked
+    // user-role message AFTER the tool result (STAGE-2.md 2a item 7: "An
+    // approve note is delivered after the tool result in a clearly separate
+    // user-role message"). Only a call that RAN gets a note message: a denial
+    // has no action, so its note rides with the refusal text instead (the
+    // registry keeps `note` unset there).
     if (result.note !== undefined && result.status === 'ok') {
       messages.push({ role: 'user', content: noteMessageBody(result.note) });
     }
-    if (signal.aborted) return { messages, result: 'stopped' };
+    if (signal.aborted) {
+      // A stop that landed mid-phase: record the calls that had already
+      // completed, then stop. The buffered messages hold the assistant
+      // tool_calls message plus every completed result and note, in order.
+      recordPhaseMessages(history, messages);
+      return { messages, result: 'stopped' };
+    }
   }
+
+  // Record in the persisted history (d) when the phase completed: the
+  // assistant tool_calls message, the tool result messages and any approval
+  // note message, in wire order — the NEXT turn's request sees them. A throw
+  // in the phase (`phaseError`) records nothing: the error path drops the
+  // partial, and the buffered messages are discarded with it.
+  if (!phaseError) {
+    recordPhaseMessages(history, messages);
+  }
+
   return { messages, result: undefined };
+}
+
+/**
+ * Append a completed tool phase's messages to the history, in order. One
+ * helper so the two recording points (the stop path and the completed path)
+ * cannot drift apart.
+ */
+function recordPhaseMessages(history: History, messages: ChatMessage[]): void {
+  for (const message of messages) {
+    history.append(message);
+  }
 }
 
 /**
@@ -517,7 +620,7 @@ export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
       break;
     }
 
-    const toolPhase = await runToolPhase(options, output, events);
+    const toolPhase = await runToolPhase(options, output, events, step);
     messages = [...messages, ...toolPhase.messages];
     if (toolPhase.result !== undefined) {
       result = toolPhase.result;

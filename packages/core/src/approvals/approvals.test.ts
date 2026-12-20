@@ -224,6 +224,73 @@ describe('approvals registry', () => {
     expect((await settled).decision).toBe('approve');
   });
 
+  /**
+   * Stage 2b fix 3 (decision 009): once a request is deferred, the banner offers
+   * a Dismiss button only, and Dismiss makes the CORE drop the pending request.
+   * The caller (the tool's wait) is resolved with a `dismiss` decision so the
+   * caller gets a result and no zombie pending request survives.
+   */
+  it('dismiss drops a deferred request and resolves the waiting caller', async () => {
+    const { approvals } = setup();
+    const settled = approvals.request({
+      chatId: 'chat-1',
+      tool: 'echo',
+      summary: 'Echo',
+      exactAction: 'echo hi',
+    });
+
+    // Defer it first (the request stays pending, the caller still waits)...
+    approvals.answer('approval-1', 'user', 'defer');
+    expect(approvals.isPending('approval-1')).toBe(true);
+
+    // ...then dismiss: the core resolves the caller and forgets the request.
+    const outcome = approvals.answer('approval-1', 'user', 'dismiss');
+    expect(outcome.ok).toBe(true);
+    const decision = await settled;
+    expect(decision.decision).toBe('dismiss');
+    expect(decision.requestId).toBe('approval-1');
+    expect(approvals.isPending('approval-1')).toBe(false);
+    expect(approvals.pending()).toHaveLength(0);
+  });
+
+  it('dismiss on a non-deferred request still drops it (no special case)', async () => {
+    // The core does not police WHICH deferred path produced the banner: a
+    // dismiss drops whatever request the id refers to. This keeps the core's
+    // contract simple and the UI's Dismiss-only banner the single source of the
+    // "deferred first" rule.
+    const { approvals } = setup();
+    const settled = approvals.request({
+      chatId: 'chat-1',
+      tool: 'echo',
+      summary: 'Echo',
+      exactAction: 'echo hi',
+    });
+
+    const outcome = approvals.answer('approval-1', 'user', 'dismiss');
+    expect(outcome.ok).toBe(true);
+    const decision = await settled;
+    expect(decision.decision).toBe('dismiss');
+    expect(approvals.isPending('approval-1')).toBe(false);
+  });
+
+  it('a second answer to a dismissed request is already-resolved, not a crash', async () => {
+    const { approvals } = setup();
+    const settled = approvals.request({
+      chatId: 'chat-1',
+      tool: 'echo',
+      summary: 'Echo',
+      exactAction: 'echo hi',
+    });
+    void settled.catch(() => undefined);
+
+    approvals.answer('approval-1', 'user', 'defer');
+    approvals.answer('approval-1', 'user', 'dismiss');
+
+    const second = approvals.answer('approval-1', 'user', 'dismiss');
+    expect(second.ok).toBe(false);
+    expect(second.ok === false ? second.reason : null).toBe('already-resolved');
+  });
+
   it('emits nothing extra for an answer that is refused', () => {
     const { approvals, events } = setup();
     const settled = approvals.request({
@@ -413,7 +480,8 @@ describe('core-owned deadline (stage 2a gap fix)', () => {
     advance(1_000);
     const decision = await settled;
     expect(decision.decision).toBe('defer');
-    expect(approvals.isPending('approval-1')).toBe(false);
+    // Stage 2b fix 3: it stays pending as a caller-settled record to dismiss.
+    expect(approvals.isPending('approval-1')).toBe(true);
   });
 
   it('honours an agent-set longer timeout', async () => {
@@ -511,7 +579,7 @@ describe('core-owned deadline (stage 2a gap fix)', () => {
     expect(decision.decision).toBe('approve');
   });
 
-  it('expiry DEFERS, never denies, and is visible as an approval-expired event', async () => {
+  it('expiry DEFERS, never denies, and keeps a caller-settled record to dismiss', async () => {
     const { approvals, events, advance } = setup();
     const settled = approvals.request({
       chatId: 'chat-1',
@@ -534,8 +602,25 @@ describe('core-owned deadline (stage 2a gap fix)', () => {
 
     const expiry = events.find((e) => e.type === 'approval-expired');
     expect(expiry?.type === 'approval-expired' ? expiry.requestId : null).toBe('approval-1');
+    // Stage 2b fix 3 (decision 009): the request STAYS pending as a deferred,
+    // caller-settled record so a client still showing the banner can dismiss it.
+    expect(approvals.isPending('approval-1')).toBe(true);
+    const [record] = approvals.pending();
+    expect(record?.deferred).toBe(true);
+    // The core re-announced it as deferred, so the banner switches to Dismiss-only.
+    const reannounced = events.filter((e) => e.type === 'approval-requested');
+    expect(reannounced).toHaveLength(2);
+    expect(
+      reannounced[1]?.type === 'approval-requested' ? reannounced[1].deferred : undefined,
+    ).toBe(true);
+
+    // Only `dismiss` may act on a caller-settled record: approve/deny/defer are
+    // refused, and dismissing drops it.
+    expect(approvals.answer('approval-1', 'user', 'approve').ok).toBe(false);
+    expect(approvals.answer('approval-1', 'user', 'deny').ok).toBe(false);
+    expect(approvals.answer('approval-1', 'user', 'defer').ok).toBe(false);
+    expect(approvals.answer('approval-1', 'user', 'dismiss').ok).toBe(true);
     expect(approvals.isPending('approval-1')).toBe(false);
-    // The pending list no longer holds it, and it is never in `pending()`.
     expect(approvals.pending()).toHaveLength(0);
   });
 
@@ -605,7 +690,7 @@ describe('core-owned deadline (stage 2a gap fix)', () => {
     void settled.catch(() => undefined);
   });
 
-  it('a decision after expiry returns a clean already-resolved result', async () => {
+  it('after expiry the record is caller-settled: decisions refused, pause/resume no-op, dismiss drops it', async () => {
     const { approvals, advance } = setup();
     const settled = approvals.request({
       chatId: 'chat-1',
@@ -616,23 +701,27 @@ describe('core-owned deadline (stage 2a gap fix)', () => {
     });
     void settled.catch(() => undefined);
 
-    // Let the deadline pass: the core defers it.
+    // Let the deadline pass: the core defers it and keeps a caller-settled record.
     advance(60_000);
     await settled;
 
-    // A decision after expiry is a returned error, never a crash and never a
-    // second resolution.
+    // Stage 2b fix 3 (decision 009): the request is still pending, but the caller
+    // already resolved, so it is a RECORD — approve/deny/defer are refused with a
+    // clean, honest result (never a crash, never a second resolution).
     const outcome = approvals.answer('approval-1', 'user', 'approve');
     expect(outcome.ok).toBe(false);
-    expect(outcome.ok === false ? outcome.reason : null).toBe('already-resolved');
+    expect(outcome.ok === false ? outcome.reason : null).toBe('not-allowed');
 
-    // Pausing/resuming an expired id is likewise a clean error, not a throw.
+    // Pausing/resuming a caller-settled record is a clean no-op, not a throw.
     const pauseOutcome = approvals.pauseTimer('approval-1');
-    expect(pauseOutcome.ok).toBe(false);
-    expect(pauseOutcome.ok === false ? pauseOutcome.reason : null).toBe('already-resolved');
+    expect(pauseOutcome.ok).toBe(true);
     const resumeOutcome = approvals.resumeTimer('approval-1');
-    expect(resumeOutcome.ok).toBe(false);
-    expect(resumeOutcome.ok === false ? resumeOutcome.reason : null).toBe('already-resolved');
+    expect(resumeOutcome.ok).toBe(true);
+
+    // Only `dismiss` may act: it drops the record.
+    const dismissed = approvals.answer('approval-1', 'user', 'dismiss');
+    expect(dismissed.ok).toBe(true);
+    expect(approvals.isPending('approval-1')).toBe(false);
   });
 
   it('pause/resume for an unknown id is a clean error, never a crash', () => {

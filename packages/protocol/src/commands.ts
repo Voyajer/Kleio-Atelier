@@ -159,6 +159,13 @@ export const setApiKeyCommandSchema = commandBaseSchema.extend({
  * - `deny` — the action is refused; an optional `note` goes back with the refusal.
  * - `defer` — the request stays pending (expiry also defers, never denies);
  *   an optional `note` can carry a reason.
+ * - `dismiss` (stage 2b fix 3) — the request has already been DEFERRED (the user
+ *   clicked Defer, or the core's timer expired and deferred it). A deferred
+ *   request is shown with a Dismiss button ONLY: no Approve, no Deny, no Defer.
+ *   Dismiss makes the CORE drop the pending request — resolve/forget it so the
+ *   caller gets a result — because a late approval is meaningless: the tool call
+ *   has already returned to the model (or is about to), so a zombie pending
+ *   request is worse than dropping it. See decision 009.
  *
  * The note is the optional response text delivered with the decision. It is
  * NEVER read by permission rules (DESIGN.md section 7).
@@ -167,7 +174,7 @@ export const answerApprovalCommandSchema = commandBaseSchema.extend({
   type: z.literal('answer-approval'),
   /** The `requestId` from the `approval-requested` event this answers. */
   requestId: z.string().min(1),
-  decision: z.enum(['approve', 'deny', 'defer']),
+  decision: z.enum(['approve', 'deny', 'defer', 'dismiss']),
   /** Optional response note from whoever decides; rules never read it. */
   note: z.string().optional(),
 });

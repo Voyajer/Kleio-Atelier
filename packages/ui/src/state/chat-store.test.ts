@@ -833,7 +833,13 @@ describe('ChatStore approvals (stage 2a gap fix)', () => {
     };
   }
 
-  it('approval-expired drops the banner without sending anything or denying', () => {
+  /**
+   * Stage 2b fix 3 (decision 009): expiry no longer drops the banner. The core
+   * defers the request, keeps it pending as a caller-settled record and
+   * re-announces it with `deferred: true` — which switches the banner to the
+   * Dismiss-only state. The UI sends NO command here (no defer, no deny).
+   */
+  it('approval-expired keeps the banner; the deferred re-emit makes it Dismiss-only', () => {
     const { store, sent, emit } = storeWithEventChannel();
 
     emit({
@@ -849,7 +855,7 @@ describe('ChatStore approvals (stage 2a gap fix)', () => {
     });
     expect(store.getState().pendingApprovals).toHaveLength(1);
 
-    // The core deferred it on its own schedule and announces it.
+    // The core deferred it on its own schedule...
     emit({
       type: 'approval-expired',
       agentId: 'main',
@@ -860,9 +866,23 @@ describe('ChatStore approvals (stage 2a gap fix)', () => {
       summary: 'Echo the text',
       exactAction: 'echo hi',
     });
+    // ...and re-announced it as deferred (the banner stays, now Dismiss-only).
+    emit({
+      type: 'approval-requested',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 2,
+      requestId: 'approval-1',
+      tool: 'echo',
+      summary: 'Echo the text',
+      exactAction: 'echo hi',
+      expiresAt: 1_500_000,
+      deferred: true,
+    });
 
-    // The banner is gone, and the UI sent NO command (no defer, no deny).
-    expect(store.getState().pendingApprovals).toHaveLength(0);
+    // The banner is STILL there, marked deferred, and the UI sent NO command.
+    expect(store.getState().pendingApprovals).toHaveLength(1);
+    expect(store.getState().pendingApprovals[0]?.deferred).toBe(true);
     expect(sent).toHaveLength(0);
   });
 
@@ -967,12 +987,12 @@ describe('ChatStore approvals (stage 2a gap fix)', () => {
   });
 
   /**
-   * Stage 2a defect 2: a DEFER must not hide the request. Per DESIGN.md §7 and
-   * the core's `answer()`, `defer` leaves the request PENDING, so the banner
-   * stays and remains re-answerable. Dropping it on any `ok` result made a
-   * deferred approval invisible forever.
+   * Stage 2b fix 3 (decision 009): a DEFER must not hide the request, and a
+   * deferred request is dismissed, not re-answered. Per DESIGN.md §7 the core
+   * leaves a deferred request PENDING, so the banner stays; the core's re-emit
+   * marks it deferred, and the only action left is Dismiss, which drops it.
    */
-  it('keeps the banner after a defer and still sends the command', async () => {
+  it('keeps the banner after a defer, and dismiss drops it', async () => {
     const { store, sent, emit } = storeWithEventChannel();
 
     emit({
@@ -1007,9 +1027,29 @@ describe('ChatStore approvals (stage 2a gap fix)', () => {
     expect(pending[0]?.requestId).toBe('approval-1');
     expect(pending[0]?.note).toBe('ask me later');
 
-    // It is re-answerable: a later approve resolves it and removes the banner.
-    const later = await store.answerApproval('approval-1', 'approve');
-    expect(later.ok).toBe(true);
+    // The core re-announces it as deferred; the banner stays, now Dismiss-only.
+    emit({
+      type: 'approval-requested',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 1,
+      requestId: 'approval-1',
+      tool: 'echo',
+      summary: 'Echo the text',
+      exactAction: 'echo hi',
+      expiresAt: 1_500_000,
+      deferred: true,
+    });
+    expect(store.getState().pendingApprovals[0]?.deferred).toBe(true);
+
+    // Dismiss drops it: the store sends the command and removes the banner.
+    const dismissed = await store.answerApproval('approval-1', 'dismiss');
+    expect(dismissed.ok).toBe(true);
+    expect(sent[1]).toMatchObject({
+      type: 'answer-approval',
+      requestId: 'approval-1',
+      decision: 'dismiss',
+    });
     expect(store.getState().pendingApprovals).toHaveLength(0);
   });
 

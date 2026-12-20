@@ -437,14 +437,14 @@ export class ChatStore {
       }
 
       case 'approval-expired': {
-        // Stage 2a gap fix: the CORE deferred this request because its deadline
-        // passed (expiry defers, never denies — DESIGN.md §7). The core owns
-        // that decision; the UI simply drops the banner. No defer is sent from
-        // here, and nothing is denied.
-        const updated = this.state.pendingApprovals.filter(
-          (approval) => approval.requestId !== event.requestId,
-        );
-        this.set({ pendingApprovals: updated });
+        // Stage 2b fix 3 (decision 009): the CORE deferred this request because
+        // its deadline passed (expiry defers, never denies — DESIGN.md §7), and
+        // it now KEEPS the request pending as a deferred record so the banner
+        // can be dismissed. The core immediately re-announces the request with
+        // `deferred: true` (the `approval-requested` handler above applies it),
+        // which switches the banner to the Dismiss-only state. So the UI does
+        // NOT drop the banner here — dropping it would hide a request the core
+        // still holds. No defer is sent from here, and nothing is denied.
         break;
       }
 
@@ -708,14 +708,17 @@ export class ChatStore {
    * invisible forever, which is worse than one the user can see: a safety-
    * relevant action the user cannot see.
    *
-   * `approve` and `deny` DO remove it locally, because the core resolves and
-   * forgets those requests at that instant; the core's own events
-   * (`approval-cancelled`, `approval-expired`) remain the authoritative
+   * Stage 2b fix 3 (decision 009): a DEFERRED request is shown with a Dismiss
+   * button only. `dismiss` DOES remove the banner: the core drops the pending
+   * request at that instant (resolving its caller with a "not run" outcome), so
+   * there is nothing left to show. `approve` and `deny` remove it too, because
+   * the core resolves and forgets those requests at that instant; the core's own
+   * events (`approval-cancelled`, `approval-expired`) remain the authoritative
    * reconciliation if it ever disagrees.
    */
   async answerApproval(
     requestId: string,
-    decision: 'approve' | 'deny' | 'defer',
+    decision: 'approve' | 'deny' | 'defer' | 'dismiss',
     note?: string,
   ): Promise<CommandResult> {
     const result = await this.connection.send({

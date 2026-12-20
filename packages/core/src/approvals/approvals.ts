@@ -31,8 +31,12 @@ import type { DistributiveOmit } from '../agent/event-seq.js';
  *   renderer is alive (a window may be hidden, unfocused or closed).
  * - **Expiry defers, never denies** (DESIGN.md §7). When a finite deadline
  *   passes, the request is deferred by the core itself and an
- *   `approval-expired` event makes it visible to clients. A deferred request
- *   leaves the pending list and the waiting caller resolves with `defer`.
+ *   `approval-expired` event makes it visible to clients. The waiting caller
+ *   resolves with `defer` (the agent continues with unrelated work), but the
+ *   request STAYS in the pending list, marked deferred, so a client that still
+ *   shows its banner can dismiss it: the core drops the request on dismiss
+ *   (stage 2b fix 3, decision 009). A deferred request whose caller already
+ *   resolved is a record to be dismissed, not a permission still to be given.
  * - **Cancellation is announced too** (stage 2a defect 1). `cancelAll()`
  *   resolves every waiting caller as denied AND emits one `approval-cancelled`
  *   event per request, so no client can keep a banner on screen for a request
@@ -94,7 +98,12 @@ export interface PendingApproval {
 /** What the user (or emergency stop) decided about a request. */
 export interface ApprovalDecision {
   requestId: string;
-  decision: 'approve' | 'deny' | 'defer';
+  /**
+   * `dismiss` (stage 2b fix 3) is not a permission decision: the request was
+   * already deferred, so dismissing drops it and resolves the caller with a
+   * "not run" outcome rather than approving or denying anything.
+   */
+  decision: 'approve' | 'deny' | 'defer' | 'dismiss';
   /** Response note delivered with the decision. Rules never read it. */
   note?: string;
 }
@@ -192,12 +201,14 @@ export interface Approvals {
    * the id is unknown, when it was already resolved, or when the decider is
    * the requesting agent itself — the agent can never approve its own request.
    * `defer` does NOT resolve: it leaves the request pending, per DESIGN.md
-   * section 7 (expiry defers, never denies).
+   * section 7 (expiry defers, never denies). `dismiss` (stage 2b fix 3) drops
+   * an already-deferred request: it resolves the caller with a "not run"
+   * outcome and forgets the request, so a late approval can never land.
    */
   answer(
     requestId: string,
     deciderId: string,
-    decision: 'approve' | 'deny' | 'defer',
+    decision: 'approve' | 'deny' | 'defer' | 'dismiss',
     note?: string,
   ): AnswerOutcome;
   /**
@@ -256,6 +267,16 @@ interface PendingEntry {
   timerHandle?: TimerHandle;
   /** Remaining budget captured at pause, so resume continues from it. */
   remainingWhenPaused?: number;
+  /**
+   * Stage 2b fix 3: whether the waiting caller has ALREADY been resolved —
+   * only by expiry (`deferOnExpiry`), which resolves the caller with `defer`
+   * and then keeps the request pending as a record. A caller-settled entry is
+   * no longer a permission to be given: approve/deny/defer are refused on it
+   * (the tool call already returned to the model), and only `dismiss` may act,
+   * dropping the record. Never set for a user deferral, which leaves the caller
+   * waiting and the request answerable.
+   */
+  callerSettled?: boolean;
 }
 
 /**
@@ -354,17 +375,29 @@ export function createApprovals(options: ApprovalsOptions): Approvals {
   };
 
   /**
-   * The expiry behaviour itself: DEFER, never deny (DESIGN.md §7). The request
-   * leaves the pending list (deferred away), the waiting caller resolves with a
-   * `defer` decision carrying a visible note, and an `approval-expired` event
-   * makes the change visible to clients on the same channel as every other
-   * state change. Never throws; never needs the renderer.
+   * The expiry behaviour itself: DEFER, never deny (DESIGN.md §7). The waiting
+   * caller resolves with a `defer` decision carrying a visible note (the agent
+   * continues with unrelated work), and an `approval-expired` event makes the
+   * change visible to clients on the same channel as every other state change.
+   *
+   * Stage 2b fix 3 (decision 009): unlike a user deferral, expiry resolves the
+   * caller AND then keeps the request in the pending list, marked deferred and
+   * `callerSettled`, with its timer disarmed. The request is now a RECORD, not
+   * a permission still to be given: the tool call already returned to the model,
+   * so a late approve/deny/defer is meaningless (those are refused on a
+   * caller-settled entry). The record stays so a client still showing the banner
+   * can DISMISS it — the one action that drops it — and so the deferral is not
+   * silently forgotten while a banner is on screen. Never throws; never needs
+   * the renderer.
    */
   const deferOnExpiry = (entry: PendingEntry): void => {
     disarm(entry);
-    pending.delete(entry.request.requestId);
-    resolvedIds.add(entry.request.requestId);
     const request = entry.request;
+    // Keep the request pending as a deferred record (stage 2b fix 3), marked
+    // caller-settled: the caller below is resolved with `defer`, and only
+    // `dismiss` may still act on this entry.
+    entry.request = { ...request, deferred: true };
+    entry.callerSettled = true;
     const decision: ApprovalDecision = {
       requestId: request.requestId,
       decision: 'defer',
@@ -381,6 +414,10 @@ export function createApprovals(options: ApprovalsOptions): Approvals {
       ...(request.justification !== undefined ? { justification: request.justification } : {}),
     };
     options.emit(request.chatId, event);
+    // Re-announce the request as deferred so a client still showing the banner
+    // learns the deferral landed and switches to the dismiss-only banner (the
+    // same `approval-requested` re-emit a pause/resume/deferral already uses).
+    announce(entry);
     entry.resolve(decision);
   };
 
@@ -492,6 +529,19 @@ export function createApprovals(options: ApprovalsOptions): Approvals {
           message: 'The requesting agent cannot decide its own approval request',
         };
       }
+      // Stage 2b fix 3 (decision 009): a request whose caller already resolved —
+      // only expiry does this — is a RECORD, not a permission still to be given.
+      // The tool call already returned to the model, so approve/deny/defer would
+      // be meaningless or dangerous; the only action left is `dismiss`, which
+      // drops the record. Refuse everything else with a clean, honest result.
+      if (entry.callerSettled === true && decision !== 'dismiss') {
+        return {
+          ok: false,
+          reason: 'not-allowed',
+          message:
+            'This request was deferred and the tool call has already returned to the model; dismiss it instead',
+        };
+      }
       // `defer` leaves the request pending (DESIGN.md section 7: expiry and
       // defer both DEFER, never deny). The caller still learns the decision.
       //
@@ -521,6 +571,21 @@ export function createApprovals(options: ApprovalsOptions): Approvals {
           },
         };
       }
+      // Stage 2b fix 3 (decision 009): `dismiss` drops an already-deferred
+      // request. The core resolves the caller (if it is still waiting — a user
+      // deferral leaves it waiting, an expiry already resolved it, and a second
+      // resolve is a no-op) and forgets the request, so no late approval can ever
+      // land and no zombie pending request survives. The caller receives an
+      // honest "not run" outcome it can turn into the tool's output.
+      if (decision === 'dismiss') {
+        const approvalDecision: ApprovalDecision = {
+          requestId,
+          decision: 'dismiss',
+          ...(note !== undefined ? { note } : {}),
+        };
+        resolveAndForget(requestId, approvalDecision);
+        return { ok: true, resolution: { request: entry.request, decision: approvalDecision } };
+      }
       const approvalDecision: ApprovalDecision = {
         requestId,
         decision,
@@ -533,6 +598,9 @@ export function createApprovals(options: ApprovalsOptions): Approvals {
     pauseTimer(requestId) {
       const entry = pending.get(requestId);
       if (!entry) return timerError(requestId);
+      // Stage 2b fix 3: a caller-settled record (expired) has no live countdown
+      // to pause — only `dismiss` may act on it. Nothing changes; not an error.
+      if (entry.callerSettled === true) return { ok: true };
       // Already paused, or no deadline to pause: nothing changes, and that is
       // not an error — the command is idempotent by design.
       if (entry.request.timerPaused || entry.request.expiresAt === null) return { ok: true };
@@ -548,6 +616,9 @@ export function createApprovals(options: ApprovalsOptions): Approvals {
     resumeTimer(requestId) {
       const entry = pending.get(requestId);
       if (!entry) return timerError(requestId);
+      // Stage 2b fix 3: a caller-settled record (expired) has no countdown to
+      // resume — only `dismiss` may act on it. Nothing changes; not an error.
+      if (entry.callerSettled === true) return { ok: true };
       // Not paused, or no deadline to resume: nothing changes, not an error.
       if (!entry.request.timerPaused || entry.remainingWhenPaused === undefined)
         return { ok: true };

@@ -147,6 +147,30 @@ describe('defineTool / tools.run — the DESIGN.md §6 order', () => {
     expect(result.output).toContain('never mind');
   });
 
+  /**
+   * Stage 2b fix 3 (decision 009): a deferred request dismissed by the user makes
+   * the CORE drop it, so the waiting call resolves with an honest "not run"
+   * result and the tool never runs. This is the user-defer path, where the
+   * caller is still waiting when the dismiss lands.
+   */
+  it('2c-bis. a dismissed deferred call reports "not run" and never runs', async () => {
+    const { registry, approvals } = setup([echoTool()]);
+    // Defer it (the call keeps waiting)...
+    const running = registry.run(call('echo', '{"text":"hi"}'), new AbortController().signal);
+    approvals.answer('approval-1', 'user', 'defer', 'think about it');
+
+    // ...then dismiss: the core drops the request and resolves the caller.
+    approvals.answer('approval-1', 'user', 'dismiss');
+
+    const result = await running;
+    expect(result.status).toBe('not-run');
+    expect(result.output).toContain('Not run');
+    expect(result.output).toContain('dismissed');
+    // The request is gone: no zombie pending request survives.
+    expect(approvals.isPending('approval-1')).toBe(false);
+    expect(approvals.pending()).toHaveLength(0);
+  });
+
   it('2d. expiry defers: the call reports pending, never denied', async () => {
     // A registry with a real timer: the request expires on its own and the
     // core defers it (DESIGN.md §7). The tool path must report the deferral.

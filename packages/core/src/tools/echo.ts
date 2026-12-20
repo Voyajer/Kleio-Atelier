@@ -27,8 +27,12 @@ export interface EchoToolOptions {
 }
 
 export interface EchoToolResult {
-  /** What happened to the request. */
-  status: 'approved' | 'denied' | 'deferred-pending' | 'cancelled';
+  /**
+   * What happened to the request. `dismissed` (stage 2b fix 3) means the request
+   * was deferred and the user dismissed it: the core dropped it and the action
+   * did not run.
+   */
+  status: 'approved' | 'denied' | 'deferred-pending' | 'cancelled' | 'dismissed';
   /** The echoed text, present only when approved. */
   output?: string;
   /** The note that came with the decision, when there was one. */
@@ -102,6 +106,14 @@ export function createEchoTool(options: EchoToolOptions): EchoTool {
           // have an answer.
           return {
             status: 'deferred-pending',
+            ...(decision.note !== undefined ? { note: decision.note } : {}),
+            requestId: decision.requestId,
+          };
+        case 'dismiss':
+          // Stage 2b fix 3 (decision 009): the request was deferred and the user
+          // dismissed it. The core dropped it, so the action did not run.
+          return {
+            status: 'dismissed',
             ...(decision.note !== undefined ? { note: decision.note } : {}),
             requestId: decision.requestId,
           };

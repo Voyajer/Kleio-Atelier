@@ -346,6 +346,19 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
             requestId: decision.requestId,
           };
         }
+        if (decision.decision === 'dismiss') {
+          // Stage 2b fix 3 (decision 009): the request was deferred and the user
+          // dismissed it. The core dropped it, so the call does NOT run — this is
+          // the honest "not run" outcome the caller receives. The text says what
+          // happened and what to do next, so the model can decide to ask again.
+          log(`tools.run: ${call.name} dismissed (not run)`);
+          return {
+            ...base,
+            status: 'not-run',
+            output: `Not run: the user dismissed this deferred request. Ask the agent to try again if you still want this action.`,
+            requestId: decision.requestId,
+          };
+        }
         // approve: fall through and run, exactly as shown.
         approveNote = decision.note;
         log(`tools.run: ${call.name} approved by the user`);

@@ -14,7 +14,7 @@ export interface ChatViewProps {
   /** Stage 2a: answer a pending approval request. */
   onAnswerApproval: (
     requestId: string,
-    decision: 'approve' | 'deny' | 'defer',
+    decision: 'approve' | 'deny' | 'defer' | 'dismiss',
     note?: string,
   ) => void;
   /** Stage 2a: update the note draft for a pending approval. */
