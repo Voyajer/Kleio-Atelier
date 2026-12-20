@@ -48,7 +48,9 @@ async function collect(client: ModelClient, signal: AbortSignal): Promise<string
     // the tool-call tests below assert on chunks directly — but the helper
     // must still typecheck against the extended `StreamChunk` union.
     const value = step.value;
-    out.push(value.kind === 'tool-call' ? `tool-call:${value.name}` : `${value.kind}:${value.text}`);
+    out.push(
+      value.kind === 'tool-call' ? `tool-call:${value.name}` : `${value.kind}:${value.text}`,
+    );
   }
   return out;
 }

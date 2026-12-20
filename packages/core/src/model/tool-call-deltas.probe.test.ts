@@ -20,10 +20,7 @@ function sseFetch(sse: string) {
 
 /** Drain a stream and collect every chunk it yields. */
 async function drain(client: ModelClient, signal = new AbortController().signal) {
-  const stream = client.stream(
-    { messages: [{ role: 'user', content: 'hi' }], model: 'm' },
-    signal,
-  );
+  const stream = client.stream({ messages: [{ role: 'user', content: 'hi' }], model: 'm' }, signal);
   const chunks: StreamChunk[] = [];
   for (;;) {
     const step = await stream.next();
