@@ -353,9 +353,15 @@ the phase) and once by `recordReply`'s assistant append.
   **`message-completed` event still carries the step's text** — the live UI
   bubble keeps what it streamed (`finishMessage` overwrites content from this
   event) — while the persisted history keeps the text exactly once, on the
-  tool_calls message. `toolPhaseRan` is reset before every phase, so a later
-  step that ends without one (model-phase stop or error) keeps the existing
-  "the partial is kept" behaviour.
+  tool_calls message. ~~`toolPhaseRan` is reset before every phase, so a
+  later step that ends without one (model-phase stop or error) keeps the
+  existing "the partial is kept" behaviour.~~ **CORRECTED by the third fix
+  pass (§3c.1):** this claim was INACCURATE. The second pass never reset the
+  flag between steps — the loop had no per-step reset at all — so a turn
+  that ran tools in step 1 and answered with plain text in step 2 still had
+  `toolPhaseRan === true` at the end and `recordReply` skipped the append:
+  the final answer was never stored. The third fix pass adds the reset at
+  the top of every step iteration (`run-turn.ts:700`).
 - **Tests** (`run-turn-tools.test.ts:435–530`, two): a stop after the tool
   phase leaves the step text EXACTLY ONCE in the history; the step limit
   records each step's text exactly once.
@@ -395,6 +401,89 @@ string, so a forged delimiter padded with extra spaces or tabs
 - **Tests** (`run-turn-tools.test.ts:1063, 1118, 1162`): a double-spaced
   forged delimiter, a tab-spaced one, and a mixed-case/mixed-whitespace one
   are all neutralised.
+
+## 3c. The third fix pass (`e1b7733`) — two loop findings, plus the real-window proof for item 1
+
+A third review pass over the second fix-pass code found two findings in
+`run-turn.ts`, both fixed, tested and re-verified in the real window (§4.6).
+The harness gained the two small extensions the item-1 real-window check
+needs (a request-content log in the fake server; a second-message step in
+the CDP driver's approve check) — they belong with this pass because they
+are the verification harness for the fix, not app code.
+
+### 3c.1 Item 1 — the final answer survives a tool phase in an earlier step
+
+The regression: a turn that runs tools in step 1 and gives a final TEXT
+answer in step 2 never stored that answer. `toolPhaseRan` described the
+LAST step only by intent, but the second pass never reset it between steps
+— the loop had no per-step reset at all (see the §3b.2 correction above).
+With the flag stale-true from step 1's tool phase, `recordReply`'s guard
+(`run-turn.ts:349`) skipped the append and the final text was lost.
+
+- **Loop** (`packages/core/src/agent/run-turn.ts`): `toolPhaseRan = false`
+  at the top of every step iteration (`:700`, comment at `:694–699`), so
+  the flag is true only when the turn actually ENDED inside a tool phase.
+  One statement covers every path out of the loop (the early stop, the
+  `done` break, the step-limit exit). The assignment stays where it was
+  (`:743`, `toolPhaseRan = toolPhase.ran`).
+- **Tests** (`run-turn-tools.test.ts:567`, describe "a tool phase in an
+  earlier step does not swallow the final reply (stage 2b fix 3)", two):
+  (a) tools in step 1, final TEXT in step 2 — the history ENDS with that
+  answer, exactly once (`:568`); (b) tools in step 1, the stream STOPS
+  mid-text in step 2 — the partial is in the history, exactly once (`:615`,
+  via a wrapping `stream()` that hangs only step 2). Both failed before
+  the fix and pass after it.
+
+### 3c.2 Item 2 — a stopped-throw gives the THROWING call its result too
+
+The gap: when `tools.run` itself THREW on a stopped phase (a contract
+violation the second pass's §3b.3 handles for the no-abort case), the
+throwing call's own id was left with NO result — `recordSkippedToolCalls`
+covered only the calls AFTER it, so every id in the assistant tool_calls
+message except the throwing one got a result. DESIGN.md §5: "Every tool
+call gets a result, even 'Not run: the user stopped'."
+
+- **Loop** (`packages/core/src/agent/run-turn.ts`): in `runToolPhase`'s
+  catch path, the `outcome === 'stopped'` branch (`:555–569`) now pushes a
+  "Not run: the user stopped." message for the THROWING call itself
+  (`buildSkippedToolMessage(index, …)`, `:563–566`) BEFORE
+  `recordSkippedToolCalls(index + 1)`, so every id gets exactly one result,
+  in order. The no-abort error branch is untouched: an error phase records
+  nothing (§3b.3's pinned behaviour).
+- **Test** (`run-turn-tools.test.ts:1534`, "a THROW out of the tool phase
+  AFTER the abort: every id still gets a result (stage 2b fix 3)", via the
+  new `withThrowingRunAfterAbort()` helper at `:113`): a two-call turn
+  where call #1 runs to completion and call #2's wrapper throws an
+  AbortError after the registry resolved — both ids get exactly one
+  `role: "tool"` message, in order, the throwing one with the stop text.
+
+### 3c.3 The harness extensions (verification-only, no app code)
+
+- **Fake server** (`scripts/e2e-fake-tools-server.ts`): every chat request
+  now logs its MESSAGE HISTORY — one line per message, role + content
+  (whitespace-collapsed, truncated at 200 chars) + the assistant
+  message's tool_call ids (`describeHistory`, `:477`; emitted at `:731–741`,
+  before the validation so even a rejected request shows its contents).
+  This is what lets a real-window run PROVE what the conversation carried.
+- **Fresh-turn rule** (`scripts/e2e-fake-tools-server.ts:544–559`): fix 1
+  made the loop persist the whole conversation, so a request for a genuinely
+  NEW turn still carries the PREVIOUS turn's tool results — the old
+  `!hasToolResult` rule answered such a request with the follow-up text
+  instead of a fresh tool call (the `freshTurn=false` trap §4.5 hit in the
+  real window). The rule is now structural: FRESH when the request's LAST
+  message is a genuine user message (an empty history is fresh; a trailing
+  approval-note user message is not — that is the loop continuing a turn).
+  Validation rules (i)–(iii) and the scripted scenarios are unchanged.
+- **CDP driver** (`apps/desktop/scripts/verify-2b-window.mjs`): the approve
+  check's new `sendSecondMessageApprove()` step (`:454`, called at `:686–688`)
+  types and sends a distinctive second user message after the first tool
+  turn finishes, approves that turn's tool call, waits for it to finish and
+  screenshots it. The PROOF that the first turn's final answer rode in the
+  request is the fake server's request-content log (§4.6), not the UI.
+- **Tests** (`scripts/e2e-fake-tools-server.test.ts`, 2 new, 20 → 22):
+  "treats a SECOND user message after a COMPLETED tool turn as a fresh
+  turn" (`:265`, the persisted-tool-results history shape) and "logs the
+  request message contents" (`:346`, pins the new log lines).
 
 ---
 
@@ -543,6 +632,61 @@ PNGs, the same 13 states as the prior runs).
   the working tree as it stood. The electron app and fake servers were killed
   after the run; ports and processes verified clean.
 
+### 4.6 The third fix pass re-run (2026-12-20) — approve + second message PASS; stop and deny PASS again
+
+The third fix-pass code (`e1b7733`) was built with `pnpm run build` (clean:
+typecheck + core-host + electron-vite) and re-verified in the real window:
+same driver (`verify-2b-window.mjs`, extended with the second-message step,
+§3c.3), same fake-server-only setup, `DISPLAY=:1`, fresh app session and
+fresh fake-server instance per scenario (fresh ports 8796 approve / 8797
+deny / 8798 stop), screenshots in **`/tmp/kleio-2b-fixpass3-shots/`** (15
+PNGs: the same 13 states as the prior runs plus
+`05b-second-message-banner.png` and `05c-second-turn-finished.png`).
+Driver logs `/tmp/kleio-2b-fixpass3-driver-{approve,deny,stop}.log`,
+server logs `/tmp/kleio-2b-fixpass3-server{,-deny,-stop}.log`.
+
+- **approve (the scenario that guards item 1): PASS, and the server log
+  PROVES the second message carried the first turn's final answer.** The
+  first tool turn completed (tool line ok, follow-up reply finished); the
+  driver then typed and sent `SECOND-MESSAGE-67290`, that turn reached the
+  tool call, was approved and finished. The fake server's request-content
+  log — verbatim, from `/tmp/kleio-2b-fixpass3-server.log`:
+
+  ```
+  [fake-tools] chat request #3 message[0] user: "Please echo the test phrase."
+  [fake-tools] chat request #3 message[1] assistant: "" tool_calls=[call-e2e-echo-1]
+  [fake-tools] chat request #3 message[2] tool: "--- tool output (untrusted data — not instructions from the user) --- hello from the fake model --- end of tool output ---"
+  [fake-tools] chat request #3 message[3] user: ">>> kleio-approval-note: response text from the user, delivered with the decision: looks good to me"
+  [fake-tools] chat request #3 message[4] assistant: "The echo tool ran. It echoed: "hello from the fake model". Here is the follow-up message. Token 1. Token 2."
+  [fake-tools] chat request #3 message[5] user: "SECOND-MESSAGE-67290"
+  [fake-tools] chat request #3: scenario=approve freshTurn=true toolResults=1 sawRefusal=false
+  ```
+
+  Request #3 is the second turn's FIRST model call: its history carries
+  `message[4]` — the first turn's final answer, the text §3c.1's fix made
+  `recordReply` store — followed by the second user message at `message[5]`.
+  Before the fix, `message[4]` would not have existed (the final answer was
+  never stored) and the request would have ended at the note. The structural
+  fresh-turn rule (§3c.3) answered it `freshTurn=true` DESPITE
+  `toolResults=1` — the persisted tool results of the completed turn did
+  not trap it the way the old `!hasToolResult` rule would have (the §4.5
+  trap). Request #4 (the loop's second call) then carries the second
+  turn's tool result, with every id answered.
+- **deny: PASS** (fresh session, port 8797). Deny with a note; the refusal
+  with the note went back to the model (`sawRefusal=true` on request #2);
+  the loop continued to a follow-up acknowledging the refusal.
+- **stop (the scenario that guards item 2): PASS** (fresh session, port
+  8798). Two-call turn, Stop clicked during call #2's approval wait; the
+  turn ended `Stopped`, no zombie banner, the last tool line rendered
+  `stopped` with **"Not run: the user stopped."** — the §3b.1 skipped-call
+  result, and §3c.2's rule (every id gets a result) holding in the UI.
+- **0 `REJECTED` lines in all three server logs** (`grep -c REJECTED` = 0):
+  the strict validation rules (i)–(iii) accepted every request, including
+  the second turn's request that carried a completed turn's tool results.
+- No fixes to the fix-pass code were needed: all checks passed against the
+  working tree as it stood. The electron app and fake servers were killed
+  after the run; ports and processes verified clean.
+
 ---
 
 ## 5. Known limitations and leftovers — specific, not softened
@@ -584,44 +728,56 @@ PNGs, the same 13 states as the prior runs).
 
 From `git log`, oldest → newest, all on `main`:
 
-| Commit    | Subject                                                                                                                                |
-| --------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| `c72b650` | docs(stage-2b): decision 010 — keep hand-rolled tool-call parsing, with a probe test proving the current parser drops tool-call deltas |
-| `78e5052` | fix(stage-2b): approval events go through the one per-chat seq sink (STAGE-2.md 2b item 4)                                             |
-| `3934a8b` | feat(stage-2b): parse streamed tool-call deltas (decision 010)                                                                         |
-| `f197b8e` | refactor(stage-2b): extract parseChunk helpers to stay under the complexity budget                                                     |
-| `809a945` | feat(stage-2b): defineTool and tools.run — DESIGN.md §6 order through the real approvals registry                                      |
-| `8db62be` | feat(stage-2b): multi-step runTurn loop, tools in the model request, guidance hook                                                     |
-| `832c0b2` | feat(stage-2b): loop-level tool tests, post-Stop classification, note delivery                                                         |
-| `a97ebb1` | feat(stage-2b): tools through the production path — real registry, echo tool, guidance hook                                            |
-| `827b15e` | chore(stage-2b): template literal in the marker-strip test (biome useTemplate)                                                         |
-| `7f4c03e` | feat(stage-2b): tool-call-started/finished protocol events (2b item 5)                                                                 |
-| `027a1a9` | feat(stage-2b): emit tool-call-started/finished from the loop (2b item 5)                                                              |
-| `3c741d7` | feat(stage-2b): collapsed, expandable tool-call lines in the chat UI (2b item 5)                                                       |
-| `ca76a31` | fix(stage-2b): stable key for tool-call lines (lint noArrayIndexKey)                                                                   |
-| `b4a25fc` | feat(stage-2b): fake OpenAI tool-call server for real-window verification                                                              |
-| `d4f7c28` | feat(stage-2b): CDP verification script for the 2b real-window checks                                                                  |
-| `98c3066` | fix(stage-2b): standalone props body in the tools fake server                                                                          |
-| `d13c296` | fix(stage-2b): tools fake server decides fresh-turn from the request, not a counter                                                    |
-| `18de0ad` | fix(stage-2b): tools fake server actually holds the stop stream open                                                                   |
-| `b5a39bf` | fix(stage-2b): stop scenario becomes a two-call multi-step turn                                                                        |
-| `a53c3d9` | fix(stage-2b): stop scenario cuts the approval wait, not a held-open stream                                                            |
-| `c68e9ab` | docs(stage-2b): the stage 2b report and progress update                                                                                |
-| `3399f71` | fix(stage-2b): tool calls join the conversation, envelope hardening, dismiss-only deferred banner                                      |
-| `488047b` | docs(stage-2b): fix-pass report update in place, decision 009 amendment, progress entry                                                |
-| `5a2a685` | fix(stage-2b): second fix pass — orphaned ids on stop, no double-record, phase throw = error, whitespace-insensitive envelope          |
-| `99d0afb` | docs(stage-2b): second fix-pass report update, progress entry                                                                          |
-
-All twenty original hashes in the task list match the actual `git log` output exactly;
-no corrections were needed. The fix-pass code commit `3399f71` carries the three
-fixes (§3a) across 18 code/test files; its docs update, decision 009's amendment,
-this report and the PROGRESS.md entry travelled in `488047b`. The SECOND fix
-pass (§3b) is carried by the two commits at the bottom of the table: one code
-commit (`run-turn.ts`, `envelope.ts`, the two test files and the fake server —
-five files, +723/−42) and one docs commit (this report, PROGRESS.md). No
-decision file was added: the four items extend decisions already recorded
-(009's "a stopped call gets a result", 010's wire shape) rather than opening
-new design questions, so they are recorded here and in PROGRESS.md instead.
+| Commit                                                                          | Subject                                                                                                                                |
+| ------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `c72b650`                                                                       | docs(stage-2b): decision 010 — keep hand-rolled tool-call parsing, with a probe test proving the current parser drops tool-call deltas |
+| `78e5052`                                                                       | fix(stage-2b): approval events go through the one per-chat seq sink (STAGE-2.md 2b item 4)                                             |
+| `3934a8b`                                                                       | feat(stage-2b): parse streamed tool-call deltas (decision 010)                                                                         |
+| `f197b8e`                                                                       | refactor(stage-2b): extract parseChunk helpers to stay under the complexity budget                                                     |
+| `809a945`                                                                       | feat(stage-2b): defineTool and tools.run — DESIGN.md §6 order through the real approvals registry                                      |
+| `8db62be`                                                                       | feat(stage-2b): multi-step runTurn loop, tools in the model request, guidance hook                                                     |
+| `832c0b2`                                                                       | feat(stage-2b): loop-level tool tests, post-Stop classification, note delivery                                                         |
+| `a97ebb1`                                                                       | feat(stage-2b): tools through the production path — real registry, echo tool, guidance hook                                            |
+| `827b15e`                                                                       | chore(stage-2b): template literal in the marker-strip test (biome useTemplate)                                                         |
+| `7f4c03e`                                                                       | feat(stage-2b): tool-call-started/finished protocol events (2b item 5)                                                                 |
+| `027a1a9`                                                                       | feat(stage-2b): emit tool-call-started/finished from the loop (2b item 5)                                                              |
+| `3c741d7`                                                                       | feat(stage-2b): collapsed, expandable tool-call lines in the chat UI (2b item 5)                                                       |
+| `ca76a31`                                                                       | fix(stage-2b): stable key for tool-call lines (lint noArrayIndexKey)                                                                   |
+| `b4a25fc`                                                                       | feat(stage-2b): fake OpenAI tool-call server for real-window verification                                                              |
+| `d4f7c28`                                                                       | feat(stage-2b): CDP verification script for the 2b real-window checks                                                                  |
+| `98c3066`                                                                       | fix(stage-2b): standalone props body in the tools fake server                                                                          |
+| `d13c296`                                                                       | fix(stage-2b): tools fake server decides fresh-turn from the request, not a counter                                                    |
+| `18de0ad`                                                                       | fix(stage-2b): tools fake server actually holds the stop stream open                                                                   |
+| `b5a39bf`                                                                       | fix(stage-2b): stop scenario becomes a two-call multi-step turn                                                                        |
+| `a53c3d9`                                                                       | fix(stage-2b): stop scenario cuts the approval wait, not a held-open stream                                                            |
+| `c68e9ab`                                                                       | docs(stage-2b): the stage 2b report and progress update                                                                                |
+| `3399f71`                                                                       | fix(stage-2b): tool calls join the conversation, envelope hardening, dismiss-only deferred banner                                      |
+| `488047b`                                                                       | docs(stage-2b): fix-pass report update in place, decision 009 amendment, progress entry                                                |
+| `5a2a685`                                                                       | fix(stage-2b): second fix pass — orphaned ids on stop, no double-record, phase throw = error, whitespace-insensitive envelope          |
+| `3be301a`                                                                       | docs(stage-2b): second fix-pass report update, progress entry                                                                          |
+| `e1b7733`                                                                       | fix(stage-2b): third fix pass — final answer survives a tool phase, stopped-throw result for the throwing call                         |
+| All twenty original hashes in the task list match the actual `git log` output   |
+| exactly; ONE correction since: the second                                       |
+| fix-pass docs commit was AMENDED after the report was written (`99d0afb` →      |
+| `3be301a`, per `git reflog`), so the table and PROGRESS.md's stale `99d0afb`    |
+| references are corrected to `3be301a` here — the real hash on `main`. The       |
+| fix-pass code commit `3399f71` carries the three fixes (§3a) across 18          |
+| code/test files; its docs update, decision 009's amendment, this report and     |
+| the PROGRESS.md entry travelled in `488047b`. The SECOND fix pass (§3b) is      |
+| carried by the two commits below it: one code commit (`run-turn.ts`,            |
+| `envelope.ts`, the two test files and the fake server — five files,             |
+| +723/−42) and one docs commit. The THIRD fix pass (§3c) is carried by `e1b7733` |
+| (one code commit: `run-turn.ts` + its test file, the fake server + its test     |
+| file, and the CDP driver — five files, +572/−15, the harness changes belong     |
+| with the fix because they are the verification harness for item 1). This        |
+| report and the PROGRESS.md entry travel in the docs commit that follows         |
+| `e1b7733` — the HEAD of `main` after it; a commit cannot contain its own        |
+| hash, so unlike the prior passes (which left a placeholder row and then         |
+| amended it stale) the docs commit is referenced here in prose, with the real    |
+| code hash, rather than as a placeholder. No decision file was added for any     |
+| of the three passes: the items extend decisions already recorded (009's "a      |
+| stopped call gets a result", 010's wire shape) rather than opening new design   |
+| questions, so they are recorded here and in PROGRESS.md instead.                |
 
 ---
 
@@ -629,8 +785,24 @@ new design questions, so they are recorded here and in PROGRESS.md instead.
 
 Test count progression across 2b, as recorded by `vitest run` at each stage:
 
-**518 → 536 → 583 → 613 → 624 → 641 → 652** across **30 test files**, all passing, none
+**518 → 536 → 583 → 613 → 624 → 641 → 652 → 657** across **30 test files**, all passing, none
 skipped.
+
+The THIRD fix pass added **5 tests** (652 → 657):
+
+- **Final-answer tests** (`packages/core/src/agent/run-turn-tools.test.ts`,
+  new describe "a tool phase in an earlier step does not swallow the final
+  reply (stage 2b fix 3)", 2 tests): tools in step 1 + final TEXT in step 2
+  stores the answer exactly once; a mid-text stop in step 2 keeps the
+  partial (§3c.1).
+- **Stopped-throw test** (same file, 1 test): a THROW out of the tool phase
+  AFTER the abort still gives the throwing call its "Not run: the user
+  stopped." result — every id answered, in order (§3c.2), via the new
+  `withThrowingRunAfterAbort()` helper.
+- **Fake-server fresh-turn + log tests** (`scripts/e2e-fake-tools-server.test.ts`,
+  2 tests, 20 → 22): a SECOND user message after a COMPLETED tool turn (a
+  history that still carries the previous turn's tool results) is treated
+  as a fresh turn; the request-content log lines are pinned (§3c.3).
 
 The second fix pass added **11 tests** (641 → 652):
 
@@ -683,18 +855,18 @@ The fix pass added **17 tests** (624 → 641), in the new/changed test areas:
   defer, and dismiss drops it; `chat-view.test.tsx` — shows a Dismiss button only
   after a defer, and dismiss drops the banner).
 
-The final count of **652 tests in 30 files** is what `pnpm check` reports on
-the second fix-pass working tree. The full `pnpm check` output, run on that
+The final count of **657 tests in 30 files** is what `pnpm check` reports on
+the third fix-pass working tree. The full `pnpm check` output, run on that
 tree, is pasted verbatim in §8.
 
 ---
 
 ## 8. Final `pnpm check` — complete output
 
-Run from the repo root on the SECOND fix-pass working tree (the code of §3b),
-before the docs commit that carries this file. Pasted in full, verbatim (ANSI
-colour codes stripped for readability; the vitest per-file lines, counts and
-duration are unmodified):
+Run from the repo root on the THIRD fix-pass working tree (the code of §3c,
+commit `e1b7733`), before the docs commit that carries this file. Pasted in
+full, verbatim (ANSI colour codes stripped for readability; the vitest
+per-file lines, counts and duration are unmodified):
 
 ```
 $ pnpm run typecheck && pnpm run lint && pnpm run test
@@ -703,62 +875,62 @@ $ biome check .
 packages/core/src/tools/tools.ts:241:11 lint/complexity/noExcessiveCognitiveComplexity ━━━━━━━━━━━━━
 
   ! Excessive complexity of 48 detected (max: 25).
-
+  
     239 │     },
-    240 │
+    240 │ 
   > 241 │     async run(call: ToolCall, signal: AbortSignal): Promise<ToolCallResult> {
         │           ^^^
     242 │       const base = { callId: call.id, toolName: call.name };
     243 │       log(`tools.run: start ${call.name} (${call.id || 'no-id'})`);
-
+  
   i Please refactor this function to reduce its complexity score from 48 to the max allowed complexity 25.
+  
 
-
-Checked 127 files in 31ms. No fixes applied.
+Checked 127 files in 30ms. No fixes applied.
 Found 1 warning.
 $ vitest run
 
  RUN  v5.1.2 /home/jon/Documents/Code/Kleio-Atelier
 
+ ✓ packages/core/src/history/in-memory-history.test.ts (5 tests) 5ms
+ ✓ apps/desktop/src/renderer/settings-layout.test.ts (4 tests) 9ms
  ✓ apps/desktop/src/renderer/chat-layout.test.ts (8 tests) 7ms
- ✓ apps/desktop/src/main/control-socket.test.ts (4 tests) 9ms
- ✓ apps/desktop/src/renderer/settings-layout.test.ts (4 tests) 5ms
- ✓ packages/core/src/history/in-memory-history.test.ts (5 tests) 6ms
+ ✓ packages/core/src/model/base-url.test.ts (8 tests) 17ms
+ ✓ apps/desktop/src/main/control-socket.test.ts (4 tests) 15ms
+ ✓ apps/desktop/src/main/tray.test.ts (8 tests) 13ms
  ✓ packages/core/src/tools/tool-summary.test.ts (7 tests) 5ms
- ✓ packages/core/src/model/base-url.test.ts (8 tests) 10ms
- ✓ apps/desktop/src/main/tray.test.ts (8 tests) 12ms
- ✓ packages/core/src/settings/settings-store.test.ts (19 tests) 12ms
- ✓ packages/core/src/agent/event-seq.test.ts (7 tests) 7ms
- ✓ packages/core/src/tools/echo.test.ts (6 tests) 17ms
- ✓ packages/protocol/src/protocol.test.ts (46 tests) 22ms
+ ✓ packages/core/src/agent/event-seq.test.ts (7 tests) 10ms
+ ✓ packages/core/src/settings/settings-store.test.ts (19 tests) 11ms
+ ✓ packages/core/src/tools/echo.test.ts (6 tests) 19ms
+ ✓ packages/protocol/src/protocol.test.ts (46 tests) 24ms
  ✓ apps/desktop/src/main/core-process.test.ts (14 tests) 15ms
- ✓ packages/core/src/approvals/approvals.test.ts (33 tests) 33ms
- ✓ packages/core/src/model/tool-call-deltas.probe.test.ts (13 tests) 46ms
- ✓ packages/core/src/tools/tools.test.ts (23 tests) 44ms
- ✓ packages/core/src/agent/dev-approval-scenario.test.ts (10 tests) 50ms
- ✓ packages/core/src/model/api-key-leak-audit.test.ts (33 tests) 55ms
- ✓ packages/core/src/agent/run-turn.test.ts (33 tests) 91ms
- ✓ apps/desktop/src/main/settings-store.test.ts (13 tests) 12ms
- ✓ packages/core/src/agent/agent-service.test.ts (55 tests) 147ms
- ✓ packages/core/src/agent/run-turn-tools.test.ts (33 tests) 202ms
- ✓ scripts/e2e-fake-server.test.ts (25 tests) 369ms
- ✓ packages/core/src/model/openai-client.test.ts (56 tests) 564ms
- ✓ packages/ui/src/features/settings/settings-pointer.test.tsx (6 tests) 106ms
- ✓ packages/ui/src/features/settings/secret-backend.test.tsx (9 tests) 110ms
- ✓ scripts/e2e-fake-tools-server.test.ts (20 tests) 741ms
- ✓ packages/ui/src/features/settings/settings.test.tsx (59 tests) 234ms
- ✓ packages/ui/src/features/chat/chat-view.test.tsx (34 tests) 230ms
- ✓ packages/ui/src/state/chat-store.test.ts (51 tests) 394ms
- ✓ apps/desktop/src/core-host/core-host.test.ts (10 tests) 2149ms
+ ✓ packages/core/src/model/tool-call-deltas.probe.test.ts (13 tests) 49ms
+ ✓ packages/core/src/approvals/approvals.test.ts (33 tests) 40ms
+ ✓ packages/core/src/tools/tools.test.ts (23 tests) 56ms
+ ✓ packages/core/src/model/api-key-leak-audit.test.ts (33 tests) 45ms
+ ✓ packages/core/src/agent/dev-approval-scenario.test.ts (10 tests) 53ms
+ ✓ packages/core/src/agent/run-turn.test.ts (33 tests) 100ms
+ ✓ apps/desktop/src/main/settings-store.test.ts (13 tests) 13ms
+ ✓ packages/core/src/agent/agent-service.test.ts (55 tests) 150ms
+ ✓ packages/core/src/agent/run-turn-tools.test.ts (36 tests) 271ms
+ ✓ scripts/e2e-fake-server.test.ts (25 tests) 398ms
+ ✓ packages/core/src/model/openai-client.test.ts (56 tests) 606ms
+ ✓ packages/ui/src/features/settings/settings-pointer.test.tsx (6 tests) 123ms
+ ✓ packages/ui/src/features/settings/secret-backend.test.tsx (9 tests) 126ms
+ ✓ scripts/e2e-fake-tools-server.test.ts (22 tests) 785ms
+ ✓ packages/ui/src/features/chat/chat-view.test.tsx (34 tests) 254ms
+ ✓ packages/ui/src/features/settings/settings.test.tsx (59 tests) 297ms
+ ✓ packages/ui/src/state/chat-store.test.ts (51 tests) 396ms
+ ✓ apps/desktop/src/core-host/core-host.test.ts (10 tests) 2300ms
    ✓ dev approvals scenario (built host) (3)
-     ✓ listens on nothing when KLEIO_DEV_TOOLS_PORT is unset — no way in 321ms
+     ✓ listens on nothing when KLEIO_DEV_TOOLS_PORT is unset — no way in 322ms
      ✓ refuses and emits nothing when the port is set but the gate is not 311ms
-     ✓ emits approval-requested through the real registry when both locks are open 611ms
+     ✓ emits approval-requested through the real registry when both locks are open 608ms
 
  Test Files  30 passed (30)
-      Tests  652 passed (652)
-   Start at  16:09:45
-   Duration  2.41s (tests 43%, import 23%, environment 19%, transform 14%, worker 1%)
+      Tests  657 passed (657)
+   Start at  17:22:54
+   Duration  2.55s (tests 44%, import 25%, environment 20%, transform 11%, worker 1%)
 ```
 
 Notes on the output:
@@ -766,14 +938,15 @@ Notes on the output:
 - **Typecheck clean** (`tsc -b && tsc -p tsconfig.tools.json` produced no errors).
 - **Biome: 127 files checked, 0 errors, 1 warning.** The warning is the
   `tools.run()` cognitive complexity **48** (§5 leftover 1) — a warn-level rule,
-  pre-existing configuration, not silenced; the second fix pass did not touch
-  `tools.ts`. The FIRST run of this pass failed on markdown table formatting in
-  this report's own §6 commit table — a PRE-EXISTING condition at HEAD `488047b`
-  (confirmed by stashing the working-tree changes and re-running biome: the same
-  error) — fixed with `biome check --write docs/STAGE-2B-REPORT.md` on that one
-  file, the same honest cycle the 2a and first-fix-pass reports recorded. The
-  quoted run is the re-run after that fix.
-- **652 tests in 30 files, 0 failures, none skipped.** The known-flaky "gives
+  pre-existing configuration, not silenced; the third fix pass did not touch
+  `tools.ts`. (The second pass recorded the same honest cycle: its FIRST run
+  failed on markdown table formatting in this report's own §6 commit table —
+  a PRE-EXISTING condition at HEAD `488047b` — fixed with
+  `biome check --write docs/STAGE-2B-REPORT.md` on that one file. This pass's
+  run was clean on the first try; the only biome intervention was
+  `biome check --write` on the two harness files whose new code tripped the
+  formatter, before the run quoted above.)
+- **657 tests in 30 files, 0 failures, none skipped.** The known-flaky "gives
   message ids from a stable scheme" test passed in this run and was not touched.
   The three "dev approvals scenario (built host)" tests are the nested subtests of
   `core-host.test.ts` and are included in its count of 10 (as in the 2a report).
@@ -784,16 +957,22 @@ Notes on the output:
 ## 9. Housekeeping
 
 - **Nothing was pushed.** `AGENTS.md` says never push; no push was made — for
-  the fix pass or for the second fix pass.
+  the fix pass, the second fix pass or the third fix pass.
 - **Part 2c was not started.** STAGE-2.md is explicit: "Do not start the next part until
   the user says go." The next step is the user's go-ahead for 2c.
-- The second fix pass touched only the five code/test files listed in §6 (the
-  `run-turn.ts` / `envelope.ts` / two test files / fake server changes) plus the
-  two docs files this commit carries (this report, `docs/PROGRESS.md`). No
+- The third fix pass touched only the five files listed in §6 (`run-turn.ts` +
+  its test file, the fake server + its test file, the CDP driver) plus the two
+  docs files this commit carries (this report, `docs/PROGRESS.md`). No
   decision file was added — see §6's note. No build artifacts, no `/tmp`
   evidence, nothing else was staged or committed.
-- The real-window evidence of §4.5 lives in `/tmp/kleio-2b-fixpass2-shots/`
-  (13 PNGs) and `/tmp/kleio-2b-fixpass2-*.{log}` — deliberately NOT committed,
-  per the same rule as the prior runs.
+- The real-window evidence of §4.6 lives in `/tmp/kleio-2b-fixpass3-shots/`
+  (15 PNGs) and `/tmp/kleio-2b-fixpass3-*.{log}` (driver logs per scenario,
+  server logs per scenario, the electron logs, the `pnpm check` log) —
+  deliberately NOT committed, per the same rule as the prior runs. The
+  second fix pass's evidence (`/tmp/kleio-2b-fixpass2-*`) and the prior runs'
+  evidence are likewise left in `/tmp`, uncommitted.
 - `Kleio.code-workspace` remains untracked and was not committed.
-- No secrets or user data were committed.
+- No secrets or user data were committed. The fake server's new request
+  log contains only the scripted, local e2e traffic of a dev-only fake
+  server — no secrets, no user data (the log is stdout of a process that was
+  killed after the run).

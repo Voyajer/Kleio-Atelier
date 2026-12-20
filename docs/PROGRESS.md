@@ -2215,7 +2215,8 @@ for one error path, which is now fixed.
     warning, 641 tests in 30 files. Full output in `STAGE-2B-REPORT.md` §8.
   - **Nothing pushed. Part 2c is NOT started.**
 
-- Step 2b-fixpass-2 (2026-12-20, commits `5a2a685` code and `99d0afb` docs):
+- Step 2b-fixpass-2 (2026-12-20, commits `5a2a685` code and `3be301a` docs —
+  the docs commit was amended after writing, `99d0afb` → `3be301a`):
   the four follow-on findings from a second review
   pass over the fix-pass code, fixed, tested and re-verified in the real
   window. Test count ran 641 → **652** across the same 30 files, all passing,
@@ -2274,6 +2275,65 @@ for one error path, which is now fixed.
     formatting in the report's own §6 commit table — pre-existing at HEAD
     `488047b` (confirmed by stashing the working-tree changes); fixed with
     `biome check --write` on that one file and re-run green. Full output in
+    `STAGE-2B-REPORT.md` §8.
+  - **Nothing pushed. Part 2c is NOT started.**
+
+- Step 2b-fixpass-3 (2026-12-20, commits `e1b7733` code and the docs commit
+  that follows it — a commit cannot contain its own hash, so the docs commit
+  is the HEAD of `main` after it): two findings from a third review pass
+  over the second fix-pass code, fixed, tested, plus the real-window proof
+  for item 1. Test count ran 652 → **657** across the same 30 files, all
+  passing, none skipped (run-turn-tools 33 → 36, fake-tools-server 20 → 22).
+  - **Item 1 — the final answer survives a tool phase in an earlier step**:
+    a turn that ran tools in step 1 and gave a final TEXT answer in step 2
+    never stored that answer. `toolPhaseRan` was stale-true from step 1's
+    tool phase, so `recordReply`'s guard skipped the append. The second
+    pass's §3b.2 claim ("reset before every phase") was INACCURATE — the
+    loop had no per-step reset at all — and is corrected in the report.
+    Fix: `toolPhaseRan = false` at the top of every step iteration
+    (`run-turn.ts:700`). Pinned by 2 tests (final answer stored exactly
+    once; a mid-text stop in step 2 keeps the partial).
+  - **Item 2 — a stopped-throw gives the THROWING call its result too**:
+    when `tools.run` threw on a stopped phase, the throwing call's own id
+    was left with NO result (the skipped-call records covered only the
+    calls after it). Fix: the `outcome === 'stopped'` branch of
+    `runToolPhase`'s catch pushes the "Not run: the user stopped." message
+    for the throwing call itself (`run-turn.ts:555–569`) before
+    `recordSkippedToolCalls(index + 1)`. The no-abort error branch is
+    untouched. Pinned by 1 test via the new `withThrowingRunAfterAbort()`
+    helper: every id gets exactly one result, in order.
+  - **Harness (the item-1 real-window proof, verification-only)**: the
+    fake server logs every chat request's MESSAGE HISTORY (one line per
+    message, role + content + tool_call ids, `describeHistory`) and decides
+    fresh-turn STRUCTURALLY — the LAST message is a genuine user message —
+    so a SECOND user message after a completed tool turn (whose history
+    still carries the previous turn's tool results) is answered with a
+    fresh tool call, not the follow-up text (the `freshTurn=false` trap
+    §4.5 hit). The CDP driver's approve check now sends a second message
+    and its turn completes. 2 new fake-server tests (20 → 22).
+  - **No decision file added**: the two items extend decisions already
+    recorded (009's "a stopped call gets a result", 010's wire shape)
+    rather than opening new design questions — recorded in
+    `STAGE-2B-REPORT.md` §3c and §6 instead.
+  - **Real-window re-verification (2026-12-20)**: all three scenarios
+    re-run against the third fix-pass code, built clean (`pnpm run build`).
+    Approve: PASS — and the server log PROVES item 1's real-window half:
+    the second turn's first request carries the first turn's final answer
+    (`chat request #3 message[4] assistant: "The echo tool ran. It echoed:
+    …"`, followed by `message[5] user: "SECOND-MESSAGE-67290"`) and is
+    answered `freshTurn=true` DESPITE `toolResults=1` — the structural
+    rule held where the old `!hasToolResult` rule would have trapped it.
+    Stop: PASS (guards item 2 — tool line `stopped` with "Not run: the
+    user stopped.", no zombie banner). Deny: PASS. **0 `REJECTED` lines in
+    all three server logs.** Evidence: 15 screenshots in
+    `/tmp/kleio-2b-fixpass3-shots/` plus driver logs
+    `/tmp/kleio-2b-fixpass3-driver-{approve,deny,stop}.log` and server logs
+    `/tmp/kleio-2b-fixpass3-server{,-deny,-stop}.log`. No fixes to the
+    fix-pass code were needed; all processes killed afterwards, ports
+    verified clean.
+  - `pnpm run check` green on the working tree: typecheck clean, biome 127
+    files 0 errors / the one pre-existing `tools.run()` complexity warning
+    (48), **657 tests in 30 files**. Full output in
     `STAGE-2B-REPORT.md` §8.
   - **Nothing pushed. Part 2c is NOT started.**
 
