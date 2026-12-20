@@ -655,3 +655,168 @@ describe('usage through a multi-step turn', () => {
     expect(finished?.type === 'turn-finished' ? finished.usage : null).toEqual(usage);
   });
 });
+
+/**
+ * Stage 2b item 5: the tool-call UI events. The loop announces every call
+ * BEFORE it runs (so the collapsed line shows pending while the approval wait
+ * happens) and closes it with the registry's real status afterwards. Both go
+ * through the chat's ONE sink, so they interleave with the other events in
+ * true emission order.
+ */
+describe('tool-call events (stage 2b item 5)', () => {
+  /**
+   * One turn through the REAL registry with the approvals registry's emit
+   * wired to the SAME sink, so approval events land in the collected stream
+   * exactly as they do in production (the agent-service connects them the
+   * same way). `decision` is what the test answers a pending request with.
+   */
+  async function turnWithApproval(
+    decision: 'approve' | 'deny',
+  ): Promise<{ events: CoreEvent[]; result: 'done' | 'stopped' | 'error' | 'step-limit' }> {
+    const { events, sink } = collector();
+    const approvals = createApprovals({
+      // The registry's payloads are exactly what the sink emits (identity and
+      // seq are the sink's job), the same wiring the agent service uses.
+      emit: (_chatId, event) => {
+        sink.emit(event);
+      },
+      agentId: 'main',
+      scheduleTimer: () => undefined,
+      cancelTimer: () => undefined,
+      minTimeoutMs: 1,
+    });
+    const registry = createToolRegistry({
+      tools: [echoTool()],
+      approvals,
+      chatId: 'chat-1',
+      agentId: 'main',
+      timeoutMs: 2000,
+    });
+    const client = createFakeModel({
+      steps: [
+        { toolCalls: [{ id: 'c1', name: 'echo', arguments: '{"text":"hi"}' }] },
+        { textChunks: ['Done.'] },
+      ],
+    });
+    const running = runTurn({
+      client,
+      history: createInMemoryHistory([{ role: 'user', content: 'go' }]),
+      model: 'fake-model',
+      tools: registry,
+      ...base,
+      sink,
+      signal: new AbortController().signal,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    for (const request of approvals.pending()) {
+      approvals.answer(request.requestId, 'user', decision);
+    }
+    const result = await running;
+    return { events, result };
+  }
+
+  it('emits started BEFORE the approval request and finished after the run', async () => {
+    const { events, result } = await turnWithApproval('approve');
+    expect(result).toBe('done');
+
+    const startedIndex = events.findIndex((event) => event.type === 'tool-call-started');
+    const approvalIndex = events.findIndex((event) => event.type === 'approval-requested');
+    const finishedIndex = events.findIndex((event) => event.type === 'tool-call-finished');
+    expect(startedIndex).toBeGreaterThanOrEqual(0);
+    expect(approvalIndex).toBeGreaterThanOrEqual(0);
+    expect(finishedIndex).toBeGreaterThanOrEqual(0);
+    // The line exists while the approval is pending: the started event comes
+    // before the approval-requested event, the finished one only after.
+    expect(startedIndex).toBeLessThan(approvalIndex);
+    expect(finishedIndex).toBeGreaterThan(approvalIndex);
+  });
+
+  it('the started event carries the call id, tool, summary and raw arguments', async () => {
+    const { events } = await turnWithApproval('approve');
+    const started = events.find((event) => event.type === 'tool-call-started');
+    expect(started?.type).toBe('tool-call-started');
+    if (started?.type !== 'tool-call-started') throw new Error('unreachable');
+    expect(started.callId).toBe('c1');
+    expect(started.tool).toBe('echo');
+    // The short summary is the key input, not the whole payload.
+    expect(started.summary).toBe('text="hi"');
+    expect(started.arguments).toBe('{"text":"hi"}');
+  });
+
+  it('the finished event carries the ok status and the full output', async () => {
+    const { events } = await turnWithApproval('approve');
+    const finished = events.find((event) => event.type === 'tool-call-finished');
+    expect(finished?.type).toBe('tool-call-finished');
+    if (finished?.type !== 'tool-call-finished') throw new Error('unreachable');
+    expect(finished.callId).toBe('c1');
+    expect(finished.tool).toBe('echo');
+    expect(finished.status).toBe('ok');
+    // The output is the enveloped text that went back to the model.
+    expect(isUntrustedEnvelope(finished.output)).toBe(true);
+    expect(finished.output).toContain('hi');
+  });
+
+  it('a denied call gets started and finished(denied) — the line never dangles', async () => {
+    const { registry, approvals } = registryFor([echoTool()]);
+    const client = createFakeModel({
+      steps: [
+        { toolCalls: [{ id: 'c1', name: 'echo', arguments: '{"text":"hi"}' }] },
+        { textChunks: ['Understood, I will not echo it.'] },
+      ],
+    });
+    const { events, sink } = collector();
+    const running = runTurn({
+      client,
+      history: createInMemoryHistory([{ role: 'user', content: 'go' }]),
+      model: 'fake-model',
+      tools: registry,
+      ...base,
+      sink,
+      signal: new AbortController().signal,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    for (const request of approvals.pending()) {
+      approvals.answer(request.requestId, 'user', 'deny');
+    }
+    await running;
+
+    const started = events.filter((event) => event.type === 'tool-call-started');
+    const finished = events.filter((event) => event.type === 'tool-call-finished');
+    // Every started call has exactly one finished: no dangling line.
+    expect(started).toHaveLength(1);
+    expect(finished).toHaveLength(1);
+    if (finished[0]?.type !== 'tool-call-finished') throw new Error('unreachable');
+    expect(finished[0].status).toBe('denied');
+  });
+
+  it('an invalid-arguments call gets a started and an invalid-arguments finished', async () => {
+    const { registry, approvals } = registryFor([echoTool()]);
+    const client = createFakeModel({
+      steps: [
+        {
+          toolCalls: [{ id: 'c1', name: 'echo', arguments: '{not json', malformedArguments: true }],
+        },
+        { textChunks: ['Fixed the call.'] },
+      ],
+    });
+    const { events, sink } = collector();
+    const running = runTurn({
+      client,
+      history: createInMemoryHistory([{ role: 'user', content: 'go' }]),
+      model: 'fake-model',
+      tools: registry,
+      ...base,
+      sink,
+      signal: new AbortController().signal,
+    });
+    await running;
+    // No approval was ever asked (validation failed first), and the line closed.
+    expect(approvals.pending()).toHaveLength(0);
+    const started = events.find((event) => event.type === 'tool-call-started');
+    if (started?.type !== 'tool-call-started') throw new Error('unreachable');
+    expect(started.summary).toContain('malformed');
+    const finished = events.find((event) => event.type === 'tool-call-finished');
+    if (finished?.type !== 'tool-call-finished') throw new Error('unreachable');
+    expect(finished.status).toBe('invalid-arguments');
+  });
+});

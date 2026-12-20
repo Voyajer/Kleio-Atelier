@@ -7,6 +7,7 @@ import type { EventSeqSink } from './event-seq.js';
 import type { Guidance } from './guidance.js';
 import type { ToolCall, ToolCallResult, ToolRegistry } from '../tools/tools.js';
 import { noteMessageBody } from '../tools/note-marker.js';
+import { toolCallSummary } from '../tools/tool-summary.js';
 
 /** How a turn ended. Mirrors `turn-finished` in the protocol. */
 export type TurnResult = 'done' | 'stopped' | 'error' | 'step-limit';
@@ -95,6 +96,10 @@ interface TurnEvents {
   finished(result: TurnResult, usage: StreamUsage | undefined): void;
   /** Ends the turn lifecycle: idle after a reply, stopped after a stop. */
   trailingStatus(result: TurnResult): void;
+  /** Stage 2b item 5: a tool call is starting (the UI line goes pending). */
+  toolCallStarted(call: ToolCall): void;
+  /** Stage 2b item 5: how one tool call ended (the UI line shows its status). */
+  toolCallFinished(call: ToolCall, result: ToolCallResult): void;
 }
 
 /**
@@ -138,6 +143,32 @@ function createTurnEvents(options: RunTurnOptions): TurnEvents {
     },
     trailingStatus(result: TurnResult): void {
       sink.emit({ type: 'status', status: result === 'stopped' ? 'stopped' : 'idle' });
+    },
+    toolCallStarted(call: ToolCall): void {
+      // Stage 2b item 5: the collapsed tool line appears as soon as the call
+      // starts, so a slow approval wait or a long tool run is visible. The
+      // summary is a short digest of the key input, never a payload.
+      sink.emit({
+        type: 'tool-call-started',
+        callId: call.id,
+        tool: call.name,
+        summary: toolCallSummary(call),
+        arguments: call.arguments,
+      });
+    },
+    toolCallFinished(call: ToolCall, result: ToolCallResult): void {
+      sink.emit({
+        type: 'tool-call-finished',
+        callId: result.callId,
+        tool: result.toolName,
+        status: result.status,
+        // The full input and output ride the finished event for the expanded
+        // detail. The UI renders them as plain text only (never HTML), which
+        // is what keeps the untrusted-data framing honest. `call` is handed
+        // in because the registry's result carries no arguments text.
+        arguments: call.arguments,
+        output: result.output,
+      });
     },
   };
 }
@@ -378,6 +409,7 @@ function advertisedTools(tools: ToolRegistry): ToolSpec[] {
 async function runToolPhase(
   options: RunTurnOptions,
   output: TurnOutput,
+  events: TurnEvents,
 ): Promise<{ messages: ChatMessage[]; result: TurnResult | undefined }> {
   const { tools, signal } = options;
   const messages: ChatMessage[] = [];
@@ -390,6 +422,10 @@ async function runToolPhase(
       arguments: call.arguments,
       ...(call.malformedArguments ? { malformedArguments: call.malformedArguments } : {}),
     };
+    // Stage 2b item 5: announce the call BEFORE it runs, so the UI's collapsed
+    // line shows it as pending while validation, the approval wait and the run
+    // itself happen. The finished event below closes it with the real status.
+    events.toolCallStarted(callSpec);
     let result: ToolCallResult;
     try {
       result = await tools.run(callSpec, signal);
@@ -400,6 +436,7 @@ async function runToolPhase(
       if (outcome === 'stopped') return { messages, result: 'stopped' };
       throw error;
     }
+    events.toolCallFinished(callSpec, result);
     // The tool's own text, marked as untrusted data. The envelope already
     // stripped the note marker from it (envelope.ts), so no tool output can
     // imitate a user note.
@@ -480,7 +517,7 @@ export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
       break;
     }
 
-    const toolPhase = await runToolPhase(options, output);
+    const toolPhase = await runToolPhase(options, output, events);
     messages = [...messages, ...toolPhase.messages];
     if (toolPhase.result !== undefined) {
       result = toolPhase.result;

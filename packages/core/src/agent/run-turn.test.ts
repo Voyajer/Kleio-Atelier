@@ -419,6 +419,10 @@ describe('runTurn event sequence (characterisation)', () => {
         return `approval-expired:${event.requestId}@${event.seq}`;
       case 'approval-cancelled':
         return `approval-cancelled:${event.requestId}@${event.seq}`;
+      case 'tool-call-started':
+        return `tool-call-started:${event.tool}:${event.callId}@${event.seq}`;
+      case 'tool-call-finished':
+        return `tool-call-finished:${event.tool}:${event.status}@${event.seq}`;
       default: {
         // Exhaustive today; a new event type must be described here, not skipped.
         const never: never = event;
