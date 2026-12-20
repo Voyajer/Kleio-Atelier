@@ -42,6 +42,30 @@ export interface StreamUsage {
 }
 
 /**
+ * One advertised tool, as the model request carries it (DESIGN.md §5: tools
+ * wired into the model request). `parameters` is the JSON Schema the tool's
+ * zod input validates against — plain data, produced by the tool registry
+ * (`advertised()`), never run by the client.
+ */
+export interface ToolSpec {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+}
+
+/** What one `stream` call was asked with. */
+export interface StreamRequest {
+  messages: ChatMessage[];
+  model: string;
+  temperature?: number;
+  /**
+   * The tools the model may call this request (stage 2b item 2). Absent or
+   * empty means no tools are advertised — the stage-1 shape, unchanged.
+   */
+  tools?: ToolSpec[];
+}
+
+/**
  * Everything a turn needs to talk to a server. `stream` yields chunks and resolves
  * when the reply is complete; it must reject when the request fails and settle
  * quietly when the signal aborts it.
@@ -64,7 +88,7 @@ export interface ModelClient {
   detectContextSize(model: string, signal: AbortSignal): Promise<number | undefined>;
   /** Stream one completion. */
   stream(
-    request: { messages: ChatMessage[]; model: string; temperature?: number },
+    request: StreamRequest,
     signal: AbortSignal,
   ): AsyncGenerator<StreamChunk, StreamUsage | undefined>;
 }

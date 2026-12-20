@@ -1,12 +1,18 @@
 import type { ChatMessage, ErrorCode } from '@kleio/protocol';
 
-import type { ModelClient, StreamChunk, StreamUsage } from '../model/client.js';
+import type { ModelClient, StreamChunk, StreamUsage, ToolSpec } from '../model/client.js';
 import { isAbortError, ModelError } from '../model/client.js';
 import type { History } from '../history/in-memory-history.js';
 import type { EventSeqSink } from './event-seq.js';
+import type { Guidance } from './guidance.js';
+import type { ToolCall, ToolCallResult, ToolRegistry } from '../tools/tools.js';
+import { noteMessageBody } from '../tools/note-marker.js';
 
 /** How a turn ended. Mirrors `turn-finished` in the protocol. */
 export type TurnResult = 'done' | 'stopped' | 'error' | 'step-limit';
+
+/** Default step limit (DESIGN.md §5 / STAGE-2.md item 2: `maxSteps = 50`). */
+export const DEFAULT_MAX_STEPS = 50;
 
 export interface RunTurnOptions {
   client: ModelClient;
@@ -26,7 +32,20 @@ export interface RunTurnOptions {
    */
   sink: EventSeqSink;
   signal: AbortSignal;
-  /** Stage 1 has no tools, so the limit exists only to prove the shape. */
+  /**
+   * The tools this turn's model request advertises and its tool phase runs
+   * (stage 2b item 2). Absent means a text-only turn — the stage-1 shape,
+   * unchanged.
+   */
+  tools?: ToolRegistry;
+  /**
+   * The guidance/queue hook (STAGE-2.md item 2, DESIGN.md §5 "A per-chat
+   * controller handles guide / queue / interrupt"). Checked at every step
+   * boundary: whatever the user queued arrives as a user-role message before
+   * the next model call. Absent means no guidance — also unchanged.
+   */
+  takeGuidance?: Guidance['takeGuidance'];
+  /** Step limit. Defaults to DEFAULT_MAX_STEPS (50). */
   maxSteps?: number;
 }
 
@@ -39,14 +58,13 @@ interface CompletedMessage {
   reasoning?: string;
 }
 
-/** What the model produced during one turn, plus what the server said about it. */
+/** What the model produced during one step, plus what the server said about it. */
 interface TurnOutput {
   text: string;
   reasoning: string;
   /**
    * Tool calls the model asked for, in completion order (decision 010: the
-   * client emits each call once, fully concatenated). Stage 2b's tool phase
-   * runs these through `tools.run`; until then they are collected here.
+   * client emits each call once, fully concatenated).
    */
   toolCalls: Extract<StreamChunk, { kind: 'tool-call' }>[];
   /** The stream's return value: `undefined` when the server reported no usage. */
@@ -166,6 +184,10 @@ function initialMessages(history: History, instructions?: string): ChatMessage[]
  * post-Stop failure is now a stop, the partial is KEPT and no failure is
  * reported; `recordReply` hangs off the same value, so the two rules cannot
  * drift apart.
+ *
+ * Stage 2b item 4: this classifies MODEL-phase failures. The tool phase uses
+ * the same rule through `classifyToolPhaseFailure` below: a failure (or a
+ * throw) that lands after the user pressed Stop is a STOP, never an error.
  */
 function classifyFailure(error: unknown, signal: AbortSignal, events: TurnEvents): TurnResult {
   // Order matters for readability only: both operands are side-effect free.
@@ -185,6 +207,32 @@ function classifyFailure(error: unknown, signal: AbortSignal, events: TurnEvents
 }
 
 /**
+ * The tool phase's failure classification (stage 2b item 4, second half).
+ *
+ * Same rule as the model phase, stated for the tool phase: the abort signal is
+ * the user's intent and it wins. A tool that fails or throws AFTER the user
+ * pressed Stop reports `stopped` — no error banner, no Retry for a turn the
+ * user abandoned. A tool failure with no abort is an error event, and the
+ * `retryable: false` shape matches the model phase's non-ModelError case.
+ *
+ * `tools.run` never throws by contract, so this only fires on a contract
+ * violation or an infrastructure failure around the registry; it exists so a
+ * violation is reported honestly instead of crashing the turn.
+ */
+function classifyToolPhaseFailure(
+  error: unknown,
+  signal: AbortSignal,
+  events: TurnEvents,
+): TurnResult {
+  if (signal.aborted || isAbortError(error)) {
+    events.stopped();
+    return 'stopped';
+  }
+  events.failed('unknown', error instanceof Error ? error.message : String(error), false);
+  return 'error';
+}
+
+/**
  * Record one chunk and stream it on. Text and reasoning are accumulated
  * separately so the UI can paint while the model is still talking.
  *
@@ -192,8 +240,7 @@ function classifyFailure(error: unknown, signal: AbortSignal, events: TurnEvents
  * as text. The loop's tool phase owns completed calls (they arrive from the
  * client already concatenated, decision 010); accumulating one here would
  * either crash on the missing `text` field or leak raw JSON into the reply.
- * For now it is recorded on the output and ignored — the tool phase in the
- * next step collects them properly.
+ * It is recorded on the output for the tool phase.
  */
 function applyChunk(chunk: StreamChunk, output: TurnOutput, events: TurnEvents): void {
   if (chunk.kind === 'text') {
@@ -285,33 +332,165 @@ function closeTurn(result: TurnResult, output: TurnOutput, events: TurnEvents): 
 }
 
 /**
- * Minimal turn runner shaped like the future `runTurn` (DESIGN.md section 5):
- * it emits events, honours one AbortSignal for everything, and returns how it ended.
- * Tools and multi-step behaviour arrive in stage 2; the signature stays the same.
- *
- * Every step of the turn is a helper with one job — build the request, drain
- * the stream, classify a failure, store the reply, close the turn — so this
- * function reads as the sequence of those steps and nothing else.
+ * One model request: build the messages, stream, record. Returns the step's
+ * output plus how the step ended (a failure classifies through `classifyFailure`,
+ * which emits the user-visible event and decides history persistence).
  */
-export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
-  const { client, history, signal, messageId } = options;
-  const events = createTurnEvents(options);
-
-  // Same order as before the extraction: the request is built first, so a
-  // failure while snapshotting the history cannot emit a streaming status.
-  const messages = initialMessages(history, options.instructions);
+async function runModelStep(
+  options: RunTurnOptions,
+  events: TurnEvents,
+  messages: ChatMessage[],
+  output: TurnOutput,
+): Promise<TurnResult | undefined> {
+  const { client, signal } = options;
   events.streaming();
-  const output: TurnOutput = { text: '', reasoning: '', toolCalls: [], usage: undefined };
-  let result: TurnResult = 'done';
-
   try {
     const stream = client.stream(
-      { messages, model: options.model, temperature: options.temperature },
+      {
+        messages,
+        model: options.model,
+        ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
+        ...(options.tools !== undefined ? { tools: advertisedTools(options.tools) } : {}),
+      },
       signal,
     );
     await drainStream(stream, output, events);
   } catch (error) {
-    result = classifyFailure(error, signal, events);
+    return classifyFailure(error, signal, events);
+  }
+  return undefined;
+}
+
+/** The advertised tools of a registry, or undefined when it has none. */
+function advertisedTools(tools: ToolRegistry): ToolSpec[] {
+  return tools.advertised();
+}
+
+/**
+ * Turn one model-asked tool call into the message the model sees next.
+ *
+ * Every call gets a result (DESIGN.md §5 / STAGE-2.md item 1): the registry's
+ * own text on every path — output, error, invalid arguments, denied, deferred,
+ * stopped. A result that carries a user note also queues the marked user-role
+ * note message (STAGE-2.md 2a item 7 carry-over); the caller appends it AFTER
+ * this result, so the note is never inside tool output.
+ */
+async function runToolPhase(
+  options: RunTurnOptions,
+  output: TurnOutput,
+): Promise<{ messages: ChatMessage[]; result: TurnResult | undefined }> {
+  const { tools, signal } = options;
+  const messages: ChatMessage[] = [];
+  if (tools === undefined) return { messages, result: undefined };
+
+  for (const call of output.toolCalls) {
+    const callSpec: ToolCall = {
+      id: call.id,
+      name: call.name,
+      arguments: call.arguments,
+      ...(call.malformedArguments ? { malformedArguments: call.malformedArguments } : {}),
+    };
+    let result: ToolCallResult;
+    try {
+      result = await tools.run(callSpec, signal);
+    } catch (error) {
+      // `tools.run` never throws by contract; if it does anyway (stage 2b item
+      // 4), a post-Stop failure is still a STOP, never an error.
+      const outcome = classifyToolPhaseFailure(error, signal, createTurnEvents(options));
+      if (outcome === 'stopped') return { messages, result: 'stopped' };
+      throw error;
+    }
+    // The tool's own text, marked as untrusted data. The envelope already
+    // stripped the note marker from it (envelope.ts), so no tool output can
+    // imitate a user note.
+    messages.push({ role: 'user', content: result.output });
+    // The user's note rides as its own marked user-role message, AFTER the
+    // tool result (STAGE-2.md 2a item 7). A deny note also rides inside the
+    // refusal text; the separate message is the deliver-after-action path.
+    if (result.note !== undefined && (result.status === 'ok' || result.status === 'denied')) {
+      messages.push({ role: 'user', content: noteMessageBody(result.note) });
+    }
+    if (signal.aborted) return { messages, result: 'stopped' };
+  }
+  return { messages, result: undefined };
+}
+
+/**
+ * The multi-step turn runner (STAGE-2.md 2b item 2; DESIGN.md §5): model call,
+ * tool calls, results, repeat — up to `maxSteps` — returning done / stopped /
+ * error / step-limit.
+ *
+ * The loop only emits events and mutates the history it was handed (DESIGN.md
+ * §5 "The loop only emits events. No global state."). One AbortSignal reaches
+ * every step: the model stream, the tool phase and the approval waits inside
+ * it. Guidance is drained at every step boundary, before the next model call.
+ */
+export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
+  const { history, signal, messageId } = options;
+  const events = createTurnEvents(options);
+  const maxSteps = options.maxSteps ?? DEFAULT_MAX_STEPS;
+
+  // Same order as before the extraction: the request is built first, so a
+  // failure while snapshotting the history cannot emit a streaming status.
+  let messages = initialMessages(history, options.instructions);
+  const output: TurnOutput = { text: '', reasoning: '', toolCalls: [], usage: undefined };
+  let result: TurnResult = 'done';
+
+  for (let step = 0; step < maxSteps; step += 1) {
+    // The first model call always happens, even when the signal was already
+    // aborted before the turn started: the client's own abort check reports
+    // the stop through `classifyFailure`, which is the pinned behaviour
+    // (stage 1.6: "abort before any chunk: stopped with nothing stored").
+    // From the SECOND step on, a turn that is already stopped does not call
+    // the model again — the stop is final and re-calling would only produce
+    // a second, contradictory lifecycle.
+    if (step > 0 && signal.aborted) {
+      result = 'stopped';
+      break;
+    }
+
+    // Guidance (STAGE-2.md item 2): whatever the user queued arrives as a
+    // user-role message before this step's model call. Drained exactly once
+    // and stored in the history like any user message — the next turn sees it.
+    const guidance = options.takeGuidance?.() ?? [];
+    if (guidance.length > 0) {
+      messages = [...messages, ...guidance];
+      for (const message of guidance) {
+        history.append(message);
+      }
+    }
+
+    output.text = '';
+    output.reasoning = '';
+    output.toolCalls = [];
+
+    const stepFailure = await runModelStep(options, events, messages, output);
+    if (stepFailure !== undefined) {
+      result = stepFailure;
+      break;
+    }
+
+    // No tool calls: the model is done talking.
+    if (output.toolCalls.length === 0) {
+      result = 'done';
+      break;
+    }
+
+    const toolPhase = await runToolPhase(options, output);
+    messages = [...messages, ...toolPhase.messages];
+    if (toolPhase.result !== undefined) {
+      result = toolPhase.result;
+      break;
+    }
+    if (signal.aborted) {
+      result = 'stopped';
+      break;
+    }
+  }
+
+  if (result === 'done' && output.toolCalls.length > 0 && !signal.aborted) {
+    // The loop ran out of steps while the model was still asking for tools.
+    result = 'step-limit';
   }
 
   recordReply(history, output, events, messageId, result);

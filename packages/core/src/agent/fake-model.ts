@@ -1,13 +1,37 @@
 import type { ChatMessage } from '@kleio/protocol';
 
-import type { ModelClient, StreamChunk, StreamUsage } from '../model/client.js';
+import type { ModelClient, StreamChunk, StreamRequest, StreamUsage } from '../model/client.js';
 import type { ModelError } from '../model/client.js';
+
+/** One scripted model response step (stage 2b item 2). */
+export interface FakeModelStep {
+  /** Text chunks to emit in this step, in order. */
+  textChunks?: string[];
+  /** Reasoning chunks to emit before the text. */
+  reasoningChunks?: string[];
+  /** Tool calls this step asks for, in completion order (decision 010 shape). */
+  toolCalls?: Array<{
+    id?: string;
+    name: string;
+    arguments?: string;
+    malformedArguments?: boolean;
+  }>;
+  /** Fail with this after this step's chunks instead of finishing it. */
+  failWith?: ModelError;
+}
 
 /**
  * A model that answers from a script instead of a server, so the turn runner can be
  * tested for streaming, stopping and errors without a network.
  */
 export interface FakeModelOptions {
+  /**
+   * Scripted steps, one per `stream()` call (stage 2b item 2). A multi-step
+   * turn calls `stream` once per model step; the fake replays one step per
+   * call, in order. The LAST step repeats forever once the script runs out,
+   * so a turn that keeps asking for tools still gets an answer.
+   */
+  steps?: FakeModelStep[];
   /** Text chunks to emit, in order. */
   textChunks?: string[];
   /** Reasoning chunks to emit before the text. */
@@ -39,14 +63,38 @@ export interface FakeModelOptions {
 
 export interface FakeModel extends ModelClient {
   /** Messages the fake was asked with, oldest request first. */
-  readonly requests: Array<{ messages: ChatMessage[]; model: string; temperature?: number }>;
+  readonly requests: Array<{
+    messages: ChatMessage[];
+    model: string;
+    temperature?: number;
+    tools?: StreamRequest['tools'];
+  }>;
   /** How many chunks were actually delivered before a stop. */
   deliveredChunks: number;
 }
 
 export function createFakeModel(options: FakeModelOptions = {}): FakeModel {
-  const requests: Array<{ messages: ChatMessage[]; model: string; temperature?: number }> = [];
+  const requests: Array<{
+    messages: ChatMessage[];
+    model: string;
+    temperature?: number;
+    tools?: StreamRequest['tools'];
+  }> = [];
   let deliveredChunks = 0;
+  let stepIndex = 0;
+
+  /**
+   * The scripted step for THIS `stream()` call: one step per call while the
+   * script lasts, the last one afterwards (STAGE-2.md done-when: a script can
+   * ask for a tool, get a result back, and ask again).
+   */
+  const nextStep = (): FakeModelStep => {
+    const steps = options.steps ?? [];
+    if (steps.length === 0) return {};
+    const step = steps[Math.min(stepIndex, steps.length - 1)] ?? {};
+    stepIndex += 1;
+    return step;
+  };
 
   const sleep = (ms: number, signal: AbortSignal): Promise<void> =>
     new Promise((resolve, reject) => {
@@ -110,14 +158,34 @@ export function createFakeModel(options: FakeModelOptions = {}): FakeModel {
     },
 
     async *stream(
-      req: { messages: ChatMessage[]; model: string; temperature?: number },
+      req: StreamRequest,
       signal: AbortSignal,
     ): AsyncGenerator<StreamChunk, StreamUsage | undefined> {
-      requests.push({ ...req, messages: [...req.messages] });
+      requests.push({
+        ...req,
+        messages: [...req.messages],
+        ...(req.tools !== undefined ? { tools: req.tools } : {}),
+      });
 
+      // With a script, the STEP owns the content (and its own failure); the
+      // top-level failWith/hang knobs stay the single-step shape.
+      const step = nextStep();
       const chunks: StreamChunk[] = [
-        ...(options.reasoningChunks ?? []).map((text) => ({ kind: 'reasoning' as const, text })),
-        ...(options.textChunks ?? []).map((text) => ({ kind: 'text' as const, text })),
+        ...(step.reasoningChunks ?? options.reasoningChunks ?? []).map((text) => ({
+          kind: 'reasoning' as const,
+          text,
+        })),
+        ...(step.textChunks ?? options.textChunks ?? []).map((text) => ({
+          kind: 'text' as const,
+          text,
+        })),
+        ...(step.toolCalls ?? []).map((call) => ({
+          kind: 'tool-call' as const,
+          id: call.id ?? '',
+          name: call.name,
+          arguments: call.arguments ?? '',
+          malformedArguments: call.malformedArguments ?? false,
+        })),
       ];
 
       // A stream that breaks MID-REPLY (stage 1.6 item 6) delivers some chunks
@@ -129,6 +197,11 @@ export function createFakeModel(options: FakeModelOptions = {}): FakeModel {
         // Let the caller see the attempt before the failure lands.
         await sleep(0, signal);
         throw options.failWith;
+      }
+
+      if (step.failWith) {
+        await sleep(0, signal);
+        throw step.failWith;
       }
 
       if (options.failWith) {

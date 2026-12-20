@@ -1,13 +1,16 @@
 import { z } from 'zod';
 
-import {
-  IDLE_TIMEOUT_DEFAULT_SECONDS,
-  PROBE_TIMEOUT_SECONDS,
-  type ChatMessage,
-} from '@kleio/protocol';
+import { IDLE_TIMEOUT_DEFAULT_SECONDS, PROBE_TIMEOUT_SECONDS } from '@kleio/protocol';
 
 import { baseUrlCandidates, isMissingRoute, stripTrailingSlash, withoutV1 } from './base-url.js';
-import { ModelError, type ModelClient, type StreamChunk, type StreamUsage } from './client.js';
+import {
+  ModelError,
+  type ModelClient,
+  type StreamChunk,
+  type StreamRequest,
+  type StreamUsage,
+  type ToolSpec,
+} from './client.js';
 
 /**
  * Minimal OpenAI-compatible chat client written against `fetch`. Stage 1 needs
@@ -169,11 +172,7 @@ export interface OpenAiClientOptions {
   fetchImpl?: typeof fetch;
 }
 
-interface ChatRequest {
-  messages: ChatMessage[];
-  model: string;
-  temperature?: number;
-}
+type ChatRequest = StreamRequest;
 
 /** Everything the client needs to talk to one server. */
 interface Transport {
@@ -913,6 +912,23 @@ function withoutStreamOptions(body: Record<string, unknown>): Record<string, unk
   return rest;
 }
 
+/**
+ * The advertised tools in the OpenAI chat-completions wire shape
+ * (`tools: [{ type: 'function', function: { name, description, parameters } }]`).
+ * Stage 2b item 2: this is the only place the core speaks the tools wire
+ * format; the registry produces the data, the client serialises it.
+ */
+function toWireTools(tools: ToolSpec[]): Array<Record<string, unknown>> {
+  return tools.map((tool) => ({
+    type: 'function',
+    function: {
+      name: tool.name,
+      description: tool.description,
+      parameters: tool.parameters,
+    },
+  }));
+}
+
 export function createOpenAiClient(options: OpenAiClientOptions): ModelClient {
   const doFetch = options.fetchImpl ?? fetch;
   const transport = createTransport(options, doFetch);
@@ -1093,6 +1109,9 @@ export function createOpenAiClient(options: OpenAiClientOptions): ModelClient {
         stream_options: INCLUDE_USAGE_STREAM_OPTIONS,
       };
       if (req.temperature !== undefined) body.temperature = req.temperature;
+      // Stage 2b item 2: advertised tools ride on the request (DESIGN.md §5).
+      // Absent stays absent — a request without tools is sent exactly as before.
+      if (req.tools !== undefined && req.tools.length > 0) body.tools = toWireTools(req.tools);
 
       // The response-START wait for a chat request is the IDLE timeout, not the
       // short probe timeout: with a very long prompt llama.cpp withholds the
