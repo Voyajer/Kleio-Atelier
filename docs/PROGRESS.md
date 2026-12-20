@@ -2215,6 +2215,68 @@ for one error path, which is now fixed.
     warning, 641 tests in 30 files. Full output in `STAGE-2B-REPORT.md` §8.
   - **Nothing pushed. Part 2c is NOT started.**
 
+- Step 2b-fixpass-2 (2026-12-20, commits `5a2a685` code and `99d0afb` docs):
+  the four follow-on findings from a second review
+  pass over the fix-pass code, fixed, tested and re-verified in the real
+  window. Test count ran 641 → **652** across the same 30 files, all passing,
+  none skipped (run-turn-tools 26 → 33, fake-tools-server 16 → 20).
+  - **Item 1 — no orphaned tool_call ids on a mid-phase stop**: when the user
+    pressed Stop mid-phase, the assistant tool_calls message kept ids with no
+    result. `run-turn.ts` now appends a `role: "tool"` result with
+    "Not run: the user stopped." for every never-reached call (`STOPPED_TEXT`
+    duplicated from the registry deliberately, `buildSkippedToolMessage`,
+    `recordSkippedToolCalls`, both stop exits). The fake tools server gained
+    validation rule (iii): every assistant tool_call id MUST be answered by a
+    `role: "tool"` message somewhere in the request — an orphaned id is
+    rejected with HTTP 400 `assistant-tool-call-without-result` (the inverse
+    of rule (ii), strict over the whole history).
+  - **Item 2 — `recordReply` no longer double-records the step text**: the
+    step's text rode twice into the history once the tool phase ran (on the
+    tool_calls message AND via `recordReply`). `runToolPhase` returns `ran`;
+    `runTurn` tracks `toolPhaseRan`; `recordReply` skips the history append
+    when the phase ran. The `message-completed` event still carries the text
+    (the live UI bubble keeps what it streamed); the persisted history keeps
+    it exactly once.
+  - **Item 3 — a throw out of the tool phase is an error**: previously the
+    buffer was discarded and the loop made another model call. Now a throw
+    with no abort sets `phaseError`, records nothing ("an error stores
+    nothing", the model phase's rule), and the phase returns `'error'` so
+    `runTurn` breaks — error event already emitted, no further model call.
+  - **Item 4 — envelope neutralisation is whitespace-insensitive**: the old
+    exact-string matcher missed a forged delimiter padded with extra spaces or
+    tabs. One case-insensitive global regex per delimiter
+    (`OPEN_DELIMITER_PATTERN`, `CLOSE_DELIMITER_PATTERN`, `\s*`/`\s+` around
+    words/dashes/parentheses) now makes §3a.2's claim actually true:
+    case- AND whitespace-insensitive. Literal delimiters still match (the
+    quantifiers also match zero/one whitespace).
+  - **No decision file added**: the four items extend decisions already
+    recorded (009's "a stopped call gets a result", 010's wire shape) rather
+    than opening new design questions — recorded in `STAGE-2B-REPORT.md` §3b
+    and §6 instead.
+  - **Real-window re-verification (2026-12-20)**: all three scenarios re-run
+    against the second fix-pass code, built clean (`pnpm run build`). Stop:
+    PASS — two-call turn, Stop clicked during call #2's approval wait, turn
+    ended `Stopped`, tool line `stopped` with "Not run: the user stopped.";
+    the fake server log shows **0 `REJECTED` lines** — the strict rule (iii)
+    check passed, so the recorded history carried a result for EVERY id
+    including the skipped one. Approve and deny: PASS (each in a fresh app
+    session and fresh server instance — the first approve attempt failed for
+    an ENVIRONMENT reason: the app's persisted history carried the stop
+    turn's tool results into the next request, so the server correctly
+    answered `freshTurn=false`; a fresh session is the documented setup).
+    Evidence: 13 screenshots in `/tmp/kleio-2b-fixpass2-shots/` plus driver
+    logs `/tmp/kleio-2b-fixpass2-driver-{approve,deny,stop}.log` and
+    fake-server logs `/tmp/kleio-2b-fixpass2-server*.log`. No fixes to the
+    fix-pass code were needed; all processes killed afterwards.
+  - `pnpm run check` green on the working tree: typecheck clean, biome 127
+    files 0 errors / the one pre-existing `tools.run()` complexity warning
+    (48), **652 tests in 30 files**. The first run failed on markdown table
+    formatting in the report's own §6 commit table — pre-existing at HEAD
+    `488047b` (confirmed by stashing the working-tree changes); fixed with
+    `biome check --write` on that one file and re-run green. Full output in
+    `STAGE-2B-REPORT.md` §8.
+  - **Nothing pushed. Part 2c is NOT started.**
+
 - Step 2b-report (2026-12-19): `docs/STAGE-2B-REPORT.md` written (overwriting any
   earlier draft) and this file updated.
   - **Report structure** (modelled on the 2a report): (1) what was asked; (2) what

@@ -1,8 +1,9 @@
 # Stage 2b report — tool system and loop
 
 **Scope**: STAGE-2.md **Part 2b only, items 1–5 plus the done-when**, plus a
-**fix pass** (`3399f71`, code) that hardened the
-three review findings below. Part 2c was **not started** — no terminal manager,
+**fix pass** (`3399f71`, code) that hardened the three review findings, plus a
+**second fix pass** (uncommitted at the time of writing) that closed four
+follow-on findings. Part 2c was **not started** — no terminal manager,
 no file tools, no working folder. Nothing was pushed. This report replaces any
 earlier draft of this file; every claim was re-checked against the code, the git
 log and the run that produced it.
@@ -299,6 +300,104 @@ worse than dropping it. The full rationale is **decision 009, amended in place**
 
 ---
 
+## 3b. The second fix pass — four follow-on findings, fixed, tested and re-verified
+
+A second review pass over the fix-pass code found four follow-on findings.
+All four are fixed, tested (targeted vitest 89/89 on the touched files, full
+`packages/core` 341/341) and re-verified in the real window (§4.5). The
+`STOPPED_TEXT` duplication in `run-turn.ts` is deliberate: the loop cannot
+import the registry's private constant, and the two strings are pinned to
+match by tests.
+
+### 3b.1 No orphaned tool_call ids on a mid-phase stop
+
+Fix 1 gave every tool call that RAN a `role: "tool"` result. It did not cover
+the calls the loop **never reached**: when the user pressed Stop mid-phase,
+the assistant `tool_calls` message kept ids with no result, an orphaned-id
+shape a strict server rejects.
+
+- **Loop** (`packages/core/src/agent/run-turn.ts`): `STOPPED_TEXT`
+  (`run-turn.ts:457`, the registry's own stop text duplicated deliberately —
+  the comment at `:451–456` says the strings must match),
+  `buildSkippedToolMessage` (`:467–474`) and `recordSkippedToolCalls`
+  (`:629–640`) append a `role: "tool"` result carrying `tool_call_id` and
+  `name` for every call from the first never-reached index on, at BOTH stop
+  exits (`:556` and `:595`). Every id in the assistant tool_calls message now
+  gets exactly one result before the turn ends.
+- **Fake server** (`scripts/e2e-fake-tools-server.ts`): validation rule
+  **(iii)** — every assistant `tool_call` id MUST be answered by a
+  `role: "tool"` message carrying that `tool_call_id` somewhere in the
+  request; an orphaned id is rejected with HTTP 400 and the distinct code
+  `assistant-tool-call-without-result` (`e2e-fake-tools-server.ts:483–495`).
+  This is the INVERSE of rule (ii): the loop's new invariant makes an
+  orphaned id a regression signal, so the check is strict over the WHOLE
+  history. Implemented via `answeredCallIds` in the scan state
+  (`:396, 424`). Tests: 4 new + 1 updated in
+  `scripts/e2e-fake-tools-server.test.ts` (orphaned id rejected, partial
+  answer of several ids rejected, well-formed request with a stopped call
+  accepted, turn-scoped orphan rejected), 20/20 pass.
+- **Loop-level test** (`packages/core/src/agent/run-turn-tools.test.ts:363`,
+  "a stop mid-phase leaves NO orphaned tool_call ids"): a two-call turn
+  stopped during call #2's phase leaves call #1 with its real result and
+  call #2 with the "Not run: the user stopped." result — both ids answered.
+
+### 3b.2 `recordReply` no longer double-records the step text
+
+With fix 1, the step's text rode TWICE into the history once the tool phase
+ran: once as the `content` of the assistant tool_calls message (recorded by
+the phase) and once by `recordReply`'s assistant append.
+
+- **Loop**: `runToolPhase` now returns `ran` (`run-turn.ts:503`); `runTurn`
+  tracks `toolPhaseRan` (`:679, 724`) and `recordReply` skips the history
+  append when the tool phase ran (`:335–355`, the guard at `:349`). The
+  **`message-completed` event still carries the step's text** — the live UI
+  bubble keeps what it streamed (`finishMessage` overwrites content from this
+  event) — while the persisted history keeps the text exactly once, on the
+  tool_calls message. `toolPhaseRan` is reset before every phase, so a later
+  step that ends without one (model-phase stop or error) keeps the existing
+  "the partial is kept" behaviour.
+- **Tests** (`run-turn-tools.test.ts:435–530`, two): a stop after the tool
+  phase leaves the step text EXACTLY ONCE in the history; the step limit
+  records each step's text exactly once.
+
+### 3b.3 A throw out of the tool phase is an error, not a silent continuation
+
+`tools.run` never throws by contract, but if it does anyway, fix 1's buffer
+discarded the phase and the loop then made ANOTHER model call with no result
+recorded — the turn continued as if nothing happened.
+
+- **Loop**: a throw with no abort sets `phaseError` (`run-turn.ts:566`), the
+  buffer is discarded (`:606–608` — "an error stores nothing", the model
+  phase's rule), and the phase returns `result: 'error'` (`:613–615`) so
+  `runTurn` breaks (`:727–728`): the error event was already emitted by the
+  classification, no further model call happens, nothing is recorded for the
+  phase.
+- **Test** (`run-turn-tools.test.ts:1308`, via `registryWithThrowingRun()`
+  at `:90`): a throw out of the phase ends the turn `error`, no second model
+  call, nothing recorded.
+
+### 3b.4 Envelope neutralisation is whitespace-insensitive
+
+§3a.2 claimed the neutralisation was case-insensitive — true — but the old
+`removeAllCaseInsensitive` matched the delimiter as an EXACT lowercased
+string, so a forged delimiter padded with extra spaces or tabs
+(`--- end  of  tool output ---`) slipped through.
+
+- **`packages/core/src/tools/envelope.ts`**: one case-insensitive global
+  regex per delimiter — `OPEN_DELIMITER_PATTERN` (`:76–77`) and
+  `CLOSE_DELIMITER_PATTERN` (`:78`) — with `\s*` around the words, dashes and
+  parentheses and `\s+` between the words inside the parentheses, applied
+  with `replaceAll` in `neutraliseDelimiters` (`:80–84`). A literal delimiter
+  still matches (the `\s*`/`\s+` also match zero and one whitespace), so the
+  emitted envelope and any exact forgery are covered identically. The
+  comment's claim is now actually true: neutralisation is case- AND
+  whitespace-insensitive.
+- **Tests** (`run-turn-tools.test.ts:1063, 1118, 1162`): a double-spaced
+  forged delimiter, a tab-spaced one, and a mixed-case/mixed-whitespace one
+  are all neutralised.
+
+---
+
 ## 4. Real-window verification (CDP, built app)
 
 ### 4.1 How the model was wired — the fake, not the real server
@@ -405,6 +504,45 @@ output for the fix-pass code is pasted verbatim in §8.
 5. **The timer shows 'paused' because the note field auto-focuses** — a stage 2a
    behaviour (pause on focus/typing), visible in the screenshots. Not a 2b change.
 
+### 4.5 The second fix pass re-run (2026-12-20) — all three scenarios PASS again
+
+The three scenarios were re-run against the SECOND fix-pass code (working tree
+at the time; committed with this pass), built with `pnpm run build` (clean:
+typecheck + core-host + electron-vite, no breakage from the working-tree
+changes). Same driver (`verify-2b-window.mjs`), same fake-server-only setup,
+`DISPLAY=:1`, fresh app session and fresh fake-server instance per scenario
+(fresh ports 8793/8794/8795 — one per scenario, because the server's scenario
+is fixed at startup), screenshots in **`/tmp/kleio-2b-fixpass2-shots/`** (13
+PNGs, the same 13 states as the prior runs).
+
+- **stop** (the scenario that guards item 1): PASS. The two-call turn reached
+  call #2's approval wait (second banner, new request id, call #1 line ok,
+  call #2 line pending), Stop was clicked mid-wait, the turn ended `Stopped`,
+  no zombie banner, the last tool line rendered `stopped` with the output
+  **"Not run: the user stopped."** — the skipped-call result (§3b.1) visible
+  in the UI. Driver log `/tmp/kleio-2b-fixpass2-driver-stop.log`, server log
+  `/tmp/kleio-2b-fixpass2-server.log`: **0 `REJECTED` lines** — the strict
+  rule (iii) check passed, i.e. the recorded history carried a result for
+  EVERY tool_call id including the skipped one, so the fake server never saw
+  an orphaned id. This is the honest re-run the §4.4 standard demands: the
+  server log shows the two chat requests the stop scenario drives and nothing
+  rejected.
+- **approve**: PASS (fresh app session + fresh server on port 8794, after the
+  first attempt failed for an ENVIRONMENT reason — the app's persisted history
+  carried the stop turn's tool results into the next request, so the server
+  correctly answered `freshTurn=false`; a fresh app session is the documented
+  per-scenario setup). Banner → note typed → Approve → tool line ok →
+  follow-up reply streamed → turn finished. Driver log
+  `/tmp/kleio-2b-fixpass2-driver-approve.log`.
+- **deny**: PASS (fresh app session + fresh server on port 8795). Deny with a
+  note; the refusal with the note went back to the model (server log shows
+  `sawRefusal=true` on request #2); the loop continued to a follow-up
+  acknowledging the refusal. Driver log
+  `/tmp/kleio-2b-fixpass2-driver-deny.log`.
+- No fixes to the fix-pass code were needed: all three checks passed against
+  the working tree as it stood. The electron app and fake servers were killed
+  after the run; ports and processes verified clean.
+
 ---
 
 ## 5. Known limitations and leftovers — specific, not softened
@@ -470,12 +608,20 @@ From `git log`, oldest → newest, all on `main`:
 | `a53c3d9` | fix(stage-2b): stop scenario cuts the approval wait, not a held-open stream                                                            |
 | `c68e9ab` | docs(stage-2b): the stage 2b report and progress update                                                                                |
 | `3399f71` | fix(stage-2b): tool calls join the conversation, envelope hardening, dismiss-only deferred banner                                      |
-| *(docs commit)* | docs(stage-2b): fix-pass report update, decision 009 amendment, progress entry                                                         |
+| `488047b` | docs(stage-2b): fix-pass report update in place, decision 009 amendment, progress entry                                                |
+| `5a2a685` | fix(stage-2b): second fix pass — orphaned ids on stop, no double-record, phase throw = error, whitespace-insensitive envelope          |
+| `99d0afb` | docs(stage-2b): second fix-pass report update, progress entry                                                                          |
 
 All twenty original hashes in the task list match the actual `git log` output exactly;
 no corrections were needed. The fix-pass code commit `3399f71` carries the three
-fixes (§3a) across 18 code/test files; decision 009's amendment, this report and
-the PROGRESS.md entry travel in the docs commit.
+fixes (§3a) across 18 code/test files; its docs update, decision 009's amendment,
+this report and the PROGRESS.md entry travelled in `488047b`. The SECOND fix
+pass (§3b) is carried by the two commits at the bottom of the table: one code
+commit (`run-turn.ts`, `envelope.ts`, the two test files and the fake server —
+five files, +723/−42) and one docs commit (this report, PROGRESS.md). No
+decision file was added: the four items extend decisions already recorded
+(009's "a stopped call gets a result", 010's wire shape) rather than opening
+new design questions, so they are recorded here and in PROGRESS.md instead.
 
 ---
 
@@ -483,8 +629,30 @@ the PROGRESS.md entry travel in the docs commit.
 
 Test count progression across 2b, as recorded by `vitest run` at each stage:
 
-**518 → 536 → 583 → 613 → 624 → 641** across **30 test files**, all passing, none
+**518 → 536 → 583 → 613 → 624 → 641 → 652** across **30 test files**, all passing, none
 skipped.
+
+The second fix pass added **11 tests** (641 → 652):
+
+- **Orphaned-id stop test** (`packages/core/src/agent/run-turn-tools.test.ts`,
+  1 test): a stop mid-phase leaves NO orphaned tool_call ids — every call gets
+  a result, the skipped one with "Not run: the user stopped." (item §3b.1).
+- **Double-text tests** (same file, new describe
+  "recordReply does not double-record the tool phase step text (stage 2b fix 2)",
+  2 tests): a stop after the tool phase and the step limit each keep the step
+  text EXACTLY ONCE in the history (§3b.2).
+- **Throw-error test** (same file, 1 test): a throw out of the tool phase
+  (no abort) ends the turn as an error, no second model call, nothing recorded
+  (§3b.3), via the new `registryWithThrowingRun()` helper.
+- **Envelope whitespace tests** (same file, 3 tests): double-spaced,
+  tab-spaced and mixed-case/mixed-whitespace forged delimiters are all
+  neutralised (§3b.4).
+- **Fake-server rule (iii) tests** (`scripts/e2e-fake-tools-server.test.ts`,
+  4 tests: orphaned id rejected, partial answer of several ids rejected,
+  well-formed request with a stopped call accepted, turn-scoped orphan
+  rejected; plus 1 existing test updated for the stricter scan — 20/20 pass).
+
+The earlier fix pass's 17 tests (624 → 641) are listed below, unchanged.
 
 The fix pass added **17 tests** (624 → 641), in the new/changed test areas:
 
@@ -515,17 +683,18 @@ The fix pass added **17 tests** (624 → 641), in the new/changed test areas:
   defer, and dismiss drops it; `chat-view.test.tsx` — shows a Dismiss button only
   after a defer, and dismiss drops the banner).
 
-The final count of **641 tests in 30 files** is what `pnpm check` reports at HEAD
-`3399f71` (the fix-pass code commit). The full `pnpm check` output, run on the
-fix-pass code, is pasted verbatim in §8.
+The final count of **652 tests in 30 files** is what `pnpm check` reports on
+the second fix-pass working tree. The full `pnpm check` output, run on that
+tree, is pasted verbatim in §8.
 
 ---
 
 ## 8. Final `pnpm check` — complete output
 
-Run from the repo root on the fix-pass code (HEAD `3399f71`), before the docs commit
-that carries this file. Pasted in full, verbatim (ANSI colour codes stripped for
-readability; the vitest per-file lines, counts and duration are unmodified):
+Run from the repo root on the SECOND fix-pass working tree (the code of §3b),
+before the docs commit that carries this file. Pasted in full, verbatim (ANSI
+colour codes stripped for readability; the vitest per-file lines, counts and
+duration are unmodified):
 
 ```
 $ pnpm run typecheck && pnpm run lint && pnpm run test
@@ -545,61 +714,66 @@ packages/core/src/tools/tools.ts:241:11 lint/complexity/noExcessiveCognitiveComp
   i Please refactor this function to reduce its complexity score from 48 to the max allowed complexity 25.
 
 
-Checked 127 files in 44ms. No fixes applied.
+Checked 127 files in 31ms. No fixes applied.
 Found 1 warning.
 $ vitest run
 
  RUN  v5.1.2 /home/jon/Documents/Code/Kleio-Atelier
 
- ✓ apps/desktop/src/main/control-socket.test.ts (4 tests) 11ms
- ✓ packages/core/src/tools/tool-summary.test.ts (7 tests) 4ms
- ✓ apps/desktop/src/renderer/settings-layout.test.ts (4 tests) 5ms
- ✓ packages/core/src/history/in-memory-history.test.ts (5 tests) 5ms
- ✓ packages/core/src/model/base-url.test.ts (8 tests) 7ms
  ✓ apps/desktop/src/renderer/chat-layout.test.ts (8 tests) 7ms
- ✓ apps/desktop/src/main/tray.test.ts (8 tests) 15ms
- ✓ packages/core/src/settings/settings-store.test.ts (19 tests) 11ms
- ✓ packages/core/src/agent/event-seq.test.ts (7 tests) 8ms
+ ✓ apps/desktop/src/main/control-socket.test.ts (4 tests) 9ms
+ ✓ apps/desktop/src/renderer/settings-layout.test.ts (4 tests) 5ms
+ ✓ packages/core/src/history/in-memory-history.test.ts (5 tests) 6ms
+ ✓ packages/core/src/tools/tool-summary.test.ts (7 tests) 5ms
+ ✓ packages/core/src/model/base-url.test.ts (8 tests) 10ms
+ ✓ apps/desktop/src/main/tray.test.ts (8 tests) 12ms
+ ✓ packages/core/src/settings/settings-store.test.ts (19 tests) 12ms
+ ✓ packages/core/src/agent/event-seq.test.ts (7 tests) 7ms
  ✓ packages/core/src/tools/echo.test.ts (6 tests) 17ms
- ✓ apps/desktop/src/main/core-process.test.ts (14 tests) 19ms
- ✓ packages/protocol/src/protocol.test.ts (46 tests) 20ms
- ✓ packages/core/src/approvals/approvals.test.ts (33 tests) 36ms
- ✓ packages/core/src/tools/tools.test.ts (23 tests) 43ms
- ✓ apps/desktop/src/main/settings-store.test.ts (13 tests) 15ms
- ✓ packages/core/src/model/tool-call-deltas.probe.test.ts (13 tests) 54ms
- ✓ packages/core/src/model/api-key-leak-audit.test.ts (33 tests) 49ms
- ✓ packages/core/src/agent/dev-approval-scenario.test.ts (10 tests) 56ms
- ✓ packages/core/src/agent/run-turn.test.ts (33 tests) 99ms
- ✓ packages/core/src/agent/agent-service.test.ts (55 tests) 134ms
- ✓ packages/core/src/agent/run-turn-tools.test.ts (26 tests) 169ms
- ✓ scripts/e2e-fake-server.test.ts (25 tests) 385ms
- ✓ packages/core/src/model/openai-client.test.ts (56 tests) 562ms
- ✓ scripts/e2e-fake-tools-server.test.ts (16 tests) 736ms
- ✓ packages/ui/src/features/settings/settings-pointer.test.tsx (6 tests) 187ms
- ✓ packages/ui/src/features/settings/secret-backend.test.tsx (9 tests) 158ms
- ✓ packages/ui/src/state/chat-store.test.ts (51 tests) 398ms
- ✓ packages/ui/src/features/settings/settings.test.tsx (59 tests) 334ms
- ✓ packages/ui/src/features/chat/chat-view.test.tsx (34 tests) 339ms
- ✓ apps/desktop/src/core-host/core-host.test.ts (10 tests) 2357ms
+ ✓ packages/protocol/src/protocol.test.ts (46 tests) 22ms
+ ✓ apps/desktop/src/main/core-process.test.ts (14 tests) 15ms
+ ✓ packages/core/src/approvals/approvals.test.ts (33 tests) 33ms
+ ✓ packages/core/src/model/tool-call-deltas.probe.test.ts (13 tests) 46ms
+ ✓ packages/core/src/tools/tools.test.ts (23 tests) 44ms
+ ✓ packages/core/src/agent/dev-approval-scenario.test.ts (10 tests) 50ms
+ ✓ packages/core/src/model/api-key-leak-audit.test.ts (33 tests) 55ms
+ ✓ packages/core/src/agent/run-turn.test.ts (33 tests) 91ms
+ ✓ apps/desktop/src/main/settings-store.test.ts (13 tests) 12ms
+ ✓ packages/core/src/agent/agent-service.test.ts (55 tests) 147ms
+ ✓ packages/core/src/agent/run-turn-tools.test.ts (33 tests) 202ms
+ ✓ scripts/e2e-fake-server.test.ts (25 tests) 369ms
+ ✓ packages/core/src/model/openai-client.test.ts (56 tests) 564ms
+ ✓ packages/ui/src/features/settings/settings-pointer.test.tsx (6 tests) 106ms
+ ✓ packages/ui/src/features/settings/secret-backend.test.tsx (9 tests) 110ms
+ ✓ scripts/e2e-fake-tools-server.test.ts (20 tests) 741ms
+ ✓ packages/ui/src/features/settings/settings.test.tsx (59 tests) 234ms
+ ✓ packages/ui/src/features/chat/chat-view.test.tsx (34 tests) 230ms
+ ✓ packages/ui/src/state/chat-store.test.ts (51 tests) 394ms
+ ✓ apps/desktop/src/core-host/core-host.test.ts (10 tests) 2149ms
    ✓ dev approvals scenario (built host) (3)
      ✓ listens on nothing when KLEIO_DEV_TOOLS_PORT is unset — no way in 321ms
-     ✓ refuses and emits nothing when the port is set but the gate is not 319ms
-     ✓ emits approval-requested through the real registry when both locks are open 608ms
+     ✓ refuses and emits nothing when the port is set but the gate is not 311ms
+     ✓ emits approval-requested through the real registry when both locks are open 611ms
 
  Test Files  30 passed (30)
-      Tests  641 passed (641)
-   Start at  14:29:25
-   Duration  2.52s (tests 51%, import 20%, environment 20%, transform 7%, worker 1%)
+      Tests  652 passed (652)
+   Start at  16:09:45
+   Duration  2.41s (tests 43%, import 23%, environment 19%, transform 14%, worker 1%)
 ```
 
 Notes on the output:
 
 - **Typecheck clean** (`tsc -b && tsc -p tsconfig.tools.json` produced no errors).
 - **Biome: 127 files checked, 0 errors, 1 warning.** The warning is the
-  `tools.run()` cognitive complexity **48** (was 45 before the fix pass's dismiss
-  branch — §5 leftover 1) — a warn-level rule, pre-existing configuration, not
-  silenced. This run passed first time; no formatting fixes were needed.
-- **641 tests in 30 files, 0 failures, none skipped.** The known-flaky "gives
+  `tools.run()` cognitive complexity **48** (§5 leftover 1) — a warn-level rule,
+  pre-existing configuration, not silenced; the second fix pass did not touch
+  `tools.ts`. The FIRST run of this pass failed on markdown table formatting in
+  this report's own §6 commit table — a PRE-EXISTING condition at HEAD `488047b`
+  (confirmed by stashing the working-tree changes and re-running biome: the same
+  error) — fixed with `biome check --write docs/STAGE-2B-REPORT.md` on that one
+  file, the same honest cycle the 2a and first-fix-pass reports recorded. The
+  quoted run is the re-run after that fix.
+- **652 tests in 30 files, 0 failures, none skipped.** The known-flaky "gives
   message ids from a stable scheme" test passed in this run and was not touched.
   The three "dev approvals scenario (built host)" tests are the nested subtests of
   `core-host.test.ts` and are included in its count of 10 (as in the 2a report).
@@ -609,12 +783,17 @@ Notes on the output:
 
 ## 9. Housekeeping
 
-- **Nothing was pushed.** `AGENTS.md` says never push; no push was made — including
-  for the fix pass.
+- **Nothing was pushed.** `AGENTS.md` says never push; no push was made — for
+  the fix pass or for the second fix pass.
 - **Part 2c was not started.** STAGE-2.md is explicit: "Do not start the next part until
   the user says go." The next step is the user's go-ahead for 2c.
-- The fix pass touched only code/test files (`3399f71`) and the three docs files
-  this commit carries (this report, `docs/PROGRESS.md`, decision 009). No build
-  artifacts, no `/tmp` evidence, nothing else was staged or committed.
+- The second fix pass touched only the five code/test files listed in §6 (the
+  `run-turn.ts` / `envelope.ts` / two test files / fake server changes) plus the
+  two docs files this commit carries (this report, `docs/PROGRESS.md`). No
+  decision file was added — see §6's note. No build artifacts, no `/tmp`
+  evidence, nothing else was staged or committed.
+- The real-window evidence of §4.5 lives in `/tmp/kleio-2b-fixpass2-shots/`
+  (13 PNGs) and `/tmp/kleio-2b-fixpass2-*.{log}` — deliberately NOT committed,
+  per the same rule as the prior runs.
 - `Kleio.code-workspace` remains untracked and was not committed.
 - No secrets or user data were committed.
