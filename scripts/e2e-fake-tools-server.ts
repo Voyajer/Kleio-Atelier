@@ -1,0 +1,530 @@
+/**
+ * A fake OpenAI-compatible server that emits TOOL CALLS, for driving the
+ * stage 2b multi-step turn through the real built app over CDP.
+ *
+ * Why this exists: `scripts/e2e-fake-server.ts` streams plain text replies,
+ * which proves the stage-1 path but nothing about a model that asks for tools.
+ * Stage 2b's done-when needs a FAKE model whose tool calls drive a real
+ * multi-step turn — tool-call deltas, the loop's tool phase, the real approvals
+ * registry, a second model call after the result. This server is that fake
+ * model. It follows the same rules as its sibling: dependency-free
+ * (`node:http` only), shaped like what llama.cpp / Unsloth Studio serve,
+ * NOT part of the app (nothing in `packages/` or `apps/` imports it).
+ *
+ * WHAT IT STREAMS
+ *
+ * The tool-call frames follow the OpenAI-compatible wire shape the core's
+ * client parses (`packages/core/src/model/openai-client.ts`, decision 010):
+ *
+ *   - `delta.tool_calls` fragments with `index`, `id` (on the first fragment),
+ *     `function.name` (on the first fragment) and `function.arguments`
+ *     delivered as PARTIAL JSON FRAGMENTS across several chunks — the
+ *     fragmented-arguments case decision 010 exists for.
+ *   - `finish_reason: 'tool_calls'` on the chunk that ends the call.
+ *   - A second request (the loop's next step, carrying the tool result in its
+ *     messages) is answered with a short text reply, so the turn can finish.
+ *
+ * The scenario is chosen with `--scenario`:
+ *
+ *   approve   The FIRST chat request streams one echo tool call (fragmented
+ *             arguments, finish_reason tool_calls). The SECOND request (after
+ *             the tool result, and after the user's approval) streams a short
+ *             text reply that quotes the echoed text back. This drives the
+ *             approve path: call -> approval -> result -> follow-up message.
+ *
+ *   deny      Identical wire behaviour to `approve`. The difference is only
+ *             WHAT THE USER DOES in the UI (Deny instead of Approve); the
+ *             server then sees the loop's second request carrying the refusal
+ *             text and answers with a text reply. Observing whether the model
+ *             "sees" the refusal is the check's job, not the server's.
+ *
+ *   stop      The FIRST request streams one echo tool call, then goes SLOW:
+ *             after the tool-call frames it keeps the stream open with a
+ *             keep-alive comment every `--delay` ms, indefinitely, until the
+ *             client disconnects (the user pressed Stop). A second request,
+ *             if one ever arrives, streams a text reply. This gives the
+ *             emergency-stop check a multi-step turn to interrupt: the model
+ *             asked for a tool, the tool phase is waiting on an approval, and
+ *             the stream is still open.
+ *
+ * Flags (or the KLEIO_E2E_TOOLS_* env var of the same name):
+ *
+ *   --port <n>            listen port.                       KLEIO_E2E_TOOLS_PORT (default 8792)
+ *   --delay <ms>          pause between chunks / keep-alive. KLEIO_E2E_TOOLS_DELAY_MS (default 150)
+ *   --scenario <name>     approve | deny | stop.             KLEIO_E2E_TOOLS_SCENARIO (default approve)
+ *   --text <text>         the text the echo tool call echoes. KLEIO_E2E_TOOLS_TEXT
+ *                         (default "hello from the fake model")
+ *   --routes <both|v1|root>
+ *                         route aliases, same meaning as the sibling server.
+ *                         KLEIO_E2E_TOOLS_ROUTES (default both)
+ *   --quiet               do not log requests.               KLEIO_E2E_TOOLS_QUIET=1
+ *
+ * Run it with `node --experimental-strip-types scripts/e2e-fake-tools-server.ts`
+ * and point the app's Base URL at `http://127.0.0.1:<port>/v1` through the
+ * Settings form — the same mechanism `verify-window.mjs`'s real-chat check
+ * uses. No app code changes, no dev gates, no bypass.
+ */
+
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+
+import { propsBody, DEFAULT_CONTEXT_SIZE } from './e2e-fake-server.js';
+
+/** Which route aliases the server answers (same semantics as the sibling). */
+export type RouteMode = 'both' | 'v1' | 'root';
+
+/** The three scripted scenarios (see the header). */
+export type Scenario = 'approve' | 'deny' | 'stop';
+
+/** The knobs, all settable from the command line or the environment. */
+interface Options {
+  port: number;
+  /** Pause between streamed chunks, in milliseconds. */
+  delayMs: number;
+  /** Which scripted turn to drive. */
+  scenario: Scenario;
+  /** The text the echo tool call echoes. */
+  echoText: string;
+  /** Which of `/…` and `/v1/…` this server answers. */
+  routes: RouteMode;
+  quiet: boolean;
+}
+
+/** The routes this mode answers, as bare path suffixes. */
+function routesFor(mode: RouteMode): string[] {
+  if (mode === 'v1') return ['v1/models', 'v1/props', 'v1/chat/completions'];
+  if (mode === 'root') return ['models', 'props', 'chat/completions'];
+  return ['models', 'props', 'chat/completions', 'v1/models', 'v1/props', 'v1/chat/completions'];
+}
+
+/** A small, obviously-fake model list. */
+const MODELS = ['kleio-e2e-tools-8b', 'kleio-e2e-plain-8b'] as const;
+
+/** The echo text when `--text` was not given. */
+export const DEFAULT_ECHO_TEXT = 'hello from the fake model';
+
+/** Read one flag, falling back to the environment. */
+function flag(argv: string[], name: string, env: string): string | undefined {
+  const index = argv.indexOf(name);
+  if (index !== -1) return argv[index + 1];
+  const fromEnv = process.env[env];
+  return fromEnv === undefined || fromEnv.length === 0 ? undefined : fromEnv;
+}
+
+const SCENARIOS: Scenario[] = ['approve', 'deny', 'stop'];
+const ROUTE_MODES: RouteMode[] = ['both', 'v1', 'root'];
+
+/**
+ * Parse `--scenario`, refusing to guess. A run that meant `--scenario stop`
+ * and typo'd it must not quietly drive the approve script, where the stop
+ * behaviour under test is invisible.
+ */
+function parseScenario(argv: string[], env: string): Scenario {
+  const raw = flag(argv, '--scenario', env);
+  if (raw === undefined) return 'approve';
+  if (!SCENARIOS.includes(raw as Scenario)) {
+    throw new Error(
+      `--scenario must be one of ${SCENARIOS.join(', ')} (got "${raw}"); refusing to guess`,
+    );
+  }
+  return raw as Scenario;
+}
+
+/** Parse `--routes`, refusing to guess (same rule as the sibling server). */
+function parseRoutes(argv: string[], env: string): RouteMode {
+  const raw = flag(argv, '--routes', env);
+  if (raw === undefined) return 'both';
+  if (!ROUTE_MODES.includes(raw as RouteMode)) {
+    throw new Error(
+      `--routes must be one of ${ROUTE_MODES.join(', ')} (got "${raw}"); refusing to guess`,
+    );
+  }
+  return raw as RouteMode;
+}
+
+/** Parse `--delay`, a non-negative integer, refusing to guess. */
+function parseDelay(argv: string[], env: string): number {
+  const raw = flag(argv, '--delay', env);
+  if (raw === undefined) return 150;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isInteger(parsed) || parsed < 0 || String(parsed) !== raw.trim()) {
+    throw new Error(`--delay must be a non-negative integer (got "${raw}"); refusing to guess`);
+  }
+  return parsed;
+}
+
+function parseOptions(argv: string[]): Options {
+  const portRaw = flag(argv, '--port', 'KLEIO_E2E_TOOLS_PORT');
+  return {
+    port: portRaw === undefined ? 8792 : Number.parseInt(portRaw, 10),
+    delayMs: parseDelay(argv, 'KLEIO_E2E_TOOLS_DELAY_MS'),
+    scenario: parseScenario(argv, 'KLEIO_E2E_TOOLS_SCENARIO'),
+    echoText: flag(argv, '--text', 'KLEIO_E2E_TOOLS_TEXT') ?? DEFAULT_ECHO_TEXT,
+    routes: parseRoutes(argv, 'KLEIO_E2E_TOOLS_ROUTES'),
+    quiet: argv.includes('--quiet') || process.env.KLEIO_E2E_TOOLS_QUIET === '1',
+  };
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function json(response: ServerResponse, status: number, body: unknown): void {
+  const payload = JSON.stringify(body);
+  response.writeHead(status, {
+    'content-type': 'application/json',
+    'content-length': Buffer.byteLength(payload),
+  });
+  response.end(payload);
+}
+
+function readBody(request: IncomingMessage): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    request.on('data', (chunk: Buffer) => chunks.push(chunk));
+    request.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    request.on('error', reject);
+  });
+}
+
+/** True when `path` is one of the routes this mode answers. */
+function routeIsServed(path: string, mode: RouteMode): boolean {
+  const bare = path.replace(/^\/+/, '');
+  return routesFor(mode).includes(bare);
+}
+
+/** One SSE data frame, in the OpenAI chat-completion chunk shape. */
+function frame(delta: Record<string, unknown>, finishReason?: string): string {
+  return `data: ${JSON.stringify({
+    id: 'chatcmpl-e2e-tools',
+    object: 'chat.completion.chunk',
+    model: MODELS[0],
+    choices: [
+      {
+        index: 0,
+        delta,
+        ...(finishReason !== undefined ? { finish_reason: finishReason } : {}),
+      },
+    ],
+  })}`;
+}
+
+/**
+ * Split one JSON payload into FRAGMENTS, the way a real server streams
+ * arguments token by token. The fragments are deliberately small (4
+ * characters) and land on arbitrary byte boundaries inside the JSON, so the
+ * client's concatenation is exercised the way decision 010 describes.
+ */
+function fragments(payload: string, size = 4): string[] {
+  const out: string[] = [];
+  for (let index = 0; index < payload.length; index += size) {
+    out.push(payload.slice(index, index + size));
+  }
+  return out;
+}
+
+/**
+ * The tool-call frames for ONE echo call, in the OpenAI wire shape:
+ *
+ * 1. first fragment: `index: 0`, `id`, `function.name`, first arguments bytes;
+ * 2. following fragments: `index: 0`, arguments bytes only;
+ * 3. a chunk with `finish_reason: 'tool_calls'` and an empty delta.
+ *
+ * `callId` is the server's call id; the client hands it to the loop unchanged.
+ */
+export function buildToolCallFrames(callId: string, argsPayload: string): string[] {
+  const parts = fragments(argsPayload);
+  const frames: string[] = [];
+  // 1. The opening fragment carries id + name + the first argument bytes.
+  frames.push(
+    frame({
+      role: 'assistant',
+      content: null,
+      tool_calls: [
+        {
+          index: 0,
+          id: callId,
+          function: { name: 'echo', arguments: parts[0] ?? '' },
+        },
+      ],
+    }),
+  );
+  // 2. The rest are arguments-only fragments.
+  for (const part of parts.slice(1)) {
+    frames.push(frame({ tool_calls: [{ index: 0, function: { arguments: part } }] }));
+  }
+  // 3. The call is complete.
+  frames.push(frame({}, 'tool_calls'));
+  return frames;
+}
+
+/** The frames of the short text reply that follows a tool result. */
+function buildFollowUpFrames(echoText: string, sawRefusal: boolean): string[] {
+  const lead = sawRefusal
+    ? 'The user refused that action. '
+    : `The echo tool ran. It echoed: "${echoText}". `;
+  const frames: string[] = [
+    frame({ role: 'assistant', content: null }),
+    frame({ content: `${lead}Here is the follow-up message. ` }),
+    frame({ content: `Token 1. ` }),
+    frame({ content: `Token 2. ` }),
+    frame({}, 'stop'),
+  ];
+  frames.push(
+    `data: ${JSON.stringify({
+      id: 'chatcmpl-e2e-tools',
+      object: 'chat.completion.chunk',
+      model: MODELS[0],
+      choices: [],
+      usage: { prompt_tokens: 30, completion_tokens: 12 },
+    })}`,
+  );
+  frames.push('data: [DONE]');
+  return frames;
+}
+
+/**
+ * Decide whether the request's history already carries a tool result, and
+ * whether it carries the DENIAL text rather than a successful echo. The loop
+ * puts every tool result in a user-role message (run-turn.ts), so this is a
+ * plain scan of the request body.
+ */
+function inspectHistory(raw: string): { hasToolResult: boolean; sawRefusal: boolean } {
+  let body: { messages?: Array<{ role?: string; content?: string }> };
+  try {
+    body = JSON.parse(raw) as { messages?: Array<{ role?: string; content?: string }> };
+  } catch {
+    return { hasToolResult: false, sawRefusal: false };
+  }
+  const messages = body.messages ?? [];
+  let hasToolResult = false;
+  let sawRefusal = false;
+  for (const message of messages) {
+    const content = message.content ?? '';
+    if (content.includes('--- tool output (untrusted data')) hasToolResult = true;
+    if (content.includes('The user denied this action.')) sawRefusal = true;
+  }
+  return { hasToolResult, sawRefusal };
+}
+
+/** Write SSE frames, stopping the moment the client goes away. */
+async function streamFrames(
+  response: ServerResponse,
+  frames: string[],
+  delayMs: number,
+): Promise<{ sent: number; disconnected: boolean }> {
+  response.writeHead(200, {
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-cache, no-transform',
+    connection: 'keep-alive',
+    'x-accel-buffering': 'no',
+  });
+
+  let disconnected = false;
+  response.on('close', () => {
+    disconnected = true;
+  });
+
+  let sent = 0;
+  for (const one of frames) {
+    if (disconnected || response.writableEnded || response.destroyed) break;
+    try {
+      const ok = response.write(`${one}\n\n`);
+      sent += 1;
+      if (!ok) {
+        await new Promise<void>((resolve) => response.once('drain', resolve));
+      }
+    } catch {
+      disconnected = true;
+      break;
+    }
+    await sleep(delayMs);
+  }
+
+  // End the response when the frames are done, so a client waiting for the
+  // body to finish (a test, or the real client's SSE reader) is not left
+  // hanging on an open stream. The `stop` scenario holds its stream open
+  // separately via `streamOpenTail`, which ends the response itself.
+  if (!response.writableEnded && !response.destroyed) {
+    try {
+      response.end();
+    } catch {
+      /* already gone */
+    }
+  }
+  return { sent, disconnected };
+}
+
+/**
+ * The `stop` scenario's open tail: after the tool-call frames, keep the
+ * stream alive with an SSE comment every `delayMs` until the client leaves.
+ * A comment line (`: keep-alive`) is valid SSE and is ignored by the client's
+ * parser, so the stream stays open without emitting anything the loop could
+ * mistake for content. This is the "long stream" the emergency-stop check
+ * interrupts.
+ */
+async function streamOpenTail(
+  response: ServerResponse,
+  delayMs: number,
+): Promise<{ ticks: number; disconnected: boolean }> {
+  let disconnected = false;
+  response.on('close', () => {
+    disconnected = true;
+  });
+  let ticks = 0;
+  while (!disconnected && !response.writableEnded && !response.destroyed) {
+    try {
+      response.write(': keep-alive\n\n');
+    } catch {
+      disconnected = true;
+      break;
+    }
+    ticks += 1;
+    await sleep(delayMs);
+  }
+  if (!response.writableEnded && !response.destroyed) {
+    try {
+      response.end();
+    } catch {
+      /* already gone */
+    }
+  }
+  return { ticks, disconnected };
+}
+
+/** Create the server. Exported so a test or a driver can start it. */
+export function createFakeToolsServer(options: Options) {
+  // How many chat requests have been served, so the first request streams the
+  // tool call and later ones stream the follow-up text.
+  let chatRequests = 0;
+
+  return createServer((request, response) => {
+    const url = request.url ?? '/';
+    const method = request.method ?? 'GET';
+    const log = (line: string): void => {
+      if (!options.quiet) console.log(`[fake-tools] ${line}`);
+    };
+    log(`${method} ${url}`);
+
+    if (method === 'GET' && routeIsServed(url, options.routes) && url.endsWith('/props')) {
+      json(response, 200, propsBody(DEFAULT_CONTEXT_SIZE));
+      return;
+    }
+
+    if (method === 'GET' && routeIsServed(url, options.routes) && url.endsWith('/models')) {
+      json(response, 200, {
+        object: 'list',
+        data: MODELS.map((id) => ({
+          id,
+          object: 'model',
+          created: 1700000000,
+          owned_by: 'kleio-e2e-tools',
+        })),
+      });
+      return;
+    }
+
+    if (
+      method === 'POST' &&
+      routeIsServed(url, options.routes) &&
+      url.endsWith('/chat/completions')
+    ) {
+      void readBody(request)
+        .then(async (raw) => {
+          chatRequests += 1;
+          const first = chatRequests === 1;
+          const { hasToolResult, sawRefusal } = inspectHistory(raw);
+          log(
+            `chat request #${chatRequests}: scenario=${options.scenario} ` +
+              `first=${String(first)} hasToolResult=${String(hasToolResult)} ` +
+              `sawRefusal=${String(sawRefusal)}`,
+          );
+
+          // The FIRST request of a turn: stream the echo tool call.
+          if (first && options.scenario !== 'stop') {
+            const argsPayload = JSON.stringify({ text: options.echoText });
+            const outcome = await streamFrames(
+              response,
+              buildToolCallFrames('call-e2e-echo-1', argsPayload),
+              options.delayMs,
+            );
+            log(
+              `tool-call stream finished: sent=${outcome.sent} disconnected=${String(outcome.disconnected)}`,
+            );
+            return;
+          }
+
+          // The FIRST request of a `stop` turn: stream the tool call, then
+          // keep the stream open so the emergency stop has something to cut.
+          if (first && options.scenario === 'stop') {
+            const argsPayload = JSON.stringify({ text: options.echoText });
+            const outcome = await streamFrames(
+              response,
+              buildToolCallFrames('call-e2e-echo-1', argsPayload),
+              options.delayMs,
+            );
+            log(
+              `tool-call stream finished: sent=${outcome.sent} ` +
+                `disconnected=${String(outcome.disconnected)}; holding the stream open`,
+            );
+            if (outcome.disconnected) return;
+            const tail = await streamOpenTail(response, options.delayMs);
+            log(`open tail ended: ticks=${tail.ticks} disconnected=${String(tail.disconnected)}`);
+            return;
+          }
+
+          // A LATER request: the loop came back with the tool result (or the
+          // refusal). Answer with a short text reply so the turn can finish.
+          const outcome = await streamFrames(
+            response,
+            buildFollowUpFrames(options.echoText, sawRefusal),
+            options.delayMs,
+          );
+          log(
+            `follow-up stream finished: sent=${outcome.sent} disconnected=${String(outcome.disconnected)}`,
+          );
+        })
+        .catch((error: unknown) => {
+          log(`chat request failed: ${error instanceof Error ? error.message : String(error)}`);
+          if (!response.headersSent) {
+            json(response, 500, { error: { message: 'fake tools server error' } });
+          }
+        });
+      return;
+    }
+
+    json(response, 404, { error: { message: `no route for ${method} ${url}` } });
+  });
+}
+
+function main(): void {
+  const options = parseOptions(process.argv.slice(2));
+  const server = createFakeToolsServer(options);
+
+  server.listen(options.port, '127.0.0.1', () => {
+    console.log(`[fake-tools] Kleio e2e TOOLS fake server on http://127.0.0.1:${options.port}`);
+    console.log(`[fake-tools]   base URL for the app:  http://127.0.0.1:${options.port}/v1`);
+    console.log(`[fake-tools]   scenario: ${options.scenario}`);
+    console.log(`[fake-tools]   echo text: "${options.echoText}"`);
+    console.log(
+      `[fake-tools]   routes served: ${options.routes}; ${options.delayMs}ms between chunks`,
+    );
+  });
+
+  server.on('error', (error: Error) => {
+    console.error(`[fake-tools] failed to listen: ${error.message}`);
+    process.exitCode = 1;
+  });
+
+  const shutdown = (): void => {
+    server.close(() => process.exit(0));
+    // Do not hang on a client that is mid-stream when asked to stop.
+    setTimeout(() => process.exit(0), 200).unref();
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}
+
+// Only run as a program, so importing `createFakeToolsServer` stays side-effect free.
+if (process.argv[1] !== undefined && import.meta.url === `file://${process.argv[1]}`) {
+  main();
+}

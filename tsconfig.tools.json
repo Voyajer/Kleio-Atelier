@@ -15,6 +15,7 @@
     "apps/desktop/scripts/verify-window.mjs",
     "apps/desktop/src/main/cli.ts",
     "scripts/e2e-fake-server.ts",
+    "scripts/e2e-fake-tools-server.ts",
     "scripts/send-stop.ts",
     "vitest.config.ts"
   ]
