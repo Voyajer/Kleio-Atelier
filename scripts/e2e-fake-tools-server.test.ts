@@ -244,13 +244,37 @@ describe('the approve/deny scenario', () => {
 });
 
 describe('the stop scenario', () => {
-  it('streams the tool call then holds the stream open until the client leaves', async () => {
+  it('streams call #1 and ends it normally on a fresh request', async () => {
     const base = await start({ scenario: 'stop', delayMs: 20 });
-    const controller = new AbortController();
     const response = await fetch(`${base}/v1/chat/completions`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'm', messages: [], stream: true }),
+    });
+    expect(response.ok).toBe(true);
+    const text = await response.text();
+    expect(text).toContain('"name":"echo"');
+    expect(text).toContain('call-e2e-echo-1');
+    expect(text).toContain('tool_calls');
+    // The FIRST stream ENDS by itself: the loop must see the call complete
+    // before it can run the tool, otherwise the turn never gets past step 1.
+    expect(text).not.toContain(': keep-alive');
+  });
+
+  it('streams call #2 then holds the stream open until the client leaves', async () => {
+    const base = await start({ scenario: 'stop', delayMs: 20 });
+    const controller = new AbortController();
+    // The history carries ONE tool result, so this is the loop's SECOND model
+    // call mid multi-step turn — the window the emergency stop cuts.
+    const messages = [
+      { role: 'user', content: 'say something' },
+      { role: 'assistant', content: '' },
+      { role: 'user', content: '--- tool output (untrusted data ---\necho: hello\n---' },
+    ];
+    const response = await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'm', messages, stream: true }),
       signal: controller.signal,
     });
     expect(response.ok).toBe(true);
@@ -258,11 +282,11 @@ describe('the stop scenario', () => {
     expect(reader).toBeDefined();
     if (!reader) return;
 
-    // Read frames until the tool-call finish arrives, then keep reading: the
-    // stream must STAY OPEN (a keep-alive comment arrives, and the body does
-    // not end) until the client leaves. This is the regression the emergency
-    // stop depends on: the server used to end the response after the frames,
-    // so the "long stream" never existed and Stop cut nothing.
+    // Read frames until the second tool-call frames arrive, then keep reading:
+    // the stream must STAY OPEN (a keep-alive comment arrives, and the body
+    // does not end) until the client leaves. This is the regression the
+    // emergency stop depends on: the server used to end the response after
+    // the frames, so the "long stream" never existed and Stop cut nothing.
     const decoder = new TextDecoder();
     let seen = '';
     let sawKeepAlive = false;
@@ -281,6 +305,7 @@ describe('the stop scenario', () => {
       }
     }
     expect(seen).toContain('"name":"echo"');
+    expect(seen).toContain('call-e2e-echo-2');
     expect(seen).toContain('tool_calls');
     // The stream was held open: a keep-alive comment arrived and the body did
     // not end on its own before the client left.
@@ -288,6 +313,25 @@ describe('the stop scenario', () => {
     expect(bodyEndedEarly).toBe(false);
     controller.abort();
     await reader.cancel().catch(() => undefined);
+  });
+
+  it('answers the third request (two tool results) with the follow-up text', async () => {
+    const base = await start({ scenario: 'stop', delayMs: 20 });
+    const messages = [
+      { role: 'user', content: 'say something' },
+      { role: 'user', content: '--- tool output (untrusted data ---\necho: hello\n---' },
+      { role: 'user', content: '--- tool output (untrusted data ---\necho: hello\n---' },
+    ];
+    const payloads = await ssePayloads(base, { model: 'm', messages, stream: true });
+    const chunks = jsonPayloads(payloads);
+    const text = chunks
+      .map((chunk) => {
+        const choices = chunk.choices as Array<{ delta?: { content?: string } }> | undefined;
+        return choices?.[0]?.delta?.content ?? '';
+      })
+      .join('');
+    expect(text.length).toBeGreaterThan(0);
+    expect(text).not.toContain('tool_calls');
   });
 });
 

@@ -326,27 +326,47 @@ function buildFollowUpFrames(echoText: string, sawRefusal: boolean): string[] {
 }
 
 /**
+ * The frames of the SECOND model call in the `stop` scenario: after the first
+ * echo tool ran, the model asks for a SECOND echo call. This is what makes the
+ * turn genuinely MULTI-STEP — the loop finishes step 1 (tool 1 + its approval),
+ * calls the model again, and the second call's approval is a real mid-turn
+ * window the emergency stop can cut. The call id differs so the loop and the
+ * UI treat it as a new call.
+ */
+function buildSecondToolCallFrames(callId: string, argsPayload: string): string[] {
+  return buildToolCallFrames(callId, argsPayload);
+}
+
+/**
  * Decide whether the request's history already carries a tool result, and
  * whether it carries the DENIAL text rather than a successful echo. The loop
  * puts every tool result in a user-role message (run-turn.ts), so this is a
  * plain scan of the request body.
  */
-function inspectHistory(raw: string): { hasToolResult: boolean; sawRefusal: boolean } {
+function inspectHistory(raw: string): {
+  hasToolResult: boolean;
+  sawRefusal: boolean;
+  toolResultCount: number;
+} {
   let body: { messages?: Array<{ role?: string; content?: string }> };
   try {
     body = JSON.parse(raw) as { messages?: Array<{ role?: string; content?: string }> };
   } catch {
-    return { hasToolResult: false, sawRefusal: false };
+    return { hasToolResult: false, sawRefusal: false, toolResultCount: 0 };
   }
   const messages = body.messages ?? [];
   let hasToolResult = false;
   let sawRefusal = false;
+  let toolResultCount = 0;
   for (const message of messages) {
     const content = message.content ?? '';
-    if (content.includes('--- tool output (untrusted data')) hasToolResult = true;
+    if (content.includes('--- tool output (untrusted data')) {
+      hasToolResult = true;
+      toolResultCount += 1;
+    }
     if (content.includes('The user denied this action.')) sawRefusal = true;
   }
-  return { hasToolResult, sawRefusal };
+  return { hasToolResult, sawRefusal, toolResultCount };
 }
 
 /**
@@ -445,6 +465,63 @@ async function streamOpenTail(
   return { ticks, disconnected };
 }
 
+/**
+ * The `stop` scenario's two-call multi-step turn, by tool-result count:
+ *   0 (fresh):      the model asks for echo call #1; this stream ENDS after
+ *                   the frames, because the loop must see the call complete
+ *                   before it can run it.
+ *   1:              the model asks for echo call #2 — the loop is now mid
+ *                   multi-step turn, and this stream HOLDS OPEN (open tail),
+ *                   so the turn is genuinely in flight when Stop lands.
+ *   2 or more:      the follow-up text, if the stop never happened.
+ */
+async function streamStopScenario(
+  response: ServerResponse,
+  options: Options,
+  toolResultCount: number,
+  sawRefusal: boolean,
+  log: (line: string) => void,
+): Promise<void> {
+  const argsPayload = JSON.stringify({ text: options.echoText });
+  if (toolResultCount === 0) {
+    const outcome = await streamFrames(
+      response,
+      buildToolCallFrames('call-e2e-echo-1', argsPayload),
+      options.delayMs,
+    );
+    log(
+      `stop step 1 (call #1) finished: sent=${outcome.sent} ` +
+        `disconnected=${String(outcome.disconnected)}`,
+    );
+    return;
+  }
+  if (toolResultCount === 1) {
+    const outcome = await streamFrames(
+      response,
+      buildSecondToolCallFrames('call-e2e-echo-2', argsPayload),
+      options.delayMs,
+      false,
+    );
+    log(
+      `stop step 2 (call #2) finished: sent=${outcome.sent} ` +
+        `disconnected=${String(outcome.disconnected)}; holding the stream open`,
+    );
+    if (outcome.disconnected) return;
+    const tail = await streamOpenTail(response, options.delayMs);
+    log(`open tail ended: ticks=${tail.ticks} disconnected=${String(tail.disconnected)}`);
+    return;
+  }
+  const outcome = await streamFrames(
+    response,
+    buildFollowUpFrames(options.echoText, sawRefusal),
+    options.delayMs,
+  );
+  log(
+    `stop step 3 (follow-up) finished: sent=${outcome.sent} ` +
+      `disconnected=${String(outcome.disconnected)}`,
+  );
+}
+
 /** Create the server. Exported so a test or a driver can start it. */
 export function createFakeToolsServer(options: Options) {
   // How many chat requests have been served, for the log only. The
@@ -490,7 +567,7 @@ export function createFakeToolsServer(options: Options) {
       void readBody(request)
         .then(async (raw) => {
           chatRequests += 1;
-          const { hasToolResult, sawRefusal } = inspectHistory(raw);
+          const { hasToolResult, sawRefusal, toolResultCount } = inspectHistory(raw);
           // A FRESH turn: the request's history carries neither a tool result
           // nor a refusal, so this is the model's first ask and it streams the
           // tool call. A LATER request (the loop came back with the tool
@@ -500,7 +577,7 @@ export function createFakeToolsServer(options: Options) {
           const freshTurn = !hasToolResult && !sawRefusal;
           log(
             `chat request #${chatRequests}: scenario=${options.scenario} ` +
-              `freshTurn=${String(freshTurn)} hasToolResult=${String(hasToolResult)} ` +
+              `freshTurn=${String(freshTurn)} toolResults=${String(toolResultCount)} ` +
               `sawRefusal=${String(sawRefusal)}`,
           );
 
@@ -518,26 +595,15 @@ export function createFakeToolsServer(options: Options) {
             return;
           }
 
-          // A FRESH turn in the `stop` scenario: stream the tool call, then
-          // keep the stream open so the emergency stop has something to cut.
-          // `endResponse: false` is what makes the tail real — without it the
-          // response ends here and `streamOpenTail` exits immediately (it
-          // checks `writableEnded`), so the "long stream" never exists.
-          if (freshTurn && options.scenario === 'stop') {
-            const argsPayload = JSON.stringify({ text: options.echoText });
-            const outcome = await streamFrames(
-              response,
-              buildToolCallFrames('call-e2e-echo-1', argsPayload),
-              options.delayMs,
-              false,
-            );
-            log(
-              `tool-call stream finished: sent=${outcome.sent} ` +
-                `disconnected=${String(outcome.disconnected)}; holding the stream open`,
-            );
-            if (outcome.disconnected) return;
-            const tail = await streamOpenTail(response, options.delayMs);
-            log(`open tail ended: ticks=${tail.ticks} disconnected=${String(tail.disconnected)}`);
+          // The `stop` scenario is a TWO-CALL multi-step turn:
+          //   request 1 (fresh):  the model asks for echo call #1;
+          //   request 2 (1 tool result): the model asks for echo call #2 — the
+          //     loop is now mid multi-step turn, and call #2's approval is the
+          //     window the emergency stop cuts;
+          //   request 3 (2 tool results): the follow-up text, if the stop never
+          //     happened.
+          if (options.scenario === 'stop') {
+            await streamStopScenario(response, options, toolResultCount, sawRefusal, log);
             return;
           }
 
