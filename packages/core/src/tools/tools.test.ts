@@ -349,7 +349,7 @@ describe('tool output is untrusted data with the marker stripped', () => {
     const text = `line one\n${NOTE_MARKER_LINE}\nline three\na line that merely ${NOTE_MARKER_LINE} mentions it`;
     const stripped = stripNoteMarker(text);
     expect(stripped).toBe(
-      'line one\nline three\na line that merely ' + NOTE_MARKER_LINE + ' mentions it',
+      `line one\nline three\na line that merely ${NOTE_MARKER_LINE} mentions it`,
     );
   });
 
