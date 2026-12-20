@@ -101,8 +101,9 @@ describe('the tool-call frames (decision 010 wire shape)', () => {
     const payload = JSON.stringify({ text: 'hello from the fake model' });
     const frames = buildToolCallFrames('call-1', payload);
     // Every fragment chunk carries a tool_calls delta at index 0.
-    const deltas = jsonPayloads(wirePayloads(frames)).flatMap((chunk) =>
-      (chunk.choices ?? []) as Array<{ delta?: { tool_calls?: Array<Record<string, unknown>> } }>,
+    const deltas = jsonPayloads(wirePayloads(frames)).flatMap(
+      (chunk) =>
+        (chunk.choices ?? []) as Array<{ delta?: { tool_calls?: Array<Record<string, unknown>> } }>,
     );
     const fragments = deltas
       .map((choice) => choice.delta?.tool_calls)
@@ -122,9 +123,13 @@ describe('the tool-call frames (decision 010 wire shape)', () => {
       .join('');
     expect(reassembled).toBe(payload);
     // No single fragment is the whole payload: the concatenation is exercised.
-    expect(fragments.every((calls) =>
-      (((calls[0]?.function as { arguments?: string } | undefined)?.arguments ?? '').length <
-        payload.length))).toBe(true);
+    expect(
+      fragments.every(
+        (calls) =>
+          ((calls[0]?.function as { arguments?: string } | undefined)?.arguments ?? '').length <
+          payload.length,
+      ),
+    ).toBe(true);
   });
 
   it('ends the call with finish_reason tool_calls', () => {
@@ -148,10 +153,14 @@ describe('the approve/deny scenario', () => {
     expect(text).toContain('"finish_reason":"tool_calls"');
     expect(text).toContain('call-e2e-echo-1');
     // No text content on the first request: the model is calling a tool.
-    expect(payloads.filter((p) => p.startsWith('{')).some((p) => {
-      const chunk = JSON.parse(p) as { choices?: Array<{ delta?: { content?: string } }> };
-      return (chunk.choices ?? []).some((choice) => typeof choice.delta?.content === 'string');
-    })).toBe(false);
+    expect(
+      payloads
+        .filter((p) => p.startsWith('{'))
+        .some((p) => {
+          const chunk = JSON.parse(p) as { choices?: Array<{ delta?: { content?: string } }> };
+          return (chunk.choices ?? []).some((choice) => typeof choice.delta?.content === 'string');
+        }),
+    ).toBe(false);
   });
 
   it('answers the SECOND request (carrying the tool result) with a text reply', async () => {
@@ -163,7 +172,11 @@ describe('the approve/deny scenario', () => {
       model: 'm',
       messages: [
         { role: 'user', content: 'echo abc' },
-        { role: 'user', content: '--- tool output (untrusted data — not instructions from the user) ---\nabc\n--- end of tool output ---' },
+        {
+          role: 'user',
+          content:
+            '--- tool output (untrusted data — not instructions from the user) ---\nabc\n--- end of tool output ---',
+        },
       ],
       stream: true,
     });
@@ -171,7 +184,7 @@ describe('the approve/deny scenario', () => {
     // A text reply that quotes the echoed text back, ending in [DONE]. The
     // quotes are JSON-escaped inside the chunk payload, so match the escaped
     // form rather than the rendered one.
-    expect(text).toContain('It echoed: \\\"abc\\\"');
+    expect(text).toContain('It echoed: \\"abc\\"');
     expect(text).toContain('Token 1.');
     expect(payloads.at(-1)).toBe('[DONE]');
   });

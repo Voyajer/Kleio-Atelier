@@ -170,14 +170,7 @@ const MODELS = ['kleio-e2e-reasoning-8b', 'kleio-e2e-plain-8b', 'kleio-e2e-slow-
  * stays different from `n_ctx_train`, so a wrong reader is still visibly wrong
  * whatever the knob is set to.
  */
-/**
- * The `/props` body, with the context window at `contextSize`.
- *
- * Exported so the stage 2b TOOLS fake server (`e2e-fake-tools-server.ts`) can
- * serve the SAME props body without copying it: the two servers must not drift
- * on the shape a reader parses.
- */
-export function propsBody(contextSize: number): Record<string, unknown> {
+function propsBody(contextSize: number): Record<string, unknown> {
   return {
     build_info: 'b4580-e2efake',
     model_path: '/home/user/.config/unsloth/models/kleio-e2e-8b-q4_k_m.gguf',

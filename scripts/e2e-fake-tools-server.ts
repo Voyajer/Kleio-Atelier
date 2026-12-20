@@ -67,8 +67,6 @@
 
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 
-import { propsBody, DEFAULT_CONTEXT_SIZE } from './e2e-fake-server.js';
-
 /** Which route aliases the server answers (same semantics as the sibling). */
 export type RouteMode = 'both' | 'v1' | 'root';
 
@@ -98,6 +96,51 @@ function routesFor(mode: RouteMode): string[] {
 
 /** A small, obviously-fake model list. */
 const MODELS = ['kleio-e2e-tools-8b', 'kleio-e2e-plain-8b'] as const;
+
+/**
+ * The `/props` body this server reports. Deliberately its OWN copy rather
+ * than an import of the sibling server's: this file runs under Node's type
+ * stripping (`node --experimental-strip-types`), which resolves import
+ * specifiers literally, so importing `./e2e-fake-server.js` would look for a
+ * file that does not exist. The duplication is a few lines of static JSON,
+ * and the shape it must match is pinned by the sibling's own tests.
+ *
+ * Kept in step with `packages/core/src/model/fixtures/props.ts` and the
+ * sibling server: `n_ctx` lives in `default_generation_settings`, surrounded
+ * by the same noise a real /props body carries, and `n_ctx` is deliberately
+ * DIFFERENT from `n_ctx_train` so a wrong reader is visibly wrong.
+ */
+function propsBody(contextSize: number): Record<string, unknown> {
+  return {
+    build_info: 'b4580-e2efake-tools',
+    model_path: '/home/user/.config/unsloth/models/kleio-e2e-tools-8b-q4_k_m.gguf',
+    model_alias: 'kleio-e2e-tools',
+    chat_template: 'qwen3',
+    n_ctx_train: 32768,
+    n_ctx_max: 32768,
+    n_parallel: 1,
+    n_gpu_layers: 99,
+    n_threads: 8,
+    total_slots: 1,
+    slot: [{ id: 0, n_ctx: 0, n_sequences: 1, is_processing: false, prompt: 'hi' }],
+    timing_stats: { prompt_n: 4, prompt_ms: 12.5, prompt_per_token_ms: 3.125 },
+    // The real location of the context window (stage 1.5 item 3).
+    default_generation_settings: {
+      n_ctx: contextSize,
+      n_gpu_layers: 99,
+      seed: -1,
+      params: { temperature: 0.7, top_k: 40, top_p: 0.95, min_p: 0.0 },
+      antiprompt: ['<|user|>'],
+      samplers: ['min_p', 'temperature', 'top_k', 'top_p'],
+    },
+    vocab: { type: 'bpe' },
+    n_vocab: 151936,
+    modalities: { vision: false, audio: false },
+  };
+}
+
+/** The context size this server reports in /props (the sibling's default). */
+const REPORTED_CONTEXT_SIZE = 16384;
 
 /** The echo text when `--text` was not given. */
 export const DEFAULT_ECHO_TEXT = 'hello from the fake model';
@@ -406,7 +449,7 @@ export function createFakeToolsServer(options: Options) {
     log(`${method} ${url}`);
 
     if (method === 'GET' && routeIsServed(url, options.routes) && url.endsWith('/props')) {
-      json(response, 200, propsBody(DEFAULT_CONTEXT_SIZE));
+      json(response, 200, propsBody(REPORTED_CONTEXT_SIZE));
       return;
     }
 
