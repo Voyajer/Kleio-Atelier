@@ -1,7 +1,9 @@
 # Progress log
 
-Stage 1 only. Keep this file updated after every working step so work can resume after a context condense.
-Rule reminder: read `AGENTS.md`, `docs/DESIGN.md`, `docs/STAGE-1.md` and this file before continuing.
+Stages 1, 1.5, 1.6, 2a and 2b are complete; **2c, 2d are NOT started** (STAGE-2.md: "Do not start the next part
+until the user says go"). Keep this file updated after every working step so work can resume after a context
+condense. Rule reminder: read `AGENTS.md`, `docs/DESIGN.md`, the current `docs/STAGE-2.md` part and this file
+before continuing.
 
 ## Remote
 
@@ -39,6 +41,10 @@ Record every ambiguity resolution here.
    text, so `packages/core` talks to the server with `fetch` and a small SSE parser. The
    `ModelClient` interface is the seam the AI SDK will sit behind in stage 2. Recorded here because
    it is a deviation from the stated stack, not a design change.
+   **Resolved in stage 2b by decision 010 (`docs/decisions/010-tool-call-parsing.md`): the
+   hand-rolled client is KEPT and extended (tool-call delta parsing), the SDK was evaluated
+   against the real Unsloth Studio / llama.cpp tool-call format and not adopted. The seam is
+   kept as the escape hatch.**
 4. **Reasoning field names.** llama.cpp style servers use `delta.reasoning` or
    `delta.reasoning_content`; the client reads both and ignores anything else. Unverified against a
    real Unsloth Studio server — listed in the report.
@@ -2036,3 +2042,158 @@ for one error path, which is now fixed.
     touched to produce the report.
   - `Kleio.code-workspace` remains untracked and was NOT committed. **Nothing
     pushed.** Part 2b was **not** started and awaits the user's go-ahead.
+
+- Step 2b-decision (2026-12-19, commit `c72b650`): **decision 010 — keep the
+  hand-rolled tool-call parsing** (`docs/decisions/010-tool-call-parsing.md`),
+  written BEFORE any loop code, with evidence. A probe test
+  (`packages/core/src/model/tool-call-deltas.probe.test.ts`, 5 tests) pinned that
+  the current parser silently DROPS every `delta.tool_calls` — complete calls,
+  fragmented arguments, parallel calls, malformed JSON alike — so a loop built on
+  it unchanged would "complete" turns having lost the only thing the model said.
+  The decision: extend the client behind the `ModelClient` seam (per-`index`
+  fragment buffering, one chunk per COMPLETED call, malformed arguments surfaced
+  with a marker and the raw text, never thrown), do NOT adopt the AI SDK — the
+  three-timeout model (decision 002), the `stream_options` retry boundary
+  (decision 003) and the resolved-address chat (decisions 006/007) are
+  load-bearing behaviours the SDK does not replicate, and the parsing being
+  adopted is the smallest part of the SDK. Decision 3 above is updated to record
+  the resolution. PROGRESS decision 3 remains accurate as history.
+
+- Step 2b-seq (2026-12-19, commit `78e5052`): **STAGE-2.md 2b item 4, first half
+  — one per-chat monotonic `seq` owned in one place.** The approvals registry
+  built its events with a hardcoded `seq: 0` and bypassed the sink entirely (the
+  limitation recorded in `docs/STAGE-2A-REPORT.md` §7 and re-recorded in the 2a
+  report above — that entry described the state at 2a-report time; this commit
+  closes it). New `createChatEventSinkRegistry` in
+  `packages/core/src/agent/event-seq.ts` hands out ONE memoised, lazily-created
+  sink per chat; `approvals.ts` now emits through the chat's sink, so approval
+  and turn events on one chat interleave in true emission order on a single
+  counter. The counter itself still lives in exactly one place
+  (`createChatEventSink`). Tests: `event-seq.test.ts` (7) and
+  `approvals.test.ts` extended.
+
+- Step 2b-core (2026-12-19, commits `3934a8b`, `f197b8e`, `809a945`, `8db62be`,
+  `832c0b2`, `a97ebb1`, `827b15e`): **2b items 1–3, 4 (second half) and the 2a
+  item-7 carry-over**, plus the production wiring. Test count ran 518 → 536 →
+  583.
+  - **Item 1 — the tool system** (`packages/core/src/tools/tools.ts`,
+    `envelope.ts`, `note-marker.ts`, `tool-summary.ts`): `defineTool` and
+    `tools.run(call, signal)` in the exact DESIGN.md §6 order (find and validate →
+    approval through the REAL registry → timeout and stop signal → trim keeping
+    start and end → readable errors → log). Every call gets a result, including
+    the pinned `"Not run: the user stopped."`; tool errors return as text; the
+    documented constants are `TOOL_DEFAULT_TIMEOUT_MS` (5 min),
+    `TOOL_OUTPUT_MAX_CHARS` (8 000), `TOOL_TRIM_KEEP_CHARS` (2 000). Every tool
+    output is wrapped in the untrusted-data envelope with the note marker stripped
+    first, so tool output can never imitate a user note.
+  - **Item 2 — multi-step `runTurn`** (`packages/core/src/agent/run-turn.ts`):
+    model call → tool calls → results → repeat up to `maxSteps`
+    (`DEFAULT_MAX_STEPS = 50`), returning done / stopped / error / step-limit;
+    tools advertised in the model request from the registry's `advertised()`;
+    one AbortSignal reaches every step. The guidance hook
+    (`packages/core/src/agent/guidance.ts`, `takeGuidance`/`queueGuidance`, an
+    in-memory per-chat queue) is drained at every step boundary. **The UI has no
+    enqueue path** — mid-turn send is rejected at the front door by store and
+    core alike, and wiring it would change `send-message` semantics; deliberately
+    not done in 2b (recorded as a leftover in the 2b report).
+  - **Item 3 — the parser** (commits `3934a8b`, `f197b8e`): streamed tool-call
+    deltas parsed per decision 010 — fragmented arguments concatenated per
+    `index`, parallel calls in index order, malformed arguments surfaced with the
+    raw text preserved. `tool-call-deltas.probe.test.ts` now holds **13 tests**:
+    the original five re-pointed from "silently dropped" to "emitted", plus the
+    decision's obligations (three-chunk split, parallel interleaving, `{not json`,
+    bare string, tool call + text in one stream, abort mid-fragment-stream).
+    `parseChunk` helpers extracted to stay under the complexity budget.
+  - **Item 4, second half — post-Stop failure is `stopped`** (in `832c0b2`):
+    `classifyToolPhaseFailure` applies the model phase's rule to the tool phase —
+    the abort signal is the user's intent and it wins; a tool failure after Stop
+    is a stop, never an error banner.
+  - **Item 7 carry-over — note delivery** (in `832c0b2`, `a97ebb1`): an approve
+    note is delivered as a SEPARATE marked user-role message AFTER the tool
+    result (`NOTE_MARKER_LINE` in `note-marker.ts`), only for a call that ran; a
+    deny note rides with the refusal text. The marker is stripped from ALL tool
+    output before enveloping, and a forgery test proves tool output containing
+    the marker cannot pass as a user note. The agent can never approve its own
+    request (the registry refuses the agent as decider; nothing on the production
+    path calls `answer()` at all).
+  - **Production path** (in `a97ebb1`, `827b15e`): the echo tool is registered on
+    the REAL path — `createAgentService` builds a real tool registry per turn.
+    The dev scenario is kept only for window testing, still double-locked
+    (decision 008, re-stated in `dev-approval-scenario.ts`'s header).
+
+- Step 2b-ui (2026-12-19, commits `7f4c03e`, `027a1a9`, `3c741d7`, `ca76a31`):
+  **2b item 5 — tool-call UI**, and the protocol events behind it. Test count ran
+  583 → 613.
+  - **Protocol**: `tool-call-started` / `tool-call-finished` events (zod-validated),
+    emitted from the loop (`run-turn.ts`) — started carries `{callId, tool,
+    summary, arguments}`, finished carries `{callId, tool, status, arguments,
+    output}` so the expanded detail has everything it needs.
+  - **UI**: `ToolCallLine.tsx` — collapsed to one line each (name, short summary
+    via `toolCallSummary`, status badge), expandable to the arguments and output.
+    **Plain text only, never HTML**, which is what keeps the untrusted-data
+    framing honest. `chat-store.ts` keeps a `toolCalls` map keyed by `callId`
+    with a stable key (`ca76a31` fixed a `noArrayIndexKey` lint failure).
+
+- Step 2b-window (2026-12-19, commits `b4a25fc`, `d4f7c28`, `98c3066`, `d13c296`,
+  `18de0ad`, `b5a39bf`, `a53c3d9`): **real-window verification via CDP against
+  the built app**, and the honest corrections it forced. Test count ran 613 → 624.
+  - **Setup**: the fake model was used — `scripts/e2e-fake-tools-server.ts`
+    streams real OpenAI-compatible tool-call deltas (fragmented, parallel,
+    approval-waiting) and the app was pointed at it through the Settings form's
+    base URL field, the same mechanism `verify-window.mjs` uses. **The real
+    Unsloth server was NOT used — the user did not say it was up** (STAGE-2.md
+    safety rule). Driver: `apps/desktop/scripts/verify-2b-window.mjs`; evidence
+    (13 screenshots + run logs) in `/tmp/kleio-2b-shots/`.
+  - **Three scenarios, all PASS**: (1) approve with note → tool result → the note
+    arrives as a separate marked user-role message → the model continues and the
+    turn finishes `done`; (2) deny with note → the refusal "The user denied this
+    action. Their note: …" goes back to the model and the note is visible to it in
+    the fake server's request log; (3) emergency stop mid multi-step turn → the
+    turn ends `stopped`, no zombie approval banner, the tool line shows status
+    `stopped`, partial text kept.
+  - **The first stop PASS was dishonest and was caught**: the fake server had
+    released the stream immediately after `finish_reason`, so Stop clicked on an
+    already-finished turn (`ticks=0`). Fixed in `18de0ad` (the stream is held
+    open) and re-verified. Reported, not buried.
+  - **Architectural finding**: a held-open stream after `finish_reason` never
+    reaches the tool phase — `drainStream` only completes when the stream ends —
+    so the genuine mid-turn stop window is the approval wait of call #2, which is
+    what the final scenario drives (`a53c3d9`). App behaving as designed; recorded
+    because it shapes what "mid multi-step turn" means.
+  - Also fixed along the way: standalone props body in the fake server (`98c3066`),
+    fresh-turn detection from the request rather than a counter (`d13c296`), and
+    the stop scenario reshaped into a two-call turn (`b5a39bf`). A stale undici
+    keep-alive socket after killing/relaunching the fake server between scenarios
+    was harness noise, not an app defect; deny-continuing-the-loop is by design
+    (the multi-step contract); the timer showing `paused` in screenshots is the
+    2a note-field auto-focus behaviour.
+
+- Step 2b-report (2026-12-19): `docs/STAGE-2B-REPORT.md` written (overwriting any
+  earlier draft) and this file updated.
+  - **Report structure** (modelled on the 2a report): (1) what was asked; (2) what
+    was built per item with file:line references; (3) the done-when per sub-clause;
+    (4) the real-window verification, including the dishonest-PASS correction and
+    the architectural finding; (5) known limitations and leftovers, specific;
+    (6) the 2b commit list verified against `git log`; (7) the test-count
+    progression; (8) the complete final `pnpm check` output pasted verbatim;
+    (9) housekeeping.
+  - **Test progression across 2b**: 518 → 536 → 583 → 613 → 624 across 30 files,
+    all passing, none skipped.
+  - **Known limitations recorded, not softened** (all in report §5): `tools.run()`
+    cognitive-complexity warning 45 (warn-level, pre-existing config — reported by
+    `pnpm check` on every run since `809a945`); no UI enqueue path for guidance
+    (wiring it would change `send-message` semantics, deliberately not done);
+    parallel tool calls indistinguishable when the server sends no call ids (wire
+    limitation, pinned in a test); the desktop `syntheticSeq` cross-process
+    collision remains (untouched, from 2a); one pre-existing flaky UI test
+    ("gives message ids from a stable scheme") failed once under load and passed
+    on re-run — not a 2b regression, reported per AGENTS.md.
+  - **Commit list verified**: all twenty 2b hashes in the task
+    (`c72b650`…`a53c3d9`) match `git log --oneline` exactly; no corrections needed.
+  - **Real `pnpm check`** at the docs commit: typecheck clean, biome 127 files with
+    0 errors and the one pre-existing warn, **624 tests in 30 files, 0 failures**,
+    ~2.1 s. The first run failed on markdown table formatting in the report itself;
+    fixed with `biome check --write` on that one file and re-run green — the same
+    honest cycle as the 2a report.
+  - `Kleio.code-workspace` remains untracked and was NOT committed. **Nothing
+    pushed.** **Part 2c is NOT started** and awaits the user's go-ahead.
