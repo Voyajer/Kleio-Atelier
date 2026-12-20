@@ -750,3 +750,185 @@ describe('ChatView last-turn usage (item 8)', () => {
     unsubscribe();
   });
 });
+
+/**
+ * Stage 2b item 5: the collapsed, expandable tool-call lines in the transcript.
+ *
+ * Each call is ONE line — tool name, short summary, status — that expands on
+ * click to show the full input and output as PLAIN TEXT (never HTML), keeping
+ * the untrusted-data framing honest. The UI is a display: it carries no
+ * approval logic, and the status it shows is the core's.
+ */
+describe('ChatView tool-call lines (stage 2b item 5)', () => {
+  afterEach(cleanup);
+
+  /**
+   * A store wired to a connection the test can push raw core events through
+   * (the fake connection only emits scripted replies).
+   */
+  function storeWithToolEvents(): {
+    store: ChatStore;
+    emit: (event: CoreEvent) => void;
+  } {
+    const listeners = new Set<(event: CoreEvent) => void>();
+    const connection = {
+      ready: true,
+      sent: [] as Command[],
+      send: async (_command: Command): Promise<CommandResult> => ({ ok: true }),
+      onEvent: (listener: (event: CoreEvent) => void): (() => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, { agentId: 'main', chatId: 'chat-1' });
+    store.attach();
+    return {
+      store,
+      emit: (event: CoreEvent): void => {
+        for (const listener of listeners) listener(event);
+      },
+    };
+  }
+
+  const started = (
+    over: Partial<Extract<CoreEvent, { type: 'tool-call-started' }>> = {},
+  ): CoreEvent => ({
+    type: 'tool-call-started',
+    agentId: 'main',
+    chatId: 'chat-1',
+    seq: 0,
+    callId: 'c1',
+    tool: 'echo',
+    summary: 'text="hi"',
+    arguments: '{"text":"hi"}',
+    ...over,
+  });
+
+  const finished = (
+    over: Partial<Extract<CoreEvent, { type: 'tool-call-finished' }>> = {},
+  ): CoreEvent => ({
+    type: 'tool-call-finished',
+    agentId: 'main',
+    chatId: 'chat-1',
+    seq: 1,
+    callId: 'c1',
+    tool: 'echo',
+    status: 'ok',
+    arguments: '{"text":"hi"}',
+    output: 'the text that went back',
+    ...over,
+  });
+
+  it('shows nothing before any tool call', () => {
+    const { store } = storeWithToolEvents();
+    renderChat(store);
+    expect(screen.queryByTestId('tool-call-line')).toBeNull();
+    expect(screen.queryByTestId('tool-calls')).toBeNull();
+  });
+
+  it('renders ONE collapsed line with name, summary and pending status', () => {
+    const { store, emit } = storeWithToolEvents();
+    const { unsubscribe } = renderChat(store);
+
+    emit(started());
+
+    const lines = screen.getAllByTestId('tool-call-line');
+    expect(lines).toHaveLength(1);
+    expect(lines[0]?.getAttribute('data-status')).toBe('pending');
+    // Name, summary and status are all on the one line.
+    expect(screen.getByText('echo')).toBeTruthy();
+    expect(screen.getByText('text="hi"')).toBeTruthy();
+    expect(screen.getByText('pending')).toBeTruthy();
+    // Collapsed: the input and output are not in the document.
+    expect(screen.queryByText('{"text":"hi"}')).toBeNull();
+    unsubscribe();
+  });
+
+  it('the line stays collapsed until clicked, then shows input and output as plain text', () => {
+    const { store, emit } = storeWithToolEvents();
+    const { unsubscribe } = renderChat(store);
+
+    emit(started());
+    emit(finished({ output: 'plain output, <b>not markup</b>' }));
+
+    // Still collapsed after the finish: the detail is not in the document.
+    expect(screen.queryByText('plain output, <b>not markup</b>')).toBeNull();
+
+    // Click the line: it expands and shows BOTH the input and the output.
+    fireEvent.click(screen.getByRole('button', { name: /Tool call echo/ }));
+    expect(screen.getByText('{"text":"hi"}')).toBeTruthy();
+    const output = screen.getByText('plain output, <b>not markup</b>');
+    expect(output).toBeTruthy();
+    // Plain text only, never HTML: the markup is rendered as literal text
+    // inside a <pre>, so no element was created from it.
+    expect(output.tagName).toBe('PRE');
+    expect(document.querySelector('b')).toBeNull();
+
+    // Click again: it collapses back.
+    fireEvent.click(screen.getByRole('button', { name: /Tool call echo/ }));
+    expect(screen.queryByText('{"text":"hi"}')).toBeNull();
+    unsubscribe();
+  });
+
+  it('shows the core-reported status on the line, verbatim', () => {
+    const { store, emit } = storeWithToolEvents();
+    const { unsubscribe } = renderChat(store);
+
+    emit(started({ callId: 'c1' }));
+    emit(finished({ callId: 'c1', status: 'denied', output: 'The user denied this action.' }));
+
+    const line = screen.getByTestId('tool-call-line');
+    expect(line.getAttribute('data-status')).toBe('denied');
+    expect(screen.getByText('denied')).toBeTruthy();
+    unsubscribe();
+  });
+
+  it('renders one line per call, each with its own status', () => {
+    const { store, emit } = storeWithToolEvents();
+    const { unsubscribe } = renderChat(store);
+
+    emit(started({ callId: 'c1', tool: 'echo', summary: 'text="hi"' }));
+    emit(started({ callId: 'c2', tool: 'hang', summary: '', arguments: '' }));
+    emit(
+      finished({
+        callId: 'c2',
+        tool: 'hang',
+        status: 'stopped',
+        arguments: '',
+        output: 'Not run: the user stopped.',
+      }),
+    );
+
+    const lines = screen.getAllByTestId('tool-call-line');
+    expect(lines).toHaveLength(2);
+    expect(lines[0]?.getAttribute('data-status')).toBe('pending');
+    expect(lines[1]?.getAttribute('data-status')).toBe('stopped');
+    // Expanding one line does not expand the other.
+    fireEvent.click(screen.getByRole('button', { name: /Tool call hang/ }));
+    expect(screen.getByText('Not run: the user stopped.')).toBeTruthy();
+    expect(screen.queryByText('{"text":"hi"}')).toBeNull();
+    unsubscribe();
+  });
+
+  it('an invalid-arguments call reads "invalid arguments" on the line', () => {
+    const { store, emit } = storeWithToolEvents();
+    const { unsubscribe } = renderChat(store);
+
+    emit(started({ callId: 'c1', summary: 'malformed: {not json', arguments: '{not json' }));
+    emit(
+      finished({
+        callId: 'c1',
+        status: 'invalid-arguments',
+        arguments: '{not json',
+        output: 'Invalid arguments for "echo": the arguments text is not valid JSON.',
+      }),
+    );
+
+    const line = screen.getByTestId('tool-call-line');
+    expect(line.getAttribute('data-status')).toBe('invalid-arguments');
+    expect(screen.getByText('invalid arguments')).toBeTruthy();
+    unsubscribe();
+  });
+});

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 
 import type { ChatStoreState, UiMessage } from '../../state/chat-store.js';
 import { ApprovalBanner } from './ApprovalBanner.js';
+import { ToolCallLine } from './ToolCallLine.js';
 
 export interface ChatViewProps {
   state: ChatStoreState;
@@ -252,6 +253,18 @@ export function ChatView({
               onPause={() => onPauseApprovalTimer(approval.requestId)}
               onResume={() => onResumeApprovalTimer(approval.requestId)}
             />
+          ))}
+        </div>
+      )}
+
+      {/* Stage 2b item 5: the tool calls of this transcript, each collapsed to
+          ONE line (name, summary, status), expandable on click. Rendered above
+          the messages: the transcript's tool activity is the running context,
+          and the store holds one flat list per chat. */}
+      {state.toolCalls.length > 0 && (
+        <div className="tool-calls" data-testid="tool-calls">
+          {state.toolCalls.map((call, index) => (
+            <ToolCallLine key={`${call.callId}:${call.tool}:${index}`} call={call} />
           ))}
         </div>
       )}

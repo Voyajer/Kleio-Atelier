@@ -669,3 +669,107 @@ button.danger {
   font-size: 12px;
   color: var(--muted);
 }
+
+/*
+ * Stage 2b item 5: the collapsed tool-call lines.
+ *
+ * ONE line per call — name, short summary, status — expandable on click.
+ * The detail boxes restate the wrapping rules item 5 established for
+ * `.reasoning-text`: `pre-wrap` + `overflow-wrap: anywhere` so a long
+ * unbroken tool output wraps inside the box instead of widening the window,
+ * and a max-height + `overflow-y: auto` so a long output scrolls inside the
+ * line instead of pushing the conversation out of view.
+ */
+.tool-calls {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 12px 0;
+  min-width: 0;
+}
+
+.tool-call {
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--panel-2);
+  min-width: 0;
+}
+
+.tool-call-toggle {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  width: 100%;
+  background: none;
+  border: none;
+  color: var(--text);
+  cursor: pointer;
+  font-size: 12px;
+  padding: 6px 10px;
+  text-align: left;
+  min-width: 0;
+}
+
+.tool-call-name {
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.tool-call-summary {
+  color: var(--muted);
+  /* The summary is a digest, never a payload: clip it to one line even if a
+     future sender puts more in it than the core's own clip allows. */
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.tool-call-status {
+  margin-left: auto;
+  flex-shrink: 0;
+  color: var(--muted);
+  text-transform: lowercase;
+}
+
+.tool-call-ok .tool-call-status {
+  color: var(--ok);
+}
+
+.tool-call-error .tool-call-status,
+.tool-call-invalid-arguments .tool-call-status,
+.tool-call-denied .tool-call-status {
+  color: var(--danger);
+}
+
+.tool-call-detail {
+  border-top: 1px solid var(--border);
+  padding: 6px 10px;
+  min-width: 0;
+}
+
+.tool-call-section {
+  min-width: 0;
+}
+
+.tool-call-section-label {
+  display: block;
+  font-size: 11px;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  margin-bottom: 2px;
+}
+
+.tool-call-text {
+  margin: 0 0 6px;
+  max-height: 12em;
+  overflow-y: auto;
+  overflow-x: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  min-width: 0;
+  min-height: 0;
+  font-size: 12px;
+  color: var(--text);
+}

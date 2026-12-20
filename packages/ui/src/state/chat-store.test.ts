@@ -1109,3 +1109,176 @@ describe('ChatStore approvals (stage 2a gap fix)', () => {
     expect(store.getState().pendingApprovals).toHaveLength(0);
   });
 });
+
+/**
+ * Stage 2b item 5: the store's half of the tool-call UI. The store applies
+ * the core's `tool-call-started` / `tool-call-finished` events to a flat list
+ * of lines; the status shown is the core's, with `pending` derived only from
+ * which event arrived. No approval logic lives here.
+ */
+describe('ChatStore tool calls (stage 2b item 5)', () => {
+  /** A store with a connection the test can push raw core events through. */
+  function storeWithEventSink(): {
+    store: ChatStore;
+    emit: (event: CoreEvent) => void;
+  } {
+    const listeners = new Set<(event: CoreEvent) => void>();
+    const connection = {
+      ready: true,
+      sent: [] as Command[],
+      send: async (): Promise<CommandResult> => ({ ok: true }),
+      onEvent: (listener: (event: CoreEvent) => void): (() => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, ids);
+    store.attach();
+    return {
+      store,
+      emit: (event: CoreEvent): void => {
+        for (const listener of listeners) listener(event);
+      },
+    };
+  }
+
+  const started = (
+    over: Partial<Extract<CoreEvent, { type: 'tool-call-started' }>> = {},
+  ): CoreEvent => ({
+    type: 'tool-call-started',
+    agentId: 'main',
+    chatId: 'chat-1',
+    seq: 0,
+    callId: 'c1',
+    tool: 'echo',
+    summary: 'text="hi"',
+    arguments: '{"text":"hi"}',
+    ...over,
+  });
+
+  const finished = (
+    over: Partial<Extract<CoreEvent, { type: 'tool-call-finished' }>> = {},
+  ): CoreEvent => ({
+    type: 'tool-call-finished',
+    agentId: 'main',
+    chatId: 'chat-1',
+    seq: 1,
+    callId: 'c1',
+    tool: 'echo',
+    status: 'ok',
+    arguments: '{"text":"hi"}',
+    output: 'the text that went back',
+    ...over,
+  });
+
+  it('adds a pending line on tool-call-started and closes it on finished', () => {
+    const { store, emit } = storeWithEventSink();
+
+    emit(started());
+    expect(store.getState().toolCalls).toEqual([
+      {
+        callId: 'c1',
+        tool: 'echo',
+        summary: 'text="hi"',
+        arguments: '{"text":"hi"}',
+        status: 'pending',
+        output: '',
+      },
+    ]);
+
+    emit(finished());
+    expect(store.getState().toolCalls).toEqual([
+      {
+        callId: 'c1',
+        tool: 'echo',
+        summary: 'text="hi"',
+        arguments: '{"text":"hi"}',
+        status: 'ok',
+        output: 'the text that went back',
+      },
+    ]);
+  });
+
+  it('keeps every finished status the core reports, verbatim', () => {
+    const statuses = [
+      'ok',
+      'error',
+      'invalid-arguments',
+      'not-run',
+      'denied',
+      'deferred',
+      'stopped',
+    ] as const;
+    const { store, emit } = storeWithEventSink();
+
+    statuses.forEach((status, index) => {
+      emit(started({ callId: `c${index}`, seq: index * 2 }));
+      emit(finished({ callId: `c${index}`, status, seq: index * 2 + 1 }));
+    });
+
+    expect(store.getState().toolCalls.map((call) => call.status)).toEqual([...statuses]);
+  });
+
+  it('matches finished to the line that started, even with two calls open', () => {
+    const { store, emit } = storeWithEventSink();
+
+    emit(started({ callId: 'c1', tool: 'echo' }));
+    emit(started({ callId: 'c2', tool: 'hang', summary: '', arguments: '' }));
+    // The SECOND call finishes first: only its line closes.
+    emit(
+      finished({
+        callId: 'c2',
+        tool: 'hang',
+        status: 'stopped',
+        arguments: '',
+        output: 'Not run: the user stopped.',
+      }),
+    );
+
+    const calls = store.getState().toolCalls;
+    expect(calls.map((call) => call.status)).toEqual(['pending', 'stopped']);
+    expect(calls[0]?.callId).toBe('c1');
+    expect(calls[1]?.callId).toBe('c2');
+  });
+
+  it('maps two id-less calls onto the one line, honestly recorded', () => {
+    // A server that sends no call id cannot distinguish its calls on the wire:
+    // two started events with the same (empty) id and tool are INDISTINGUISHABLE
+    // from a re-announce of one call, so the store updates the ONE line in
+    // place — the same rule a re-announce uses, and the only rule available
+    // without inventing identity the wire does not carry. The line ends up
+    // showing the newest summary and the finished status. What is LOST here
+    // (two id-less calls drawn as one line) is a wire limitation, not a store
+    // bug: the protocol's callId is what makes parallel id-less calls visible.
+    const { store, emit } = storeWithEventSink();
+
+    emit(started({ callId: '', tool: 'echo', summary: 'text="one"' }));
+    emit(started({ callId: '', tool: 'echo', summary: 'text="two"' }));
+    expect(store.getState().toolCalls).toHaveLength(1);
+    emit(finished({ callId: '', tool: 'echo', status: 'ok' }));
+
+    expect(store.getState().toolCalls.map((call) => call.status)).toEqual(['ok']);
+    expect(store.getState().toolCalls[0]?.summary).toBe('text="two"');
+  });
+
+  it('a re-announced started event updates the line in place, never duplicates', () => {
+    const { store, emit } = storeWithEventSink();
+
+    emit(started());
+    emit(started({ summary: 'text="hi" (re-announced)', arguments: '{"text":"hi"}' }));
+
+    expect(store.getState().toolCalls).toHaveLength(1);
+    expect(store.getState().toolCalls[0]?.summary).toBe('text="hi" (re-announced)');
+  });
+
+  it('reset clears the tool lines with the rest of the transcript', () => {
+    const { store, emit } = storeWithEventSink();
+    emit(started());
+    emit(finished());
+
+    store.reset();
+    expect(store.getState().toolCalls).toEqual([]);
+  });
+});

@@ -123,6 +123,42 @@ export interface PendingApprovalUi {
   note: string;
 }
 
+/**
+ * Stage 2b item 5: one tool call as shown in the transcript.
+ *
+ * The UI is a DISPLAY: every field comes from the core's events
+ * (`tool-call-started` / `tool-call-finished`), and the status the line shows
+ * is the core's — `pending`/`running` are derived here only from WHICH event
+ * arrived (started, not yet finished), never from any UI-side state machine.
+ * The expanded detail shows the raw input and output as plain text; tool
+ * output is untrusted data and is never rendered as HTML.
+ */
+export interface ToolCallUi {
+  /** The server's call id. Empty when the server sent none. */
+  callId: string;
+  /** The tool name the model asked for. */
+  tool: string;
+  /** One-line digest of the key input, from the core. */
+  summary: string;
+  /** The raw arguments text the model sent (full input, for the detail). */
+  arguments: string;
+  /**
+   * How the call ended, or undefined while it is still running.
+   * `pending` is the store's own derived status for "started, not finished".
+   */
+  status:
+    | 'pending'
+    | 'ok'
+    | 'error'
+    | 'invalid-arguments'
+    | 'not-run'
+    | 'denied'
+    | 'deferred'
+    | 'stopped';
+  /** The text that went back to the model, once finished. Untrusted data. */
+  output: string;
+}
+
 export interface ChatStoreState {
   messages: UiMessage[];
   /** True between sending a message and the turn finishing. */
@@ -160,6 +196,12 @@ export interface ChatStoreState {
    * Empty when no approvals are waiting.
    */
   pendingApprovals: PendingApprovalUi[];
+  /**
+   * Stage 2b item 5: the tool calls of the current transcript, in arrival
+   * order. Rendered as collapsed, expandable lines (name, summary, status).
+   * Empty until the first tool call starts.
+   */
+  toolCalls: ToolCallUi[];
 }
 
 /**
@@ -181,6 +223,8 @@ export class ChatStore {
     lastUsage: undefined,
     // Stage 2a: no approvals pending yet.
     pendingApprovals: [],
+    // Stage 2b item 5: no tool calls yet.
+    toolCalls: [],
   };
 
   private readonly listeners = new Set<(state: ChatStoreState) => void>();
@@ -411,6 +455,56 @@ export class ChatStore {
           (approval) => approval.requestId !== event.requestId,
         );
         this.set({ pendingApprovals: updated });
+        break;
+      }
+
+      case 'tool-call-started': {
+        // Stage 2b item 5: a tool call is starting. The line appears as
+        // `pending` — the store derives that from WHICH event arrived, never
+        // from any UI-side state machine. Matched by call id so a re-announce
+        // updates in place instead of duplicating the line.
+        const existing = this.state.toolCalls.find(
+          (call) => call.callId === event.callId && call.tool === event.tool,
+        );
+        if (existing) {
+          const updated = this.state.toolCalls.map((call) =>
+            call === existing
+              ? { ...call, summary: event.summary, arguments: event.arguments }
+              : call,
+          );
+          this.set({ toolCalls: updated });
+          break;
+        }
+        const call: ToolCallUi = {
+          callId: event.callId,
+          tool: event.tool,
+          summary: event.summary,
+          arguments: event.arguments,
+          status: 'pending',
+          output: '',
+        };
+        this.set({ toolCalls: [...this.state.toolCalls, call] });
+        break;
+      }
+
+      case 'tool-call-finished': {
+        // Stage 2b item 5: how the call ended. The status shown is the CORE's
+        // (the registry's own ToolCallResult status); the UI adds no approval
+        // logic and no judgement of its own. Matched by call id and tool, and
+        // the LAST matching line is the one still open: ids may repeat when a
+        // server sends none, and the newest line is the one that just started.
+        let matched = false;
+        const updated = [...this.state.toolCalls].reverse().map((call) => {
+          if (matched || call.callId !== event.callId || call.tool !== event.tool) return call;
+          matched = true;
+          return {
+            ...call,
+            status: event.status,
+            arguments: event.arguments,
+            output: event.output,
+          };
+        });
+        this.set({ toolCalls: updated.reverse() });
         break;
       }
     }
@@ -835,6 +929,12 @@ export class ChatStore {
   }
 
   reset(): void {
-    this.set({ messages: [], running: false, status: 'idle', error: undefined });
+    this.set({
+      messages: [],
+      running: false,
+      status: 'idle',
+      error: undefined,
+      toolCalls: [],
+    });
   }
 }
