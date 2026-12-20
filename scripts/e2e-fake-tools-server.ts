@@ -436,8 +436,13 @@ async function streamOpenTail(
 
 /** Create the server. Exported so a test or a driver can start it. */
 export function createFakeToolsServer(options: Options) {
-  // How many chat requests have been served, so the first request streams the
-  // tool call and later ones stream the follow-up text.
+  // How many chat requests have been served, for the log only. The
+  // tool-call-vs-follow-up decision is made from the REQUEST's own history
+  // (see below), NOT from this counter: a server that keeps state across
+  // turns would answer a SECOND run's first request with the follow-up text
+  // instead of the tool call, which is exactly the mistake a fresh run must
+  // not make. History-based detection is stateless, so every run behaves the
+  // same whether it is the first or the tenth.
   let chatRequests = 0;
 
   return createServer((request, response) => {
@@ -474,16 +479,22 @@ export function createFakeToolsServer(options: Options) {
       void readBody(request)
         .then(async (raw) => {
           chatRequests += 1;
-          const first = chatRequests === 1;
           const { hasToolResult, sawRefusal } = inspectHistory(raw);
+          // A FRESH turn: the request's history carries neither a tool result
+          // nor a refusal, so this is the model's first ask and it streams the
+          // tool call. A LATER request (the loop came back with the tool
+          // result or the refusal) streams the follow-up text. Decided from
+          // the request, never from server state, so a second run of the app
+          // against the same server is answered correctly.
+          const freshTurn = !hasToolResult && !sawRefusal;
           log(
             `chat request #${chatRequests}: scenario=${options.scenario} ` +
-              `first=${String(first)} hasToolResult=${String(hasToolResult)} ` +
+              `freshTurn=${String(freshTurn)} hasToolResult=${String(hasToolResult)} ` +
               `sawRefusal=${String(sawRefusal)}`,
           );
 
-          // The FIRST request of a turn: stream the echo tool call.
-          if (first && options.scenario !== 'stop') {
+          // A FRESH turn: stream the echo tool call.
+          if (freshTurn && options.scenario !== 'stop') {
             const argsPayload = JSON.stringify({ text: options.echoText });
             const outcome = await streamFrames(
               response,
@@ -496,9 +507,9 @@ export function createFakeToolsServer(options: Options) {
             return;
           }
 
-          // The FIRST request of a `stop` turn: stream the tool call, then
+          // A FRESH turn in the `stop` scenario: stream the tool call, then
           // keep the stream open so the emergency stop has something to cut.
-          if (first && options.scenario === 'stop') {
+          if (freshTurn && options.scenario === 'stop') {
             const argsPayload = JSON.stringify({ text: options.echoText });
             const outcome = await streamFrames(
               response,

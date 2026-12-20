@@ -508,9 +508,40 @@ async function checkApprove(send, baseUrl) {
   current = await state(send);
   const shotFinish = await screenshot(send, '04-turn-finished');
 
-  // Expand the tool line with a real click, so the result's input/output is
-  // observed as the user would see it.
-  const expandAt = await rawClick(send, '.tool-call-toggle', null);
+  // Expand THIS turn's tool line with a real click, so the result's
+  // input/output is observed as the user would see it. The line is the LAST
+  // one: the transcript keeps every tool line of the session, and an earlier
+  // run's line would otherwise be measured (and clicked) instead of this
+  // turn's.
+  const lastToggle = await evaluate(
+    send,
+    '(function(){ var all = document.querySelectorAll(".tool-call-toggle");' +
+      ' return all.length ? "last" : "none"; })()',
+  );
+  let expandAt = null;
+  if (lastToggle === 'last') {
+    const point = JSON.parse(
+      await evaluate(
+        send,
+        '(function(){ var all = document.querySelectorAll(".tool-call-toggle");' +
+          ' var el = all[all.length - 1]; el.scrollIntoView({block:"center"});' +
+          ' var r = el.getBoundingClientRect();' +
+          ' return JSON.stringify({x: r.x + r.width/2, y: r.y + r.height/2}); })()',
+      ),
+    );
+    for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) {
+      await send('Input.dispatchMouseEvent', {
+        type,
+        x: point.x,
+        y: point.y,
+        button: 'left',
+        buttons: type === 'mouseReleased' ? 0 : 1,
+        clickCount: type === 'mouseMoved' ? 0 : 1,
+      });
+      await sleep(30);
+    }
+    expandAt = { x: Math.round(point.x), y: Math.round(point.y) };
+  }
   await sleep(300);
   const expanded = await state(send);
   const shotExpanded = await screenshot(send, '05-tool-line-expanded');
@@ -520,7 +551,8 @@ async function checkApprove(send, baseUrl) {
     .filter((m) => m.role === 'assistant')
     .map((m) => m.content ?? '');
   const lastAssistant = followUp[followUp.length - 1] ?? '';
-  const toolLine = expanded.toolCalls[0];
+  // THIS turn's line: the last one in the transcript.
+  const toolLine = expanded.toolCalls[expanded.toolCalls.length - 1];
   const bannerGone = current.approvals.length === 0;
 
   const passed =
@@ -628,9 +660,37 @@ async function checkDeny(send, baseUrl) {
   current = await state(send);
   const shotFinish = await screenshot(send, '09-deny-turn-finished');
 
-  // Expand the tool line: the denial is the tool's result, so the note must be
-  // reflected in the output the loop hands back to the model.
-  await rawClick(send, '.tool-call-toggle', null);
+  // Expand THIS turn's tool line: the denial is the tool's result, so the note
+  // must be reflected in the output the loop hands back to the model. The
+  // line is the LAST one (the transcript keeps every line of the session, and
+  // an earlier run's line would otherwise be measured instead).
+  const lastToggle = await evaluate(
+    send,
+    '(function(){ var all = document.querySelectorAll(".tool-call-toggle");' +
+      ' return all.length ? "last" : "none"; })()',
+  );
+  if (lastToggle === 'last') {
+    const point = JSON.parse(
+      await evaluate(
+        send,
+        '(function(){ var all = document.querySelectorAll(".tool-call-toggle");' +
+          ' var el = all[all.length - 1]; el.scrollIntoView({block:"center"});' +
+          ' var r = el.getBoundingClientRect();' +
+          ' return JSON.stringify({x: r.x + r.width/2, y: r.y + r.height/2}); })()',
+      ),
+    );
+    for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) {
+      await send('Input.dispatchMouseEvent', {
+        type,
+        x: point.x,
+        y: point.y,
+        button: 'left',
+        buttons: type === 'mouseReleased' ? 0 : 1,
+        clickCount: type === 'mouseMoved' ? 0 : 1,
+      });
+      await sleep(30);
+    }
+  }
   await sleep(300);
   const expanded = await state(send);
   const shotExpanded = await screenshot(send, '10-deny-tool-line-expanded');
@@ -640,7 +700,8 @@ async function checkDeny(send, baseUrl) {
     .filter((m) => m.role === 'assistant')
     .map((m) => m.content ?? '');
   const lastAssistant = followUp[followUp.length - 1] ?? '';
-  const toolLine = expanded.toolCalls[0];
+  // THIS turn's line: the last one in the transcript.
+  const toolLine = expanded.toolCalls[expanded.toolCalls.length - 1];
   const bannerGone = current.approvals.length === 0;
 
   // The note is reflected in the refusal the MODEL sees: the tool line's
@@ -732,13 +793,41 @@ async function checkStop(send, baseUrl) {
   const after = await state(send);
   const shotAfter = await screenshot(send, '12-stop-after');
 
-  // Expand the tool line to observe its stopped status.
-  await rawClick(send, '.tool-call-toggle', null);
+  // Expand THIS turn's tool line to observe its stopped status. The line is
+  // the LAST one (the transcript keeps every line of the session).
+  const lastToggle = await evaluate(
+    send,
+    '(function(){ var all = document.querySelectorAll(".tool-call-toggle");' +
+      ' return all.length ? "last" : "none"; })()',
+  );
+  if (lastToggle === 'last') {
+    const point = JSON.parse(
+      await evaluate(
+        send,
+        '(function(){ var all = document.querySelectorAll(".tool-call-toggle");' +
+          ' var el = all[all.length - 1]; el.scrollIntoView({block:"center"});' +
+          ' var r = el.getBoundingClientRect();' +
+          ' return JSON.stringify({x: r.x + r.width/2, y: r.y + r.height/2}); })()',
+      ),
+    );
+    for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) {
+      await send('Input.dispatchMouseEvent', {
+        type,
+        x: point.x,
+        y: point.y,
+        button: 'left',
+        buttons: type === 'mouseReleased' ? 0 : 1,
+        clickCount: type === 'mouseMoved' ? 0 : 1,
+      });
+      await sleep(30);
+    }
+  }
   await sleep(300);
   const expanded = await state(send);
   const shotExpanded = await screenshot(send, '13-stop-tool-line');
 
-  const toolLine = expanded.toolCalls[0];
+  // THIS turn's line: the last one in the transcript.
+  const toolLine = expanded.toolCalls[expanded.toolCalls.length - 1];
   const noZombieBanner = after.approvals.length === 0;
   const stoppedStatus = after.status === 'Stopped';
   const stoppedLine = toolLine?.status === 'stopped';

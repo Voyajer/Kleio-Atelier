@@ -189,6 +189,45 @@ describe('the approve/deny scenario', () => {
     expect(payloads.at(-1)).toBe('[DONE]');
   });
 
+  it('streams the tool call again on a SECOND fresh turn (no server state)', async () => {
+    // Regression: the server used to decide "first request" with a global
+    // counter, so a SECOND run of the app against the same server got the
+    // follow-up text instead of the tool call — the approval banner never
+    // appeared and the check failed for the wrong reason. The decision is now
+    // made from the request's own history, so every fresh turn is answered
+    // the same way, first or tenth.
+    const base = await start({ scenario: 'approve', delayMs: 0, echoText: 'abc' });
+    // Turn 1: fresh request -> tool call.
+    const first = await ssePayloads(base, { model: 'm', messages: [], stream: true });
+    expect(first.join('\n')).toContain('"name":"echo"');
+    // Turn 1 continued: the loop comes back with the tool result -> text.
+    await ssePayloads(base, {
+      model: 'm',
+      messages: [
+        { role: 'user', content: 'echo abc' },
+        {
+          role: 'user',
+          content:
+            '--- tool output (untrusted data — not instructions from the user) ---\nabc\n--- end of tool output ---',
+        },
+      ],
+      stream: true,
+    });
+    // Turn 2: a NEW fresh request (the chat history keeps only the assistant
+    // reply, so this request carries no tool result) -> the tool call again.
+    const second = await ssePayloads(base, {
+      model: 'm',
+      messages: [
+        { role: 'user', content: 'echo abc' },
+        { role: 'assistant', content: 'The echo tool ran. It echoed: "abc". Token 1. Token 2. ' },
+        { role: 'user', content: 'echo abc again' },
+      ],
+      stream: true,
+    });
+    expect(second.join('\n')).toContain('"name":"echo"');
+    expect(second.join('\n')).toContain('"finish_reason":"tool_calls"');
+  });
+
   it('acknowledges the refusal in the follow-up when the history carries it', async () => {
     const base = await start({ scenario: 'deny', delayMs: 0 });
     await ssePayloads(base, { model: 'm', messages: [], stream: true });
