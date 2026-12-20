@@ -349,11 +349,22 @@ function inspectHistory(raw: string): { hasToolResult: boolean; sawRefusal: bool
   return { hasToolResult, sawRefusal };
 }
 
-/** Write SSE frames, stopping the moment the client goes away. */
+/**
+ * Write SSE frames, stopping the moment the client goes away.
+ *
+ * `endResponse` defaults to true: the response is ended when the frames are
+ * done, so a client waiting for the body to finish (a test, or the real
+ * client's SSE reader) is not left hanging on an open stream. The `stop`
+ * scenario passes false so it can hold the stream open itself via
+ * `streamOpenTail` — ending the response here would make that tail exit
+ * immediately (it checks `writableEnded`), and the "long stream" the
+ * emergency stop is supposed to cut would never exist.
+ */
 async function streamFrames(
   response: ServerResponse,
   frames: string[],
   delayMs: number,
+  endResponse = true,
 ): Promise<{ sent: number; disconnected: boolean }> {
   response.writeHead(200, {
     'content-type': 'text/event-stream; charset=utf-8',
@@ -387,7 +398,7 @@ async function streamFrames(
   // body to finish (a test, or the real client's SSE reader) is not left
   // hanging on an open stream. The `stop` scenario holds its stream open
   // separately via `streamOpenTail`, which ends the response itself.
-  if (!response.writableEnded && !response.destroyed) {
+  if (endResponse && !response.writableEnded && !response.destroyed) {
     try {
       response.end();
     } catch {
@@ -509,12 +520,16 @@ export function createFakeToolsServer(options: Options) {
 
           // A FRESH turn in the `stop` scenario: stream the tool call, then
           // keep the stream open so the emergency stop has something to cut.
+          // `endResponse: false` is what makes the tail real — without it the
+          // response ends here and `streamOpenTail` exits immediately (it
+          // checks `writableEnded`), so the "long stream" never exists.
           if (freshTurn && options.scenario === 'stop') {
             const argsPayload = JSON.stringify({ text: options.echoText });
             const outcome = await streamFrames(
               response,
               buildToolCallFrames('call-e2e-echo-1', argsPayload),
               options.delayMs,
+              false,
             );
             log(
               `tool-call stream finished: sent=${outcome.sent} ` +

@@ -258,19 +258,34 @@ describe('the stop scenario', () => {
     expect(reader).toBeDefined();
     if (!reader) return;
 
-    // Read frames until the tool-call finish arrives, then abort: the server
-    // must notice the disconnect and end its open tail (this test ending at
-    // all is the proof — a server that ignored the close would hang here).
+    // Read frames until the tool-call finish arrives, then keep reading: the
+    // stream must STAY OPEN (a keep-alive comment arrives, and the body does
+    // not end) until the client leaves. This is the regression the emergency
+    // stop depends on: the server used to end the response after the frames,
+    // so the "long stream" never existed and Stop cut nothing.
     const decoder = new TextDecoder();
     let seen = '';
+    let sawKeepAlive = false;
+    let bodyEndedEarly = false;
     const deadline = Date.now() + 5000;
-    while (!seen.includes('tool_calls') && Date.now() < deadline) {
+    while (Date.now() < deadline) {
       const { value, done } = await reader.read();
-      if (done) break;
+      if (done) {
+        bodyEndedEarly = true;
+        break;
+      }
       seen += decoder.decode(value, { stream: true });
+      if (seen.includes(': keep-alive')) {
+        sawKeepAlive = true;
+        break;
+      }
     }
     expect(seen).toContain('"name":"echo"');
     expect(seen).toContain('tool_calls');
+    // The stream was held open: a keep-alive comment arrived and the body did
+    // not end on its own before the client left.
+    expect(sawKeepAlive).toBe(true);
+    expect(bodyEndedEarly).toBe(false);
     controller.abort();
     await reader.cancel().catch(() => undefined);
   });
