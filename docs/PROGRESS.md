@@ -1,9 +1,9 @@
 # Progress log
 
-Stages 1, 1.5, 1.6, 2a and 2b are complete; **2c, 2d are NOT started** (STAGE-2.md: "Do not start the next part
-until the user says go"). Keep this file updated after every working step so work can resume after a context
-condense. Rule reminder: read `AGENTS.md`, `docs/DESIGN.md`, the current `docs/STAGE-2.md` part and this file
-before continuing.
+Stages 1, 1.5, 1.6, 2a, 2b and 2c are complete; **2d is NOT started** (STAGE-2.md: "Do not start the next part
+until the user says go"). The 2c stage report is `docs/STAGE-2C-REPORT.md`. Keep this file updated after every
+working step so work can resume after a context condense. Rule reminder: read `AGENTS.md`, `docs/DESIGN.md`,
+the current `docs/STAGE-2.md` part and this file before continuing.
 
 ## Remote
 
@@ -2505,6 +2505,19 @@ for one error path, which is now fixed.
 
 - Step 2c-item3 (2026-12-20): **STAGE-2.md Part 2c item 3 ONLY** — sudo
   password-prompt handling. Items 4–9 are NOT started.
+  - **The emergency-stop terminal leg** (the task's framing "item 4", commit
+    `0790b4a`, decision 015
+    `docs/decisions/015-emergency-stop-terminal-interrupt-ownership.md`):
+    `emergencyStopImpl` gains a third leg — `terminalManager?.interruptAll()`
+    interrupts EVERY live terminal's foreground job across EVERY chat (the
+    manager iterates its own map; the service never enumerates chats); the
+    interrupt writes the raw Ctrl-C byte through the injected PtyHost; the
+    shells are NOT killed (DESIGN.md: "send Ctrl-C to foreground jobs, leave
+    shells open"); the 2a no-op comment in `apps/desktop/src/main/index.ts`
+    now points at the core implementation. Tests: stop-all interrupts every
+    terminal across multiple chats, kills none (a subsequent write + echo
+    round-trip works), cancels pending approvals, and a terminal tool run
+    WAITING on its approval ends promptly when stop-all fires.
   - **Decision 014** (`docs/decisions/014-sudo-password-prompt-handling.md`):
     (a) suppression happens at the CAPTURE layer, pre-store, in the manager's
     `onData` — typed bytes during a pending prompt are dropped BEFORE
@@ -2562,7 +2575,10 @@ for one error path, which is now fixed.
     **Items 4–9 of Part 2c are NOT started.**
 - Step 2c-item4 (2026-12-20): **STAGE-2.md Part 2c item 4 ONLY** — the
   Terminal tab with xterm.js under the renderer CSP. Items 5–9 are NOT
-  started.
+  started. (Numbering note: the task's framing calls the emergency-stop
+  terminal leg "item 4" and the tab "item 5"; STAGE-2.md numbers the tab 4
+  and the file tools 5. This entry and the code's test labels follow
+  STAGE-2.md; the emergency-stop leg is recorded under its own step below.)
   - **Decision 016** (`docs/decisions/016-terminal-tab-and-xterm.md`):
     (a) tabs are DISCOVERED through `terminal-created`/`terminal-closed`
     events (the manager's new OPTIONAL `onLifecycle` seam, wired to the
@@ -2708,6 +2724,43 @@ for one error path, which is now fixed.
     vitest green; FULL `pnpm run check` green (861 tests, only the
     pre-existing `tools.run()` complexity warning 48); `pnpm run build`
     green. **Nothing pushed.** **Items 6–9 of Part 2c are NOT started.**
+- Step 2c-item6 (2026-12-20, commit `9aa6950`): **STAGE-2.md Part 2c item 6
+  ONLY** — the working folder per chat (the task's own numbering calls it
+  "item 7"; STAGE-2.md numbers it 6). Decision 018
+  (`docs/decisions/018-working-folder-per-chat.md`): the folder lives on
+  `ChatState.workingFolder` (per chat, created with the INJECTED default home
+  — `homeDir` option, the host injects `homedir()`, core never imports
+  `node:os`); the `set-working-folder` command is USER-ONLY and structurally
+  the sole writer (the model's tool calls travel through `tools.run`, a
+  different channel with no path to commands; no tool schema carries a
+  working-folder field); validation goes through the injected
+  `FsHost.statDir` (exists + IS A DIRECTORY, `'not-found'` vs
+  `'not-a-directory'` distinct refusals; a refusal changes nothing and emits
+  nothing; no fs host = refuse, fail-closed); a change affects NEW terminals
+  ONLY (the tool's `open` reads the folder through a GETTER; an existing
+  terminal keeps its cwd — structural, not a filter); file tools resolve
+  relative paths against the folder (`resolveAgainstWorkingFolder`; absolute
+  paths untouched; no folder supplied = refuse, never the process cwd); the
+  `working-folder-changed` event is the UI's single source (ChatView renders
+  "Folder: …" once announced); persistence DEFERRED to stage 3 (decision
+  018(g), recorded not silently dropped — core-memory per chat only).
+  Tests: protocol, agent-service (validation, per-chat isolation,
+  new-terminal-only effect, no agent path, injected-home default, the
+  history negatives), file-tools (resolution, getter freshness, fail-closed,
+  pure string logic), the UI. `pnpm run check` green; **nothing pushed.**
+- Step 2c-item8 (2026-12-21, commit `34acc4d`): **the history-persistence
+  sweep** (the task's own numbering calls it "item 8"; STAGE-2.md has no
+  numbered item 8). Every 2c tool result is now proven in the HISTORY ITSELF
+  (`history.snapshot()`), not just in events: the run result, the TIMEOUT
+  result ("still running" + the terminal id), the DENIAL, the diff-integrity
+  REFUSAL, the non-unique REFUSAL, the approve NOTE (a marked user-role
+  message AFTER the tool result), the STOPPED call ("Not run: the user
+  stopped.", every id answered), the file_edit success and the file_read
+  result — all paired, all in the snapshot (describes in
+  `file-tools.test.ts` and `terminal-tool.test.ts`, plus the agent-service
+  negatives). **No bugs were found** — the 2b loop's
+  `recordPhaseMessages`/`buildToolResultMessage` path covers the 2c tools
+  unchanged; the sweep pinned it. `pnpm run check` green; **nothing pushed.**
 - Step 2c-item9 (2026-12-21): **STAGE-2.md Part 2c item 9 ONLY** — real-window
   verification of the terminal and file tools over CDP with a fake model
   server. **All 7 scenarios PASS** (screenshots in `/tmp/kleio-2c-shots`,
@@ -2806,3 +2859,38 @@ for one error path, which is now fixed.
     warnings, style `useTemplate` infos) — none new. `pnpm run build` green
     (the driver runs the BUILT app; rebuilt after every `packages/` change).
     **Nothing pushed.** **Part 2c item 9 is COMPLETE; 2d is NOT started.**
+
+- Step 2c-complete (2026-12-21): **PART 2C IS COMPLETE** — items 1–9 of
+  STAGE-2.md Part 2c (plus the task-framed emergency-stop leg, the
+  history-persistence sweep and the real-window verification) are implemented,
+  tested and verified. The stage report is `docs/STAGE-2C-REPORT.md` (the
+  commit that carries it also carries this entry). Summary of the state at
+  the close of 2c:
+  - **Code**: the terminal manager + PtyHost seam (decision 011), the terminal
+    tool + approvalText seam (decision 012(a)), sudo handling (decision 014),
+    the emergency-stop terminal leg (decision 015), the xterm Terminal tab
+    (decision 016), `file_read`/`file_edit` (decision 017), the per-chat
+    working folder (decision 018), the history-persistence sweep (no bugs),
+    and the real-window CDP harness (decision 019).
+  - **Tests**: 919 tests in 44 files, all passing, none skipped (the baseline
+    before 2c was 657 in 30 files — 262 new tests across 14 new test files).
+    Full `pnpm check` green: typecheck clean, biome 172 files with 0 errors
+    and the honest diagnostics of `STAGE-2C-REPORT.md` §8 (the pre-existing
+    `tools.run()` complexity warning 48; two NEW harness-complexity warnings
+    46/33 in the fake-server scripts; five `useTemplate` style infos in test
+    files) — none silenced.
+  - **Real window**: all 7 CDP scenarios PASS against the BUILT app with the
+    fake model server; 27 screenshots in `/tmp/kleio-2c-shots/`; the sudo
+    sentinel scan clean (`hits: []` on every scanned surface); the emergency
+    stop verified over the REAL control socket with the shells staying open.
+    Two real bugs found and fixed with tests: bug C (the bash rcfile argv
+    order) and bug D (the sudo-prompt state reaching the clients — the new
+    `terminal-sudo-prompt` event).
+  - **Decisions**: 011–019 all exist and are consistent with the code (no
+    wrong hashes found in any decision file; the one stale reference anywhere
+    in the docs was the item-numbering label noted in the item-4 and item-6
+    entries above, left as-is because the code's own test labels carry the
+    same labels).
+  - **Nothing pushed** (AGENTS.md; the only push in this repo's history is
+    the user-explicitly-requested stage-1 push of 2026-12-17). **Part 2d is
+    NOT started** and awaits the user's go-ahead.
