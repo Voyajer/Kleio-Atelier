@@ -31,6 +31,7 @@ import type { CoreEvent } from '@kleio/protocol';
 import { coreEventSchema } from '@kleio/protocol';
 
 import { createApprovals, type Approvals } from '../approvals/approvals.js';
+import { createRuleStore, type Rule, type RuleStore } from '../approvals/rules.js';
 import { createChatEventSink } from '../agent/event-seq.js';
 import { createFakeModel } from '../agent/fake-model.js';
 import { createInMemoryHistory, type History } from '../history/in-memory-history.js';
@@ -1249,5 +1250,212 @@ describe('the envelope (2b pattern)', () => {
 describe('constants', () => {
   it('the command-end poll interval is a positive documented constant', () => {
     expect(COMMAND_END_POLL_INTERVAL_MS).toBeGreaterThan(0);
+  });
+});
+
+/**
+ * Stage 2d item 2: the Always/Never rules over the terminal tool. The rule
+ * check happens BEFORE the approval request — a covered run never reaches the
+ * registry — and the result carries a visible "ran under rule X" line. The
+ * tool only READS the store: rules are created exclusively through the rule
+ * commands, which no tool can reach.
+ */
+describe('the rule check (stage 2d item 2)', () => {
+  /** A setup whose tool carries a rule store seeded with the given rules. */
+  function setupWithRules(rules: Rule[]): Setup & { registry: ToolRegistry; rules: RuleStore } {
+    const { host, ptys } = createFakeHost();
+    const manager = createTerminalManager({
+      pty: host,
+      dataDir: '/tmp/kleio-terminal-tool-test',
+      emit: () => undefined,
+      scheduleTimer: () => undefined,
+      cancelTimer: () => undefined,
+      sinkFor: () => ({
+        emit: () => ({ ok: true }) as const,
+        agentId: 'main',
+        chatId: 'chat-1',
+      }),
+    });
+    const approvals = createApprovals({
+      emit: () => undefined,
+      agentId: 'main',
+      scheduleTimer: () => undefined,
+      cancelTimer: () => undefined,
+      minTimeoutMs: 1,
+    });
+    const store = createRuleStore({ initial: rules });
+    const tool = createTerminalTool({
+      manager,
+      schedule: realSchedule,
+      defaultCwd: '/work',
+      rules: store,
+    });
+    const registry = createToolRegistry({
+      tools: [tool],
+      approvals,
+      chatId: 'chat-1',
+      agentId: 'main',
+      timeoutMs: 5000,
+    });
+    return { manager, ptys, approvals, registry, rules: store };
+  }
+
+  it('a covered run does NOT ask: it runs and the result says which rule covered it', async () => {
+    const { registry, approvals, ptys, manager } = setupWithRules([
+      { id: 'rule-1', words: ['echo', 'hi'], decision: 'always', tool: 'terminal', createdAt: 1 },
+    ]);
+    const created = manager.create('chat-1', '/work');
+    expect(created.ok).toBe(true);
+    const terminalId = created.ok ? created.value.id : '';
+
+    const running = registry.run(
+      call({ action: 'run', terminalId, command: 'echo hi' }),
+      new AbortController().signal,
+    );
+    // No approval was ever requested: the rule check short-circuited it.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(approvals.pending()).toHaveLength(0);
+
+    // The command ran anyway: it was written to the pty.
+    await waitUntil(() => (ptys[0]?.writes.length ?? 0) > 0);
+    expect(ptys[0]?.writes).toEqual(['echo hi\n']);
+    ptys[0]?.emit('\x1b]133;B;0\x07');
+
+    const result = await running;
+    expect(result.status).toBe('ok');
+    const parsed: { status: string; exitCode: number } = JSON.parse(inner(result.output));
+    expect(parsed.status).toBe('finished');
+    expect(parsed.exitCode).toBe(0);
+    // The visible "ran under rule X" line rides the result's note channel.
+    expect(result.note).toContain('ran under Always rule "echo hi"');
+    expect(result.note).toContain('rule-1');
+  });
+
+  it('an uncovered run still asks: the approval box shows the command', async () => {
+    const { registry, approvals, ptys, manager } = setupWithRules([
+      { id: 'rule-1', words: ['echo', 'hi'], decision: 'always', tool: 'terminal', createdAt: 1 },
+    ]);
+    const created = manager.create('chat-1', '/work');
+    expect(created.ok).toBe(true);
+    const terminalId = created.ok ? created.value.id : '';
+
+    const running = registry.run(
+      call({ action: 'run', terminalId, command: 'echo bye' }),
+      new AbortController().signal,
+    );
+    await waitUntil(() => approvals.pending().length > 0);
+    const request = approvals.pending()[0];
+    expect(request?.exactAction).toBe('echo bye');
+    // The UI can offer an "Always" rule for THIS command.
+    expect(request?.ruleSuggestion).toEqual({ tool: 'terminal', words: ['echo', 'bye'] });
+    answerOldest(approvals, 'deny');
+
+    const result = await running;
+    expect(result.status).toBe('denied');
+    expect(ptys[0]?.writes).toEqual([]);
+  });
+
+  it('a Never rule does NOT bypass the ask: the request still appears', async () => {
+    const { registry, approvals, ptys, manager } = setupWithRules([
+      { id: 'rule-1', words: ['rm', '-rf'], decision: 'never', tool: 'terminal', createdAt: 1 },
+    ]);
+    const created = manager.create('chat-1', '/work');
+    expect(created.ok).toBe(true);
+    const terminalId = created.ok ? created.value.id : '';
+
+    const running = registry.run(
+      call({ action: 'run', terminalId, command: 'rm -rf /' }),
+      new AbortController().signal,
+    );
+    // A Never rule never runs the command silently: it asks (the approval box
+    // is the only place the blocking rule can be named — decision, item 2).
+    await waitUntil(() => approvals.pending().length > 0);
+    answerOldest(approvals, 'deny');
+
+    const result = await running;
+    expect(result.status).toBe('denied');
+    expect(ptys[0]?.writes).toEqual([]);
+  });
+
+  it('an unparseable command asks, with no rule suggestion', async () => {
+    const { registry, approvals, manager } = setupWithRules([]);
+    const created = manager.create('chat-1', '/work');
+    expect(created.ok).toBe(true);
+    const terminalId = created.ok ? created.value.id : '';
+
+    const running = registry.run(
+      call({ action: 'run', terminalId, command: 'echo $(whoami)' }),
+      new AbortController().signal,
+    );
+    await waitUntil(() => approvals.pending().length > 0);
+    const request = approvals.pending()[0];
+    // No rule is offered for an unparseable line: there is nothing to store.
+    expect(request?.ruleSuggestion).toBeUndefined();
+    answerOldest(approvals, 'deny');
+
+    const result = await running;
+    expect(result.status).toBe('denied');
+  });
+
+  it('a rule for ANOTHER tool does not cover a terminal run', async () => {
+    const { registry, approvals, manager } = setupWithRules([
+      {
+        id: 'rule-1',
+        words: ['read', 'file.txt'],
+        decision: 'always',
+        tool: 'file_read',
+        createdAt: 1,
+      },
+    ]);
+    const created = manager.create('chat-1', '/work');
+    expect(created.ok).toBe(true);
+    const terminalId = created.ok ? created.value.id : '';
+
+    const running = registry.run(
+      call({ action: 'run', terminalId, command: 'echo hi' }),
+      new AbortController().signal,
+    );
+    await waitUntil(() => approvals.pending().length > 0);
+    answerOldest(approvals, 'deny');
+
+    const result = await running;
+    expect(result.status).toBe('denied');
+  });
+
+  it('without a rule store, every run asks (the pre-2d behaviour)', async () => {
+    const { registry, approvals, manager } = setup();
+    const created = manager.create('chat-1', '/work');
+    expect(created.ok).toBe(true);
+    const terminalId = created.ok ? created.value.id : '';
+
+    const running = registry.run(
+      call({ action: 'run', terminalId, command: 'echo hi' }),
+      new AbortController().signal,
+    );
+    await waitUntil(() => approvals.pending().length > 0);
+    answerOldest(approvals, 'deny');
+
+    const result = await running;
+    expect(result.status).toBe('denied');
+  });
+
+  it('the rule suggestion is the first command of the line, never the raw text', async () => {
+    const { registry, approvals, manager } = setupWithRules([]);
+    const created = manager.create('chat-1', '/work');
+    expect(created.ok).toBe(true);
+    const terminalId = created.ok ? created.value.id : '';
+
+    const running = registry.run(
+      call({ action: 'run', terminalId, command: 'ls && rm x' }),
+      new AbortController().signal,
+    );
+    await waitUntil(() => approvals.pending().length > 0);
+    const request = approvals.pending()[0];
+    // The suggestion is the FIRST command's words — not "ls && rm x".
+    expect(request?.ruleSuggestion).toEqual({ tool: 'terminal', words: ['ls'] });
+    answerOldest(approvals, 'deny');
+
+    const result = await running;
+    expect(result.status).toBe('denied');
   });
 });

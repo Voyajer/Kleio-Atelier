@@ -4,9 +4,11 @@ import {
   APPROVAL_TIMEOUT_DEFAULT_SECONDS,
   commandSchema,
   connectionConfigSchema,
+  ruleSchema,
   type CoreEvent,
   type AnswerApprovalCommand,
   type ApplySettingsCommand,
+  type ApplyRulesCommand,
   type Command,
   type CommandResult,
   type ConnectionConfig,
@@ -25,7 +27,7 @@ import {
 } from '@kleio/protocol';
 
 import { createApprovals, type Approvals, type PendingApproval } from '../approvals/approvals.js';
-import type { RuleStore } from '../approvals/rules.js';
+import { createRuleStore, type Rule, type RuleStore } from '../approvals/rules.js';
 import {
   createDevApprovalScenario,
   isDevToolsEnabled,
@@ -184,6 +186,12 @@ export interface AgentServiceOptions {
    * with a readable message — the same fail-closed shape as pty/fs.
    */
   rules?: RuleStore;
+  /**
+   * Called after the rule store changes (stage 2d item 2). The host uses this
+   * to persist the new rules; the core itself never touches the file. The
+   * argument is the full snapshot after the change.
+   */
+  onRulesChange?: (rules: Rule[]) => void;
 }
 
 export interface AgentService {
@@ -398,6 +406,22 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
    */
   const fileState = createFileState();
 
+  /**
+   * The rule store (stage 2d item 2). When the host supplied one, it is used
+   * as-is (its own `onChange` reports to the host); otherwise a fresh store is
+   * created with an `onChange` hook that reports the snapshot to the host
+   * (the host persists it — the core has no file access, DESIGN.md section 3).
+   * The store is the ONLY holder of rules in memory; every rule command reads
+   * and writes through it.
+   */
+  const ruleStore: RuleStore =
+    options.rules ??
+    createRuleStore({
+      onChange: () => {
+        options.onRulesChange?.(ruleStore.snapshot());
+      },
+    });
+
   // In-memory only. Set by the main process at startup and on keyring change;
   // never persisted, never emitted, never in a result.
   let apiKey: string | undefined = options.apiKey;
@@ -498,6 +522,7 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       definitions.push(
         createTerminalTool({
           manager: terminalManager,
+          rules: ruleStore,
           schedule: (delayMs, callback) => {
             const handle = setTimeout(callback, delayMs);
             return { cancel: () => clearTimeout(handle) };
@@ -852,6 +877,37 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
   };
 
   /**
+   * Apply the result of reading the persisted rules file (see
+   * applyRulesCommandSchema). A valid payload replaces the store's contents;
+   * a corrupt or unreadable one keeps it empty and raises a notice instead of
+   * throwing. Extracted from `handle` to keep its cognitive complexity down.
+   */
+  const applyRules = (command: ApplyRulesCommand): CommandResult => {
+    if ('rulesProblem' in command.result) {
+      // The same notice shape as the settings load problem: the UI shows it
+      // and the user starts with no rules (everything asks, as designed).
+      emitFor(command.chatId, {
+        type: 'rules-load-failed',
+        problem: command.result.rulesProblem,
+      });
+      return { ok: true };
+    }
+    // Re-validate the persisted payload before trusting it: the wire shape is
+    // already `ruleSchema`, but `replace` keeps the store's ids consistent
+    // with whatever actually loaded (ids stable, next allocation past them).
+    const checked = z.array(ruleSchema).safeParse(command.result.rules);
+    if (!checked.success) {
+      emitFor(command.chatId, {
+        type: 'rules-load-failed',
+        problem: { code: 'invalid', message: 'the rules payload failed validation' },
+      });
+      return { ok: true };
+    }
+    ruleStore.replace(checked.data);
+    return { ok: true };
+  };
+
+  /**
    * Store or clear a key the main process delivered out-of-band. Empty clears.
    *
    * `purpose: 'probe'` (stage 1.6 item 1) is NOT stored: it is consumed by the
@@ -1083,15 +1139,7 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
   // edit, delete or approve a rule.
 
   const handleCreateRule = (command: CreateRuleCommand): CommandResult => {
-    const store = options.rules;
-    if (store === undefined) {
-      return {
-        ok: false,
-        code: 'bad-request',
-        message: 'The rule store is not available in this host',
-      };
-    }
-    const created = store.create({
+    const created = ruleStore.create({
       words: command.words,
       decision: command.decision,
       tool: command.tool,
@@ -1103,19 +1151,11 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         message: 'The rule was refused (empty words or a duplicate)',
       };
     }
-    return { ok: true, rules: store.snapshot() };
+    return { ok: true, rules: ruleStore.snapshot() };
   };
 
   const handleEditRule = (command: EditRuleCommand): CommandResult => {
-    const store = options.rules;
-    if (store === undefined) {
-      return {
-        ok: false,
-        code: 'bad-request',
-        message: 'The rule store is not available in this host',
-      };
-    }
-    const edited = store.edit(command.id, {
+    const edited = ruleStore.edit(command.id, {
       ...(command.words !== undefined ? { words: command.words } : {}),
       ...(command.decision !== undefined ? { decision: command.decision } : {}),
     });
@@ -1126,19 +1166,11 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         message: `No rule with id ${command.id}, or the edit was refused`,
       };
     }
-    return { ok: true, rules: store.snapshot() };
+    return { ok: true, rules: ruleStore.snapshot() };
   };
 
   const handleDeleteRule = (command: DeleteRuleCommand): CommandResult => {
-    const store = options.rules;
-    if (store === undefined) {
-      return {
-        ok: false,
-        code: 'bad-request',
-        message: 'The rule store is not available in this host',
-      };
-    }
-    const existed = store.remove(command.id);
+    const existed = ruleStore.remove(command.id);
     if (!existed) {
       return {
         ok: false,
@@ -1146,19 +1178,11 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         message: `No rule with id ${command.id}`,
       };
     }
-    return { ok: true, rules: store.snapshot() };
+    return { ok: true, rules: ruleStore.snapshot() };
   };
 
   const handleListRules = (command: ListRulesCommand): CommandResult => {
-    const store = options.rules;
-    if (store === undefined) {
-      return {
-        ok: false,
-        code: 'bad-request',
-        message: 'The rule store is not available in this host',
-      };
-    }
-    const rules = command.tool !== undefined ? store.listFor(command.tool) : store.list();
+    const rules = command.tool !== undefined ? ruleStore.listFor(command.tool) : ruleStore.list();
     return { ok: true, rules };
   };
 
@@ -1207,6 +1231,13 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
 
       case 'apply-settings':
         return applySettings(chatId, command.result);
+
+      case 'apply-rules':
+        // Stage 2d item 2: the persisted rules the main process read at startup.
+        // Replaced into the store as-is (ids are stable); a corrupt file emits
+        // a notice and starts with no rules — the same shape as the settings
+        // load problem.
+        return applyRules(command);
 
       case 'set-api-key':
         // Out-of-band key delivery from the main process (never in a result or

@@ -413,6 +413,10 @@ describe('runTurn event sequence (characterisation)', () => {
         return `error:${event.code}:${event.retryable}@${event.seq}`;
       case 'settings-load-failed':
         return `settings-load-failed@${event.seq}`;
+      case 'rules-load-failed':
+        // Stage 2d item 2: the persisted rules file could not be read. The
+        // problem is fingerprinted by its code (the message can carry paths).
+        return `rules-load-failed:${event.problem.code}@${event.seq}`;
       case 'approval-requested':
         return `approval-requested:${event.requestId}@${event.seq}`;
       case 'approval-expired':

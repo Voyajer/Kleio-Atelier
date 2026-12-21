@@ -16,6 +16,7 @@ import {
   migrateLegacyContextSize,
   modelsResultSchema,
   persistedConfigSchema,
+  ruleSchema,
   rpcRequestSchema,
   rpcResponseSchema,
   terminalClosedEventSchema,
@@ -1349,5 +1350,159 @@ describe('working folder protocol (stage 2c item 6, decision 018)', () => {
         workingFolder: '',
       }),
     ).toThrow();
+  });
+});
+
+/**
+ * Stage 2d item 2: the Always/Never rules on the wire — the rule schema, the
+ * four UI commands, the startup `apply-rules` command, the
+ * `rules-load-failed` event and the "Always" button's rule suggestion on
+ * `approval-requested`.
+ */
+describe('rules protocol (stage 2d item 2)', () => {
+  const RULE = {
+    id: 'rule-1',
+    words: ['echo', 'hi'],
+    decision: 'always' as const,
+    tool: 'terminal',
+    createdAt: 1700000000000,
+  };
+
+  it('parses a rule through the command schema', () => {
+    const parsed = ruleSchema.parse(RULE);
+    expect(parsed).toEqual(RULE);
+  });
+
+  it('refuses a rule with empty words (it would match everything)', () => {
+    expect(() => ruleSchema.parse({ ...RULE, words: [] })).toThrow();
+  });
+
+  it('refuses a rule with an unknown decision', () => {
+    expect(() => ruleSchema.parse({ ...RULE, decision: 'sometimes' })).toThrow();
+  });
+
+  it('parses the four UI rule commands', () => {
+    expect(
+      commandSchema.parse({
+        ...base,
+        type: 'create-rule',
+        words: ['ls'],
+        decision: 'always',
+        tool: 'terminal',
+      }).type,
+    ).toBe('create-rule');
+    expect(
+      commandSchema.parse({ ...base, type: 'edit-rule', id: 'rule-1', words: ['ls', '-la'] }).type,
+    ).toBe('edit-rule');
+    expect(commandSchema.parse({ ...base, type: 'delete-rule', id: 'rule-1' }).type).toBe(
+      'delete-rule',
+    );
+    expect(commandSchema.parse({ ...base, type: 'list-rules' }).type).toBe('list-rules');
+    expect(commandSchema.parse({ ...base, type: 'list-rules', tool: 'terminal' }).type).toBe(
+      'list-rules',
+    );
+  });
+
+  it('refuses a create-rule with empty words (the schema, not the handler)', () => {
+    expect(() =>
+      commandSchema.parse({
+        ...base,
+        type: 'create-rule',
+        words: [],
+        decision: 'always',
+        tool: 'terminal',
+      }),
+    ).toThrow();
+  });
+
+  it('parses apply-rules with a rules payload', () => {
+    const parsed = commandSchema.parse({ ...base, type: 'apply-rules', result: { rules: [RULE] } });
+    expect(parsed.type).toBe('apply-rules');
+    if (parsed.type !== 'apply-rules') throw new Error('unreachable');
+    expect(parsed.result).toEqual({ rules: [RULE] });
+  });
+
+  it('parses apply-rules with a problem payload', () => {
+    const parsed = commandSchema.parse({
+      ...base,
+      type: 'apply-rules',
+      result: { rulesProblem: { code: 'invalid', message: 'the rules file is not valid JSON' } },
+    });
+    expect(parsed.type).toBe('apply-rules');
+    if (parsed.type !== 'apply-rules') throw new Error('unreachable');
+    expect(parsed.result).toEqual({
+      rulesProblem: { code: 'invalid', message: 'the rules file is not valid JSON' },
+    });
+  });
+
+  it('parses a rules-load-failed event through the discriminated union', () => {
+    const parsed = coreEventSchema.parse({
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 0,
+      type: 'rules-load-failed',
+      problem: { code: 'invalid', message: 'the rules file is not valid JSON' },
+    });
+    expect(parsed.type).toBe('rules-load-failed');
+    if (parsed.type !== 'rules-load-failed') throw new Error('unreachable');
+    expect(parsed.problem.code).toBe('invalid');
+  });
+
+  it('carries the optional ruleSuggestion on approval-requested', () => {
+    const withSuggestion = coreEventSchema.parse({
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 0,
+      type: 'approval-requested',
+      requestId: 'req-1',
+      tool: 'terminal',
+      summary: 'run a command',
+      exactAction: 'echo hi',
+      expiresAt: null,
+      ruleSuggestion: { tool: 'terminal', words: ['echo', 'hi'] },
+    });
+    expect(withSuggestion.type).toBe('approval-requested');
+    if (withSuggestion.type !== 'approval-requested') throw new Error('unreachable');
+    expect(withSuggestion.ruleSuggestion).toEqual({ tool: 'terminal', words: ['echo', 'hi'] });
+
+    // Absent means no button: an existing sender that omits it keeps meaning.
+    const without = coreEventSchema.parse({
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 0,
+      type: 'approval-requested',
+      requestId: 'req-1',
+      tool: 'terminal',
+      summary: 'run a command',
+      exactAction: 'echo hi',
+      expiresAt: null,
+    });
+    expect(without.type).toBe('approval-requested');
+    if (without.type !== 'approval-requested') throw new Error('unreachable');
+    expect(without.ruleSuggestion).toBeUndefined();
+  });
+
+  it('refuses an approval-requested ruleSuggestion with empty words', () => {
+    expect(() =>
+      coreEventSchema.parse({
+        agentId: 'main',
+        chatId: 'chat-1',
+        seq: 0,
+        type: 'approval-requested',
+        requestId: 'req-1',
+        tool: 'terminal',
+        summary: 'run a command',
+        exactAction: 'echo hi',
+        expiresAt: null,
+        ruleSuggestion: { tool: 'terminal', words: [] },
+      }),
+    ).toThrow();
+  });
+
+  it('parses a list-rules result and keeps it out of the okResult branch', () => {
+    // Bugfix-5 lesson, pinned: `{ok: true, rules}` must survive the union —
+    // okResult would strip the `rules` key.
+    const result = commandResultSchema.parse({ ok: true, rules: [RULE] });
+    expect(result).toEqual({ ok: true, rules: [RULE] });
   });
 });

@@ -1,10 +1,14 @@
 import { utilityProcess, type UtilityProcess } from 'electron';
 
+import type { Rule } from '@kleio/core';
+import { z } from 'zod';
+
 import {
   commandSchema,
   connectionConfigSchema,
   eventEnvelopeSchema,
   rpcRequestSchema,
+  ruleSchema,
 } from '@kleio/protocol';
 import type { Command, CommandResult, ConnectionConfig, CoreEvent } from '@kleio/protocol';
 
@@ -35,6 +39,13 @@ export interface CoreProcessOptions {
    */
   onConfigChanged?: (config: ConnectionConfig) => void;
   /**
+   * Stage 2d item 2: called by the core host when the Always/Never rules
+   * change (a rule created, edited or deleted in the core), so the main
+   * process can persist them. Same boundary as settings: the core never
+   * touches Node fs; the main process owns the rules file.
+   */
+  onRulesChanged?: (rules: Rule[]) => void;
+  /**
    * Called every time the core process is (re)started, after the initial
    * commands are posted. The main process uses this to re-push the API key
    * from the keyring so it survives a core-host restart instead of the user
@@ -55,6 +66,7 @@ export class CoreProcess {
    */
   private queuedInitialCommands: Command[];
   private readonly onConfigChanged: ((config: ConnectionConfig) => void) | undefined;
+  private readonly onRulesChanged: ((rules: Rule[]) => void) | undefined;
   private readonly onStarted: (() => void) | undefined;
 
   constructor(
@@ -64,6 +76,7 @@ export class CoreProcess {
   ) {
     this.queuedInitialCommands = options.initialCommands ? [...options.initialCommands] : [];
     this.onConfigChanged = options.onConfigChanged;
+    this.onRulesChanged = options.onRulesChanged;
     this.onStarted = options.onStarted;
   }
 
@@ -160,6 +173,15 @@ export class CoreProcess {
     if (record.type === 'config-changed') {
       const parsed = connectionConfigSchema.safeParse((message as { config?: unknown }).config);
       if (parsed.success) this.onConfigChanged?.(parsed.data);
+      return;
+    }
+
+    // Stage 2d item 2: the core host reports rule changes here so the main
+    // process can persist them. Validated before use: a malformed message is
+    // ignored. The wire shape is the ruleSchema array (same as apply-rules).
+    if (record.type === 'rules-changed') {
+      const parsed = z.array(ruleSchema).safeParse((message as { rules?: unknown }).rules);
+      if (parsed.success) this.onRulesChanged?.(parsed.data);
     }
   }
 

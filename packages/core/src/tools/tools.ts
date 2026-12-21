@@ -92,6 +92,23 @@ export interface ApprovalText {
   exactAction: string;
 }
 
+/**
+ * The rule seam (stage 2d item 2, DESIGN.md §7). A tool with `ruleSuggestion`
+ * can offer the user an "Always" rule when a call asks for approval; the
+ * suggestion is the word list the UI puts in the rule field BEFORE saving
+ * (DESIGN.md §7: "Show and allow editing the rule before saving"). Pure — it
+ * composes a suggestion, never acts, and never decides anything.
+ *
+ * The suggestion is computed from the call's VALIDATED input, so what the UI
+ * offers always covers what would actually run.
+ */
+export interface RuleSuggestion {
+  /** The tool the rule applies to (rules are per tool). */
+  tool: string;
+  /** The command words the rule covers. Non-empty. */
+  words: string[];
+}
+
 /** One declared tool (DESIGN.md §6's `defineTool` shape). */
 export interface ToolDefinition<I = z.ZodType> {
   /** Unique name the model calls this tool by. */
@@ -116,6 +133,28 @@ export interface ToolDefinition<I = z.ZodType> {
    * validated input.
    */
   approvalText?(input: z.infer<I>): ApprovalText;
+  /**
+   * Optional (stage 2d item 2, DESIGN.md §7): the rule the UI offers when the
+   * user clicks "Always" on this call's approval. Composed from the VALIDATED
+   * input, so the suggestion always covers what would actually run. Pure — it
+   * suggests words, never acts, and never decides anything. `undefined` means
+   * no rule is offered (an unparseable command, or an action rules do not
+   * cover); the UI then shows no "Always" button for this call.
+   */
+  ruleSuggestion?(input: z.infer<I>): RuleSuggestion | undefined;
+  /**
+   * Optional (stage 2d item 2, DESIGN.md §7): the tool's rule check, consulted
+   * by `tools.run` BEFORE the approval request is registered. A call whose
+   * check says "always" (every sub-command matches an Always rule) runs
+   * WITHOUT asking, and the check's `note` rides the result so the user sees
+   * which rule covered it and why. A check that says anything else — "ask",
+   * "never-blocked", "unparseable", or no check at all — asks as usual. The
+   * tool only READS its rule store here; creating, editing and deleting rules
+   * travel through the rule commands, which no tool can reach.
+   */
+  ruleCheck?(
+    input: z.infer<I>,
+  ): { outcome: 'always'; note: string } | { outcome: 'ask' } | undefined;
   /**
    * Run the tool. Receives the VALIDATED input (zod's inferred type) and
    * the context. May throw; `tools.run` turns any throw into a readable
@@ -341,13 +380,23 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
       // denial has no action for a note to follow.
       let approveNote: string | undefined;
       let approvalRequestId: string | undefined;
-      if ((tool.approval ?? 'always') === 'always') {
+      // Stage 2d item 2 (DESIGN.md §7): the tool's rule check runs BEFORE the
+      // approval request — a covered call never reaches the registry. The check
+      // only READS the tool's rule store; creating, editing and deleting rules
+      // travel through the rule commands, which no tool can reach.
+      const covered = tool.ruleCheck?.(validated.data);
+      const coveredByRule = covered !== undefined && covered.outcome === 'always';
+      if ((tool.approval ?? 'always') === 'always' && !coveredByRule) {
         // Decision 012's seam: the tool composes the box's text when it has
         // `approvalText` (the terminal tool's `run` shows EXACTLY the
         // command text); otherwise the original expressions apply unchanged.
         // One helper call replaces the two inline expressions, so `run` does
         // not grow.
         const approval = approvalFieldsFor(tool, validated.data);
+        // Stage 2d item 2 (DESIGN.md §7): the tool's rule suggestion rides on
+        // the request, so the UI can offer an editable "Always" button. Pure
+        // data — it never decides anything, and absent means no button.
+        const ruleSuggestion = tool.ruleSuggestion?.(validated.data);
         log(`tools.run: ${call.name} requesting approval`);
         const settled = options.approvals.request({
           chatId: options.chatId,
@@ -356,6 +405,7 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
           summary: approval.summary,
           exactAction: approval.exactAction,
           justification: `The agent asked to run "${tool.name}"`,
+          ...(ruleSuggestion !== undefined ? { ruleSuggestion } : {}),
         });
         const decision = await waitForSettled(settled, signal, timeoutMs, log, call.name);
         if (decision === undefined) {
@@ -433,11 +483,16 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
         // the note marker stripped first (note-marker.ts / envelope.ts).
         const output = untrustedEnvelope(trimOutput(resultToText(raw), maxOutputChars));
         log(`tools.run: ${call.name} finished (${output.length} chars)`);
+        // Stage 2d item 2: a rule-covered run carries the visible "ran under
+        // rule X" line as its note, so it lands in history with the result and
+        // the chat shows what happened and why (DESIGN.md §7).
+        const ruleNote = coveredByRule && covered !== undefined ? covered.note : undefined;
         return {
           ...base,
           status: 'ok',
           output,
           ...(approveNote !== undefined ? { note: approveNote } : {}),
+          ...(ruleNote !== undefined ? { note: ruleNote } : {}),
           ...(approvalRequestId !== undefined ? { requestId: approvalRequestId } : {}),
         };
       } catch (error) {

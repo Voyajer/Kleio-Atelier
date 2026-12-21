@@ -77,6 +77,15 @@ export interface PendingApproval {
   exactAction: string;
   justification?: string;
   /**
+   * Stage 2d item 2 (DESIGN.md §7): the rule the UI offers when the user
+   * clicks "Always" on this request — the tool's suggestion, carried from
+   * `tools.run` through the request. `undefined` means no rule is offered
+   * (an unparseable command, or an action rules do not cover) and the UI
+   * shows no "Always" button. The UI edits the words BEFORE saving; nothing
+   * here decides anything.
+   */
+  ruleSuggestion?: { tool: string; words: string[] };
+  /**
    * Epoch-ms deadline, or null for "no expiry". An ABSOLUTE instant: pausing
    * the countdown moves this value forward (see `pauseTimer`), resuming moves
    * it back to the remaining budget captured at pause.
@@ -192,6 +201,12 @@ export interface Approvals {
     summary: string;
     exactAction: string;
     justification?: string;
+    /**
+     * Stage 2d item 2 (DESIGN.md §7): the rule the UI offers when the user
+     * clicks "Always" on this request. Carried from the tool's suggestion
+     * onto the request and emitted with it; absent means no "Always" button.
+     */
+    ruleSuggestion?: { tool: string; words: string[] };
     agentId?: string;
     expiresAt?: number | null;
     indefinite?: boolean;
@@ -328,6 +343,9 @@ export function createApprovals(options: ApprovalsOptions): Approvals {
       // re-emits on a deferral too, and without this flag the re-emit would be
       // indistinguishable from the registration event.
       deferred: request.deferred,
+      // Stage 2d item 2: the rule the UI offers for an "Always" button. The
+      // tool's suggestion travels on the request; absent means no button.
+      ...(request.ruleSuggestion !== undefined ? { ruleSuggestion: request.ruleSuggestion } : {}),
     };
     options.emit(request.chatId, event);
   };
@@ -495,6 +513,9 @@ export function createApprovals(options: ApprovalsOptions): Approvals {
           summary: input.summary,
           exactAction: input.exactAction,
           ...(input.justification !== undefined ? { justification: input.justification } : {}),
+          // Stage 2d item 2: the tool's rule suggestion, carried onto the
+          // request so the event (and the UI's "Always" button) see it.
+          ...(input.ruleSuggestion !== undefined ? { ruleSuggestion: input.ruleSuggestion } : {}),
           expiresAt: effectiveExpiresAt,
           timerPaused: false,
           // Never deferred at registration: a request that starts deferred would

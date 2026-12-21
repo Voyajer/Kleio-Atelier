@@ -99,6 +99,12 @@ const service = createAgentService({
   onConfigChange: (config: ConnectionConfig) => {
     postToMain({ type: 'config-changed', config });
   },
+  // Stage 2d item 2: report rule changes to the main process so it can persist
+  // them. Same boundary as settings: the core never touches Node fs; the main
+  // process owns the rules file and writes every snapshot it receives.
+  onRulesChange: (rules) => {
+    postToMain({ type: 'rules-changed', rules });
+  },
   // Stage 2c item 1 (decision 011): the REAL node-pty binding lives here, in
   // the utility process on Electron's ABI; the core never imports it. The
   // host writes the manager-generated rcfile under `dataDir` before bash

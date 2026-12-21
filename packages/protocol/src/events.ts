@@ -108,6 +108,19 @@ export const settingsLoadFailedEventSchema = eventBaseSchema.extend({
 });
 
 /**
+ * Stage 2d item 2: emitted once at startup when the persisted rules file
+ * could not be read (missing is silent; corrupt or failing validation emits
+ * this). The core starts with no rules — every command asks, as designed —
+ * and this is how the user learns the saved rules were ignored. Delivered as
+ * an event for the same reason as the settings load problem: the command
+ * result union keeps its most-specific-first ordering untouched.
+ */
+export const rulesLoadFailedEventSchema = eventBaseSchema.extend({
+  type: z.literal('rules-load-failed'),
+  problem: settingsLoadProblemSchema,
+});
+
+/**
  * Stage 2a: the core asks the user to approve a tool action (STAGE-2.md item 4).
  *
  * `exactAction` is the literal text that will run if approved; the UI shows it
@@ -155,6 +168,19 @@ export const approvalRequestedEventSchema = eventBaseSchema.extend({
    * holds; it never grants anything and never resolves a request.
    */
   deferred: z.boolean().optional(),
+  /**
+   * Stage 2d item 2 (DESIGN.md §7): the rule the UI offers when the user
+   * clicks "Always" on this request — the tool's suggestion (the first
+   * command's words, never the raw text). The UI shows it in an editable
+   * field BEFORE saving; absent means no rule is offered (an unparseable
+   * command, or an action rules do not cover). It never decides anything.
+   */
+  ruleSuggestion: z
+    .object({
+      tool: z.string().min(1),
+      words: z.array(z.string().min(1)).min(1),
+    })
+    .optional(),
 });
 
 /**
@@ -400,6 +426,7 @@ export const coreEventSchema = z.discriminatedUnion('type', [
   statusEventSchema,
   messageCompletedEventSchema,
   settingsLoadFailedEventSchema,
+  rulesLoadFailedEventSchema,
   approvalRequestedEventSchema,
   approvalExpiredEventSchema,
   approvalCancelledEventSchema,
@@ -420,6 +447,7 @@ export type ErrorEvent = z.infer<typeof errorEventSchema>;
 export type StatusEvent = z.infer<typeof statusEventSchema>;
 export type MessageCompletedEvent = z.infer<typeof messageCompletedEventSchema>;
 export type SettingsLoadFailedEvent = z.infer<typeof settingsLoadFailedEventSchema>;
+export type RulesLoadFailedEvent = z.infer<typeof rulesLoadFailedEventSchema>;
 export type ApprovalRequestedEvent = z.infer<typeof approvalRequestedEventSchema>;
 export type ApprovalExpiredEvent = z.infer<typeof approvalExpiredEventSchema>;
 export type ApprovalCancelledEvent = z.infer<typeof approvalCancelledEventSchema>;

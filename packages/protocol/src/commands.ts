@@ -120,6 +120,42 @@ export const applySettingsCommandSchema = commandBaseSchema.extend({
 });
 
 /**
+ * Stage 2d item 2: one stored rule, as the wire carries it. The words are a
+ * list (compared word-wise, never a string prefix — DESIGN.md §7). Lives here
+ * (not rpc.ts) because `apply-rules` below carries it and rpc.ts imports this
+ * module — importing back would be a cycle.
+ */
+export const ruleSchema = z.object({
+  id: z.string().min(1),
+  words: z.array(z.string().min(1)).min(1),
+  decision: z.enum(['always', 'never']),
+  tool: z.string().min(1),
+  createdAt: z.number().int().nonnegative(),
+});
+
+export type RuleWire = z.infer<typeof ruleSchema>;
+
+/**
+ * Stage 2d item 2: deliver the persisted Always/Never rules to the core at
+ * startup. The main process owns the rules file (the core has no file access,
+ * DESIGN.md section 3), so it reads the file and hands the rules over exactly
+ * once, before any UI command can act on them. The core's rule store is the
+ * ONLY holder of rules in memory; the main process persists every change it
+ * reports back (the `rules-changed` instruction from the core host).
+ *
+ * A corrupt or unreadable file sends `{rulesProblem: …}` instead — the core
+ * starts with no rules and emits a notice, the same shape as the settings
+ * load problem. A missing file sends nothing at all.
+ */
+export const applyRulesCommandSchema = commandBaseSchema.extend({
+  type: z.literal('apply-rules'),
+  result: z.union([
+    z.object({ rules: z.array(ruleSchema) }),
+    z.object({ rulesProblem: settingsLoadProblemSchema }),
+  ]),
+});
+
+/**
  * Out-of-band delivery of an API key to the core. The key never travels in a
  * command result, an event or the persisted config (DESIGN.md section 4; stage
  * 1.5 item 2; decision 001). Two kinds:
@@ -403,6 +439,7 @@ export const commandSchema = z.discriminatedUnion('type', [
   testConnectionCommandSchema,
   resetHistoryCommandSchema,
   applySettingsCommandSchema,
+  applyRulesCommandSchema,
   setApiKeyCommandSchema,
   answerApprovalCommandSchema,
   pauseApprovalTimerCommandSchema,
@@ -429,6 +466,7 @@ export type GetStateCommand = z.infer<typeof getStateCommandSchema>;
 export type TestConnectionCommand = z.infer<typeof testConnectionCommandSchema>;
 export type ResetHistoryCommand = z.infer<typeof resetHistoryCommandSchema>;
 export type ApplySettingsCommand = z.infer<typeof applySettingsCommandSchema>;
+export type ApplyRulesCommand = z.infer<typeof applyRulesCommandSchema>;
 export type SetApiKeyCommand = z.infer<typeof setApiKeyCommandSchema>;
 export type AnswerApprovalCommand = z.infer<typeof answerApprovalCommandSchema>;
 export type PauseApprovalTimerCommand = z.infer<typeof pauseApprovalTimerCommandSchema>;

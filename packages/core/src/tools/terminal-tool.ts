@@ -1,5 +1,6 @@
 import { z } from 'zod';
 
+import { ruleSuggestionFor, type RuleStore } from '../approvals/rules.js';
 import type { ToolContext, ToolDefinition, ToolRunResult } from './tools.js';
 import { defineTool } from './tools.js';
 import type { TerminalManager } from '../terminal/manager.js';
@@ -109,6 +110,15 @@ export interface TerminalToolOptions {
    * dir's parent (the user's home in production, a temp dir in tests).
    */
   defaultCwd: string;
+  /**
+   * The rule store (stage 2d item 2, DESIGN.md §7). A `run` whose EVERY
+   * sub-command matches an Always rule runs WITHOUT a banner — but the result
+   * carries a visible "ran under rule X" line, so the user sees what happened
+   * and why. The tool only READS the store: rules are created, edited and
+   * deleted exclusively through the rule commands (the agent has no path to
+   * them). When absent, every run asks — the pre-2d behaviour, unchanged.
+   */
+  rules?: RuleStore;
 }
 
 /** The literal description the approval box shows for a non-run action. */
@@ -309,17 +319,44 @@ function listTerminals(manager: TerminalManager, ctx: ToolContext): ToolRunResul
  * calling chat's terminals (`ctx.chatId`).
  */
 export function createTerminalTool(options: TerminalToolOptions): ToolDefinition {
-  const { manager, schedule } = options;
+  const { manager, schedule, rules } = options;
   return defineTool({
     name: 'terminal',
     description:
-      'Run commands in a persistent bash terminal and manage it: open, run (waits for the command to finish and returns the exit code and output), read output, send input, interrupt, close, list. Every action asks for approval first; the approval shows the exact command that will run.',
+      'Run commands in a persistent bash terminal and manage it: open, run (waits for the command to finish and returns the exit code and output), read output, send input, interrupt, close, list. Every action asks for approval first; the approval shows the exact command that will run. A run whose every sub-command matches an Always rule runs without asking, and the result says which rule covered it.',
     input: terminalInputSchema,
     // Stage default trust (DESIGN.md addendum "Default trust"): everything
     // asks at first. Explicit, because the registry default is 'always'.
     approval: 'always',
     approvalText(input: TerminalInput) {
       return approvalTextFor(input);
+    },
+    // Stage 2d item 2 (DESIGN.md §7): the "Always" button's suggestion. The
+    // rule the UI offers for a terminal `run` is the first command's words —
+    // never the raw text — so what is stored is always a word list the parser
+    // compares word-wise. Undefined for an unparseable line (no rule offered)
+    // and for every other action (rules are for commands).
+    ruleSuggestion(input: TerminalInput) {
+      if (input.action !== 'run') return undefined;
+      const words = ruleSuggestionFor(input.command);
+      if (words === undefined) return undefined;
+      return { tool: 'terminal', words };
+    },
+    // Stage 2d item 2 (DESIGN.md §7): the rule check the registry consults
+    // BEFORE the approval request. A `run` whose EVERY sub-command matches an
+    // Always rule reports 'always' with the visible "ran under rule X" line;
+    // every other action, and every other check outcome, reports 'ask' (the
+    // registry then registers the request as usual). The tool only READS the
+    // store here: creating, editing and deleting rules travel through the rule
+    // commands, which no tool can reach.
+    ruleCheck(input: TerminalInput) {
+      if (rules === undefined || input.action !== 'run') return undefined;
+      const check = rules.check(input.command, 'terminal');
+      if (check.outcome.kind === 'always') {
+        const note = `ran under Always rule "${check.outcome.rule.words.join(' ')}" (id ${check.outcome.rule.id}) — no approval needed`;
+        return { outcome: 'always', note };
+      }
+      return { outcome: 'ask' };
     },
     async run(input: TerminalInput, ctx: ToolContext): Promise<ToolRunResult> {
       switch (input.action) {

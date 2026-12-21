@@ -1816,3 +1816,99 @@ describe('tool-call events (stage 2b item 5)', () => {
     expect(finished.status).toBe('invalid-arguments');
   });
 });
+
+/**
+ * Stage 2d item 2: a rule-covered run's "ran under rule X" line rides the
+ * result's note channel, and the loop delivers a note as a marked user-role
+ * message AFTER the tool result (STAGE-2.md 2a item 7). These tests read the
+ * HISTORY ITSELF (the same rule every "recorded in history" claim follows).
+ */
+describe('the rule note lands in history (stage 2d item 2)', () => {
+  /** A tool whose rule check says "always" with a visible rule line. */
+  function ruleCoveredTool(): ToolDefinition {
+    return defineTool({
+      name: 'covered',
+      description: 'A tool covered by an Always rule',
+      input: z.object({ text: z.string().min(1) }),
+      ruleCheck() {
+        return {
+          outcome: 'always',
+          note: 'ran under Always rule "echo hi" (id rule-1) — no approval needed',
+        };
+      },
+      async run(input: { text: string }) {
+        return input.text;
+      },
+    });
+  }
+
+  it('the HISTORY ITSELF carries the rule line as a marked user-role message AFTER the tool result', async () => {
+    const { registry, approvals } = registryFor([ruleCoveredTool()]);
+    const client = createFakeModel({
+      steps: [
+        { toolCalls: [{ id: 'c1', name: 'covered', arguments: '{"text":"hi"}' }] },
+        { textChunks: ['Noted.'] },
+      ],
+    });
+    const history = createInMemoryHistory([{ role: 'user', content: 'go' }]);
+
+    const running = runTurn({
+      client,
+      history,
+      model: 'fake-model',
+      tools: registry,
+      ...base,
+      sink: collector().sink,
+      signal: new AbortController().signal,
+    });
+    // No approval is ever asked: the rule check short-circuited the request.
+    await running;
+    expect(approvals.pending()).toHaveLength(0);
+
+    const snapshot = history.snapshot();
+    const toolIndex = snapshot.findIndex((message) => message.role === 'tool');
+    const noteIndex = snapshot.findIndex((message) => message.content.startsWith(NOTE_MARKER_LINE));
+    expect(toolIndex).toBeGreaterThanOrEqual(0);
+    // The rule line is in the persisted history, AFTER the tool result.
+    expect(noteIndex).toBeGreaterThan(toolIndex);
+    expect(snapshot[noteIndex]?.role).toBe('user');
+    expect(snapshot[noteIndex]?.content).toContain('ran under Always rule "echo hi"');
+    expect(snapshot[noteIndex]?.content).toContain('rule-1');
+  });
+
+  it('an uncovered run (no rule check) still asks and records no rule note', async () => {
+    const { registry, approvals } = registryFor([echoTool()]);
+    const client = createFakeModel({
+      steps: [
+        { toolCalls: [{ id: 'c1', name: 'echo', arguments: '{"text":"hi"}' }] },
+        { textChunks: ['Noted.'] },
+      ],
+    });
+    const history = createInMemoryHistory([{ role: 'user', content: 'go' }]);
+
+    const running = runTurn({
+      client,
+      history,
+      model: 'fake-model',
+      tools: registry,
+      ...base,
+      sink: collector().sink,
+      signal: new AbortController().signal,
+    });
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      const pending = approvals.pending();
+      if (pending.length > 0) {
+        for (const request of pending) {
+          approvals.answer(request.requestId, 'user', 'approve');
+        }
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    await running;
+
+    const snapshot = history.snapshot();
+    // No rule line anywhere: the tool has no rule check, so nothing was covered.
+    expect(snapshot.some((message) => message.content.startsWith(NOTE_MARKER_LINE))).toBe(false);
+  });
+});

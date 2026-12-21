@@ -3,7 +3,7 @@ import './zod-env.js';
 import { z } from 'zod';
 
 import { connectionConfigSchema, connectionStateSchema } from './connection.js';
-import { commandSchema } from './commands.js';
+import { commandSchema, ruleSchema } from './commands.js';
 import { coreEventSchema } from './events.js';
 import { chatMessageSchema } from './messages.js';
 
@@ -97,18 +97,6 @@ export const terminalReadResultSchema = z.object({
 });
 
 /**
- * Stage 2d item 2: one stored rule, as the UI sees it. The words are a list
- * (compared word-wise, never a string prefix — DESIGN.md §7).
- */
-export const ruleSchema = z.object({
-  id: z.string().min(1),
-  words: z.array(z.string().min(1)).min(1),
-  decision: z.enum(['always', 'never']),
-  tool: z.string().min(1),
-  createdAt: z.number().int().nonnegative(),
-});
-
-/**
  * The answer to `list-rules`: the stored rules, in creation order. An empty
  * array is the honest answer for "no rules yet" (the same "empty is not an
  * error" rule as `terminal-list`).
@@ -174,7 +162,6 @@ export type FailureResult = z.infer<typeof failureResultSchema>;
 export type TerminalInfoResult = z.infer<typeof terminalInfoSchema>;
 export type TerminalListResult = z.infer<typeof terminalListResultSchema>;
 export type TerminalReadResult = z.infer<typeof terminalReadResultSchema>;
-export type RuleResult = z.infer<typeof ruleSchema>;
 export type ListRulesResult = z.infer<typeof listRulesResultSchema>;
 
 /**

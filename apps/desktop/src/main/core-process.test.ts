@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
 
+import type { Rule } from '@kleio/core';
 import { coreEventSchema, rpcRequestSchema } from '@kleio/protocol';
 import type { CoreEvent } from '@kleio/protocol';
 
@@ -333,5 +334,54 @@ describe('CoreProcess', () => {
     });
 
     expect(posted).toBe(false);
+  });
+
+  /**
+   * Stage 2d item 2: the core host reports rule changes here so the main
+   * process can persist them. Validated before use: a malformed message is
+   * ignored. The wire shape is the ruleSchema array (same as apply-rules).
+   */
+  it('forwards a rules-changed message to onRulesChanged when the rules are valid', () => {
+    const rules: Rule[] = [
+      { id: 'rule-1', words: ['echo', 'hi'], decision: 'always', tool: 'terminal', createdAt: 1 },
+    ];
+    let received: Rule[] | undefined;
+    core = new CoreProcess('/fake/host/index.cjs', () => undefined, {
+      onRulesChanged: (next) => {
+        received = next;
+      },
+    });
+
+    core.start();
+    mockStub.current.emit('message', { type: 'rules-changed', rules });
+
+    expect(received).toEqual(rules);
+  });
+
+  it('ignores a malformed rules-changed message without throwing', () => {
+    let received: Rule[] | undefined;
+    core = new CoreProcess('/fake/host/index.cjs', () => undefined, {
+      onRulesChanged: (next) => {
+        received = next;
+      },
+    });
+
+    core.start();
+    // A message with no rules field must NOT be forwarded — the wire shape
+    // is `{rules: [...]}`, so accepting a missing or malformed array would
+    // hide the next wire-shape mistake.
+    mockStub.current.emit('message', { type: 'rules-changed' });
+    expect(received).toBeUndefined();
+
+    // A rules field that is not an array of valid rules is dropped too.
+    mockStub.current.emit('message', { type: 'rules-changed', rules: 'not-an-array' });
+    expect(received).toBeUndefined();
+
+    // An array with an invalid rule is dropped too (words must be non-empty).
+    mockStub.current.emit('message', {
+      type: 'rules-changed',
+      rules: [{ id: 'rule-1', words: [], decision: 'always', tool: 'terminal', createdAt: 1 }],
+    });
+    expect(received).toBeUndefined();
   });
 });

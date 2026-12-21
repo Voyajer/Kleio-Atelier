@@ -107,6 +107,16 @@ export {
   type FileState,
 } from './tools/file-state.js';
 export {
+  createRuleStore,
+  ruleSuggestionFor,
+  type Rule,
+  type RuleCheck,
+  type RuleCheckOutcome,
+  type RuleDecision,
+  type RuleStore,
+  type RuleStoreOptions,
+} from './approvals/rules.js';
+export {
   FILE_MAX_CHARS,
   createFileTools,
   fileEditInputSchema,
