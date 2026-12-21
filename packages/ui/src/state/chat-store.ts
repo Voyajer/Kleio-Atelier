@@ -232,6 +232,16 @@ export interface ChatStoreState {
    * the selection; the core never decides it.
    */
   activeTerminalId: string | undefined;
+  /**
+   * Stage 2c item 6 (decision 018(i)): the chat's WORKING FOLDER — the folder
+   * new terminals start in and file tools resolve relative paths against.
+   * `undefined` until the core announces one through a
+   * `working-folder-changed` event (the honest "not announced yet" state —
+   * never a guessed default). The UI is a DISPLAY: it renders what the core
+   * reports and sends the user-only `set-working-folder` command; it never
+   * decides the folder itself.
+   */
+  workingFolder: string | undefined;
 }
 
 /**
@@ -258,6 +268,9 @@ export class ChatStore {
     // Stage 2c item 4: no terminals yet; the tab strip renders nothing.
     terminals: [],
     activeTerminalId: undefined,
+    // Stage 2c item 6: the working folder is not announced until the core
+    // emits a `working-folder-changed` event — undefined, never a guess.
+    workingFolder: undefined,
   };
 
   private readonly listeners = new Set<(state: ChatStoreState) => void>();
@@ -581,6 +594,14 @@ export class ChatStore {
 
       case 'terminal-closed':
         this.applyTerminalClosedEvent(event);
+        break;
+
+      case 'working-folder-changed':
+        // Stage 2c item 6 (decision 018(i)): the core announced the chat's
+        // working folder changed (a successful `set-working-folder`). The UI
+        // is a DISPLAY: it records what the core reports and renders it; it
+        // never decides the folder itself.
+        this.set({ workingFolder: event.workingFolder });
         break;
     }
   }
@@ -1109,6 +1130,35 @@ export class ChatStore {
       terminalId,
       cols,
       rows,
+    });
+    if (!result.ok) {
+      this.recordFailure(result);
+    }
+    return result;
+  }
+
+  /**
+   * Stage 2c item 6 (decision 018): set the chat's WORKING FOLDER — the
+   * user-only `set-working-folder` command. The core VALIDATES the path
+   * (exists + is a directory) before accepting it; a refusal is a returned
+   * `{ok: false}` result, surfaced like any command failure, and changes
+   * nothing. On success the core announces the new folder through the
+   * `working-folder-changed` event (applied in `applyEvent`), so the store
+   * does NOT set `workingFolder` here — the event is the single source.
+   *
+   * USER-ONLY (decision 018(f)): this is the UI's path to the command; the
+   * model's tool calls travel through `tools.run`, a different channel with
+   * no path to commands, so the agent cannot change the folder.
+   */
+  async setWorkingFolder(path: string): Promise<CommandResult> {
+    if (path.trim().length === 0) {
+      return { ok: false, code: 'bad-request', message: 'Working folder must not be empty' };
+    }
+    const result = await this.connection.send({
+      type: 'set-working-folder',
+      agentId: this.agentId,
+      chatId: this.chatId,
+      path: path.trim(),
     });
     if (!result.ok) {
       this.recordFailure(result);

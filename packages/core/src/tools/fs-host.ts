@@ -38,9 +38,12 @@ export interface FsError {
   /**
    * Why it failed, classified. `'not-found'` means the path does not exist
    * (or is not a file); `'binary'` means the file contains a NUL byte and is
-   * refused; `'too-large'` means the file is over the caller's cap.
+   * refused; `'too-large'` means the file is over the caller's cap;
+   * `'not-a-directory'` (decision 018(c), `statDir` only) means the path
+   * exists but is NOT a directory — the working-folder validation's "a file
+   * is refused with a clear message" case.
    */
-  reason: 'not-found' | 'binary' | 'too-large' | 'io';
+  reason: 'not-found' | 'binary' | 'too-large' | 'not-a-directory' | 'io';
 }
 
 /** One filesystem operation result: the value, or a classified error. */
@@ -74,6 +77,19 @@ export interface FsHost {
   realpath(path: string): FsResult<string>;
   /** Stat the file. `'not-found'` when it does not exist or is not a file. */
   stat(path: string): FsResult<FsStat>;
+  /**
+   * Stat the path and report whether it IS A DIRECTORY (decision 018(c),
+   * stage 2c item 6): the working-folder validation's check. `'not-found'`
+   * when the path does not exist; `'not-a-directory'` when it exists but is
+   * NOT a directory (the "a file is refused with a clear message" case).
+   *
+   * The MINIMAL addition to the interface for item 7 — `stat` alone cannot
+   * answer the question (it refuses non-files with `'not-found'`, which
+   * cannot distinguish "does not exist" from "is a file"), and no other
+   * operation is added: no listing, no create, no delete (decision 017's
+   * "the interface is deliberately tiny" rule holds).
+   */
+  statDir(path: string): FsResult<FsStat>;
   /**
    * Read the file as utf8 text, capped at `maxChars` CHARACTERS (the same
    * unit as FILE_MAX_CHARS — both hosts decode first and slice by character

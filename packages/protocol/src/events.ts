@@ -345,6 +345,29 @@ export const terminalClosedEventSchema = eventBaseSchema.extend({
   terminalId: z.string().min(1),
 });
 
+/**
+ * Stage 2c item 6 (decision 018): the chat's WORKING FOLDER changed — the
+ * folder new terminals start in and file tools resolve relative paths
+ * against.
+ *
+ * Emitted through the chat's ONE sink on every SUCCESSFUL `set-working-folder`
+ * (the command validates the path first: exists + is a directory; a refusal
+ * emits nothing and changes nothing). It is an event rather than a field on a
+ * chat-state event because there is no chat-state event today and the folder
+ * changes asynchronously — the user sets it at any time — so the change
+ * travels the same channel every other state change travels (decision 016's
+ * pattern: live discovery through events, catch-up through commands).
+ *
+ * The folder is CORE-MEMORY per chat in 2c; persistence is deferred to stage
+ * 3 (decision 018(g): the DB is stage 3 and the global settings.json is not
+ * per-chat). The event carries no typed input and no output (decision 013).
+ */
+export const workingFolderChangedEventSchema = eventBaseSchema.extend({
+  type: z.literal('working-folder-changed'),
+  /** The chat's new working folder (absolute; validated at set time). */
+  workingFolder: z.string().min(1),
+});
+
 export const coreEventSchema = z.discriminatedUnion('type', [
   textDeltaEventSchema,
   reasoningDeltaEventSchema,
@@ -361,6 +384,7 @@ export const coreEventSchema = z.discriminatedUnion('type', [
   terminalOutputEventSchema,
   terminalCreatedEventSchema,
   terminalClosedEventSchema,
+  workingFolderChangedEventSchema,
 ]);
 
 export type CoreEvent = z.infer<typeof coreEventSchema>;
@@ -379,3 +403,4 @@ export type ToolCallFinishedEvent = z.infer<typeof toolCallFinishedEventSchema>;
 export type TerminalOutputEvent = z.infer<typeof terminalOutputEventSchema>;
 export type TerminalCreatedEvent = z.infer<typeof terminalCreatedEventSchema>;
 export type TerminalClosedEvent = z.infer<typeof terminalClosedEventSchema>;
+export type WorkingFolderChangedEvent = z.infer<typeof workingFolderChangedEventSchema>;

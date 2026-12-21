@@ -232,6 +232,20 @@ export function ChatView({
                 ? 'Stopped'
                 : 'Ready'}
         </span>
+        {/* Stage 2c item 6 (decision 018(i)): the chat's working folder —
+            the folder new terminals start in and file tools resolve relative
+            paths against. Shown only once the core has announced it (a
+            `working-folder-changed` event); before that it renders NOTHING —
+            the honest "not announced yet" state, never a guessed default.
+            A minimal, honest display: the task asks for the folder to be
+            "shown in the UI"; a full change affordance is optional and
+            deliberately not built in 2c (it would have to say "affects new
+            terminals only"). */}
+        {state.workingFolder !== undefined && (
+          <span className="working-folder" data-testid="working-folder" title="Working folder">
+            Folder: {state.workingFolder}
+          </span>
+        )}
         {/* Small and unobtrusive, in the header rather than on the bubble: the
             counts describe the LAST turn, not this message, and a per-message
             footer would imply a per-message accuracy the event does not carry.

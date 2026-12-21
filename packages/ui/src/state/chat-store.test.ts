@@ -1653,3 +1653,129 @@ describe('ChatStore terminal tabs (stage 2c item 4)', () => {
     expect(store.getState().terminals).toHaveLength(1);
   });
 });
+
+describe('ChatStore working folder (stage 2c item 6, decision 018)', () => {
+  /** A store over a connection the test can push raw core events through. */
+  function storeWithEventSink(): {
+    store: ChatStore;
+    sent: Command[];
+    emit: (event: CoreEvent) => void;
+  } {
+    const sent: Command[] = [];
+    const listeners = new Set<(event: CoreEvent) => void>();
+    const connection = {
+      ready: true,
+      sent,
+      send: async (command: Command): Promise<CommandResult> => {
+        sent.push(command);
+        return { ok: true };
+      },
+      onEvent: (listener: (event: CoreEvent) => void): (() => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, ids);
+    store.attach();
+    return {
+      store,
+      sent,
+      emit: (event: CoreEvent): void => {
+        for (const listener of listeners) listener(event);
+      },
+    };
+  }
+
+  const changed = (
+    over: Partial<Extract<CoreEvent, { type: 'working-folder-changed' }>> = {},
+  ): CoreEvent => ({
+    type: 'working-folder-changed',
+    agentId: 'main',
+    chatId: 'chat-1',
+    seq: 0,
+    workingFolder: '/home/user/projects',
+    ...over,
+  });
+
+  it('the folder is undefined until the core announces it — never a guessed default', () => {
+    const { store } = storeWithEventSink();
+    expect(store.getState().workingFolder).toBeUndefined();
+  });
+
+  it('working-folder-changed records what the core reports (the single source)', () => {
+    const { store, emit } = storeWithEventSink();
+
+    emit(changed());
+    expect(store.getState().workingFolder).toBe('/home/user/projects');
+
+    // A second announcement replaces the folder — the store never accumulates.
+    emit(changed({ workingFolder: '/tmp/work' }));
+    expect(store.getState().workingFolder).toBe('/tmp/work');
+  });
+
+  it('setWorkingFolder sends the user-only command with the trimmed path', async () => {
+    const { store, sent } = storeWithEventSink();
+
+    await store.setWorkingFolder('  /home/user/projects  ');
+    const command = sent.find(
+      (entry): entry is Extract<Command, { type: 'set-working-folder' }> =>
+        entry.type === 'set-working-folder',
+    );
+    expect(command).toMatchObject({ type: 'set-working-folder', path: '/home/user/projects' });
+  });
+
+  it('setWorkingFolder refuses an empty path LOCALLY, without sending', async () => {
+    const { store, sent } = storeWithEventSink();
+
+    const result = await store.setWorkingFolder('   ');
+    expect(result.ok).toBe(false);
+    expect(result.ok === false ? result.code : null).toBe('bad-request');
+    expect(sent).toHaveLength(0);
+  });
+
+  it('the store does NOT set the folder from the command result — only the event does', async () => {
+    // The fake connection answers {ok: true} WITHOUT announcing (a real core
+    // announces through the event). The store must NOT paint a folder from
+    // the command alone: the event is the single source (decision 018(i)).
+    const { store, sent } = storeWithEventSink();
+    await store.setWorkingFolder('/home/user/projects');
+    expect(sent).toHaveLength(1);
+    expect(store.getState().workingFolder).toBeUndefined();
+  });
+
+  it('a refused command surfaces the error and changes no folder', async () => {
+    const listeners = new Set<(event: CoreEvent) => void>();
+    const connection = {
+      ready: true,
+      send: async (): Promise<CommandResult> => ({
+        ok: false,
+        code: 'bad-request',
+        message: '/no/such/folder does not exist',
+      }),
+      onEvent: (listener: (event: CoreEvent) => void): (() => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, ids);
+    store.attach();
+
+    const result = await store.setWorkingFolder('/no/such/folder');
+    expect(result.ok).toBe(false);
+    expect(store.getState().error?.message).toContain('does not exist');
+    expect(store.getState().workingFolder).toBeUndefined();
+  });
+
+  it('reset keeps the folder: the setting outlives a chat reset', () => {
+    const { store, emit } = storeWithEventSink();
+    emit(changed());
+
+    store.reset();
+    expect(store.getState().messages).toEqual([]);
+    expect(store.getState().workingFolder).toBe('/home/user/projects');
+  });
+});

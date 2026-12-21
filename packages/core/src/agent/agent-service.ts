@@ -13,6 +13,7 @@ import {
   type ConnectionState,
   type PauseApprovalTimerCommand,
   type ResumeApprovalTimerCommand,
+  type SetWorkingFolderCommand,
   type TerminalInputCommand,
   type TerminalListCommand,
   type TerminalReadCommand,
@@ -46,20 +47,19 @@ import {
 } from '../tools/tools.js';
 
 /**
- /**
-  * One chat's worth of state. Stage 1 keeps everything in memory.
-  *
-  * `sink` is the ONE owner of this chat's `seq` counter (stage 1.6 item 7). It
-  * replaces the old `seq: number` field plus the `nextSeq`/`emitFor` pair that
-  * stamped a SECOND counter alongside the one `runTurn` kept for itself, which
-  * is why one chat's stream used to interleave two sequences and repeat `seq`
-  * values across turns.
-  *
-  * `turns` is a SEPARATE, per-chat counter for assistant MESSAGE ids. It used to
-  * be read off `seq` (`msg-${chat.seq + 1}`), which coupled two unrelated things:
-  * a message id changed whenever the event count changed. It is not part of the
-  * event ordering work and is kept as its own small counter.
-  */
+ * One chat's worth of state. Stage 1 keeps everything in memory.
+ *
+ * `sink` is the ONE owner of this chat's `seq` counter (stage 1.6 item 7). It
+ * replaces the old `seq: number` field plus the `nextSeq`/`emitFor` pair that
+ * stamped a SECOND counter alongside the one `runTurn` kept for itself, which
+ * is why one chat's stream used to interleave two sequences and repeat `seq`
+ * values across turns.
+ *
+ * `turns` is a SEPARATE, per-chat counter for assistant MESSAGE ids. It used to
+ * be read off `seq` (`msg-${chat.seq + 1}`), which coupled two unrelated things:
+ * a message id changed whenever the event count changed. It is not part of the
+ * event ordering work and is kept as its own small counter.
+ */
 interface ChatState {
   history: History;
   controller: AbortController | null;
@@ -78,6 +78,22 @@ interface ChatState {
    * the loop's step-boundary hook is wired and proven at the loop level.
    */
   guidance: Guidance;
+  /**
+   * The chat's WORKING FOLDER (stage 2c item 6, decision 018): the folder new
+   * terminals start in and file tools resolve relative paths against.
+   *
+   * USER-ONLY: the `set-working-folder` command is the ONLY writer, and it is
+   * dispatched from `handle` (the UI's path) — no tool action can reach it
+   * (the model's calls travel through `tools.run`, a different channel). A
+   * `cd` inside a terminal changes THAT SHELL's directory, not this: the
+   * manager never observes a shell's cwd; the folder is the chat's property.
+   *
+   * CORE-MEMORY per chat in 2c; persistence is deferred to stage 3
+   * (decision 018(g): the DB is stage 3 and the global settings.json is not
+   * per-chat). Created with the injected default home (decision 018(b)); the
+   * default is never the real home in tests (the stage safety rule).
+   */
+  workingFolder: string;
 }
 
 export interface AgentServiceOptions {
@@ -145,6 +161,17 @@ export interface AgentServiceOptions {
    * host is supplied.
    */
   backupsDir?: string;
+  /**
+   * The user's home directory (stage 2c item 6, decision 018(b)): the DEFAULT
+   * working folder for a chat that has not set one. The desktop host passes
+   * `os.homedir()` (already imported there for `dataDir`); the core never
+   * imports `node:os` (decision 008: no Node lib in core), so the home is
+   * INJECTED, like `dataDir`/`scheduleTimer`. When absent the default falls
+   * back to the data dir (the fail-closed shape of the pty/fs conditions —
+   * a host that supplies no home gets a usable default). TESTS ALWAYS inject
+   * a temp dir — never the real home (the stage safety rule).
+   */
+  homeDir?: string;
 }
 
 export interface AgentService {
@@ -236,6 +263,14 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
   const emit = options.emit;
   const agentId = options.agentId ?? 'main';
   const chats = new Map<string, ChatState>();
+  /**
+   * The default working folder for a chat that has not set one (stage 2c
+   * item 6, decision 018(b)): the INJECTED home (`options.homeDir`, which the
+   * desktop host fills with `os.homedir()`), falling back to the data dir
+   * when no home was supplied (the fail-closed shape of the pty/fs
+   * conditions). Never the real home in tests — they inject a temp dir.
+   */
+  const defaultWorkingFolder = options.homeDir ?? options.dataDir ?? '/';
   // Stage 2b item 4: the ONE registry of per-chat `seq` sinks. Every core event
   // — the service's own, a turn's, and every approval event — is stamped
   // through the sink this hands out for the chat, so one chat's stream has a
@@ -386,10 +421,22 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       // per chat, so the loop's step-boundary hook is per chat by construction.
       tools: null,
       guidance: createGuidance(),
+      // Stage 2c item 6 (decision 018): every chat starts on the injected
+      // default (the home, or the data dir when no home was supplied). Only
+      // the `set-working-folder` handler writes this field (decision 018(f)).
+      workingFolder: defaultWorkingFolder,
     };
     chats.set(chatId, created);
     return created;
   };
+
+  /**
+   * The chat's working folder (stage 2c item 6, decision 018(a)). Creating
+   * the chat's state on first read means a chat that has never set a folder
+   * still answers with the injected default — the honest "default home"
+   * behaviour, never an undefined.
+   */
+  const workingFolderFor = (chatId: string): string => chatState(chatId).workingFolder;
 
   /**
    * The chat's tool registry, created on first use (stage 2b carry-over 2: the
@@ -422,9 +469,20 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     // The scheduler is the same injected-timer shape as the manager's own
     // (decision 008's rule: the core never names setTimeout in its type
     // environment; the host — this module, running in Node — supplies it).
-    // defaultCwd is the data dir until item 7 wires the per-chat working
-    // folder (STAGE-2.md 2c item 6: "default the user's home").
-    if (terminalManager !== null && options.dataDir !== undefined) {
+    //
+    // Stage 2c item 6 (decision 018(e)): `defaultCwd` is the CHAT's working
+    // folder, read through a GETTER — the registry is cached per chat, but
+    // the folder can change between calls (the user sets it at any time), so
+    // the tool must see the CURRENT folder at `open` time, not the one frozen
+    // when the registry was built. A terminal opened after a change starts
+    // there; existing terminals keep their cwd (the manager's `Terminal.cwd`
+    // is set once at create() and never re-read — the new-terminals-only
+    // rule is structural, not a filter).
+    if (
+      terminalManager !== undefined &&
+      terminalManager !== null &&
+      options.dataDir !== undefined
+    ) {
       definitions.push(
         createTerminalTool({
           manager: terminalManager,
@@ -432,7 +490,9 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
             const handle = setTimeout(callback, delayMs);
             return { cancel: () => clearTimeout(handle) };
           },
-          defaultCwd: options.dataDir,
+          get defaultCwd(): string {
+            return workingFolderFor(chatId);
+          },
         }),
       );
     }
@@ -450,6 +510,10 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         fs: options.fs,
         backupsDir: options.backupsDir,
         state: fileState,
+        // Stage 2c item 6 (decision 018(h)): relative paths resolve against
+        // the CHAT's working folder, read through a getter so a change
+        // between calls is picked up (the user sets it at any time).
+        getWorkingFolder: () => workingFolderFor(chatId),
       });
       definitions.push(fileTools.read, fileTools.edit);
     }
@@ -940,6 +1004,62 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     }
     return { ok: true };
   };
+
+  /**
+   * The `set-working-folder` command (stage 2c item 6, decision 018): the
+   * USER's answer to "where should this chat's terminals start".
+   *
+   * USER-ONLY, structurally (decision 018(f)): this handler is the ONLY
+   * writer of `ChatState.workingFolder`, and it is reachable only from
+   * `handle` (the UI's command path). The model's tool calls travel through
+   * `tools.run(call, signal)` — a different channel with no path to
+   * commands — and no tool definition carries a working-folder field, so the
+   * agent has no action that can change it. A `cd` inside a terminal changes
+   * THAT SHELL's directory, not the chat's folder (the manager never observes
+   * a shell's cwd).
+   *
+   * VALIDATION (decision 018(c)): the path must exist and IS A DIRECTORY,
+   * checked through the injected FsHost (`statDir` — decision 017(c), so
+   * core's fs access is not widened). A non-existent path is refused with a
+   * readable message; a file is refused with a DIFFERENT, clearer message
+   * (`'not-a-directory'`). A refusal changes NOTHING and emits NOTHING.
+   *
+   * On success: the chat's folder is updated (NEW terminals start there;
+   * existing terminals keep their cwd — decision 018(e), structural) and the
+   * `working-folder-changed` event is announced through the chat's ONE sink.
+   * Persistence is deferred to stage 3 (decision 018(g)): core-memory only.
+   */
+  const handleSetWorkingFolder = (command: SetWorkingFolderCommand): CommandResult => {
+    const fs = options.fs;
+    if (fs === undefined) {
+      // Fail closed, the shape of the terminal tool's pty condition: a host
+      // with no fs host cannot validate a folder, so it cannot accept one.
+      return {
+        ok: false,
+        code: 'bad-request',
+        message:
+          'The filesystem host is not available in this host; cannot validate a working folder',
+      };
+    }
+    const stat = fs.statDir(command.path);
+    if (!stat.ok) {
+      const message =
+        stat.reason === 'not-a-directory'
+          ? `${command.path} is not a directory — the working folder must be a directory`
+          : `${command.path} does not exist — the working folder must exist`;
+      return { ok: false, code: 'bad-request', message };
+    }
+    // Update the chat's folder (the ONLY writer of this field) and announce
+    // it through the chat's ONE sink, stamped and validated there — the same
+    // path every event takes.
+    chatState(command.chatId).workingFolder = command.path;
+    emitFor(command.chatId, {
+      type: 'working-folder-changed',
+      workingFolder: command.path,
+    });
+    return { ok: true };
+  };
+
   const handle = async (raw: unknown): Promise<CommandResult> => {
     const parsed = commandSchema.safeParse(raw);
     if (!parsed.success) {
@@ -1059,6 +1179,14 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         // Stage 2c item 4 (decision 016): the pty resize for a tab that
         // changed size.
         return handleTerminalResize(command);
+
+      case 'set-working-folder':
+        // Stage 2c item 6 (decision 018): the USER's working-folder setting.
+        // Validated (exists + is a directory) through the injected FsHost; on
+        // success the chat's folder is updated and announced through the
+        // `working-folder-changed` event. USER-ONLY: no tool action reaches
+        // this handler (decision 018(f)).
+        return handleSetWorkingFolder(command);
 
       default: {
         const exhaustive: never = command;

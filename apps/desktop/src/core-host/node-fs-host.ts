@@ -32,7 +32,7 @@ import type { FsHost, FsReadText, FsResult, FsStat } from '@kleio/core';
 
 /** The readable message for a failed operation, as the tools return it. */
 function fail(
-  reason: 'not-found' | 'binary' | 'too-large' | 'io',
+  reason: 'not-found' | 'binary' | 'too-large' | 'not-a-directory' | 'io',
   message: string,
 ): FsResult<never> {
   return { ok: false, reason, message };
@@ -67,6 +67,28 @@ export function createNodeFsHost(): FsHost {
         const stats = statSync(path);
         if (!stats.isFile()) {
           return fail('not-found', `${path} is not a regular file`);
+        }
+        const value: FsStat = {
+          size: stats.size,
+          mtimeMs: stats.mtimeMs,
+          mode: stats.mode,
+        };
+        return { ok: true, value };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        return fail('not-found', `cannot stat ${path}: ${message}`);
+      }
+    },
+
+    // Decision 018(c) (stage 2c item 6): the working-folder validation's
+    // check — the path must exist and IS A DIRECTORY. `'not-found'` when the
+    // path does not exist; `'not-a-directory'` when it exists but is not a
+    // directory (a file), so the handler can refuse with a clear message.
+    statDir(path) {
+      try {
+        const stats = statSync(path);
+        if (!stats.isDirectory()) {
+          return fail('not-a-directory', `${path} is not a directory`);
         }
         const value: FsStat = {
           size: stats.size,

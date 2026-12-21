@@ -111,6 +111,7 @@ export {
   createFileTools,
   fileEditInputSchema,
   fileReadInputSchema,
+  resolveAgainstWorkingFolder,
   type FileEditInput,
   type FileReadInput,
   type FileToolsOptions,

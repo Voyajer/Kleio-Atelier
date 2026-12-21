@@ -76,6 +76,28 @@ export const fileEditInputSchema = z.object({
 /** The validated `file_edit` input type. */
 export type FileEditInput = z.infer<typeof fileEditInputSchema>;
 
+/**
+ * Stage 2c item 6 (decision 018(h)): resolve a tool path against the chat's
+ * WORKING FOLDER.
+ *
+ * A leading `/` means ABSOLUTE and is used as-is; anything else is RELATIVE
+ * and joins onto the chat's working folder. Pure string logic in core — the
+ * fs host still only ever sees absolute paths, so the FsHost boundary stays
+ * tiny (decision 017: no create, no delete, no listing).
+ *
+ * WHY: today the tools pass the path straight to `fs.realpath`, which
+ * resolves a RELATIVE path against the PROCESS cwd — wrong for a chat whose
+ * working folder is elsewhere. Resolving here (in core, before any fs call)
+ * makes a relative `file_read`/`file_edit` mean "inside this chat's folder",
+ * which is what the working-folder item asks for. `..` segments are left to
+ * `realpath` (decision 017: no cwd sandbox is built in 2c).
+ */
+export function resolveAgainstWorkingFolder(path: string, workingFolder: string): string {
+  if (path.startsWith('/')) return path;
+  const trimmed = workingFolder.replace(/\/+$/, '');
+  return `${trimmed}/${path}`;
+}
+
 export interface FileToolsOptions {
   /** The injected filesystem host (decision 017(c); the core never imports node:fs). */
   fs: FsHost;
@@ -89,6 +111,17 @@ export interface FileToolsOptions {
   state: FileState;
   /** Read/edit size cap in characters. Defaults to FILE_MAX_CHARS. */
   maxChars?: number;
+  /**
+   * Stage 2c item 6 (decision 018(h)): the chat's CURRENT working folder,
+   * read through a GETTER so a change between calls is picked up (the user
+   * sets it at any time; the tool definitions are cached per chat). A
+   * RELATIVE `path` resolves against it; an absolute path is untouched.
+   * REQUIRED for the production path (the service wires
+   * `() => workingFolderFor(chatId)`); when absent, relative paths are
+   * refused with a readable message rather than silently resolved against
+   * the process cwd (the fail-closed shape of the other conditions).
+   */
+  getWorkingFolder?: () => string;
 }
 
 /** The refusal text the tools return for a failed operation (DESIGN.md §6: tool errors are returned as text). */
@@ -109,6 +142,37 @@ interface FileToolDeps {
   backupsDir: string;
   state: FileState;
   maxChars: number;
+  /**
+   * Stage 2c item 6 (decision 018(h)): the chat's CURRENT working folder
+   * (getter — see FileToolsOptions.getWorkingFolder). `undefined` means no
+   * folder was supplied: a RELATIVE path is then refused instead of being
+   * silently resolved against the process cwd.
+   */
+  getWorkingFolder: (() => string) | undefined;
+}
+
+/**
+ * Resolve one tool path against the chat's working folder (decision
+ * 018(h)): absolute paths are used as-is, relative ones join onto the
+ * folder. A relative path with no folder supplied is refused with a readable
+ * message (fail-closed, the shape of the other conditions) rather than
+ * silently resolved against the process cwd.
+ */
+function resolveToolPath(
+  deps: FileToolDeps,
+  path: string,
+): { ok: true; value: string } | { ok: false; message: string } {
+  if (path.startsWith('/')) return { ok: true, value: path };
+  const folder = deps.getWorkingFolder?.();
+  if (folder === undefined) {
+    return {
+      ok: false,
+      message:
+        `relative path ${path} cannot be resolved: this chat has no working folder. ` +
+        `Use an absolute path.`,
+    };
+  }
+  return { ok: true, value: resolveAgainstWorkingFolder(path, folder) };
 }
 
 /**
@@ -152,7 +216,12 @@ function countOccurrences(haystack: string, needle: string): number {
  * file (the task's rule).
  */
 function runFileRead(deps: FileToolDeps, input: FileReadInput, ctx: ToolContext): ToolRunResult {
-  const resolved = deps.fs.realpath(input.path);
+  // Stage 2c item 6 (decision 018(h)): resolve the path against the chat's
+  // working folder BEFORE any fs call — a relative path means "inside this
+  // chat's folder", an absolute path is untouched.
+  const resolvedPath = resolveToolPath(deps, input.path);
+  if (!resolvedPath.ok) return refusalText(resolvedPath.message);
+  const resolved = deps.fs.realpath(resolvedPath.value);
   if (!resolved.ok) return refusalText(resolved.message);
   const realPath = resolved.value;
 
@@ -269,7 +338,12 @@ function applyEdit(
   ctx: ToolContext,
 ): ToolRunResult {
   const { fs } = deps;
-  const resolved = fs.realpath(input.path);
+  // Stage 2c item 6 (decision 018(h)): the SAME resolution as the read — the
+  // apply must resolve the path the same way the diff was computed, or the
+  // edit would target a different file than the user approved.
+  const resolvedPath = resolveToolPath(deps, input.path);
+  if (!resolvedPath.ok) return refusalText(resolvedPath.message);
+  const resolved = fs.realpath(resolvedPath.value);
   if (!resolved.ok) return refusalText(resolved.message);
   const realPath = resolved.value;
 
@@ -391,6 +465,9 @@ export function createFileTools(options: FileToolsOptions): {
     backupsDir: options.backupsDir,
     state: options.state,
     maxChars: options.maxChars ?? FILE_MAX_CHARS,
+    // Stage 2c item 6 (decision 018(h)): the chat's CURRENT working folder,
+    // read through the getter so a change between calls is picked up.
+    getWorkingFolder: options.getWorkingFolder,
   };
 
   // The diff computed at REQUEST time, stashed for `run` (decision 012(a):
@@ -448,7 +525,19 @@ export function createFileTools(options: FileToolsOptions): {
       // renders the diff. Stashed for `run` (see the note above `read`).
       pendingDiff = undefined;
       pendingRefusal = undefined;
-      const resolved = deps.fs.realpath(input.path);
+      // Stage 2c item 6 (decision 018(h)): the SAME resolution as `run` —
+      // the diff must be computed from the file the edit will actually
+      // target, so the approval box shows the diff of the right file.
+      const resolvedPath = resolveToolPath(deps, input.path);
+      if (!resolvedPath.ok) {
+        pendingInput = input;
+        pendingRefusal = refusalText(resolvedPath.message);
+        return {
+          summary: 'file_edit: edit a file',
+          exactAction: `file_edit ${input.path}: ${pendingRefusal}`,
+        };
+      }
+      const resolved = deps.fs.realpath(resolvedPath.value);
       if (!resolved.ok) {
         pendingInput = input;
         pendingRefusal = refusalText(resolved.message);

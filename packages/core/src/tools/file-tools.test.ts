@@ -44,7 +44,7 @@ import { createFakeModel } from '../agent/fake-model.js';
 import { createInMemoryHistory, type History } from '../history/in-memory-history.js';
 import { runTurn } from '../agent/run-turn.js';
 import { createFileState } from './file-state.js';
-import { createFileTools } from './file-tools.js';
+import { createFileTools, resolveAgainstWorkingFolder } from './file-tools.js';
 import type { FsHost, FsReadText, FsResult, FsStat } from './fs-host.js';
 import { createToolRegistry, type ToolCall, type ToolRegistry } from './tools.js';
 
@@ -56,6 +56,18 @@ interface FakeFile {
 }
 
 /**
+ * Stage 2c item 6 (decision 018(c)): the fake's DIRECTORIES. A directory is
+ * an entry with no content; `statDir` succeeds for it and refuses everything
+ * else with the honest reason (`'not-found'` when it does not exist,
+ * `'not-a-directory'` when it is a file). The working-folder validation tests
+ * use these.
+ */
+interface FakeDir {
+  /** The directory's mode bits (carried like a file's, unused by the handler). */
+  mode: number;
+}
+
+/**
  * The fake fs host: an in-memory file store with a realpath map. Records
  * every operation so the tests can assert the atomic write (temp + rename)
  * and the backup.
@@ -63,6 +75,8 @@ interface FakeFile {
 interface FakeFs {
   host: FsHost;
   files: Map<string, FakeFile>;
+  /** Stage 2c item 6: the fake's directories (decision 018(c)). */
+  dirs: Map<string, FakeDir>;
   /** Every temp path written through writeTempThenRename, in order. */
   tempWrites: string[];
   /** Every rename target, in order. */
@@ -75,8 +89,12 @@ interface FakeFs {
   mutate(path: string, content: string): void;
 }
 
-function createFakeFs(initial: Record<string, { content: string; mode?: number }>): FakeFs {
+function createFakeFs(
+  initial: Record<string, { content: string; mode?: number }>,
+  dirs: string[] = [],
+): FakeFs {
   const files = new Map<string, FakeFile>();
+  const dirMap = new Map<string, FakeDir>();
   const tempWrites: string[] = [];
   const renames: string[] = [];
   const backups: string[] = [];
@@ -89,11 +107,14 @@ function createFakeFs(initial: Record<string, { content: string; mode?: number }
       mtimeMs: 1_000_000,
     });
   }
+  for (const path of dirs) {
+    dirMap.set(path, { mode: 0o755 });
+  }
 
   const resolve = (path: string): string => symlinks.get(path) ?? path;
 
   const fail = (
-    reason: 'not-found' | 'binary' | 'too-large' | 'io',
+    reason: 'not-found' | 'binary' | 'too-large' | 'not-a-directory' | 'io',
     message: string,
   ): FsResult<never> => ({
     ok: false,
@@ -114,6 +135,23 @@ function createFakeFs(initial: Record<string, { content: string; mode?: number }
       return {
         ok: true,
         value: { size: file.content.length, mtimeMs: file.mtimeMs, mode: file.mode },
+      };
+    },
+    // Stage 2c item 6 (decision 018(c)): the working-folder validation's
+    // check — the path must exist and IS A DIRECTORY. `'not-found'` when it
+    // does not exist; `'not-a-directory'` when it exists but is a file.
+    statDir(path): FsResult<FsStat> {
+      const real = resolve(path);
+      const dir = dirMap.get(real);
+      if (dir === undefined) {
+        if (files.has(real)) {
+          return fail('not-a-directory', `${path} is not a directory`);
+        }
+        return fail('not-found', `${path} does not exist`);
+      }
+      return {
+        ok: true,
+        value: { size: 0, mtimeMs: 1_000_000, mode: dir.mode },
       };
     },
     readText(path, maxBytes): FsResult<FsReadText> {
@@ -165,6 +203,7 @@ function createFakeFs(initial: Record<string, { content: string; mode?: number }
   return {
     host,
     files,
+    dirs: dirMap,
     tempWrites,
     renames,
     backups,
@@ -188,11 +227,22 @@ interface Setup {
 }
 
 /** The real registry + real approvals + the file tools over a fake fs host. */
-function setup(initial: Record<string, { content: string; mode?: number }> = {}): Setup {
+function setup(
+  initial: Record<string, { content: string; mode?: number }> = {},
+  options: { getWorkingFolder?: () => string } = {},
+): Setup {
   const fs = createFakeFs(initial);
   const state = createFileState();
   const backupsDir = '/tmp/kleio-file-tools-test-backups';
-  const tools = createFileTools({ fs: fs.host, backupsDir, state });
+  // Stage 2c item 6 (decision 018(h)): the chat's working folder, read
+  // through a getter — the same wiring the agent service uses. Omitted by
+  // default: the existing tests all use absolute paths, which never need it.
+  const tools = createFileTools({
+    fs: fs.host,
+    backupsDir,
+    state,
+    ...(options.getWorkingFolder ? { getWorkingFolder: options.getWorkingFolder } : {}),
+  });
   const approvals = createApprovals({
     emit: () => undefined,
     agentId: 'main',
@@ -730,5 +780,131 @@ describe('the approval flags (decision 017(a))', () => {
     const tools = createFileTools({ fs: fs.host, backupsDir: '/tmp/x', state: createFileState() });
     expect(tools.read.approval).toBe('never');
     expect(tools.edit.approval).toBe('always');
+  });
+});
+
+describe('working folder resolution (stage 2c item 6, decision 018(h))', () => {
+  it('a relative path resolves against the chat working folder for file_read', async () => {
+    const { registry } = setup(
+      { '/home/user/project/notes.txt': { content: 'in the folder\n' } },
+      { getWorkingFolder: () => '/home/user/project' },
+    );
+    const result = await registry.run(
+      readCall({ path: 'notes.txt' }),
+      new AbortController().signal,
+    );
+    expect(result.status).toBe('ok');
+    const parsed: { content: string } = JSON.parse(inner(result.output));
+    expect(parsed.content).toBe('in the folder');
+  });
+
+  it('a relative path that does not exist inside the folder refuses honestly', async () => {
+    const { registry } = setup({}, { getWorkingFolder: () => '/home/user/project' });
+    const result = await registry.run(
+      readCall({ path: 'missing.txt' }),
+      new AbortController().signal,
+    );
+    // The refusal names the RESOLVED path — the honest message says which
+    // file was looked for, not just the relative fragment.
+    expect(result.status).toBe('ok');
+    expect(result.output).toContain('/home/user/project/missing.txt');
+  });
+
+  it('an absolute path is used as-is, never joined onto the folder', async () => {
+    const { registry } = setup(
+      { '/elsewhere/other.txt': { content: 'elsewhere\n' } },
+      { getWorkingFolder: () => '/home/user/project' },
+    );
+    const result = await registry.run(
+      readCall({ path: '/elsewhere/other.txt' }),
+      new AbortController().signal,
+    );
+    expect(result.status).toBe('ok');
+    const parsed: { content: string } = JSON.parse(inner(result.output));
+    expect(parsed.content).toBe('elsewhere');
+  });
+
+  it('a relative file_edit targets the SAME resolved file the diff was computed from', async () => {
+    const { registry, approvals, fs } = setup(
+      { '/home/user/project/a.txt': { content: 'hello world\n' } },
+      { getWorkingFolder: () => '/home/user/project' },
+    );
+    const running = registry.run(
+      editCall({ path: 'a.txt', oldText: 'world', newText: 'there' }),
+      new AbortController().signal,
+    );
+    await waitUntil(() => approvals.pending().length > 0);
+    // The approval box's diff is the file INSIDE the folder — the request
+    // was computed from the resolved path, not the process cwd's file.
+    const request = approvals.pending()[0];
+    expect(request?.exactAction).toContain('-hello world');
+    expect(request?.exactAction).toContain('+hello there');
+    answerOldest(approvals, 'approve');
+    const result = await running;
+    expect(result.status).toBe('ok');
+    // The apply wrote the resolved path, exactly where the diff pointed.
+    expect(fs.renames).toEqual(['/home/user/project/a.txt']);
+    expect(fs.files.get('/home/user/project/a.txt')?.content).toBe('hello there\n');
+  });
+
+  it('the folder is read through a GETTER: a change between calls is picked up', async () => {
+    let folder = '/home/user/first';
+    const fs = createFakeFs({
+      '/home/user/first/a.txt': { content: 'first folder\n' },
+      '/home/user/second/a.txt': { content: 'second folder\n' },
+    });
+    const tools = createFileTools({
+      fs: fs.host,
+      backupsDir: '/tmp/x',
+      state: createFileState(),
+      getWorkingFolder: () => folder,
+    });
+    const approvals = createApprovals({
+      emit: () => undefined,
+      agentId: 'main',
+      scheduleTimer: () => undefined,
+      cancelTimer: () => undefined,
+    });
+    const registry = createToolRegistry({
+      tools: [tools.read],
+      approvals,
+      chatId: 'chat-1',
+      agentId: 'main',
+    });
+
+    const first = await registry.run(
+      readCall({ path: 'a.txt' }, 'read-1'),
+      new AbortController().signal,
+    );
+    expect(JSON.parse(inner(first.output)).content).toBe('first folder');
+
+    // The user sets a new folder BETWEEN calls (decision 018: the folder
+    // changes at any time; the cached tool definitions must see it).
+    folder = '/home/user/second';
+    const second = await registry.run(
+      readCall({ path: 'a.txt' }, 'read-2'),
+      new AbortController().signal,
+    );
+    expect(JSON.parse(inner(second.output)).content).toBe('second folder');
+  });
+
+  it('a relative path with NO folder supplied is REFUSED, never resolved against the process cwd', async () => {
+    // Fail-closed (decision 018(h)): without a working folder the tool must
+    // not silently resolve against the process cwd — the refusal says so.
+    const { registry } = setup({ 'a.txt': { content: 'cwd file\n' } });
+    const result = await registry.run(readCall({ path: 'a.txt' }), new AbortController().signal);
+    expect(result.status).toBe('ok');
+    expect(result.output).toContain('no working folder');
+    expect(result.output).not.toContain('cwd file');
+  });
+
+  it('resolveAgainstWorkingFolder is pure string logic: absolute passes through, relative joins', () => {
+    expect(resolveAgainstWorkingFolder('/abs/path', '/folder')).toBe('/abs/path');
+    expect(resolveAgainstWorkingFolder('rel/path', '/folder')).toBe('/folder/rel/path');
+    // A trailing slash on the folder does not produce a double separator.
+    expect(resolveAgainstWorkingFolder('rel/path', '/folder/')).toBe('/folder/rel/path');
+    expect(resolveAgainstWorkingFolder('rel/path', '/folder///')).toBe('/folder/rel/path');
+    // `..` segments are left to realpath (decision 017: no cwd sandbox in 2c).
+    expect(resolveAgainstWorkingFolder('../sibling', '/folder')).toBe('/folder/../sibling');
   });
 });

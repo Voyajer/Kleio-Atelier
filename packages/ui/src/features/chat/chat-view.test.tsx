@@ -937,3 +937,81 @@ describe('ChatView tool-call lines (stage 2b item 5)', () => {
     unsubscribe();
   });
 });
+
+/**
+ * Stage 2c item 6 (decision 018(i)): the chat's working folder in the header.
+ * The UI is a DISPLAY: it renders what the core announces through a
+ * `working-folder-changed` event and nothing before that — the honest "not
+ * announced yet" state, never a guessed default.
+ */
+describe('ChatView working folder (stage 2c item 6, decision 018)', () => {
+  afterEach(cleanup);
+
+  /** A store wired to a connection the test can push raw core events through. */
+  function storeWithFolderEvents(): {
+    store: ChatStore;
+    emit: (event: CoreEvent) => void;
+  } {
+    const listeners = new Set<(event: CoreEvent) => void>();
+    const connection = {
+      ready: true,
+      sent: [] as Command[],
+      send: async (_command: Command): Promise<CommandResult> => ({ ok: true }),
+      onEvent: (listener: (event: CoreEvent) => void): (() => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, { agentId: 'main', chatId: 'chat-1' });
+    store.attach();
+    return {
+      store,
+      emit: (event: CoreEvent): void => {
+        for (const listener of listeners) listener(event);
+      },
+    };
+  }
+
+  const changed = (
+    over: Partial<Extract<CoreEvent, { type: 'working-folder-changed' }>> = {},
+  ): CoreEvent => ({
+    type: 'working-folder-changed',
+    agentId: 'main',
+    chatId: 'chat-1',
+    seq: 0,
+    workingFolder: '/home/user/projects',
+    ...over,
+  });
+
+  it('renders NOTHING before the core announced a folder', () => {
+    const { store } = storeWithFolderEvents();
+    renderChat(store);
+    expect(screen.queryByTestId('working-folder')).toBeNull();
+  });
+
+  it('shows the folder the core announced', () => {
+    const { store, emit } = storeWithFolderEvents();
+    const { unsubscribe } = renderChat(store);
+
+    emit(changed());
+    const folder = screen.getByTestId('working-folder');
+    expect(folder.textContent).toContain('/home/user/projects');
+    unsubscribe();
+  });
+
+  it('a second announcement replaces the shown folder', () => {
+    const { store, emit } = storeWithFolderEvents();
+    const { unsubscribe } = renderChat(store);
+
+    emit(changed({ workingFolder: '/home/user/projects' }));
+    expect(screen.getByTestId('working-folder').textContent).toContain('/home/user/projects');
+
+    emit(changed({ workingFolder: '/tmp/work' }));
+    const folder = screen.getByTestId('working-folder');
+    expect(folder.textContent).toContain('/tmp/work');
+    expect(folder.textContent).not.toContain('/home/user/projects');
+    unsubscribe();
+  });
+});

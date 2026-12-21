@@ -110,6 +110,11 @@ const service = createAgentService({
   // `<dataDir>/backups` (STAGE-2.md 2c item 5).
   fs: createNodeFsHost(),
   backupsDir: join(dataDir, 'backups'),
+  // Stage 2c item 6 (decision 018(b)): the DEFAULT working folder for a chat
+  // that has not set one is the user's home. The core never imports `node:os`
+  // (decision 008), so `os.homedir()` is injected HERE, like `dataDir` —
+  // `homedir` is already imported above for the data dir.
+  homeDir: homedir(),
 });
 
 inboundPort?.on('message', ((message: unknown) => {

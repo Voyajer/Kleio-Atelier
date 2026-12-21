@@ -300,6 +300,38 @@ export const terminalResizeCommandSchema = commandBaseSchema.extend({
   rows: z.number().int().positive(),
 });
 
+/**
+ * Stage 2c item 6 (decision 018): set the chat's WORKING FOLDER — the folder
+ * new terminals start in and file tools resolve relative paths against.
+ *
+ * USER-ONLY, structurally: this is a COMMAND dispatched from the UI's path
+ * (`handle`), never a tool action. The model's tool calls travel through
+ * `tools.run(call, signal)` — a different channel with no path to commands —
+ * and no tool definition carries a working-folder field, so the agent has no
+ * action that can change it. A `cd` inside a terminal changes THAT SHELL's
+ * directory, not the chat's working folder (the manager never observes a
+ * shell's cwd; the folder is the chat's property).
+ *
+ * The core VALIDATES `path` before accepting it: it must exist and IS A
+ * DIRECTORY (checked through the injected FsHost — decision 017(c), so core's
+ * fs access is not widened). A non-existent path or a file is refused with a
+ * readable `{ok: false}` result, never applied.
+ *
+ * Changing the folder affects NEW terminals ONLY: existing terminals keep the
+ * cwd they were created with (the manager's `Terminal.cwd` is set once at
+ * `create()` and never re-read). The UI says so.
+ *
+ * Persistence is DEFERRED to stage 3 (decision 018(g)): for 2c the folder is
+ * CORE-MEMORY per chat only — the DB is stage 3 and the global settings.json
+ * is not per-chat. On success the core announces the new folder through the
+ * `working-folder-changed` event; the result is the plain `{ok: true}`.
+ */
+export const setWorkingFolderCommandSchema = commandBaseSchema.extend({
+  type: z.literal('set-working-folder'),
+  /** The folder the chat's working folder becomes. Must exist and be a directory. */
+  path: z.string().min(1, 'path must not be empty'),
+});
+
 export const commandSchema = z.discriminatedUnion('type', [
   sendMessageCommandSchema,
   stopCommandSchema,
@@ -319,6 +351,7 @@ export const commandSchema = z.discriminatedUnion('type', [
   terminalListCommandSchema,
   terminalReadCommandSchema,
   terminalResizeCommandSchema,
+  setWorkingFolderCommandSchema,
 ]);
 
 export type Command = z.infer<typeof commandSchema>;
@@ -340,3 +373,4 @@ export type TerminalInputCommand = z.infer<typeof terminalInputCommandSchema>;
 export type TerminalListCommand = z.infer<typeof terminalListCommandSchema>;
 export type TerminalReadCommand = z.infer<typeof terminalReadCommandSchema>;
 export type TerminalResizeCommand = z.infer<typeof terminalResizeCommandSchema>;
+export type SetWorkingFolderCommand = z.infer<typeof setWorkingFolderCommandSchema>;

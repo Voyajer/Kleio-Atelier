@@ -1224,3 +1224,76 @@ describe('terminal tab protocol (stage 2c item 4)', () => {
     expect('text' in closed).toBe(false);
   });
 });
+
+describe('working folder protocol (stage 2c item 6, decision 018)', () => {
+  it('parses a set-working-folder command through the discriminated union', () => {
+    const parsed = commandSchema.parse({
+      ...base,
+      type: 'set-working-folder',
+      path: '/home/user/projects',
+    });
+    expect(parsed.type).toBe('set-working-folder');
+    if (parsed.type !== 'set-working-folder') throw new Error('unreachable');
+    expect(parsed.path).toBe('/home/user/projects');
+  });
+
+  it('pins the set-working-folder command keys — no stray keys', () => {
+    // The command carries ONLY the ids and the path: no tool action, no
+    // mode, no flag — the folder is a user-only setting (decision 018(f)).
+    const command = commandSchema.options.find(
+      (option) => option.shape.type?.value === 'set-working-folder',
+    );
+    expect(command).toBeDefined();
+    expect(Object.keys(command?.shape ?? {}).sort()).toEqual(['agentId', 'chatId', 'path', 'type']);
+  });
+
+  it('refuses an empty or missing path', () => {
+    // The path must not be empty: a blank folder name would resolve to the
+    // process cwd, which is exactly what decision 018(h) forbids.
+    expect(() => commandSchema.parse({ ...base, type: 'set-working-folder', path: '' })).toThrow();
+    expect(() => commandSchema.parse({ ...base, type: 'set-working-folder' })).toThrow();
+  });
+
+  it('parses a working-folder-changed event through the discriminated union', () => {
+    const parsed = coreEventSchema.parse({
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 3,
+      type: 'working-folder-changed',
+      workingFolder: '/home/user/projects',
+    });
+    expect(parsed.type).toBe('working-folder-changed');
+    if (parsed.type !== 'working-folder-changed') throw new Error('unreachable');
+    expect(parsed.workingFolder).toBe('/home/user/projects');
+  });
+
+  it('pins the working-folder-changed event keys — no stray keys', () => {
+    // The event carries the folder and nothing else: no typed input, no
+    // output text (decision 013's rule applies to every new event shape).
+    const event = coreEventSchema.options.find(
+      (option) => option.shape.type?.value === 'working-folder-changed',
+    );
+    expect(event).toBeDefined();
+    expect(Object.keys(event?.shape ?? {}).sort()).toEqual([
+      'agentId',
+      'chatId',
+      'seq',
+      'type',
+      'workingFolder',
+    ]);
+  });
+
+  it('refuses a working-folder-changed event with an empty folder', () => {
+    // The event is emitted ONLY after a successful, validated set — an empty
+    // folder there would mean the core announced a change it never made.
+    expect(() =>
+      coreEventSchema.parse({
+        agentId: 'main',
+        chatId: 'chat-1',
+        seq: 0,
+        type: 'working-folder-changed',
+        workingFolder: '',
+      }),
+    ).toThrow();
+  });
+});

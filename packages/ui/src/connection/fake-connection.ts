@@ -71,6 +71,13 @@ export interface FakeConnection {
   announceTerminalClosed(chatId: string, terminalId: string): void;
   /** Stage 2c item 4: replace the fake's terminal registry for a chat. */
   setTerminals(chatId: string, terminals: FakeTerminal[]): void;
+  /**
+   * Stage 2c item 6 (decision 018): emit `working-folder-changed` — the event
+   * a real core emits after a successful `set-working-folder`. The UI's job
+   * is only to render what the core reports, so a test that needs the store
+   * to show a folder drives this.
+   */
+  announceWorkingFolderChanged(chatId: string, workingFolder: string): void;
 }
 
 const DEFAULT_CONFIG: ConnectionConfig = {
@@ -401,6 +408,15 @@ export function createFakeConnection(options: FakeConnectionOptions = {}): FakeC
           // the core: no log, no event, no history.
           return { ok: true };
         }
+        case 'set-working-folder': {
+          // Stage 2c item 6 (decision 018): the fake mirrors the core's
+          // command — the UI's job is only to SEND it. The fake has no fs
+          // host to validate against, so it accepts the command (a test that
+          // needs the validation drives the real core in
+          // `packages/core/src/agent/agent-service.test.ts`); the fake can
+          // also announce the event itself via `announceWorkingFolderChanged`.
+          return { ok: true };
+        }
         default:
           return { ok: false, code: 'invalid-command', message: 'Unknown command' };
       }
@@ -441,6 +457,17 @@ export function createFakeConnection(options: FakeConnectionOptions = {}): FakeC
     /** Replace the fake's terminal registry for a chat (scripted setup). */
     setTerminals(chatId: string, terminals: FakeTerminal[]): void {
       setTerminalsFor(chatId, terminals);
+    },
+
+    /**
+     * Stage 2c item 6 (decision 018): emit `working-folder-changed` — the
+     * event a real core emits after a successful `set-working-folder`. The
+     * fake keeps no folder of its own (the core owns it); this only announces
+     * what a test scripts.
+     */
+    announceWorkingFolderChanged(chatId: string, workingFolder: string): void {
+      currentChatId = chatId;
+      emitFor({ type: 'working-folder-changed', workingFolder });
     },
 
     async settled(): Promise<void> {

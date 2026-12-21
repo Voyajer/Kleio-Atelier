@@ -435,6 +435,10 @@ describe('runTurn event sequence (characterisation)', () => {
       case 'terminal-closed':
         // Stage 2c item 4 (decision 016): a terminal went away.
         return `terminal-closed:${event.terminalId}@${event.seq}`;
+      case 'working-folder-changed':
+        // Stage 2c item 6 (decision 018): the chat's working folder changed.
+        // Fingerprinted by the folder itself (it is the whole payload).
+        return `working-folder-changed:${event.workingFolder}@${event.seq}`;
       default: {
         // Exhaustive today; a new event type must be described here, not skipped.
         const never: never = event;

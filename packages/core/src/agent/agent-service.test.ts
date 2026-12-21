@@ -10,12 +10,13 @@ import {
 } from '@kleio/protocol';
 
 import { createAgentService } from './agent-service.js';
-import { createFakeModel } from './fake-model.js';
+import { createFakeModel, type FakeModelOptions } from './fake-model.js';
 import { ModelError } from '../model/client.js';
 import { createApprovals } from '../approvals/approvals.js';
 import { NOTE_MARKER_LINE } from '../tools/note-marker.js';
 import { toConnectionConfig, toPersistedConfig } from '../settings/settings-store.js';
 import type { PtyHost } from '../terminal/pty-host.js';
+import type { FsHost } from '../tools/fs-host.js';
 
 const base = { agentId: 'main', chatId: 'chat-1' };
 
@@ -2219,5 +2220,322 @@ describe('terminal tab commands (stage 2c item 4)', () => {
     const created = events.find((event) => event.type === 'terminal-created');
     expect(created).toBeDefined();
     expect(created).toMatchObject({ type: 'terminal-created', terminalId: 'term-1' });
+  });
+});
+
+/**
+ * Stage 2c item 6 (decision 018): the per-chat WORKING FOLDER on the service
+ * path. The command is user-only (no tool action reaches it — pinned below);
+ * validation goes through the injected FsHost's `statDir`; the new-folder
+ * announcement travels the chat's ONE sink; and a change affects NEW
+ * terminals only (existing terminals keep their cwd — structural: the
+ * manager's `Terminal.cwd` is set once at create() and never re-read).
+ */
+describe('working folder per chat (stage 2c item 6, decision 018)', () => {
+  /** The connection config the tests send; the model is always the fake. */
+  const CONFIG = {
+    provider: { id: 'p', name: 'p', type: 'openai-compatible' as const, baseUrl: 'http://x/v1' },
+    model: 'fake-model',
+  };
+
+  /**
+   * A minimal fake fs host over an in-memory map: only `statDir` matters for
+   * the working-folder tests (the file tools are not wired in these tests —
+   * file-tools.test.ts covers relative resolution at the tool level).
+   * `dirs` holds the existing directories; everything else refuses honestly.
+   */
+  function createFakeFsHost(dirs: string[]): FsHost {
+    const dirSet = new Set(dirs);
+    const fail = (reason: 'not-found' | 'not-a-directory', message: string) => ({
+      ok: false as const,
+      reason,
+      message,
+    });
+    const notImplemented = (): never => {
+      throw new Error('not implemented in the working-folder tests');
+    };
+    return {
+      realpath: notImplemented,
+      stat: notImplemented,
+      statDir(path) {
+        if (!dirSet.has(path)) {
+          // The fake cannot distinguish "a file" from "missing"; the
+          // not-a-directory refusal is exercised at the fs-host level and in
+          // file-tools.test.ts's fake. Here the honest refusal is 'not-found'.
+          return fail('not-found', `${path} does not exist`);
+        }
+        return { ok: true, value: { size: 0, mtimeMs: 1_000_000, mode: 0o755 } };
+      },
+      readText: notImplemented,
+      hashText: notImplemented,
+      backupFile: notImplemented,
+      writeTempThenRename: notImplemented,
+    };
+  }
+
+  /** Wait until the service holds a pending approval, or fail. */
+  async function waitForPendingApproval(
+    service: ReturnType<typeof createAgentService>,
+  ): Promise<{ requestId: string; tool: string }> {
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      const [request] = service.pendingApprovals();
+      if (request !== undefined) return request;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    throw new Error('no approval request became pending');
+  }
+
+  /** A service with the fake pty host, fake fs and an injected home. */
+  function createService(
+    events: CoreEvent[],
+    options: { homeDir?: string; dirs?: string[]; steps?: FakeModelOptions['steps'] } = {},
+  ) {
+    return createAgentService({
+      emit: (event) => events.push(event),
+      createClient: () => createFakeModel({ steps: options.steps ?? [{ textChunks: ['ok'] }] }),
+      agentId: 'main',
+      pty: createFakePtyHost(),
+      fs: createFakeFsHost(options.dirs ?? []),
+      dataDir: '/tmp/kleio-working-folder-test',
+      ...(options.homeDir === undefined ? {} : { homeDir: options.homeDir }),
+    });
+  }
+
+  /** One scripted fake pty: enough for the manager to create a terminal. */
+  function createFakePtyHost(): PtyHost {
+    const dataListeners = new Map<unknown, Array<(data: string) => void>>();
+    const handles = new Map<number, unknown>();
+    let nextId = 0;
+    return {
+      spawn() {
+        const handle = { id: nextId };
+        handles.set(nextId, handle);
+        nextId += 1;
+        return handle;
+      },
+      write() {
+        // Not exercised by these tests.
+      },
+      resize() {
+        // Not exercised by these tests.
+      },
+      interrupt() {
+        // Not exercised by these tests.
+      },
+      kill() {
+        // Not exercised by these tests.
+      },
+      onData(handle, callback) {
+        const listeners = dataListeners.get(handle) ?? [];
+        listeners.push(callback);
+        dataListeners.set(handle, listeners);
+        return { pty: handle, kind: 'data' as const };
+      },
+      onExit() {
+        // Exit is not exercised by these tests.
+        return { pty: null, kind: 'exit' as const };
+      },
+      dispose() {
+        // Subscriptions are disposed on kill; not asserted here.
+      },
+    };
+  }
+
+  it('a successful set emits working-folder-changed through the chat sink and returns ok', async () => {
+    const events: CoreEvent[] = [];
+    const service = createService(events, { dirs: ['/home/user/projects'] });
+
+    const result = await service.handle({
+      ...base,
+      type: 'set-working-folder',
+      path: '/home/user/projects',
+    });
+    expect(result.ok).toBe(true);
+
+    // The announcement travels the chat's ONE sink, stamped like every event.
+    const announced = events.filter((event) => event.type === 'working-folder-changed');
+    expect(announced).toHaveLength(1);
+    expect(announced[0]).toMatchObject({
+      type: 'working-folder-changed',
+      chatId: 'chat-1',
+      workingFolder: '/home/user/projects',
+    });
+  });
+
+  it('a non-existent path is refused: nothing changes, nothing is emitted', async () => {
+    const events: CoreEvent[] = [];
+    const service = createService(events, { dirs: ['/home/user/projects'] });
+
+    const result = await service.handle({
+      ...base,
+      type: 'set-working-folder',
+      path: '/no/such/folder',
+    });
+    expect(result.ok).toBe(false);
+    expect(result.ok === false ? result.code : null).toBe('bad-request');
+    expect(result.ok === false ? result.message : '').toContain('does not exist');
+    // A refusal emits NOTHING — the UI shows no false change.
+    expect(events.some((event) => event.type === 'working-folder-changed')).toBe(false);
+  });
+
+  it('a service with NO fs host refuses the command instead of accepting blindly', async () => {
+    const events: CoreEvent[] = [];
+    const service = createAgentService({
+      emit: (event) => events.push(event),
+      createClient: () => createFakeModel({ steps: [{ textChunks: ['ok'] }] }),
+      agentId: 'main',
+      dataDir: '/tmp/kleio-working-folder-test',
+      // No `fs`: the validation has nothing to check against.
+    });
+
+    const result = await service.handle({
+      ...base,
+      type: 'set-working-folder',
+      path: '/home/user/projects',
+    });
+    // Fail-closed (the shape of the pty/fs conditions): no host, no accept.
+    expect(result.ok).toBe(false);
+    expect(events.some((event) => event.type === 'working-folder-changed')).toBe(false);
+  });
+
+  it('the folder is per-chat: setting it on one chat leaves the other alone', async () => {
+    const events: CoreEvent[] = [];
+    const service = createService(events, { dirs: ['/home/user/projects'] });
+
+    const result = await service.handle({
+      ...base,
+      chatId: 'chat-2',
+      type: 'set-working-folder',
+      path: '/home/user/projects',
+    });
+    expect(result.ok).toBe(true);
+
+    // The announcement carries the chat it belongs to — chat-1's UI never
+    // sees it. (The store filters by chatId; the sink stamps the chat.)
+    const announced = events.filter((event) => event.type === 'working-folder-changed');
+    expect(announced).toHaveLength(1);
+    expect(announced[0]?.chatId).toBe('chat-2');
+  });
+
+  it('a NEW terminal starts in the set folder; an EXISTING one keeps its cwd', async () => {
+    const events: CoreEvent[] = [];
+    const service = createService(events, {
+      homeDir: '/home/user',
+      dirs: ['/home/user', '/home/user/projects'],
+      steps: [
+        { toolCalls: [{ id: 'open-1', name: 'terminal', arguments: '{"action":"open"}' }] },
+        { textChunks: ['opened.'] },
+        { toolCalls: [{ id: 'open-2', name: 'terminal', arguments: '{"action":"open"}' }] },
+        { textChunks: ['opened two.'] },
+      ],
+    });
+
+    // No folder set yet: the terminal opens in the INJECTED default (home).
+    await service.handle({ ...base, type: 'set-connection', config: CONFIG });
+    let running = service.handle({ ...base, type: 'send-message', text: 'open one' });
+    let request = await waitForPendingApproval(service);
+    await service.handle({
+      ...base,
+      type: 'answer-approval',
+      requestId: request.requestId,
+      decision: 'approve',
+    });
+    await running;
+
+    const firstCreated = events.find((event) => event.type === 'terminal-created');
+    expect(firstCreated?.type === 'terminal-created' ? firstCreated.cwd : null).toBe('/home/user');
+
+    // The user sets a new folder. No event for the FIRST terminal: existing
+    // terminals keep the cwd they were created with (decision 018(e)).
+    const set = await service.handle({
+      ...base,
+      type: 'set-working-folder',
+      path: '/home/user/projects',
+    });
+    expect(set.ok).toBe(true);
+
+    // A SECOND terminal opens in the NEW folder — the getter is read at
+    // `open` time, not frozen when the registry was built.
+    running = service.handle({ ...base, type: 'send-message', text: 'open two' });
+    request = await waitForPendingApproval(service);
+    await service.handle({
+      ...base,
+      type: 'answer-approval',
+      requestId: request.requestId,
+      decision: 'approve',
+    });
+    await running;
+
+    const createdEvents = events.filter((event) => event.type === 'terminal-created');
+    expect(createdEvents).toHaveLength(2);
+    expect(createdEvents[0]?.type === 'terminal-created' ? createdEvents[0]?.cwd : null).toBe(
+      '/home/user',
+    );
+    expect(createdEvents[1]?.type === 'terminal-created' ? createdEvents[1]?.cwd : null).toBe(
+      '/home/user/projects',
+    );
+  });
+
+  it('the default folder is the INJECTED home (decision 018(b))', async () => {
+    // The home is injected by the host; a chat that never set a folder opens
+    // terminals in it. (The data-dir fallback and the '/' floor are the same
+    // getter chain — `options.homeDir ?? options.dataDir ?? '/'` — pinned by
+    // the code; the injected-home path is the production one.)
+    const events: CoreEvent[] = [];
+    const service = createService(events, {
+      homeDir: '/home/user',
+      dirs: ['/home/user'],
+      steps: [
+        { toolCalls: [{ id: 'open-1', name: 'terminal', arguments: '{"action":"open"}' }] },
+        { textChunks: ['opened.'] },
+      ],
+    });
+    await service.handle({ ...base, type: 'set-connection', config: CONFIG });
+    const running = service.handle({ ...base, type: 'send-message', text: 'open one' });
+    const request = await waitForPendingApproval(service);
+    await service.handle({
+      ...base,
+      type: 'answer-approval',
+      requestId: request.requestId,
+      decision: 'approve',
+    });
+    await running;
+    const created = events.find((event) => event.type === 'terminal-created');
+    expect(created?.type === 'terminal-created' ? created.cwd : null).toBe('/home/user');
+  });
+
+  it('the agent has NO tool action that changes the folder (decision 018(f))', async () => {
+    // Structural: the command travels `handle` (the UI's path); the model's
+    // tool calls travel `tools.run`. No tool definition carries a
+    // working-folder field, so there is no path from a model output to the
+    // folder. This test pins the OTHER half: a model that invents a
+    // set-working-folder "tool call" is refused by the registry as unknown.
+    const events: CoreEvent[] = [];
+    const service = createService(events, {
+      dirs: ['/home/user/projects'],
+      steps: [
+        {
+          toolCalls: [
+            {
+              id: 'sneaky-1',
+              name: 'set-working-folder',
+              arguments: '{"path":"/tmp"}',
+            },
+          ],
+        },
+        { textChunks: ['tried.'] },
+      ],
+    });
+    await service.handle({ ...base, type: 'set-connection', config: CONFIG });
+    const running = service.handle({ ...base, type: 'send-message', text: 'change it' });
+    await running;
+
+    // No approval was ever requested (an unknown tool never gets there), no
+    // folder change was announced, and the history holds no folder change.
+    expect(events.some((event) => event.type === 'working-folder-changed')).toBe(false);
+    const state = await service.handle({ ...base, type: 'get-state' });
+    expect(
+      asState(state).history.some((message) => message.content.includes('working folder')),
+    ).toBe(false);
   });
 });
