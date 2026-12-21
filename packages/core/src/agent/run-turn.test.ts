@@ -423,6 +423,11 @@ describe('runTurn event sequence (characterisation)', () => {
         return `tool-call-started:${event.tool}:${event.callId}@${event.seq}`;
       case 'tool-call-finished':
         return `tool-call-finished:${event.tool}:${event.status}@${event.seq}`;
+      case 'terminal-output':
+        // Stage 2c item 1: the terminal stream. The fingerprint describes it
+        // by terminal, cursor and chunk length — enough to pin ordering
+        // without dumping raw bytes into a test string.
+        return `terminal-output:${event.terminalId}:${event.cursor}:${event.chunk.length}@${event.seq}`;
       default: {
         // Exhaustive today; a new event type must be described here, not skipped.
         const never: never = event;

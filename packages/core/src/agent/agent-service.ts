@@ -13,6 +13,7 @@ import {
   type ConnectionState,
   type PauseApprovalTimerCommand,
   type ResumeApprovalTimerCommand,
+  type TerminalInputCommand,
 } from '@kleio/protocol';
 
 import { createApprovals, type Approvals, type PendingApproval } from '../approvals/approvals.js';
@@ -26,6 +27,8 @@ import { createInMemoryHistory, type History } from '../history/in-memory-histor
 import { ModelError, type ModelClient } from '../model/client.js';
 import { createOpenAiClient } from '../model/openai-client.js';
 import { toConnectionConfig } from '../settings/settings-store.js';
+import { createTerminalManager, type TerminalManager } from '../terminal/manager.js';
+import type { PtyHost } from '../terminal/pty-host.js';
 import { createChatEventSinkRegistry, type EventSeqSink } from './event-seq.js';
 import { runTurn } from './run-turn.js';
 import {
@@ -109,6 +112,18 @@ export interface AgentServiceOptions {
    * silently replaced.
    */
   tools?: ToolDefinition[];
+  /**
+   * The PTY host for the terminal manager (stage 2c item 1, decision 011).
+   * The real node-pty binding lives in the desktop host (Electron's ABI);
+   * the core never imports it. When absent the terminal commands refuse with
+   * a readable message — the manager is simply not available in this host.
+   */
+  pty?: PtyHost;
+  /**
+   * The kleio data dir for the terminal rcfile and history
+   * (`~/.local/share/kleio`). Required only when a PTY host is supplied.
+   */
+  dataDir?: string;
 }
 
 export interface AgentService {
@@ -250,6 +265,35 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     },
     deadlineMs: approvalDeadlineMs,
   });
+  /**
+   * The terminal manager (stage 2c item 1). Built only when the host supplied
+   * a PTY host AND a data dir (decision 011: the core never imports node-pty,
+   * so the host injects it). Without both, the terminal commands refuse with
+   * a readable message — the manager is simply not available in this host.
+   *
+   * The manager's output events travel the chat's ONE sink (the same path
+   * every event takes), stamped and validated there, so a terminal-output
+   * event interleaves with turn and approval events on the chat's single
+   * monotonic counter (decision 013: the stream never delays chat events —
+   * it is emitted through the same sink, on the same counter, and the
+   * coalescer bounds how often it fires).
+   */
+  const terminalManager: TerminalManager | null =
+    options.pty !== undefined && options.dataDir !== undefined
+      ? createTerminalManager({
+          pty: options.pty,
+          dataDir: options.dataDir,
+          emit: (chatId, event) => {
+            sinks.sinkFor(chatId).emit(event);
+          },
+          scheduleTimer: (delayMs, callback) => setTimeout(callback, delayMs),
+          cancelTimer: (handle) => {
+            clearTimeout(handle as ReturnType<typeof setTimeout>);
+          },
+          sinkFor: (chatId) => sinks.sinkFor(chatId),
+        })
+      : null;
+
   // In-memory only. Set by the main process at startup and on keyring change;
   // never persisted, never emitted, never in a result.
   let apiKey: string | undefined = options.apiKey;
@@ -697,6 +741,30 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     return { ok: true };
   };
 
+  /**
+   * The `terminal-input` command (stage 2c item 1, decision 013): text the
+   * USER typed into a terminal tab. Written straight to the pty and recorded
+   * NOWHERE — no log, no event, no history. A password typed during a sudo
+   * prompt rides this path and cannot leak (the sentinel test is item 3; the
+   * shape is built so it holds). An unknown or closed terminal is an error
+   * result, never a crash. Extracted into one helper so `handle`'s switch
+   * stays flat (the same shape as `handleApprovalCommand`).
+   */
+  const handleTerminalInput = (command: TerminalInputCommand): CommandResult => {
+    if (terminalManager === null) {
+      return {
+        ok: false,
+        code: 'bad-request',
+        message: 'The terminal manager is not available in this host',
+      };
+    }
+    const result = terminalManager.write(command.terminalId, command.text);
+    if (!result.ok) {
+      return { ok: false, code: 'bad-request', message: result.message };
+    }
+    return { ok: true };
+  };
+
   const handle = async (raw: unknown): Promise<CommandResult> => {
     const parsed = commandSchema.safeParse(raw);
     if (!parsed.success) {
@@ -797,6 +865,11 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         // frozen, so this path never touches the renderer.
         emergencyStopImpl();
         return { ok: true };
+
+      case 'terminal-input':
+        // Stage 2c item 1 (decision 013): handled by one helper (see above),
+        // keeping `handle`'s switch flat.
+        return handleTerminalInput(command);
 
       default: {
         const exhaustive: never = command;

@@ -15,16 +15,18 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "check": "pnpm run typecheck && pnpm run lint && pnpm run test",
-    "dev": "pnpm run build:core-host && electron-vite dev apps/desktop",
+    "dev": "pnpm run rebuild:native && pnpm run build:core-host && electron-vite dev apps/desktop",
     "e2e:server": "node --experimental-strip-types scripts/e2e-fake-server.ts",
-    "build": "pnpm run typecheck && pnpm run build:core-host && electron-vite build apps/desktop",
+    "build": "pnpm run typecheck && pnpm run rebuild:native && pnpm run build:core-host && electron-vite build apps/desktop",
     "build:core-host": "vite build --config apps/desktop/vite.config.core-host.ts",
+    "rebuild:native": "electron-rebuild -v 45.8.1 -o node-pty -f",
     "preview": "electron-vite preview apps/desktop",
     "start": "electron-vite preview apps/desktop",
     "kleio": "node --experimental-strip-types apps/desktop/src/main/cli.ts"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.11",
+    "@electron/rebuild": "^4.2.1",
     "@testing-library/dom": "^10.4.2",
     "@testing-library/react": "^16.3.3",
     "@types/node": "^24.10.1",
@@ -39,5 +41,8 @@
     "typescript": "^5.9.3",
     "vite": "^8.4.4",
     "vitest": "^5.1.2"
+  },
+  "dependencies": {
+    "node-pty": "^1.1.0"
   }
 }

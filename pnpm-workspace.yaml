@@ -4,9 +4,18 @@ packages:
 
 sharedWorkspaceLockfile: true
 
+# node-pty was added for the stage 2c terminal manager (decision 011). Its
+# install script builds the native addon for the RUNTIME's ABI; the repo's
+# runtime is Electron (45.8.1, Node ABI 150), so the build is approved here
+# and must be re-run against Electron's headers whenever Electron or the
+# target ABI changes: `pnpm install` after a `pnpm add -w node-pty`.
 onlyBuiltDependencies:
   - electron
   - esbuild
+  - node-pty
 
 minimumReleaseAgeExclude:
   - electron@45.8.1
+
+allowBuilds:
+  node-pty: true

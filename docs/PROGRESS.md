@@ -2366,3 +2366,80 @@ for one error path, which is now fixed.
     honest cycle as the 2a report.
   - `Kleio.code-workspace` remains untracked and was NOT committed. **Nothing
     pushed.** **Part 2c is NOT started** and awaits the user's go-ahead.
+
+- Step 2c-item1 (2026-12-20): **STAGE-2.md Part 2c item 1 ONLY** — the terminal
+  manager in core behind an injected PTY host, the proof-of-load gate, and the
+  protocol shapes. Items 2–9 are NOT started.
+  - **Proof of load (the gate).** `node-pty@1.1.0` added to the workspace
+    (`pnpm add -w node-pty`); its install build approved via
+    `pnpm approve-builds node-pty` (writes `allowBuilds: node-pty: true` to
+    `pnpm-workspace.yaml`); `@electron/rebuild@4.2.1` added as a devDependency
+    and the addon rebuilt for Electron 45.8.1's ABI with
+    `pnpm exec electron-rebuild -v 45.8.1 -o node-pty -f`. The module was then
+    verified to load under BOTH plain Node 26 (ABI 147) and the Electron
+    runtime (Electron 45.8.1 = Node 24.24.0, ABI 150 — N-API keeps the addon
+    stable across them), with a real bash `echo` round-trip (`PTY-OK-42`).
+    Probe: `/tmp/kleio-2c-scratch/pty-eabi-probe3.cjs`.
+  - **Protocol (decision 013).** `terminal-output` event
+    (`{type, terminalId, cursor, chunk, truncated}`, cursor a monotonic
+    byte-sequence number, chunk min 1) added to `coreEventSchema`;
+    `terminal-input` command (`{type, terminalId, text}`, text min 1, NEVER
+    logged / never an event / no history) added to `commandSchema`. 7 new
+    protocol tests incl. key-pinning and a "typed input stays OUT of the event
+    channel" test (53 protocol tests pass).
+  - **Core manager (decision 011).** New `packages/core/src/terminal/`:
+    `pty-host.ts` (the injected `PtyHost` interface — spawn/write/resize/
+    interrupt/kill/onData/onExit/dispose, opaque handles), `manager.ts`
+    (lifecycle, cap 4 per chat, ring + coalescer + OSC 133 + sudo seam wiring,
+    input lock `lockInput`/`unlockInput` + `TerminalInfo.inputLocked`,
+    `readSince`/`readForModel`/`rcfileFor`/`dispose`), `output-ring.ts`
+    (bounded 256 KiB ring, monotonic `written()` cursor, honest `truncated`
+    on a dropped region, newest chunk never dropped), `coalesce.ts` (~30 ms
+    time bound via the INJECTED scheduler + 64 KiB size bound), `osc133.ts`
+    (A/B marker parser, BEL + ST, partials held across chunks), `strip.ts`
+    (the model's view: no ANSI/OSC/prompt text), `rcfile.ts` (the bash rcfile
+    STRING generator — KLEIO_AGENT marker, `shopt -u expand_aliases`, separate
+    HISTFILE, sources ~/.bash_profile, PS1 with KLEIO-PROMPT markers,
+    PROMPT_COMMAND hook APPENDS never replaces; `bashArgv` is `-i --rcfile`,
+    bash's real option), `sudo.ts` (the item-3 seam stub).
+  - **Agent service wiring.** `AgentServiceOptions` gained `pty?: PtyHost` and
+    `dataDir?: string`; the manager is built only when BOTH are set and the
+    `terminal-input` command refuses with a readable message otherwise. The
+    manager emits through the chat's ONE sink (same seq counter as every
+    event); timers are injected (`scheduleTimer`/`cancelTimer`), so core never
+    names `setTimeout` (decision 008's rule).
+  - **Desktop host (decision 011).** New
+    `apps/desktop/src/core-host/node-pty-host.ts` implements `PtyHost` on the
+    real node-pty addon (utf8 decoding, rcfile written under the data dir
+    before spawn, interrupt = raw Ctrl-C byte, kill closes the pty);
+    `vite.config.core-host.ts` keeps `node-pty` external; the core-host entry
+    injects the host + `dataDir` (`KLEIO_DATA_DIR` override for tests).
+    `dev`/`build` now run `rebuild:native` first.
+  - **Tests.** 72 core unit tests across 7 files (fake PtyHost: cap-4 refusal,
+    write/resize/list/interrupt/kill, cursor advance + replay, truncation,
+    stripped model view, input lock set/blocked/cleared, sudo flag set/clear,
+    exit flush, dispose; ring/coalescer/osc133/strip/rcfile/sudo in
+    isolation). 6 desktop integration tests drive a REAL bash through the real
+    host with a TEMP data dir (echo/printf/ls only, never real sudo) and the
+    built bundle loads + refuses an unknown terminal. The integration test
+    rebuilds the addon ONLY when the current binary does not load (a
+    conditional `ensureAddon()`), because an unconditional `rebuild:native`
+    raced the sibling core-host.test.ts mid-rebuild.
+  - **Decisions recorded.** `docs/decisions/011-node-pty-boundary.md` (the
+    node-pty boundary / injected PTY host, DI like
+    `ApprovalsOptions.scheduleTimer`) and
+    `docs/decisions/013-terminal-output-protocol.md` (terminal output as a
+    normal protocol event, coalesced ~30 ms + size, bounded ring w/ cursor,
+    typed input as a separate never-logged command). The rcfile location is
+    `~/.local/share/kleio/terminal/rc-<terminalId>.sh` (recorded in 011).
+  - **Bugs the tests found and fixed** (real defects, not test bugs): the
+    prompt stripper's pattern could span newlines and eat following command
+    lines (now atomic, never spans a line, trailing prompt char matched with
+    its space); `bashArgv` used `--interactive`, which real bash rejects (now
+    `-i`, verified under the Electron runtime); the ring could drop the newest
+    chunk when one write exceeded the whole bound (now the newest chunk is
+    never dropped).
+  - `pnpm run check` green (typecheck, biome with the one pre-existing
+    `tools.run()` complexity warning 48, all tests). **Nothing pushed.**
+    `Kleio.code-workspace` remains untracked and was NOT committed.
+    **Items 2–9 of Part 2c are NOT started.**

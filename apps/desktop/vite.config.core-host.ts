@@ -21,6 +21,11 @@ export default defineConfig({
     emptyOutDir: true,
     rollupOptions: {
       input: resolve(desktop, 'src/core-host/index.ts'),
+      // node-pty is a NATIVE module (a .node addon built for Electron's ABI by
+      // `pnpm run rebuild:native`): bundling it would break the require of the
+      // addon at runtime. Keep it external so the built bundle requires it
+      // from node_modules at runtime, exactly like a normal Node dependency.
+      external: ['node-pty'],
       output: {
         // utilityProcess.fork() loads the entry with require(), so it must be
         // CommonJS. The .cjs extension keeps that true regardless of the

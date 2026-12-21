@@ -85,3 +85,47 @@ export {
 } from './tools/tools.js';
 export { NOTE_MARKER_LINE, noteMessageBody, stripNoteMarker } from './tools/note-marker.js';
 export { isUntrustedEnvelope, untrustedEnvelope } from './tools/envelope.js';
+export {
+  COALESCE_INTERVAL_MS,
+  COALESCE_MAX_BATCH_BYTES,
+  createCoalescer,
+  type CoalesceOptions,
+  type CoalesceTimer,
+  type Coalescer,
+} from './terminal/coalesce.js';
+export {
+  DEFAULT_COLS,
+  DEFAULT_ROWS,
+  SHELL,
+  TERMINALS_PER_CHAT_CAP,
+  createTerminalManager,
+  type Terminal,
+  type TerminalInfo,
+  type TerminalManager,
+  type TerminalManagerOptions,
+  type TerminalOutputPayload,
+} from './terminal/manager.js';
+export {
+  createOsc133Parser,
+  type Osc133Marker,
+  type Osc133Parser,
+} from './terminal/osc133.js';
+export {
+  OUTPUT_RING_MAX_BYTES,
+  createOutputRing,
+  type OutputRing,
+  type OutputRingOptions,
+  type RingRead,
+} from './terminal/output-ring.js';
+export type { PtyHandle, PtyHost, PtySubscription } from './terminal/pty-host.js';
+export {
+  HISTORY_FILE,
+  PROMPT_END_MARKER,
+  PROMPT_START_MARKER,
+  bashArgv,
+  generateRcfile,
+  rcfilePath,
+  type RcfileOptions,
+} from './terminal/rcfile.js';
+export { stripForModel } from './terminal/strip.js';
+export { detectSudoPrompt, noteSudoPrompt } from './terminal/sudo.js';

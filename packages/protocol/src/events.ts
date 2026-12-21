@@ -266,6 +266,46 @@ export const toolCallFinishedEventSchema = eventBaseSchema.extend({
   output: z.string(),
 });
 
+/**
+ * Stage 2c item 1: one COALESCED batch of raw terminal output for a terminal
+ * tab (decision 013).
+ *
+ * Why this is a NORMAL protocol event and not an Electron-only side channel:
+ * a WebSocket client must be able to use the terminal stream later (a phone
+ * watching a terminal), so it travels the same channel every other event
+ * travels. The cost of that choice is discipline: the stream is coalesced by
+ * the core (time ~30 ms AND size, one batch capped) so a chatty shell cannot
+ * drown the chat events, and it is NEVER on the path of a chat event or the
+ * emergency stop — those are emitted first, independently.
+ *
+ * `cursor` is the terminal's own byte-sequence number at the END of this
+ * batch: every byte in `chunk` sits in `(cursor - chunk.length, cursor]`.
+ * The core keeps a BOUNDED RING BUFFER per terminal, so a tab that opens
+ * later can ask for its missing bytes with `terminal-read` and catch up from
+ * the cursor it last saw. When the ring dropped bytes the client cannot
+ * replay, `truncated` is true and the cursor jumps — the UI must re-render
+ * from scratch instead of pretending it has everything.
+ *
+ * Raw bytes are the TAB's view (DESIGN.md addendum: keep colours in the tab).
+ * The model never sees this stream: what the model gets is the stripped text
+ * the terminal tool returns. Typed INPUT is a separate command
+ * (`terminal-input`), never an event: a password typed in the tab during a
+ * sudo prompt must never be logged, put in an event or stored in history
+ * (decision 013; the sentinel test arrives with item 3, but the shape is
+ * built so it holds — the input command carries text, the events never do).
+ */
+export const terminalOutputEventSchema = eventBaseSchema.extend({
+  type: z.literal('terminal-output'),
+  /** The terminal this batch belongs to. */
+  terminalId: z.string().min(1),
+  /** Byte-sequence number at the END of this batch (see the comment above). */
+  cursor: z.number().int().nonnegative(),
+  /** The raw coalesced chunk. Empty never travels: the core emits batches only. */
+  chunk: z.string().min(1),
+  /** True when the ring buffer dropped bytes before this batch — re-render from scratch. */
+  truncated: z.boolean(),
+});
+
 export const coreEventSchema = z.discriminatedUnion('type', [
   textDeltaEventSchema,
   reasoningDeltaEventSchema,
@@ -279,6 +319,7 @@ export const coreEventSchema = z.discriminatedUnion('type', [
   approvalCancelledEventSchema,
   toolCallStartedEventSchema,
   toolCallFinishedEventSchema,
+  terminalOutputEventSchema,
 ]);
 
 export type CoreEvent = z.infer<typeof coreEventSchema>;
@@ -294,3 +335,4 @@ export type ApprovalExpiredEvent = z.infer<typeof approvalExpiredEventSchema>;
 export type ApprovalCancelledEvent = z.infer<typeof approvalCancelledEventSchema>;
 export type ToolCallStartedEvent = z.infer<typeof toolCallStartedEventSchema>;
 export type ToolCallFinishedEvent = z.infer<typeof toolCallFinishedEventSchema>;
+export type TerminalOutputEvent = z.infer<typeof terminalOutputEventSchema>;

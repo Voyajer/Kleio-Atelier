@@ -5,9 +5,14 @@
  * This file runs in a separate process with no Electron renderer APIs, which is
  * the point: the core never learns about the UI (DESIGN.md section 1).
  */
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+
 import { createAgentService } from '@kleio/core';
 import { eventEnvelopeSchema, rpcRequestSchema } from '@kleio/protocol';
 import type { CommandResult, ConnectionConfig, CoreEvent } from '@kleio/protocol';
+
+import { createNodePtyHost } from './node-pty-host.js';
 
 /**
  * Message port for talking to the main process. Inside an Electron
@@ -73,6 +78,15 @@ interface HostEvent {
   envelope: unknown;
 }
 
+/**
+ * The kleio data dir for the terminal rcfile and history (DESIGN.md §3).
+ * The main process sets userData to `<appData>/kleio`; the host resolves the
+ * same directory itself because the utility process has no `app` module.
+ * `KLEIO_DATA_DIR` overrides it (the integration test points it at a temp
+ * dir; a developer can too).
+ */
+const dataDir = process.env.KLEIO_DATA_DIR ?? join(homedir(), '.local', 'share', 'kleio');
+
 const service = createAgentService({
   emit: (event: CoreEvent) => {
     const envelope = eventEnvelopeSchema.parse({ event });
@@ -84,6 +98,12 @@ const service = createAgentService({
   onConfigChange: (config: ConnectionConfig) => {
     postToMain({ type: 'config-changed', config });
   },
+  // Stage 2c item 1 (decision 011): the REAL node-pty binding lives here, in
+  // the utility process on Electron's ABI; the core never imports it. The
+  // host writes the manager-generated rcfile under `dataDir` before bash
+  // spawns (node-pty-host.ts).
+  pty: createNodePtyHost(dataDir),
+  dataDir,
 });
 
 inboundPort?.on('message', ((message: unknown) => {

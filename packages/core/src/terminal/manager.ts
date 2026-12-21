@@ -1,0 +1,480 @@
+/**
+ * The terminal manager (stage 2c item 1, DESIGN.md addendum "Terminal").
+ *
+ * One persistent bash per chat, shown in a Terminal tab; the agent may open
+ * more terminals (cap 4) as extra tabs. The manager owns the lifecycle:
+ *
+ * - create (cap 4 per chat — the 5th is refused), write, resize, list,
+ *   interrupt (Ctrl-C to the foreground job, the shell stays open), kill,
+ *   and read output since a cursor (the ring buffer's catch-up).
+ * - The raw bytes go to the tab through the `terminal-output` event stream
+ *   (decision 013): coalesced by time (~30 ms) and size, capped per batch,
+ *   stamped with a per-terminal byte cursor so a tab opened later can catch
+ *   up from the bounded ring buffer.
+ * - The MODEL's view is the stripped text (strip.ts): no ANSI, no OSC 133
+ *   markers, no prompt text. The raw bytes are kept for the tab; the stripped
+ *   text is what the terminal tool (item 2) will return.
+ * - Typed input from the user travels as the `terminal-input` COMMAND
+ *   (decision 013), never as an event: it is written straight to the pty and
+ *   recorded NOWHERE — no log, no event, no history. A password typed during
+ *   a sudo prompt rides this path and cannot leak (the sentinel test is item
+ *   3; the shape is built so it holds).
+ * - The sudo-prompt seam (sudo.ts) is called on every chunk; item 3 completes
+ *   the behaviour (block agent input, tell the agent, pause timers).
+ *
+ * The PTY itself is INJECTED (pty-host.ts, decision 011): the real node-pty
+ * binding lives in the desktop host (Electron's ABI, rebuilt by
+ * `pnpm run rebuild:native`); tests inject a fake host that emits scripted
+ * bytes. The manager never imports node-pty, Electron or Node — it is pure
+ * logic behind the injected interface, the same shape as
+ * `ApprovalsOptions.scheduleTimer`.
+ *
+ * Timers (the coalescer's time bound) are injected the same way. The rcfile
+ * (rcfile.ts) is generated HERE as a string; the real host writes it and
+ * points bash at it.
+ */
+
+import type { EventSeqSink } from '../agent/event-seq.js';
+import { createCoalescer, type CoalesceTimer, type Coalescer } from './coalesce.js';
+import { createOsc133Parser, type Osc133Marker, type Osc133Parser } from './osc133.js';
+import { createOutputRing, type OutputRing } from './output-ring.js';
+import type { PtyHandle, PtyHost, PtySubscription } from './pty-host.js';
+import { bashArgv, generateRcfile, rcfilePath } from './rcfile.js';
+import { noteSudoPrompt } from './sudo.js';
+import { stripForModel } from './strip.js';
+
+/** The cap of terminals per chat (STAGE-2.md 2c item 1). */
+export const TERMINALS_PER_CHAT_CAP = 4;
+
+/** Default terminal size. Documented constant; DESIGN.md gives no number. */
+export const DEFAULT_COLS = 80;
+export const DEFAULT_ROWS = 24;
+
+/** The shell the manager starts. Bash only for now (DESIGN.md addendum). */
+export const SHELL = '/bin/bash';
+
+/** One terminal's state, as the manager holds it. */
+export interface Terminal {
+  /** Unique id within the manager. */
+  id: string;
+  /** The chat this terminal belongs to. */
+  chatId: string;
+  /** The working folder (item 7 will default this per chat; item 1 takes it). */
+  cwd: string;
+  /** The pty handle, or null before spawn / after kill. */
+  handle: PtyHandle | null;
+  /** The ring buffer of raw bytes for catch-up. */
+  ring: OutputRing;
+  /** The OSC 133 parser for this terminal's stream. */
+  parser: Osc133Parser;
+  /** The coalescer for the output event stream. */
+  coalescer: Coalescer;
+  /** The last exit code seen from the shell (null while running). */
+  lastExitCode: number | null;
+  /** True while a sudo password prompt is pending (item 3 acts on it). */
+  sudoPromptPending: boolean;
+  /**
+   * The input lock (DESIGN.md addendum "Terminal": "block agent input to
+   * that terminal"). `set` holds the lock, `write` refuses while it is held
+   * and records that a write was blocked, `clear` releases it. Item 3 (the
+   * sudo behaviour) is the first caller; the shape exists so the seam holds.
+   */
+  inputLocked: boolean;
+  /** True once the terminal was killed. */
+  killed: boolean;
+  /** The pty's onData subscription, for disposal on kill. */
+  dataSubscription: PtySubscription | null;
+  /** The pty's onExit subscription, for disposal on kill. */
+  exitSubscription: PtySubscription | null;
+}
+
+export interface TerminalManagerOptions {
+  /** The PTY host (decision 011). REQUIRED — the core cannot import node-pty. */
+  pty: PtyHost;
+  /** The kleio data dir for the rcfile and history (`~/.local/share/kleio`). */
+  dataDir: string;
+  /**
+   * Emit one terminal-output event payload through the chat's sink. The
+   * manager builds the payload's own fields (terminalId, cursor, chunk,
+   * truncated); the sink stamps agentId/chatId/seq and validates it.
+   */
+  emit: (chatId: string, event: TerminalOutputPayload) => void;
+  /** Arm the coalescer's time bound. REQUIRED (the core cannot name setTimeout). */
+  scheduleTimer: (delayMs: number, callback: () => void) => CoalesceTimer;
+  /** Disarm a coalescer timer. REQUIRED. */
+  cancelTimer: (handle: CoalesceTimer) => void;
+  /** The chat's event sink, used to stamp the output events. */
+  sinkFor: (chatId: string) => EventSeqSink;
+}
+
+/** The event payload the manager emits (the sink stamps identity + seq). */
+export interface TerminalOutputPayload {
+  type: 'terminal-output';
+  terminalId: string;
+  cursor: number;
+  chunk: string;
+  truncated: boolean;
+}
+
+/** What `list()` returns: one entry per live terminal. */
+export interface TerminalInfo {
+  id: string;
+  chatId: string;
+  cwd: string;
+  /** True while the shell is running (not killed, not exited). */
+  running: boolean;
+  /** The last exit code, when the shell ended. */
+  lastExitCode: number | null;
+  /** The current cursor (bytes produced so far). */
+  cursor: number;
+  /** True while a sudo password prompt is pending (item 3). */
+  sudoPromptPending: boolean;
+  /** True while agent input is blocked (input lock, DESIGN.md "Terminal"). */
+  inputLocked: boolean;
+}
+
+export interface TerminalManager {
+  /**
+   * Create a terminal for a chat. Refused (an error result) when the chat
+   * already holds TERMINALS_PER_CHAT_CAP terminals. The rcfile is generated
+   * and handed to the host through the spawn options; the host writes it.
+   */
+  create(
+    chatId: string,
+    cwd: string,
+  ): { ok: true; value: TerminalInfo } | { ok: false; message: string };
+  /** Write text to a terminal (a command, or user input). Never logged. */
+  write(terminalId: string, text: string): { ok: true } | { ok: false; message: string };
+  /** Resize a terminal's pty. */
+  resize(
+    terminalId: string,
+    cols: number,
+    rows: number,
+  ): { ok: true } | { ok: false; message: string };
+  /** List the chat's terminals. */
+  list(chatId: string): TerminalInfo[];
+  /** Interrupt the foreground job (Ctrl-C). The shell stays open. */
+  interrupt(terminalId: string): { ok: true } | { ok: false; message: string };
+  /** Kill a terminal (close it). */
+  kill(terminalId: string): { ok: true } | { ok: false; message: string };
+  /**
+   * Block agent input to a terminal (the input lock, DESIGN.md addendum
+   * "Terminal"). While held, `write` refuses; the user's tab input is NOT
+   * blocked (only agent input is). Item 3 sets this when a sudo password
+   * prompt is detected.
+   */
+  lockInput(terminalId: string): { ok: true } | { ok: false; message: string };
+  /** Release a terminal's input lock. */
+  unlockInput(terminalId: string): { ok: true } | { ok: false; message: string };
+  /**
+   * Read output since a cursor (the tab's catch-up). Returns the bytes and
+   * whether the ring dropped anything older.
+   */
+  readSince(
+    terminalId: string,
+    cursor: number,
+  ):
+    | { ok: true; value: { data: string; cursor: number; truncated: boolean } }
+    | { ok: false; message: string };
+  /** The model's view of a terminal's output since a cursor (stripped text). */
+  readForModel(
+    terminalId: string,
+    cursor: number,
+  ):
+    | { ok: true; value: { text: string; cursor: number; truncated: boolean } }
+    | { ok: false; message: string };
+  /** The rcfile content for a terminal (the host writes it). */
+  rcfileFor(terminalId: string): string | undefined;
+  /** Dispose everything (used on shutdown; kills every pty). */
+  dispose(): void;
+}
+
+/** The outcome of a manager operation: ok, or a readable refusal. */
+type Outcome<T> = { ok: true; value: T } | { ok: false; message: string };
+
+/** Build the error outcome. */
+function refuse(message: string): { ok: false; message: string } {
+  return { ok: false, message };
+}
+
+/**
+ * Create the terminal manager. One manager serves every chat; the cap is
+ * enforced per chat.
+ */
+export function createTerminalManager(options: TerminalManagerOptions): TerminalManager {
+  const terminals = new Map<string, Terminal>();
+  let nextId = 1;
+
+  /** The chat's live terminals, oldest first. */
+  const liveFor = (chatId: string): Terminal[] =>
+    [...terminals.values()].filter((terminal) => terminal.chatId === chatId && !terminal.killed);
+
+  const find = (terminalId: string): Terminal | undefined => terminals.get(terminalId);
+
+  /** The terminal for an id, or the refusal for an unknown/killed one. */
+  const live = (terminalId: string): Outcome<Terminal> => {
+    const terminal = find(terminalId);
+    if (terminal === undefined) return refuse(`unknown terminal: ${terminalId}`);
+    if (terminal.killed) return refuse(`terminal ${terminalId} is closed`);
+    return { ok: true, value: terminal };
+  };
+
+  /**
+   * The current cursor: the MONOTONIC byte count the ring reports. The ring
+   * owns this number (output-ring.ts): `written()` never decreases, so a tab
+   * that holds it can always ask for "everything after this".
+   */
+  const cursorOf = (terminal: Terminal): number => terminal.ring.written();
+
+  /**
+   * Flush one terminal's coalescer into a terminal-output event. The bytes
+   * are ALREADY in the ring (onData appended them); the flush only decides
+   * what to emit: the coalesced batch, the cursor at its end, and whether
+   * the ring dropped anything older than this batch.
+   */
+  const flushTerminal = (terminal: Terminal): void => {
+    const chunk = terminal.coalescer.flush();
+    if (chunk.length === 0) return;
+    const read = terminal.ring.read(0);
+    options.emit(terminal.chatId, {
+      type: 'terminal-output',
+      terminalId: terminal.id,
+      cursor: cursorOf(terminal),
+      chunk,
+      truncated: read.truncated,
+    });
+  };
+
+  /**
+   * Handle one raw chunk from the pty: ring first (so the cursor is exact),
+   * then the parser, the sudo seam and the coalescer. The ring append and
+   * the coalescer feed see the SAME chunk, so the cursor the event carries is
+   * the position at the end of the bytes the ring holds.
+   */
+  const onData = (terminal: Terminal, chunk: string): void => {
+    // The raw bytes go to the ring (catch-up) — this is what makes the
+    // cursor exact and the replay possible.
+    terminal.ring.append(chunk);
+    const markers = terminal.parser.feed(chunk);
+    for (const marker of markers) {
+      applyMarker(terminal, marker);
+    }
+    // Item 3 seam: the sudo detector sees the chunk; the manager records the
+    // flag. The chunk is never stored by the detector (no-leak seam).
+    if (noteSudoPrompt(chunk)) {
+      terminal.sudoPromptPending = true;
+    }
+    const sizeHit = terminal.coalescer.feed(chunk);
+    if (sizeHit) {
+      flushTerminal(terminal);
+    }
+  };
+
+  /** Apply one parsed OSC 133 marker to the terminal's state. */
+  const applyMarker = (terminal: Terminal, marker: Osc133Marker): void => {
+    if (marker.kind === 'end') {
+      terminal.lastExitCode = marker.exitCode ?? 0;
+      // A command ended: a sudo prompt that was pending is over (the user
+      // typed the password, or the command finished). Item 3 clears the flag
+      // through the same seam.
+      terminal.sudoPromptPending = false;
+    }
+  };
+
+  const spawn = (terminal: Terminal): void => {
+    const rcfile = rcfilePath({ dataDir: options.dataDir, terminalId: terminal.id });
+    const env: Record<string, string> = {
+      TERM: 'xterm-256color',
+      KLEIO_AGENT: '1',
+      KLEIO_TERMINAL_ID: terminal.id,
+      KLEIO_RCFILE: rcfile,
+    };
+    terminal.handle = options.pty.spawn({
+      file: SHELL,
+      args: bashArgv({ dataDir: options.dataDir, terminalId: terminal.id }),
+      cols: DEFAULT_COLS,
+      rows: DEFAULT_ROWS,
+      cwd: terminal.cwd,
+      env,
+    });
+    terminal.dataSubscription = options.pty.onData(terminal.handle, (chunk) => {
+      onData(terminal, chunk);
+    });
+    terminal.exitSubscription = options.pty.onExit(terminal.handle, (exitCode) => {
+      terminal.lastExitCode = exitCode;
+      // The shell ended: flush whatever is buffered so the tab sees the end.
+      flushTerminal(terminal);
+    });
+  };
+
+  const disposeSubscriptions = (terminal: Terminal): void => {
+    if (terminal.dataSubscription !== null) {
+      options.pty.dispose(terminal.dataSubscription);
+      terminal.dataSubscription = null;
+    }
+    if (terminal.exitSubscription !== null) {
+      options.pty.dispose(terminal.exitSubscription);
+      terminal.exitSubscription = null;
+    }
+  };
+
+  const toInfo = (terminal: Terminal): TerminalInfo => ({
+    id: terminal.id,
+    chatId: terminal.chatId,
+    cwd: terminal.cwd,
+    running: !terminal.killed && terminal.lastExitCode === null,
+    lastExitCode: terminal.lastExitCode,
+    cursor: cursorOf(terminal),
+    sudoPromptPending: terminal.sudoPromptPending,
+    inputLocked: terminal.inputLocked,
+  });
+
+  return {
+    create(chatId: string, cwd: string) {
+      const liveCount = liveFor(chatId).length;
+      if (liveCount >= TERMINALS_PER_CHAT_CAP) {
+        return refuse(
+          `chat ${chatId} already has ${String(TERMINALS_PER_CHAT_CAP)} terminals (the cap)`,
+        );
+      }
+      const id = `term-${String(nextId)}`;
+      nextId += 1;
+      const terminal: Terminal = {
+        id,
+        chatId,
+        cwd,
+        handle: null,
+        ring: createOutputRing(),
+        parser: createOsc133Parser(),
+        coalescer: createCoalescer({
+          scheduleTimer: options.scheduleTimer,
+          cancelTimer: options.cancelTimer,
+          onFlush: () => flushTerminal(terminal),
+        }),
+        lastExitCode: null,
+        sudoPromptPending: false,
+        inputLocked: false,
+        killed: false,
+        dataSubscription: null,
+        exitSubscription: null,
+      };
+      terminals.set(id, terminal);
+      spawn(terminal);
+      return { ok: true, value: toInfo(terminal) };
+    },
+
+    write(terminalId: string, text: string) {
+      const found = live(terminalId);
+      if (!found.ok) return found;
+      const terminal = found.value;
+      if (terminal.inputLocked) {
+        return refuse(`terminal ${terminalId} input is locked (waiting for the user)`);
+      }
+      if (terminal.handle === null) return refuse(`terminal ${terminalId} has no pty`);
+      // Typed input is written straight to the pty and recorded NOWHERE
+      // (decision 013): no log, no event, no history. A password typed during
+      // a sudo prompt rides this path and cannot leak.
+      options.pty.write(terminal.handle, text);
+      return { ok: true };
+    },
+
+    resize(terminalId: string, cols: number, rows: number) {
+      const found = live(terminalId);
+      if (!found.ok) return found;
+      const terminal = found.value;
+      if (terminal.handle === null) return refuse(`terminal ${terminalId} has no pty`);
+      options.pty.resize(terminal.handle, cols, rows);
+      return { ok: true };
+    },
+
+    list(chatId: string): TerminalInfo[] {
+      return liveFor(chatId).map(toInfo);
+    },
+
+    interrupt(terminalId: string) {
+      const found = live(terminalId);
+      if (!found.ok) return found;
+      const terminal = found.value;
+      if (terminal.handle === null) return refuse(`terminal ${terminalId} has no pty`);
+      // Ctrl-C to the foreground job; the shell stays open (DESIGN.md
+      // addendum: the emergency stop sends Ctrl-C and leaves shells open).
+      options.pty.interrupt(terminal.handle);
+      return { ok: true };
+    },
+
+    kill(terminalId: string) {
+      const found = live(terminalId);
+      if (!found.ok) return found;
+      const terminal = found.value;
+      terminal.killed = true;
+      if (terminal.handle !== null) {
+        options.pty.kill(terminal.handle);
+      }
+      disposeSubscriptions(terminal);
+      terminal.handle = null;
+      terminal.coalescer.reset();
+      return { ok: true };
+    },
+
+    lockInput(terminalId: string) {
+      const found = live(terminalId);
+      if (!found.ok) return found;
+      found.value.inputLocked = true;
+      return { ok: true };
+    },
+
+    unlockInput(terminalId: string) {
+      const found = live(terminalId);
+      if (!found.ok) return found;
+      found.value.inputLocked = false;
+      return { ok: true };
+    },
+
+    readSince(terminalId: string, cursor: number) {
+      const terminal = find(terminalId);
+      if (terminal === undefined) return refuse(`unknown terminal: ${terminalId}`);
+      const read = terminal.ring.read(cursor);
+      return {
+        ok: true,
+        value: { data: read.data, cursor: cursorOf(terminal), truncated: read.truncated },
+      };
+    },
+
+    readForModel(terminalId: string, cursor: number) {
+      const terminal = find(terminalId);
+      if (terminal === undefined) return refuse(`unknown terminal: ${terminalId}`);
+      const read = terminal.ring.read(cursor);
+      return {
+        ok: true,
+        value: {
+          text: stripForModel(read.data),
+          cursor: cursorOf(terminal),
+          truncated: read.truncated,
+        },
+      };
+    },
+
+    rcfileFor(terminalId: string): string | undefined {
+      const terminal = find(terminalId);
+      if (terminal === undefined) return undefined;
+      return generateRcfile({ dataDir: options.dataDir, terminalId: terminal.id });
+    },
+
+    dispose(): void {
+      for (const terminal of terminals.values()) {
+        if (!terminal.killed && terminal.handle !== null) {
+          options.pty.kill(terminal.handle);
+        }
+        disposeSubscriptions(terminal);
+        terminal.killed = true;
+        terminal.coalescer.reset();
+      }
+      terminals.clear();
+    },
+  };
+}
+
+/**
+ * The ring owns the cursor (output-ring.ts `written()`), so the manager never
+ * recomputes byte counts — one owner for the number, no drift.
+ */

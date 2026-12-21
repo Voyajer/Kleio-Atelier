@@ -17,6 +17,7 @@ import {
   persistedConfigSchema,
   rpcRequestSchema,
   rpcResponseSchema,
+  terminalOutputEventSchema,
 } from './index.js';
 
 const base = { agentId: 'main', chatId: 'chat-1' };
@@ -786,5 +787,169 @@ describe('rpc envelope', () => {
       detectedContextSize: 8192,
     });
     expect(state.detectedContextSize).toBe(8192);
+  });
+});
+
+/**
+ * Stage 2c item 1 (decision 013): the terminal output EVENT and the typed
+ * terminal input COMMAND. The two are deliberately separate channels: the
+ * event is what the SHELL printed (the tab's raw view), the command is what
+ * the USER typed. A password typed during a sudo prompt rides the command
+ * and must never appear in an event, a log or the history — these tests pin
+ * the shapes that make that property true (the sentinel test itself arrives
+ * with item 3).
+ */
+describe('terminal event and command (stage 2c item 1)', () => {
+  it('parses a terminal-output event through the discriminated union', () => {
+    // A normal protocol event, not an Electron-only side channel: a WebSocket
+    // client can use it later, so it must validate through coreEventSchema.
+    const event = coreEventSchema.parse({
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 0,
+      type: 'terminal-output',
+      terminalId: 'term-1',
+      cursor: 42,
+      chunk: 'hello\r\n',
+      truncated: false,
+    });
+    expect(event.type).toBe('terminal-output');
+    if (event.type !== 'terminal-output') throw new Error('unreachable');
+    expect(event.terminalId).toBe('term-1');
+    expect(event.cursor).toBe(42);
+    expect(event.chunk).toBe('hello\r\n');
+    expect(event.truncated).toBe(false);
+  });
+
+  it('pins the terminal-output event keys — no stray keys', () => {
+    // The same "no stray keys" style the list-models result test uses: the
+    // declared shape is pinned, and a stray key on the wire is stripped by the
+    // union rather than passed through, so the shape cannot widen silently.
+    expect(Object.keys(terminalOutputEventSchema.shape).sort()).toEqual([
+      'agentId',
+      'chatId',
+      'chunk',
+      'cursor',
+      'seq',
+      'terminalId',
+      'truncated',
+      'type',
+    ]);
+
+    const withStray = coreEventSchema.parse({
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 1,
+      type: 'terminal-output',
+      terminalId: 'term-1',
+      cursor: 7,
+      chunk: 'x',
+      truncated: true,
+      password: 'smuggled',
+    });
+    expect('password' in withStray).toBe(false);
+  });
+
+  it('rejects a terminal-output event with an empty chunk or cursor', () => {
+    // The core emits batches only — an empty chunk never travels — and the
+    // cursor must be a non-negative integer for the ring-buffer catch-up.
+    const base = {
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 0,
+      type: 'terminal-output',
+      terminalId: 't',
+    };
+    expect(() =>
+      coreEventSchema.parse({ ...base, cursor: 0, chunk: '', truncated: false }),
+    ).toThrow();
+    expect(() =>
+      coreEventSchema.parse({ ...base, cursor: -1, chunk: 'x', truncated: false }),
+    ).toThrow();
+    expect(() =>
+      coreEventSchema.parse({ ...base, cursor: 1.5, chunk: 'x', truncated: false }),
+    ).toThrow();
+    expect(() => coreEventSchema.parse({ ...base, cursor: 0, chunk: 'x' })).toThrow();
+  });
+
+  it('parses a terminal-input command', () => {
+    const parsed = commandSchema.parse({
+      ...base,
+      type: 'terminal-input',
+      terminalId: 'term-1',
+      text: 'ls -la\n',
+    });
+    expect(parsed.type).toBe('terminal-input');
+    if (parsed.type !== 'terminal-input') throw new Error('unreachable');
+    expect(parsed.terminalId).toBe('term-1');
+    expect(parsed.text).toBe('ls -la\n');
+  });
+
+  it('pins the terminal-input command keys — no stray keys', () => {
+    // The input command carries ONLY the target and the text. Anything else
+    // on the wire (a flag, an echo of the output, a password field) is
+    // stripped: the command is the single place typed text exists, and it
+    // exists nowhere else by construction.
+    const inputCommand = commandSchema.options.find(
+      (option) => option.shape.type?.value === 'terminal-input',
+    );
+    expect(inputCommand).toBeDefined();
+    expect(Object.keys(inputCommand?.shape ?? {}).sort()).toEqual([
+      'agentId',
+      'chatId',
+      'terminalId',
+      'text',
+      'type',
+    ]);
+
+    const withStray = commandSchema.parse({
+      ...base,
+      type: 'terminal-input',
+      terminalId: 'term-1',
+      text: 'x',
+      password: 'smuggled',
+    });
+    expect('password' in withStray).toBe(false);
+  });
+
+  it('rejects a terminal-input command without text or terminalId', () => {
+    expect(() =>
+      commandSchema.parse({ ...base, type: 'terminal-input', terminalId: 't' }),
+    ).toThrow();
+    expect(() => commandSchema.parse({ ...base, type: 'terminal-input', text: 'x' })).toThrow();
+    // An empty text is not input: the core refuses it rather than writing
+    // nothing to the terminal.
+    expect(() =>
+      commandSchema.parse({ ...base, type: 'terminal-input', terminalId: 't', text: '' }),
+    ).toThrow();
+  });
+
+  it('keeps typed input OUT of the event channel (decision 013)', () => {
+    // The two shapes are disjoint: a terminal-output event has no `text`
+    // field, and the input command is a command, never an event. A password
+    // typed in the tab therefore has no event shape to leak into.
+    const event = coreEventSchema.parse({
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 0,
+      type: 'terminal-output',
+      terminalId: 'term-1',
+      cursor: 3,
+      chunk: 'abc',
+      truncated: false,
+    });
+    expect('text' in event).toBe(false);
+    // And no command parses as an event: the union that accepts commands
+    // does not accept the input command's shape as an event.
+    expect(() =>
+      coreEventSchema.parse({
+        agentId: 'main',
+        chatId: 'chat-1',
+        seq: 0,
+        type: 'terminal-input',
+        terminalId: 'term-1',
+        text: 'x',
+      }),
+    ).toThrow();
   });
 });

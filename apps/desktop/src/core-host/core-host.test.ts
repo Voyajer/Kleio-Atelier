@@ -1,28 +1,29 @@
-import { execSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+
+import { ensureCoreHostBundle } from './build-core-host.js';
 
 /**
  * Integration test against the REAL built core host entry, without Electron.
  *
  * The host reads messages through `parentPort` from node:worker_threads, so a
  * Worker can load the built CJS bundle exactly like utilityProcess does. The
- * bundle is rebuilt in beforeAll so this never tests a stale artifact.
+ * bundle is built in beforeAll (through the shared, lock-guarded helper, so
+ * node-pty-host.test.ts building the same bundle in a parallel worker cannot
+ * delete it mid-read) so this never tests a stale artifact.
  *
  * Only offline commands are used here: the host's agent service performs real
  * network calls only for list-models / test-connection / send-message.
  */
 
-const repoRoot = fileURLToPath(new URL('../../../..', import.meta.url));
-const hostEntry = fileURLToPath(new URL('../../out/core-host/index.cjs', import.meta.url));
+/** The built bundle path, resolved once (lock-guarded build on first use). */
+const hostEntry = ensureCoreHostBundle();
 
 describe('core host (built entry, real agent service)', () => {
   let worker: Worker;
 
   beforeAll(() => {
-    execSync('pnpm run build:core-host', { cwd: repoRoot, stdio: 'pipe' });
     worker = new Worker(hostEntry);
   }, 30_000);
 

@@ -1,0 +1,563 @@
+/**
+ * Unit tests for the terminal manager (stage 2c item 1).
+ *
+ * The PTY is INJECTED (decision 011): these tests inject a FAKE host that
+ * emits scripted bytes, so the manager is tested as pure logic — no node-pty,
+ * no Electron, no Node. The fake records every call the manager makes, which
+ * is how the tests pin the host boundary itself (spawn args, write, resize,
+ * interrupt, kill, subscription disposal).
+ *
+ * Covered:
+ * - create refuses the 5th terminal per chat (cap 4);
+ * - write / resize / list / interrupt / kill reach the host correctly;
+ * - output flows through the ring + coalescer into terminal-output events;
+ * - readSince advances the cursor and replays from the ring (catch-up);
+ * - readForModel returns the STRIPPED text;
+ * - the input lock blocks agent writes (set / blocked / cleared);
+ * - the sudo seam sets the pending flag and the end marker clears it;
+ * - kill disposes subscriptions and closes the terminal;
+ * - dispose kills every live pty.
+ */
+
+import { describe, expect, it } from 'vitest';
+
+import type { EventSeqSink } from '../agent/event-seq.js';
+import type { PtyHandle, PtyHost } from './pty-host.js';
+import {
+  DEFAULT_COLS,
+  DEFAULT_ROWS,
+  SHELL,
+  TERMINALS_PER_CHAT_CAP,
+  createTerminalManager,
+  type TerminalManager,
+  type TerminalOutputPayload,
+} from './manager.js';
+import type { CoalesceTimer } from './coalesce.js';
+
+/** One scripted fake pty: the manager drives it, the tests script its bytes. */
+interface FakePty {
+  readonly handle: PtyHandle;
+  readonly file: string;
+  readonly args: string[];
+  readonly cols: number;
+  readonly rows: number;
+  readonly cwd: string;
+  readonly env: Record<string, string>;
+  /** Emit raw output as the pty would. */
+  emit(data: string): void;
+  /** Signal the child exited with a code. */
+  exit(code: number): void;
+  readonly writes: string[];
+  interrupts: number;
+  readonly resizes: Array<{ cols: number; rows: number }>;
+  killed: boolean;
+  dataSubs: number;
+  exitSubs: number;
+  disposed: number;
+}
+
+/** The fake host: records spawns, subscriptions and calls. */
+function createFakeHost(): {
+  host: PtyHost;
+  ptys: FakePty[];
+  liveSubscriptions: () => number;
+} {
+  const ptys: FakePty[] = [];
+  let subscriptions = 0;
+  let disposed = 0;
+
+  const host: PtyHost = {
+    spawn(options) {
+      const pty: FakePty = {
+        handle: { id: ptys.length },
+        file: options.file,
+        args: options.args,
+        cols: options.cols,
+        rows: options.rows,
+        cwd: options.cwd,
+        env: options.env,
+        writes: [],
+        interrupts: 0,
+        resizes: [],
+        killed: false,
+        dataSubs: 0,
+        exitSubs: 0,
+        disposed: 0,
+        emit(data: string): void {
+          for (const listener of dataListeners.get(pty) ?? []) {
+            listener(data);
+          }
+        },
+        exit(code: number): void {
+          for (const listener of exitListeners.get(pty) ?? []) {
+            listener(code);
+          }
+        },
+      };
+      ptys.push(pty);
+      return pty.handle;
+    },
+    write(handle, data) {
+      const pty = ptys.find((p) => p.handle === handle);
+      pty?.writes.push(data);
+    },
+    resize(handle, cols, rows) {
+      const pty = ptys.find((p) => p.handle === handle);
+      pty?.resizes.push({ cols, rows });
+    },
+    interrupt(handle) {
+      const pty = ptys.find((p) => p.handle === handle);
+      if (pty !== undefined) pty.interrupts += 1;
+    },
+    kill(handle) {
+      const pty = ptys.find((p) => p.handle === handle);
+      if (pty !== undefined) pty.killed = true;
+    },
+    onData(handle, callback) {
+      const pty = ptys.find((p) => p.handle === handle);
+      if (pty === undefined) throw new Error('onData for an unknown handle');
+      const listeners = dataListeners.get(pty) ?? [];
+      listeners.push(callback);
+      dataListeners.set(pty, listeners);
+      pty.dataSubs += 1;
+      subscriptions += 1;
+      return { pty, kind: 'data' as const };
+    },
+    onExit(handle, callback) {
+      const pty = ptys.find((p) => p.handle === handle);
+      if (pty === undefined) throw new Error('onExit for an unknown handle');
+      const listeners = exitListeners.get(pty) ?? [];
+      listeners.push(callback);
+      exitListeners.set(pty, listeners);
+      pty.exitSubs += 1;
+      subscriptions += 1;
+      return { pty, kind: 'exit' as const };
+    },
+    dispose(subscription) {
+      const sub = subscription as { pty: FakePty; kind: 'data' | 'exit' };
+      if (sub.kind === 'data') {
+        const listeners = dataListeners.get(sub.pty) ?? [];
+        listeners.pop();
+        dataListeners.set(sub.pty, listeners);
+        sub.pty.dataSubs -= 1;
+      } else {
+        const listeners = exitListeners.get(sub.pty) ?? [];
+        listeners.pop();
+        exitListeners.set(sub.pty, listeners);
+        sub.pty.exitSubs -= 1;
+      }
+      sub.pty.disposed += 1;
+      disposed += 1;
+    },
+  };
+
+  const dataListeners = new Map<FakePty, Array<(data: string) => void>>();
+  const exitListeners = new Map<FakePty, Array<(code: number) => void>>();
+
+  return {
+    host,
+    ptys,
+    liveSubscriptions: () => subscriptions - disposed,
+  };
+}
+
+/** A fake sink: records the events the manager emits per chat. */
+function createFakeSink(): {
+  sinkFor: (chatId: string) => EventSeqSink;
+  events: (chatId: string) => TerminalOutputPayload[];
+} {
+  const byChat = new Map<string, TerminalOutputPayload[]>();
+  return {
+    sinkFor(chatId) {
+      return {
+        emit: (payload) => {
+          const list = byChat.get(chatId) ?? [];
+          list.push(payload as TerminalOutputPayload);
+          byChat.set(chatId, list);
+          return { ok: true } as const;
+        },
+        agentId: chatId,
+        chatId,
+      };
+    },
+    events: (chatId) => byChat.get(chatId) ?? [],
+  };
+}
+
+/** A fake timer scheduler: records armed callbacks, fires them on demand. */
+function createFakeTimer(): {
+  scheduleTimer: (delayMs: number, callback: () => void) => CoalesceTimer;
+  cancelTimer: (handle: CoalesceTimer) => void;
+  fire: () => void;
+  pending: () => number;
+} {
+  const armed: Array<() => void> = [];
+  return {
+    scheduleTimer: (_delayMs, callback) => {
+      armed.push(callback);
+      return callback;
+    },
+    cancelTimer: (handle) => {
+      const index = armed.indexOf(handle as () => void);
+      if (index !== -1) armed.splice(index, 1);
+    },
+    fire: () => {
+      const pending = [...armed];
+      armed.length = 0;
+      for (const callback of pending) callback();
+    },
+    pending: () => armed.length,
+  };
+}
+
+function createManager(
+  host: PtyHost,
+  sink: ReturnType<typeof createFakeSink>,
+  timer: ReturnType<typeof createFakeTimer>,
+): TerminalManager {
+  return createTerminalManager({
+    pty: host,
+    dataDir: '/home/test/.local/share/kleio',
+    emit: (chatId, payload) => {
+      sink.sinkFor(chatId).emit(payload);
+    },
+    scheduleTimer: timer.scheduleTimer,
+    cancelTimer: timer.cancelTimer,
+    sinkFor: sink.sinkFor,
+  });
+}
+
+describe('terminal manager (stage 2c item 1)', () => {
+  it('create spawns bash interactively with the rcfile and the Kleio env', () => {
+    const { host, ptys } = createFakeHost();
+    const sink = createFakeSink();
+    const timer = createFakeTimer();
+    const manager = createManager(host, sink, timer);
+
+    const result = manager.create('chat-1', '/work');
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+
+    const pty = ptys[0];
+    expect(pty?.file).toBe(SHELL);
+    expect(pty?.args).toEqual([
+      '-i',
+      '--rcfile',
+      '/home/test/.local/share/kleio/terminal/rc-term-1.sh',
+    ]);
+    expect(pty?.cols).toBe(DEFAULT_COLS);
+    expect(pty?.rows).toBe(DEFAULT_ROWS);
+    expect(pty?.cwd).toBe('/work');
+    expect(pty?.env.KLEIO_AGENT).toBe('1');
+    expect(pty?.env.TERM).toBe('xterm-256color');
+    expect(pty?.env.KLEIO_TERMINAL_ID).toBe('term-1');
+  });
+
+  it('create refuses the 5th terminal per chat (cap 4)', () => {
+    const { host } = createFakeHost();
+    const sink = createFakeSink();
+    const timer = createFakeTimer();
+    const manager = createManager(host, sink, timer);
+
+    for (let i = 0; i < TERMINALS_PER_CHAT_CAP; i += 1) {
+      expect(manager.create('chat-1', '/work').ok).toBe(true);
+    }
+    const fifth = manager.create('chat-1', '/work');
+    expect(fifth.ok).toBe(false);
+    if (fifth.ok) return;
+    expect(fifth.message).toContain('cap');
+
+    // A DIFFERENT chat is not affected by chat-1's cap.
+    expect(manager.create('chat-2', '/work').ok).toBe(true);
+  });
+
+  it('write reaches the pty; the input is recorded nowhere', () => {
+    const { host, ptys } = createFakeHost();
+    const sink = createFakeSink();
+    const timer = createFakeTimer();
+    const manager = createManager(host, sink, timer);
+
+    const created = manager.create('chat-1', '/work');
+    if (!created.ok) return;
+    const writeResult = manager.write(created.value.id, 'echo hi\n');
+    expect(writeResult.ok).toBe(true);
+    expect(ptys[0]?.writes).toEqual(['echo hi\n']);
+    // Decision 013: typed input is NEVER an event.
+    expect(sink.events('chat-1')).toEqual([]);
+  });
+
+  it('write refuses an unknown or closed terminal', () => {
+    const { host } = createFakeHost();
+    const sink = createFakeSink();
+    const timer = createFakeTimer();
+    const manager = createManager(host, sink, timer);
+
+    expect(manager.write('term-99', 'x').ok).toBe(false);
+
+    const created = manager.create('chat-1', '/work');
+    if (!created.ok) return;
+    manager.kill(created.value.id);
+    expect(manager.write(created.value.id, 'x').ok).toBe(false);
+  });
+
+  it('resize reaches the pty', () => {
+    const { host, ptys } = createFakeHost();
+    const sink = createFakeSink();
+    const timer = createFakeTimer();
+    const manager = createManager(host, sink, timer);
+
+    const created = manager.create('chat-1', '/work');
+    if (!created.ok) return;
+    expect(manager.resize(created.value.id, 120, 40).ok).toBe(true);
+    expect(ptys[0]?.resizes).toEqual([{ cols: 120, rows: 40 }]);
+  });
+
+  it("list shows the chat's terminals with cursor and flags", () => {
+    const { host, ptys } = createFakeHost();
+    const sink = createFakeSink();
+    const timer = createFakeTimer();
+    const manager = createManager(host, sink, timer);
+
+    const created = manager.create('chat-1', '/work');
+    if (!created.ok) return;
+    ptys[0]?.emit('hello');
+
+    const list = manager.list('chat-1');
+    expect(list).toHaveLength(1);
+    expect(list[0]?.id).toBe(created.value.id);
+    expect(list[0]?.cwd).toBe('/work');
+    expect(list[0]?.running).toBe(true);
+    expect(list[0]?.cursor).toBe(5);
+    expect(list[0]?.sudoPromptPending).toBe(false);
+    expect(list[0]?.inputLocked).toBe(false);
+
+    // Another chat sees nothing.
+    expect(manager.list('chat-2')).toEqual([]);
+  });
+
+  it('interrupt sends Ctrl-C and leaves the shell open', () => {
+    const { host, ptys } = createFakeHost();
+    const sink = createFakeSink();
+    const timer = createFakeTimer();
+    const manager = createManager(host, sink, timer);
+
+    const created = manager.create('chat-1', '/work');
+    if (!created.ok) return;
+    expect(manager.interrupt(created.value.id).ok).toBe(true);
+    expect(ptys[0]?.interrupts).toBe(1);
+    expect(ptys[0]?.killed).toBe(false);
+    // The terminal is still live.
+    expect(manager.list('chat-1')).toHaveLength(1);
+  });
+
+  it('output flows through the ring and the coalescer into events', () => {
+    const { host, ptys } = createFakeHost();
+    const sink = createFakeSink();
+    const timer = createFakeTimer();
+    const manager = createManager(host, sink, timer);
+
+    const created = manager.create('chat-1', '/work');
+    if (!created.ok) return;
+
+    ptys[0]?.emit('hello ');
+    ptys[0]?.emit('world');
+    // The time bound fires: ONE event with the coalesced batch.
+    timer.fire();
+
+    const events = sink.events('chat-1');
+    expect(events).toHaveLength(1);
+    expect(events[0]?.type).toBe('terminal-output');
+    expect(events[0]?.terminalId).toBe(created.value.id);
+    expect(events[0]?.chunk).toBe('hello world');
+    expect(events[0]?.cursor).toBe(11);
+    expect(events[0]?.truncated).toBe(false);
+  });
+
+  it('a size-bound chunk flushes immediately', () => {
+    const { host, ptys } = createFakeHost();
+    const sink = createFakeSink();
+    const timer = createFakeTimer();
+    const manager = createManager(host, sink, timer);
+
+    const created = manager.create('chat-1', '/work');
+    if (!created.ok) return;
+
+    // Feed more than the 64 KiB batch cap in one chunk.
+    ptys[0]?.emit('x'.repeat(70 * 1024));
+    // No timer fire needed: the size bound flushed on the spot.
+    const events = sink.events('chat-1');
+    expect(events).toHaveLength(1);
+    expect(events[0]?.chunk).toHaveLength(70 * 1024);
+  });
+
+  it('readSince advances the cursor and replays from the ring (catch-up)', () => {
+    const { host, ptys } = createFakeHost();
+    const sink = createFakeSink();
+    const timer = createFakeTimer();
+    const manager = createManager(host, sink, timer);
+
+    const created = manager.create('chat-1', '/work');
+    if (!created.ok) return;
+    ptys[0]?.emit('01234');
+
+    const first = manager.readSince(created.value.id, 0);
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+    expect(first.value.data).toBe('01234');
+    expect(first.value.cursor).toBe(5);
+
+    ptys[0]?.emit('56789');
+    const second = manager.readSince(created.value.id, 5);
+    if (!second.ok) return;
+    expect(second.value.data).toBe('56789');
+    expect(second.value.cursor).toBe(10);
+
+    // A tab that asks for everything again gets the full replay.
+    const replay = manager.readSince(created.value.id, 0);
+    if (!replay.ok) return;
+    expect(replay.value.data).toBe('0123456789');
+  });
+
+  it('readSince reports truncation when the ring dropped older bytes', () => {
+    const { host, ptys } = createFakeHost();
+    const sink = createFakeSink();
+    const timer = createFakeTimer();
+    const manager = createManager(host, sink, timer);
+
+    const created = manager.create('chat-1', '/work');
+    if (!created.ok) return;
+    // Two chunks past the 256 KiB ring bound: the FIRST is dropped (the
+    // newest chunk is never dropped), so a read from cursor 0 is truncated.
+    ptys[0]?.emit('a'.repeat(200 * 1024));
+    ptys[0]?.emit('b'.repeat(200 * 1024));
+
+    const read = manager.readSince(created.value.id, 0);
+    if (!read.ok) return;
+    expect(read.value.truncated).toBe(true);
+    // The held region is the newest chunk only.
+    expect(read.value.data).toBe('b'.repeat(200 * 1024));
+  });
+
+  it('readForModel returns the STRIPPED text (no ANSI, no prompt)', () => {
+    const { host, ptys } = createFakeHost();
+    const sink = createFakeSink();
+    const timer = createFakeTimer();
+    const manager = createManager(host, sink, timer);
+
+    const created = manager.create('chat-1', '/work');
+    if (!created.ok) return;
+    ptys[0]?.emit('\x1b[31mred\x1b[0m\nKLEIO-PROMPT-STARTuser@host:~$ KLEIO-PROMPT-END\nhi');
+
+    const read = manager.readForModel(created.value.id, 0);
+    if (!read.ok) return;
+    expect(read.value.text).toBe('red\n\nhi');
+  });
+
+  it('the input lock blocks agent writes (set / blocked / cleared)', () => {
+    const { host, ptys } = createFakeHost();
+    const sink = createFakeSink();
+    const timer = createFakeTimer();
+    const manager = createManager(host, sink, timer);
+
+    const created = manager.create('chat-1', '/work');
+    if (!created.ok) return;
+
+    // Set: agent input is blocked.
+    expect(manager.lockInput(created.value.id).ok).toBe(true);
+    expect(manager.list('chat-1')[0]?.inputLocked).toBe(true);
+    const blocked = manager.write(created.value.id, 'rm -rf /\n');
+    expect(blocked.ok).toBe(false);
+    if (blocked.ok) return;
+    expect(blocked.message).toContain('locked');
+    // Nothing reached the pty.
+    expect(ptys[0]?.writes).toEqual([]);
+
+    // Cleared: agent input flows again.
+    expect(manager.unlockInput(created.value.id).ok).toBe(true);
+    expect(manager.list('chat-1')[0]?.inputLocked).toBe(false);
+    expect(manager.write(created.value.id, 'echo ok\n').ok).toBe(true);
+    expect(ptys[0]?.writes).toEqual(['echo ok\n']);
+  });
+
+  it('the sudo seam sets the pending flag; the end marker clears it', () => {
+    const { host, ptys } = createFakeHost();
+    const sink = createFakeSink();
+    const timer = createFakeTimer();
+    const manager = createManager(host, sink, timer);
+
+    const created = manager.create('chat-1', '/work');
+    if (!created.ok) return;
+
+    ptys[0]?.emit('[sudo] password for jon: ');
+    expect(manager.list('chat-1')[0]?.sudoPromptPending).toBe(true);
+
+    // The command ends (the user typed the password): the flag clears.
+    ptys[0]?.emit('\x1b]133;B;0\x07');
+    expect(manager.list('chat-1')[0]?.sudoPromptPending).toBe(false);
+  });
+
+  it('the exit notification records the exit code and flushes', () => {
+    const { host, ptys } = createFakeHost();
+    const sink = createFakeSink();
+    const timer = createFakeTimer();
+    const manager = createManager(host, sink, timer);
+
+    const created = manager.create('chat-1', '/work');
+    if (!created.ok) return;
+    ptys[0]?.emit('done\n');
+    ptys[0]?.exit(0);
+
+    expect(manager.list('chat-1')[0]?.lastExitCode).toBe(0);
+    // The exit flushed the buffered output.
+    expect(sink.events('chat-1')).toHaveLength(1);
+  });
+
+  it('kill disposes subscriptions and closes the terminal', () => {
+    const { host, ptys, liveSubscriptions } = createFakeHost();
+    const sink = createFakeSink();
+    const timer = createFakeTimer();
+    const manager = createManager(host, sink, timer);
+
+    const created = manager.create('chat-1', '/work');
+    if (!created.ok) return;
+    expect(liveSubscriptions()).toBe(2); // data + exit
+
+    expect(manager.kill(created.value.id).ok).toBe(true);
+    expect(ptys[0]?.killed).toBe(true);
+    expect(liveSubscriptions()).toBe(0);
+    expect(manager.list('chat-1')).toEqual([]);
+    // Killing twice refuses.
+    expect(manager.kill(created.value.id).ok).toBe(false);
+  });
+
+  it('dispose kills every live pty', () => {
+    const { host, ptys, liveSubscriptions } = createFakeHost();
+    const sink = createFakeSink();
+    const timer = createFakeTimer();
+    const manager = createManager(host, sink, timer);
+
+    manager.create('chat-1', '/work');
+    manager.create('chat-1', '/work');
+    manager.create('chat-2', '/work');
+
+    manager.dispose();
+    for (const pty of ptys) {
+      expect(pty.killed).toBe(true);
+    }
+    expect(liveSubscriptions()).toBe(0);
+  });
+
+  it('rcfileFor returns the generated rcfile content', () => {
+    const { host } = createFakeHost();
+    const sink = createFakeSink();
+    const timer = createFakeTimer();
+    const manager = createManager(host, sink, timer);
+
+    const created = manager.create('chat-1', '/work');
+    if (!created.ok) return;
+    const rc = manager.rcfileFor(created.value.id);
+    expect(rc).toBeDefined();
+    expect(rc).toContain('export KLEIO_AGENT=1');
+    expect(manager.rcfileFor('term-99')).toBeUndefined();
+  });
+});

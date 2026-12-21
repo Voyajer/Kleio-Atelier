@@ -210,6 +210,34 @@ export const resumeApprovalTimerCommandSchema = commandBaseSchema.extend({
   requestId: z.string().min(1),
 });
 
+/**
+ * Stage 2c item 1: text the USER typed into a terminal tab (decision 013).
+ *
+ * Typed input travels as a SEPARATE command and NEVER as an event: the
+ * `terminal-output` event is the tab's view of what the SHELL printed, while
+ * this command is what the user sends INTO the shell. The distinction is a
+ * safety boundary, not a style choice: during a sudo password prompt the
+ * password is typed in the tab only, and it must never be logged, put in an
+ * event or stored in history. The core writes this text straight to the
+ * terminal and records nothing about it — no log line, no event, no history
+ * entry — so a password typed here cannot leak through any of those paths.
+ * (The sentinel test that proves the no-leak property arrives with item 3;
+ * the shape is built now so it holds: the text exists only in this command
+ * and in the pty write, nowhere else.)
+ *
+ * An unknown or exited `terminalId` is an error result, never a crash — the
+ * same rule as `answer-approval`. The result is the plain `{ok: true}`:
+ * there is nothing to read back, because reading output is the tab's job via
+ * the `terminal-output` event stream.
+ */
+export const terminalInputCommandSchema = commandBaseSchema.extend({
+  type: z.literal('terminal-input'),
+  /** The terminal this input is for (from the manager's `list`). */
+  terminalId: z.string().min(1),
+  /** The typed text, written to the terminal verbatim. Never logged or stored. */
+  text: z.string().min(1),
+});
+
 export const commandSchema = z.discriminatedUnion('type', [
   sendMessageCommandSchema,
   stopCommandSchema,
@@ -225,6 +253,7 @@ export const commandSchema = z.discriminatedUnion('type', [
   answerApprovalCommandSchema,
   pauseApprovalTimerCommandSchema,
   resumeApprovalTimerCommandSchema,
+  terminalInputCommandSchema,
 ]);
 
 export type Command = z.infer<typeof commandSchema>;
@@ -242,3 +271,4 @@ export type SetApiKeyCommand = z.infer<typeof setApiKeyCommandSchema>;
 export type AnswerApprovalCommand = z.infer<typeof answerApprovalCommandSchema>;
 export type PauseApprovalTimerCommand = z.infer<typeof pauseApprovalTimerCommandSchema>;
 export type ResumeApprovalTimerCommand = z.infer<typeof resumeApprovalTimerCommandSchema>;
+export type TerminalInputCommand = z.infer<typeof terminalInputCommandSchema>;
