@@ -366,6 +366,56 @@ export function SettingsForm({
   /** The probe whose answer is already recorded, so one result is adopted once. */
   const adopted = useRef<string | undefined>(undefined);
 
+  /** Stage 2d item 3: doctor results (read-only system checks). */
+  interface DoctorCheck {
+    name: string;
+    ok: boolean;
+    detail?: string;
+    fix?: string;
+  }
+  const [doctorResults, setDoctorResults] = useState<DoctorCheck[] | undefined>(undefined);
+
+  /** Run the read-only system checks (stage 2d item 3). */
+  const runDoctor = (): void => {
+    const checks: DoctorCheck[] = [];
+
+    // 1. Model server reachable (using the current connection state)
+    checks.push({
+      name: 'Model server',
+      ok: probeStatus === 'reachable',
+      detail:
+        probeStatus === 'reachable'
+          ? 'Server reachable'
+          : probeStatus === 'unreachable'
+            ? 'Server not reachable'
+            : 'Not checked yet',
+      fix: probeStatus === 'reachable' ? undefined : 'Check your connection settings above',
+    });
+
+    // 2. API key stored
+    checks.push({
+      name: 'API key',
+      ok: hasApiKey,
+      detail: hasApiKey ? 'Stored in keyring' : 'No API key stored',
+      fix: hasApiKey ? undefined : 'Set an API key above if your server requires one',
+    });
+
+    // 3. Context size detected
+    checks.push({
+      name: 'Context size',
+      ok: detectedContextSize !== undefined,
+      detail:
+        detectedContextSize !== undefined
+          ? `Detected: ${detectedContextSize}`
+          : contextSizeDetectionFailed
+            ? 'Detection failed'
+            : 'Not detected',
+      fix: detectedContextSize !== undefined ? undefined : 'Enter a context size manually above',
+    });
+
+    setDoctorResults(checks);
+  };
+
   // No effect fills the context-size field from the probe. That was the bug:
   // a stale persisted value counted as "typed" and beat the real server for
   // ever. The field holds ONLY what the user typed, and the detected value is
@@ -690,6 +740,32 @@ export function SettingsForm({
           </p>
 
           {message && <p className="settings-message">{message}</p>}
+
+          {/* Stage 2d item 3: System checks (doctor) — read-only, never installs. */}
+          <div className="settings-section">
+            <h3>System Checks</h3>
+            <p className="settings-hint">
+              Read-only checks for the Kleio runtime environment. Never installs anything.
+            </p>
+            <button type="button" onClick={runDoctor}>
+              Run System Checks
+            </button>
+            {doctorResults && (
+              <div className="doctor-results" data-testid="doctor-results">
+                {doctorResults.map((check, index) => (
+                  <div
+                    key={index}
+                    className={`doctor-check ${check.ok ? 'doctor-ok' : 'doctor-fail'}`}
+                  >
+                    <span className="doctor-status">{check.ok ? '✓' : '✗'}</span>
+                    <span className="doctor-name">{check.name}</span>
+                    <span className="doctor-detail">{check.detail}</span>
+                    {!check.ok && check.fix && <div className="doctor-fix">Fix: {check.fix}</div>}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
 
         <footer>
