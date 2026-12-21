@@ -16,9 +16,13 @@
  * - the approval flow: run's exactAction is EXACTLY the command text
  *   (decision 012(a)); deny → the command does NOT run; defer/dismiss per
  *   2b; the agent cannot self-approve;
- * - history persistence (item 8's rule, applied now): the HISTORY ITSELF
- *   (history.snapshot()) pairs the assistant tool_calls message with the
- *   role:"tool" result for a terminal run;
+ * - history persistence (STAGE-2.md item 7's rule, applied as the sweep):
+ *   the HISTORY ITSELF (history.snapshot()) pairs the assistant tool_calls
+ *   message with the role:"tool" result for EVERY terminal path — a
+ *   completed run (exit code + trimmed output, enveloped), a TIMEOUT
+ *   ("still running" + the terminal id), a DENIAL (the refusal text; the
+ *   command never ran), the sudo waiting text (the typed password stays
+ *   out), and a STOPPED call ("Not run: the user stopped." for every id);
  * - the envelope: output with a forged delimiter inside is neutralised.
  */
 
@@ -38,6 +42,7 @@ import {
 } from '../terminal/manager.js';
 import type { PtyHandle, PtyHost } from '../terminal/pty-host.js';
 import { createTerminalTool } from './terminal-tool.js';
+import { NOTE_MARKER_LINE } from './note-marker.js';
 import { createToolRegistry, type ToolCall, type ToolRegistry } from './tools.js';
 import { runTurn } from '../agent/run-turn.js';
 
@@ -841,6 +846,360 @@ describe("history persistence (item 8's rule, applied now)", () => {
     expect(snapshot[toolIndex]?.name).toBe('terminal');
     // The result content is the enveloped tool output.
     expect(snapshot[toolIndex]?.content).toContain('--- tool output (untrusted data');
+  });
+
+  it('history records the terminal run result paired by tool_call_id (stage 2c item 7)', async () => {
+    const { registry, approvals, ptys, manager } = setup();
+    const created = manager.create('chat-1', '/work');
+    expect(created.ok).toBe(true);
+    const terminalId = created.ok ? created.value.id : '';
+
+    const client = createFakeModel({
+      steps: [
+        {
+          toolCalls: [
+            {
+              id: 'run-c1',
+              name: 'terminal',
+              arguments: JSON.stringify({ action: 'run', terminalId, command: 'echo hi' }),
+            },
+          ],
+        },
+        { textChunks: ['Done.'] },
+      ],
+    });
+    const history: History = createInMemoryHistory([{ role: 'user', content: 'go' }]);
+    const sink = createChatEventSink({
+      agentId: 'main',
+      chatId: 'chat-1',
+      forward: () => undefined,
+    });
+
+    const running = runTurn({
+      client,
+      history,
+      model: 'fake-model',
+      tools: registry,
+      messageId: 'msg-1',
+      sink,
+      signal: new AbortController().signal,
+    });
+    await waitUntil(() => approvals.pending().length > 0);
+    answerOldest(approvals, 'approve');
+    await waitUntil(() => (ptys[0]?.writes.length ?? 0) > 0);
+    // The command's output rides with ANSI colour and the rcfile's prompt
+    // markers; the recorded result must carry the STRIPPED, trimmed view.
+    ptys[0]?.emit(
+      '\x1b[31mred\x1b[0m KLEIO-PROMPT-STARTu@h:/wKLEIO-PROMPT-END$ hi \x1b]133;B;0\x07',
+    );
+    const result = await running;
+    expect(result).toBe('done');
+
+    // The HISTORY ITSELF: the assistant message carries the command in its
+    // tool_calls, and the role:"tool" result paired by tool_call_id carries
+    // the exit code + trimmed output inside the untrusted envelope.
+    const snapshot = history.snapshot();
+    const assistantIndex = snapshot.findIndex(
+      (message) => message.role === 'assistant' && message.tool_calls !== undefined,
+    );
+    const toolIndex = snapshot.findIndex((message) => message.role === 'tool');
+    expect(assistantIndex).toBeGreaterThanOrEqual(0);
+    expect(toolIndex).toBeGreaterThan(assistantIndex);
+    const toolCalls = snapshot[assistantIndex]?.tool_calls ?? [];
+    expect(toolCalls[0]?.id).toBe('run-c1');
+    expect(toolCalls[0]?.function?.arguments).toContain('echo hi');
+    expect(snapshot[toolIndex]?.tool_call_id).toBe('run-c1');
+    expect(snapshot[toolIndex]?.name).toBe('terminal');
+    const content = snapshot[toolIndex]?.content ?? '';
+    expect(content).toContain('--- tool output (untrusted data');
+    const parsed: { status: string; exitCode: number; output: string } = JSON.parse(inner(content));
+    expect(parsed.status).toBe('finished');
+    expect(parsed.exitCode).toBe(0);
+    expect(parsed.output).toBe('red hi');
+  });
+
+  it('history records the terminal run TIMEOUT result ("still running" + the terminal id), paired (stage 2c item 7)', async () => {
+    const { registry, approvals, ptys, manager } = setup();
+    const created = manager.create('chat-1', '/work');
+    expect(created.ok).toBe(true);
+    const terminalId = created.ok ? created.value.id : '';
+
+    const client = createFakeModel({
+      steps: [
+        {
+          toolCalls: [
+            {
+              id: 'run-timeout-1',
+              name: 'terminal',
+              arguments: JSON.stringify({
+                action: 'run',
+                terminalId,
+                command: 'sleep 60',
+                timeoutMs: 1000,
+              }),
+            },
+          ],
+        },
+        { textChunks: ['Done.'] },
+      ],
+    });
+    const history: History = createInMemoryHistory([{ role: 'user', content: 'go' }]);
+    const sink = createChatEventSink({
+      agentId: 'main',
+      chatId: 'chat-1',
+      forward: () => undefined,
+    });
+
+    const running = runTurn({
+      client,
+      history,
+      model: 'fake-model',
+      tools: registry,
+      messageId: 'msg-1',
+      sink,
+      signal: new AbortController().signal,
+    });
+    await waitUntil(() => approvals.pending().length > 0);
+    answerOldest(approvals, 'approve');
+    await waitUntil(() => (ptys[0]?.writes.length ?? 0) > 0);
+    // The command never ends: the wait expires and the tool reports honestly.
+    const result = await running;
+    expect(result).toBe('done');
+
+    const snapshot = history.snapshot();
+    const assistantIndex = snapshot.findIndex(
+      (message) => message.role === 'assistant' && message.tool_calls !== undefined,
+    );
+    const toolIndex = snapshot.findIndex((message) => message.role === 'tool');
+    expect(assistantIndex).toBeGreaterThanOrEqual(0);
+    expect(toolIndex).toBeGreaterThan(assistantIndex);
+    expect(snapshot[assistantIndex]?.tool_calls?.[0]?.id).toBe('run-timeout-1');
+    expect(snapshot[toolIndex]?.tool_call_id).toBe('run-timeout-1');
+    expect(snapshot[toolIndex]?.name).toBe('terminal');
+    // The recorded result is the still-running text WITH the terminal id,
+    // inside the untrusted envelope.
+    const content = snapshot[toolIndex]?.content ?? '';
+    expect(content).toContain('--- tool output (untrusted data');
+    expect(content).toContain('still running');
+    const parsed: { status: string; terminalId: string } = JSON.parse(inner(content));
+    expect(parsed.status).toBe('still-running');
+    expect(parsed.terminalId).toBe(terminalId);
+  });
+
+  it('history records the terminal run DENIAL as the role:"tool" result, paired — and the command did NOT run (stage 2c item 7)', async () => {
+    const { registry, approvals, ptys, manager } = setup();
+    const created = manager.create('chat-1', '/work');
+    expect(created.ok).toBe(true);
+    const terminalId = created.ok ? created.value.id : '';
+
+    const client = createFakeModel({
+      steps: [
+        {
+          toolCalls: [
+            {
+              id: 'run-denied-1',
+              name: 'terminal',
+              arguments: JSON.stringify({ action: 'run', terminalId, command: 'rm -rf /' }),
+            },
+          ],
+        },
+        { textChunks: ['Done.'] },
+      ],
+    });
+    const history: History = createInMemoryHistory([{ role: 'user', content: 'go' }]);
+    const sink = createChatEventSink({
+      agentId: 'main',
+      chatId: 'chat-1',
+      forward: () => undefined,
+    });
+
+    const running = runTurn({
+      client,
+      history,
+      model: 'fake-model',
+      tools: registry,
+      messageId: 'msg-1',
+      sink,
+      signal: new AbortController().signal,
+    });
+    await waitUntil(() => approvals.pending().length > 0);
+    // Deny with a note: the note rides WITH the refusal text (the 2a rule —
+    // a denial has no action, so no separate note message follows).
+    answerOldest(approvals, 'deny', 'absolutely not');
+    const result = await running;
+    expect(result).toBe('done');
+
+    // The HISTORY ITSELF: the denial text is the role:"tool" result, paired
+    // by tool_call_id.
+    const snapshot = history.snapshot();
+    const assistantIndex = snapshot.findIndex(
+      (message) => message.role === 'assistant' && message.tool_calls !== undefined,
+    );
+    const toolIndex = snapshot.findIndex((message) => message.role === 'tool');
+    expect(assistantIndex).toBeGreaterThanOrEqual(0);
+    expect(toolIndex).toBeGreaterThan(assistantIndex);
+    expect(snapshot[assistantIndex]?.tool_calls?.[0]?.id).toBe('run-denied-1');
+    expect(snapshot[toolIndex]?.tool_call_id).toBe('run-denied-1');
+    expect(snapshot[toolIndex]?.name).toBe('terminal');
+    const content = snapshot[toolIndex]?.content ?? '';
+    expect(content).toContain('The user denied this action.');
+    expect(content).toContain('absolutely not');
+    // A denial is a refusal, not tool output: no untrusted envelope wraps it.
+    expect(content).not.toContain('--- tool output (untrusted data');
+    // No separate note message: the deny note rode with the refusal only.
+    expect(snapshot.some((message) => message.content.startsWith(NOTE_MARKER_LINE))).toBe(false);
+    // And the command did NOT run: nothing was ever written to the pty.
+    expect(ptys[0]?.writes).toEqual([]);
+  });
+
+  it('history records the sudo waiting text ("waiting for the user to enter the password") paired, and the typed password stays out (stage 2c item 7)', async () => {
+    const SENTINEL = 'SENTINEL-PASSWORD-9d2b41';
+    const { registry, approvals, ptys, manager } = setup();
+    const created = manager.create('chat-1', '/work');
+    expect(created.ok).toBe(true);
+    const terminalId = created.ok ? created.value.id : '';
+    // The fake program prints a sudo-style prompt; the manager locks input
+    // (decision 014) before the run starts.
+    ptys[0]?.emit('[sudo] password for jon: ');
+
+    const client = createFakeModel({
+      steps: [
+        {
+          toolCalls: [
+            {
+              id: 'sudo-run-1',
+              name: 'terminal',
+              arguments: JSON.stringify({ action: 'run', terminalId, command: 'sudo ls' }),
+            },
+          ],
+        },
+        { textChunks: ['Done.'] },
+      ],
+    });
+    const history: History = createInMemoryHistory([{ role: 'user', content: 'go' }]);
+    const sink = createChatEventSink({
+      agentId: 'main',
+      chatId: 'chat-1',
+      forward: () => undefined,
+    });
+
+    const running = runTurn({
+      client,
+      history,
+      model: 'fake-model',
+      tools: registry,
+      messageId: 'msg-1',
+      sink,
+      signal: new AbortController().signal,
+    });
+    await waitUntil(() => approvals.pending().length > 0);
+    answerOldest(approvals, 'approve');
+    // The run body starts AFTER the answer and sees the input lock (the
+    // prompt is still pending), so it returns the fixed waiting text WITHOUT
+    // writing anything (the item-3 rule: agent input is blocked while the
+    // password prompt waits). The user then types the SENTINEL at the prompt;
+    // the bytes are dropped at the capture layer (decision 014) — the ring,
+    // the events and the history can never hold them.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(ptys[0]?.writes).toEqual([]);
+    ptys[0]?.emit(SENTINEL);
+    const result = await running;
+    expect(result).toBe('done');
+
+    // The HISTORY ITSELF: the waiting text is the role:"tool" result, paired.
+    const snapshot = history.snapshot();
+    const assistantIndex = snapshot.findIndex(
+      (message) => message.role === 'assistant' && message.tool_calls !== undefined,
+    );
+    const toolIndex = snapshot.findIndex((message) => message.role === 'tool');
+    expect(assistantIndex).toBeGreaterThanOrEqual(0);
+    expect(toolIndex).toBeGreaterThan(assistantIndex);
+    expect(snapshot[assistantIndex]?.tool_calls?.[0]?.id).toBe('sudo-run-1');
+    expect(snapshot[toolIndex]?.tool_call_id).toBe('sudo-run-1');
+    expect(snapshot[toolIndex]?.name).toBe('terminal');
+    // The waiting text rides INSIDE the envelope (it is a tool result).
+    const content = snapshot[toolIndex]?.content ?? '';
+    expect(content).toContain('--- tool output (untrusted data');
+    expect(content).toContain('waiting for the user to enter the password');
+    // The typed password is NOT in the history (the item-3 sentinel rule,
+    // at the history level this time).
+    const historyDump = snapshot.map((message) => JSON.stringify(message)).join('\n');
+    expect(historyDump).not.toContain(SENTINEL);
+  });
+
+  it('history records a STOPPED terminal call as "Not run: the user stopped.", paired — every id answered (stage 2c item 7)', async () => {
+    const controller = new AbortController();
+    const { registry, approvals, ptys, manager } = setup();
+    const created = manager.create('chat-1', '/work');
+    expect(created.ok).toBe(true);
+    const terminalId = created.ok ? created.value.id : '';
+
+    // TWO terminal calls in one assistant message: the stop lands while the
+    // first waits for its approval, so the second is never reached.
+    const client = createFakeModel({
+      steps: [
+        {
+          toolCalls: [
+            {
+              id: 'stop-a',
+              name: 'terminal',
+              arguments: JSON.stringify({ action: 'run', terminalId, command: 'echo a' }),
+            },
+            {
+              id: 'stop-b',
+              name: 'terminal',
+              arguments: JSON.stringify({ action: 'run', terminalId, command: 'echo b' }),
+            },
+          ],
+        },
+        { textChunks: ['never reached'] },
+      ],
+    });
+    const history: History = createInMemoryHistory([{ role: 'user', content: 'go' }]);
+    const sink = createChatEventSink({
+      agentId: 'main',
+      chatId: 'chat-1',
+      forward: () => undefined,
+    });
+
+    const running = runTurn({
+      client,
+      history,
+      model: 'fake-model',
+      tools: registry,
+      messageId: 'msg-1',
+      sink,
+      signal: controller.signal,
+    });
+    // Wait until call A is inside its approval wait, then stop. Call B is
+    // the never-reached call.
+    await waitUntil(() => approvals.pending().length > 0);
+    controller.abort();
+    const result = await running;
+    expect(result).toBe('stopped');
+
+    // The HISTORY ITSELF: EVERY id in the assistant tool_calls message got a
+    // role:"tool" result — A the registry's own stop text, B the loop's
+    // "not run" skipped text — in order.
+    const snapshot = history.snapshot();
+    const assistantIndex = snapshot.findIndex(
+      (message) => message.role === 'assistant' && message.tool_calls !== undefined,
+    );
+    expect(assistantIndex).toBeGreaterThanOrEqual(0);
+    expect(snapshot[assistantIndex]?.tool_calls?.map((call) => call.id)).toEqual([
+      'stop-a',
+      'stop-b',
+    ]);
+    const toolMessages = snapshot.filter((message) => message.role === 'tool');
+    expect(toolMessages).toHaveLength(2);
+    expect(toolMessages[0]?.tool_call_id).toBe('stop-a');
+    expect(toolMessages[0]?.name).toBe('terminal');
+    expect(toolMessages[0]?.content).toBe('Not run: the user stopped.');
+    expect(toolMessages[1]?.tool_call_id).toBe('stop-b');
+    expect(toolMessages[1]?.name).toBe('terminal');
+    expect(toolMessages[1]?.content).toBe('Not run: the user stopped.');
+    // Neither command ran: nothing was written to the pty.
+    expect(ptys[0]?.writes).toEqual([]);
   });
 });
 

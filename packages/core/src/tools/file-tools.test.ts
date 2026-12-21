@@ -28,9 +28,13 @@
  * - symlink: realpath resolution before the check (a symlinked path
  *   resolves to the real target).
  * - NEVER create/delete: file_edit on a non-existent path refuses.
- * - history persistence (item 8's rule): history.snapshot() pairs the
- *   assistant tool_calls message with the role:"tool" result for a file_edit
- *   and a file_read.
+ * - history persistence (STAGE-2.md item 7's rule, applied as the sweep):
+ *   history.snapshot() pairs the assistant tool_calls message with the
+ *   role:"tool" result for a file_edit and a file_read, for the DENIAL
+ *   (the file was not changed), for the diff-integrity and non-unique
+ *   REFUSALS (paired, enveloped), for the approve NOTE (a marked user-role
+ *   message after the ok result), and for a STOPPED call ("Not run: the
+ *   user stopped." for every id).
  */
 
 import { describe, expect, it } from 'vitest';
@@ -46,6 +50,7 @@ import { runTurn } from '../agent/run-turn.js';
 import { createFileState } from './file-state.js';
 import { createFileTools, resolveAgainstWorkingFolder } from './file-tools.js';
 import type { FsHost, FsReadText, FsResult, FsStat } from './fs-host.js';
+import { NOTE_MARKER_LINE } from './note-marker.js';
 import { createToolRegistry, type ToolCall, type ToolRegistry } from './tools.js';
 
 /** One file in the fake host's in-memory store. */
@@ -771,6 +776,413 @@ describe("history persistence (item 8's rule, applied now)", () => {
     expect(snapshot[assistantIndex]?.tool_calls?.[0]?.id).toBe('r1');
     expect(snapshot[toolIndex]?.tool_call_id).toBe('r1');
     expect(snapshot[toolIndex]?.name).toBe('file_read');
+  });
+
+  it('history records the file_edit DENIAL as the role:"tool" result, paired — and the file was NOT changed (stage 2c item 7)', async () => {
+    const fs = createFakeFs({ '/work/a.txt': { content: 'hello world\n' } });
+    const state = createFileState();
+    const tools = createFileTools({ fs: fs.host, backupsDir: '/tmp/x', state });
+    const approvals = createApprovals({
+      emit: () => undefined,
+      agentId: 'main',
+      scheduleTimer: () => undefined,
+      cancelTimer: () => undefined,
+    });
+    const registry = createToolRegistry({
+      tools: [tools.read, tools.edit],
+      approvals,
+      chatId: 'chat-1',
+      agentId: 'main',
+    });
+
+    const client = createFakeModel({
+      steps: [
+        {
+          toolCalls: [
+            {
+              id: 'edit-denied-1',
+              name: 'file_edit',
+              arguments: JSON.stringify({
+                path: '/work/a.txt',
+                oldText: 'world',
+                newText: 'there',
+              }),
+            },
+          ],
+        },
+        { textChunks: ['Done.'] },
+      ],
+    });
+    const history: History = createInMemoryHistory([{ role: 'user', content: 'go' }]);
+    const sink = createChatEventSink({
+      agentId: 'main',
+      chatId: 'chat-1',
+      forward: () => undefined,
+    });
+
+    const running = runTurn({
+      client,
+      history,
+      model: 'fake-model',
+      tools: registry,
+      messageId: 'msg-1',
+      sink,
+      signal: new AbortController().signal,
+    });
+    await waitUntil(() => approvals.pending().length > 0);
+    // Deny with a note: the note rides WITH the refusal text (a denial has
+    // no action, so no separate note message follows).
+    answerOldest(approvals, 'deny', 'not this one');
+    const result = await running;
+    expect(result).toBe('done');
+
+    // The HISTORY ITSELF: the denial text is the role:"tool" result, paired.
+    const snapshot = history.snapshot();
+    const assistantIndex = snapshot.findIndex(
+      (message) => message.role === 'assistant' && message.tool_calls !== undefined,
+    );
+    const toolIndex = snapshot.findIndex((message) => message.role === 'tool');
+    expect(assistantIndex).toBeGreaterThanOrEqual(0);
+    expect(toolIndex).toBeGreaterThan(assistantIndex);
+    expect(snapshot[assistantIndex]?.tool_calls?.[0]?.id).toBe('edit-denied-1');
+    expect(snapshot[toolIndex]?.tool_call_id).toBe('edit-denied-1');
+    expect(snapshot[toolIndex]?.name).toBe('file_edit');
+    const content = snapshot[toolIndex]?.content ?? '';
+    expect(content).toContain('The user denied this action.');
+    expect(content).toContain('not this one');
+    // A denial is a refusal, not tool output: no untrusted envelope wraps it.
+    expect(content).not.toContain('--- tool output (untrusted data');
+    // No separate note message: the deny note rode with the refusal only.
+    expect(snapshot.some((message) => message.content.startsWith(NOTE_MARKER_LINE))).toBe(false);
+    // And the file was NOT changed: no backup, no write.
+    expect(fs.files.get('/work/a.txt')?.content).toBe('hello world\n');
+    expect(fs.backups).toHaveLength(0);
+    expect(fs.renames).toHaveLength(0);
+  });
+
+  it('history records a REFUSED file_edit (diff-integrity: changed after the diff was shown) as the role:"tool" result, paired (stage 2c item 7)', async () => {
+    const fs = createFakeFs({ '/work/a.txt': { content: 'hello world\n' } });
+    const state = createFileState();
+    const tools = createFileTools({ fs: fs.host, backupsDir: '/tmp/x', state });
+    const approvals = createApprovals({
+      emit: () => undefined,
+      agentId: 'main',
+      scheduleTimer: () => undefined,
+      cancelTimer: () => undefined,
+    });
+    const registry = createToolRegistry({
+      tools: [tools.read, tools.edit],
+      approvals,
+      chatId: 'chat-1',
+      agentId: 'main',
+    });
+
+    const client = createFakeModel({
+      steps: [
+        {
+          toolCalls: [
+            {
+              id: 'edit-refused-1',
+              name: 'file_edit',
+              arguments: JSON.stringify({
+                path: '/work/a.txt',
+                oldText: 'world',
+                newText: 'there',
+              }),
+            },
+          ],
+        },
+        { textChunks: ['Done.'] },
+      ],
+    });
+    const history: History = createInMemoryHistory([{ role: 'user', content: 'go' }]);
+    const sink = createChatEventSink({
+      agentId: 'main',
+      chatId: 'chat-1',
+      forward: () => undefined,
+    });
+
+    const running = runTurn({
+      client,
+      history,
+      model: 'fake-model',
+      tools: registry,
+      messageId: 'msg-1',
+      sink,
+      signal: new AbortController().signal,
+    });
+    await waitUntil(() => approvals.pending().length > 0);
+    // The file changes AFTER the diff was shown but BEFORE the answer: the
+    // diff-integrity check (decision 012(b)(2)) refuses the apply.
+    fs.mutate('/work/a.txt', 'hello WORLD\n');
+    answerOldest(approvals, 'approve');
+    const result = await running;
+    expect(result).toBe('done');
+
+    // The HISTORY ITSELF: the refusal text is the role:"tool" result,
+    // paired, and the file keeps the mutated content (the edit did NOT run).
+    const snapshot = history.snapshot();
+    const assistantIndex = snapshot.findIndex(
+      (message) => message.role === 'assistant' && message.tool_calls !== undefined,
+    );
+    const toolIndex = snapshot.findIndex((message) => message.role === 'tool');
+    expect(assistantIndex).toBeGreaterThanOrEqual(0);
+    expect(toolIndex).toBeGreaterThan(assistantIndex);
+    expect(snapshot[assistantIndex]?.tool_calls?.[0]?.id).toBe('edit-refused-1');
+    expect(snapshot[toolIndex]?.tool_call_id).toBe('edit-refused-1');
+    expect(snapshot[toolIndex]?.name).toBe('file_edit');
+    const content = snapshot[toolIndex]?.content ?? '';
+    // The refusal is a returned string (status 'ok'), so it rides the
+    // untrusted envelope like every tool output.
+    expect(content).toContain('--- tool output (untrusted data');
+    expect(content).toContain('changed after the diff was shown');
+    expect(content).toContain('NOT applied');
+    expect(fs.files.get('/work/a.txt')?.content).toBe('hello WORLD\n');
+    expect(fs.backups).toHaveLength(0);
+    expect(fs.renames).toHaveLength(0);
+  });
+
+  it('history records a REFUSED file_edit (non-unique oldText) as the role:"tool" result, paired (stage 2c item 7)', async () => {
+    const fs = createFakeFs({ '/work/a.txt': { content: 'aa\nbb\naa\n' } });
+    const state = createFileState();
+    const tools = createFileTools({ fs: fs.host, backupsDir: '/tmp/x', state });
+    const approvals = createApprovals({
+      emit: () => undefined,
+      agentId: 'main',
+      scheduleTimer: () => undefined,
+      cancelTimer: () => undefined,
+    });
+    const registry = createToolRegistry({
+      tools: [tools.read, tools.edit],
+      approvals,
+      chatId: 'chat-1',
+      agentId: 'main',
+    });
+
+    const client = createFakeModel({
+      steps: [
+        {
+          toolCalls: [
+            {
+              id: 'edit-nonunique-1',
+              name: 'file_edit',
+              arguments: JSON.stringify({ path: '/work/a.txt', oldText: 'aa', newText: 'x' }),
+            },
+          ],
+        },
+        { textChunks: ['Done.'] },
+      ],
+    });
+    const history: History = createInMemoryHistory([{ role: 'user', content: 'go' }]);
+    const sink = createChatEventSink({
+      agentId: 'main',
+      chatId: 'chat-1',
+      forward: () => undefined,
+    });
+
+    const running = runTurn({
+      client,
+      history,
+      model: 'fake-model',
+      tools: registry,
+      messageId: 'msg-1',
+      sink,
+      signal: new AbortController().signal,
+    });
+    await waitUntil(() => approvals.pending().length > 0);
+    // The refusal was prepared at request time (oldText not unique); the
+    // run refuses with the SAME prepared reason.
+    answerOldest(approvals, 'approve');
+    const result = await running;
+    expect(result).toBe('done');
+
+    // The HISTORY ITSELF: the refusal text is the role:"tool" result,
+    // paired, inside the untrusted envelope.
+    const snapshot = history.snapshot();
+    const assistantIndex = snapshot.findIndex(
+      (message) => message.role === 'assistant' && message.tool_calls !== undefined,
+    );
+    const toolIndex = snapshot.findIndex((message) => message.role === 'tool');
+    expect(assistantIndex).toBeGreaterThanOrEqual(0);
+    expect(toolIndex).toBeGreaterThan(assistantIndex);
+    expect(snapshot[assistantIndex]?.tool_calls?.[0]?.id).toBe('edit-nonunique-1');
+    expect(snapshot[toolIndex]?.tool_call_id).toBe('edit-nonunique-1');
+    expect(snapshot[toolIndex]?.name).toBe('file_edit');
+    const content = snapshot[toolIndex]?.content ?? '';
+    expect(content).toContain('--- tool output (untrusted data');
+    expect(content).toContain('appears 2 times');
+    expect(content).toContain('UNIQUE region');
+    // The file was NOT touched.
+    expect(fs.files.get('/work/a.txt')?.content).toBe('aa\nbb\naa\n');
+    expect(fs.backups).toHaveLength(0);
+    expect(fs.renames).toHaveLength(0);
+  });
+
+  it('history records an approve NOTE as a marked user-role message AFTER the tool result, for a 2c tool (stage 2c item 7)', async () => {
+    const fs = createFakeFs({ '/work/a.txt': { content: 'hello world\n' } });
+    const state = createFileState();
+    const tools = createFileTools({ fs: fs.host, backupsDir: '/tmp/x', state });
+    const approvals = createApprovals({
+      emit: () => undefined,
+      agentId: 'main',
+      scheduleTimer: () => undefined,
+      cancelTimer: () => undefined,
+    });
+    const registry = createToolRegistry({
+      tools: [tools.read, tools.edit],
+      approvals,
+      chatId: 'chat-1',
+      agentId: 'main',
+    });
+
+    const client = createFakeModel({
+      steps: [
+        {
+          toolCalls: [
+            {
+              id: 'edit-noted-1',
+              name: 'file_edit',
+              arguments: JSON.stringify({
+                path: '/work/a.txt',
+                oldText: 'world',
+                newText: 'there',
+              }),
+            },
+          ],
+        },
+        { textChunks: ['Done.'] },
+      ],
+    });
+    const history: History = createInMemoryHistory([{ role: 'user', content: 'go' }]);
+    const sink = createChatEventSink({
+      agentId: 'main',
+      chatId: 'chat-1',
+      forward: () => undefined,
+    });
+
+    const running = runTurn({
+      client,
+      history,
+      model: 'fake-model',
+      tools: registry,
+      messageId: 'msg-1',
+      sink,
+      signal: new AbortController().signal,
+    });
+    await waitUntil(() => approvals.pending().length > 0);
+    // Approve WITH a note: the note rides as a marked user-role message
+    // after the ok result (the 2b/2a pattern, on a 2c tool).
+    answerOldest(approvals, 'approve', 'thanks for the edit');
+    const result = await running;
+    expect(result).toBe('done');
+
+    const snapshot = history.snapshot();
+    const toolIndex = snapshot.findIndex((message) => message.role === 'tool');
+    const noteIndex = snapshot.findIndex((message) => message.content.startsWith(NOTE_MARKER_LINE));
+    expect(toolIndex).toBeGreaterThanOrEqual(0);
+    // The note message is in the persisted history, AFTER the tool result,
+    // as a user-role message carrying the marker and the note text.
+    expect(noteIndex).toBeGreaterThan(toolIndex);
+    expect(snapshot[noteIndex]?.role).toBe('user');
+    expect(snapshot[noteIndex]?.content).toContain('thanks for the edit');
+    // The edit itself ran (the ok result precedes the note).
+    expect(fs.files.get('/work/a.txt')?.content).toBe('hello there\n');
+  });
+
+  it('history records a STOPPED file_edit call as "Not run: the user stopped.", paired — every id answered (stage 2c item 7)', async () => {
+    const controller = new AbortController();
+    const fs = createFakeFs({ '/work/a.txt': { content: 'hello world\n' } });
+    const state = createFileState();
+    const tools = createFileTools({ fs: fs.host, backupsDir: '/tmp/x', state });
+    const approvals = createApprovals({
+      emit: () => undefined,
+      agentId: 'main',
+      scheduleTimer: () => undefined,
+      cancelTimer: () => undefined,
+    });
+    const registry = createToolRegistry({
+      tools: [tools.read, tools.edit],
+      approvals,
+      chatId: 'chat-1',
+      agentId: 'main',
+    });
+
+    // TWO file_edit calls in one assistant message: the stop lands while the
+    // first waits for its approval, so the second is never reached.
+    const client = createFakeModel({
+      steps: [
+        {
+          toolCalls: [
+            {
+              id: 'stop-edit-a',
+              name: 'file_edit',
+              arguments: JSON.stringify({
+                path: '/work/a.txt',
+                oldText: 'world',
+                newText: 'there',
+              }),
+            },
+            {
+              id: 'stop-edit-b',
+              name: 'file_edit',
+              arguments: JSON.stringify({
+                path: '/work/a.txt',
+                oldText: 'hello',
+                newText: 'goodbye',
+              }),
+            },
+          ],
+        },
+        { textChunks: ['never reached'] },
+      ],
+    });
+    const history: History = createInMemoryHistory([{ role: 'user', content: 'go' }]);
+    const sink = createChatEventSink({
+      agentId: 'main',
+      chatId: 'chat-1',
+      forward: () => undefined,
+    });
+
+    const running = runTurn({
+      client,
+      history,
+      model: 'fake-model',
+      tools: registry,
+      messageId: 'msg-1',
+      sink,
+      signal: controller.signal,
+    });
+    // Wait until call A is inside its approval wait, then stop. Call B is
+    // the never-reached call.
+    await waitUntil(() => approvals.pending().length > 0);
+    controller.abort();
+    const result = await running;
+    expect(result).toBe('stopped');
+
+    // The HISTORY ITSELF: EVERY id in the assistant tool_calls message got a
+    // role:"tool" result — A the registry's own stop text, B the loop's
+    // "not run" skipped text — in order.
+    const snapshot = history.snapshot();
+    const assistantIndex = snapshot.findIndex(
+      (message) => message.role === 'assistant' && message.tool_calls !== undefined,
+    );
+    expect(assistantIndex).toBeGreaterThanOrEqual(0);
+    expect(snapshot[assistantIndex]?.tool_calls?.map((call) => call.id)).toEqual([
+      'stop-edit-a',
+      'stop-edit-b',
+    ]);
+    const toolMessages = snapshot.filter((message) => message.role === 'tool');
+    expect(toolMessages).toHaveLength(2);
+    expect(toolMessages[0]?.tool_call_id).toBe('stop-edit-a');
+    expect(toolMessages[0]?.name).toBe('file_edit');
+    expect(toolMessages[0]?.content).toBe('Not run: the user stopped.');
+    expect(toolMessages[1]?.tool_call_id).toBe('stop-edit-b');
+    expect(toolMessages[1]?.name).toBe('file_edit');
+    expect(toolMessages[1]?.content).toBe('Not run: the user stopped.');
+    // Neither edit ran: the file is untouched, no backup, no write.
+    expect(fs.files.get('/work/a.txt')?.content).toBe('hello world\n');
+    expect(fs.backups).toHaveLength(0);
+    expect(fs.renames).toHaveLength(0);
   });
 });
 

@@ -2538,4 +2538,145 @@ describe('working folder per chat (stage 2c item 6, decision 018)', () => {
       asState(state).history.some((message) => message.content.includes('working folder')),
     ).toBe(false);
   });
+
+  it('the history holds NO working-folder message after a successful set (stage 2c item 7, negative)', async () => {
+    // The working folder is a SETTING, not a conversation message: the set
+    // announces `working-folder-changed` on the event channel and updates the
+    // chat state, but the HISTORY ITSELF must carry no trace of it — neither
+    // a message nor the folder path as content.
+    const events: CoreEvent[] = [];
+    const service = createService(events, { dirs: ['/home/user/projects'] });
+
+    // A turn first, so the history is not trivially empty.
+    await service.handle({ ...base, type: 'set-connection', config: CONFIG });
+    const running = service.handle({ ...base, type: 'send-message', text: 'hello' });
+    await running;
+
+    const FOLDER = '/home/user/projects';
+    const set = await service.handle({ ...base, type: 'set-working-folder', path: FOLDER });
+    expect(set.ok).toBe(true);
+    // The announcement travelled the event channel...
+    expect(events.some((event) => event.type === 'working-folder-changed')).toBe(true);
+
+    // ...but the HISTORY ITSELF (get-state → history.snapshot()) holds no
+    // folder-change message and no folder path anywhere.
+    const state = await service.handle({ ...base, type: 'get-state' });
+    const historyDump = JSON.stringify(asState(state).history);
+    expect(historyDump).not.toContain(FOLDER);
+    expect(historyDump).not.toContain('working folder');
+  });
+});
+
+/**
+ * Stage 2c item 7 (the history-persistence rule) at the SERVICE level: the
+ * HISTORY ITSELF (`get-state` → `history.snapshot()`) must not hold the
+ * typed terminal input. A sentinel typed through the real `terminal-input`
+ * command is scanned for in the history after the turn it was typed during —
+ * absent everywhere (decision 013's "recorded NOWHERE", at the history level).
+ */
+describe('the typed terminal input never reaches the history (stage 2c item 7, negative)', () => {
+  /** The connection config the tests send; the model is always the fake. */
+  const CONFIG = {
+    provider: { id: 'p', name: 'p', type: 'openai-compatible' as const, baseUrl: 'http://x/v1' },
+    model: 'fake-model',
+  };
+
+  /** One scripted fake pty: every write lands in `writes[pty.id]`. */
+  function createFakeHost(): { host: PtyHost; writes: string[][] } {
+    const writes: string[][] = [];
+    const dataListeners = new Map<unknown, Array<(data: string) => void>>();
+    /** The fake's own pty record behind an opaque handle (one pty per test). */
+    interface FakePty {
+      readonly id: number;
+    }
+    const host: PtyHost = {
+      spawn() {
+        const pty: FakePty = { id: writes.length };
+        writes.push([]);
+        return pty;
+      },
+      write(handle, data) {
+        // The fake records every write per pty id (one pty per test).
+        const pty = handle as FakePty;
+        writes[pty.id]?.push(data);
+      },
+      resize() {
+        // Not exercised by these tests.
+      },
+      interrupt() {
+        // Not exercised by these tests.
+      },
+      kill() {
+        // Not exercised by these tests.
+      },
+      onData(handle, callback) {
+        const listeners = dataListeners.get(handle) ?? [];
+        listeners.push(callback);
+        dataListeners.set(handle, listeners);
+        return { pty: handle, kind: 'data' as const };
+      },
+      onExit() {
+        return { pty: null, kind: 'exit' as const };
+      },
+      dispose() {
+        // Subscriptions are disposed on kill; not asserted here.
+      },
+    };
+    return { host, writes };
+  }
+
+  it('a sentinel typed through terminal-input is absent from the history', async () => {
+    const SENTINEL = 'SENTINEL-TYPED-INPUT-4e7c19';
+    const { host, writes } = createFakeHost();
+    const events: CoreEvent[] = [];
+    const service = createAgentService({
+      emit: (event) => events.push(event),
+      createClient: () =>
+        createFakeModel({
+          steps: [
+            { toolCalls: [{ id: 'open-1', name: 'terminal', arguments: '{"action":"open"}' }] },
+            { textChunks: ['opened.'] },
+          ],
+        }),
+      agentId: 'main',
+      pty: host,
+      dataDir: '/tmp/kleio-typed-input-test',
+    });
+    await service.handle({ ...base, type: 'set-connection', config: CONFIG });
+
+    // A turn that opens a terminal, so a pty exists to type into.
+    const running = service.handle({ ...base, type: 'send-message', text: 'open one' });
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      const [request] = service.pendingApprovals();
+      if (request !== undefined) {
+        await service.handle({
+          ...base,
+          type: 'answer-approval',
+          requestId: request.requestId,
+          decision: 'approve',
+        });
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    await running;
+
+    // The USER types the sentinel through the real command path (the tab's
+    // input path) — and the fake "echoes" it back into the ring, the way a
+    // real shell would.
+    const typed = await service.handle({
+      ...base,
+      type: 'terminal-input',
+      terminalId: 'term-1',
+      text: `${SENTINEL}\n`,
+    });
+    expect(typed.ok).toBe(true);
+    expect(writes.some((group) => group.includes(`${SENTINEL}\n`))).toBe(true);
+
+    // THE HISTORY ITSELF (get-state → history.snapshot()): the sentinel is
+    // nowhere in it — the typed input is a command, never a message.
+    const state = await service.handle({ ...base, type: 'get-state' });
+    const historyDump = JSON.stringify(asState(state).history);
+    expect(historyDump).not.toContain(SENTINEL);
+  });
 });
