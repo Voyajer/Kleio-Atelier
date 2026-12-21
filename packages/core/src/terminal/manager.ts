@@ -189,6 +189,15 @@ export interface TerminalManager {
   list(chatId: string): TerminalInfo[];
   /** Interrupt the foreground job (Ctrl-C). The shell stays open. */
   interrupt(terminalId: string): { ok: true } | { ok: false; message: string };
+  /**
+   * Interrupt EVERY live terminal's foreground job (Ctrl-C), across every
+   * chat (stage 2c item 4, decision 015: the emergency stop's terminal leg
+   * lives here, in core, because the manager owns the terminals). The shells
+   * are NOT killed — DESIGN.md: "send Ctrl-C to foreground jobs, leave shells
+   * open". Used by the emergency stop (`emergencyStopImpl`); it never touches
+   * the renderer, so it works while the UI is frozen.
+   */
+  interruptAll(): void;
   /** Kill a terminal (close it). */
   kill(terminalId: string): { ok: true } | { ok: false; message: string };
   /**
@@ -508,6 +517,21 @@ export function createTerminalManager(options: TerminalManagerOptions): Terminal
       // addendum: the emergency stop sends Ctrl-C and leaves shells open).
       options.pty.interrupt(terminal.handle);
       return { ok: true };
+    },
+
+    interruptAll() {
+      // The emergency stop's terminal leg (stage 2c item 4, decision 015):
+      // EVERY live terminal across EVERY chat gets Ctrl-C to its foreground
+      // job. The manager owns the per-chat grouping, so it iterates its own
+      // map — the service never has to enumerate chats to find terminals.
+      // The shell is NOT killed: DESIGN.md's "leave shells open" is the
+      // contract, and `interrupt` is exactly that operation (decision 011).
+      // Terminals without a pty (never spawned / already dead) are skipped,
+      // not refused: the stop is best-effort by design.
+      for (const terminal of terminals.values()) {
+        if (terminal.killed || terminal.handle === null) continue;
+        options.pty.interrupt(terminal.handle);
+      }
     },
 
     kill(terminalId: string) {

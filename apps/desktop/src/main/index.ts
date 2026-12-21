@@ -31,25 +31,31 @@ let controlSocket: ControlSocket | null = null;
 let tray: TrayHandle | null = null;
 
 /**
- * The emergency stop (STAGE-2.md item 2), reachable from the control socket
- * even while the UI is frozen. It never goes through the renderer:
+ * The emergency stop (STAGE-2.md item 2, completed by stage 2c item 4),
+ * reachable from the control socket even while the UI is frozen. It never
+ * goes through the renderer:
  *
  * 1. Every running turn is aborted by telling the core directly over its
  *    utility-process port with a `stop-all` command. The core's handler
  *    aborts every chat's controller and cancels the approval registry.
  * 2. Every pending approval is cancelled in the core's in-memory registry
  *    (the `stop-all` handler does both).
- * 3. Terminals: stage 2c owns the terminal manager, so there is nothing to
- *    interrupt yet. The hook is here so part 2c only has to fill it in.
+ * 3. Every terminal's foreground job gets Ctrl-C (the shell stays open).
+ *    The terminal leg lives in CORE (decision 015): the terminal manager is
+ *    in core and owns the terminals across every chat, so `stop-all` makes
+ *    the core interrupt them all — the main process keeps no terminal code.
  *
  * The renderer is notified best-effort: if the window is frozen the event
  * simply never arrives, which is exactly why this path must not depend on it.
  */
 function emergencyStop(): void {
-  // 1 + 2: the core owns the turns and the approvals registry. `notify` is
-  // fire-and-forget and validated, so a frozen or dead renderer cannot block it.
-  // The `stop-all` command makes the core abort EVERY running turn and cancel
-  // EVERY pending approval — not just the main chat's.
+  // The core owns the turns, the approvals registry AND the terminals.
+  // `notify` is fire-and-forget and validated, so a frozen or dead renderer
+  // cannot block it. The `stop-all` command makes the core abort EVERY
+  // running turn, cancel EVERY pending approval, and interrupt EVERY live
+  // terminal's foreground job (Ctrl-C, shells stay open) — not just the main
+  // chat's. See `emergencyStopImpl` in packages/core/src/agent/agent-service.ts
+  // and decision 015.
   if (core) {
     core.notify({
       type: 'stop-all',
@@ -57,8 +63,6 @@ function emergencyStop(): void {
       chatId: 'main',
     });
   }
-  // 3: terminals (stage 2c). No terminal manager exists yet, so there is
-  // nothing to send Ctrl-C to. Kept as an explicit, documented no-op.
 }
 
 function hostEntryPath(): string {

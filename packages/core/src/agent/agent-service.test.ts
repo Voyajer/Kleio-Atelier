@@ -15,6 +15,7 @@ import { ModelError } from '../model/client.js';
 import { createApprovals } from '../approvals/approvals.js';
 import { NOTE_MARKER_LINE } from '../tools/note-marker.js';
 import { toConnectionConfig, toPersistedConfig } from '../settings/settings-store.js';
+import type { PtyHost } from '../terminal/pty-host.js';
 
 const base = { agentId: 'main', chatId: 'chat-1' };
 
@@ -1649,5 +1650,260 @@ describe('the production tool path (stage 2b carry-over 2 and 3)', () => {
 
     const finished = events.find((event) => event.type === 'turn-finished');
     expect(finished?.type === 'turn-finished' ? finished.reason : null).toBe('done');
+  });
+});
+/**
+ * Stage 2c item 4 (decision 015): the emergency stop's THIRD leg — every
+ * terminal's foreground job gets Ctrl-C, the shells stay open, and a terminal
+ * tool run that is waiting ends promptly. The terminal manager lives in core,
+ * so the leg is exercised here, at the service level, over the item-1 fake
+ * PtyHost (manager.test.ts's pattern): the stop-all path aborts turns, cancels
+ * approvals and interrupts EVERY terminal across EVERY chat.
+ */
+describe('emergency stop interrupts every terminal (stage 2c item 4)', () => {
+  /** One scripted fake pty: the manager drives it, the tests script its bytes. */
+  interface FakePty {
+    readonly handle: unknown;
+    readonly writes: string[];
+    interrupts: number;
+    killed: boolean;
+    emit(data: string): void;
+  }
+
+  /** The fake host: records spawns, writes, interrupts and kills. */
+  function createFakeHost(): { host: PtyHost; ptys: FakePty[] } {
+    const ptys: FakePty[] = [];
+    const dataListeners = new Map<FakePty, Array<(data: string) => void>>();
+
+    const host: PtyHost = {
+      spawn() {
+        const pty: FakePty = {
+          handle: { id: ptys.length },
+          writes: [],
+          interrupts: 0,
+          killed: false,
+          emit(data: string): void {
+            for (const listener of dataListeners.get(pty) ?? []) {
+              listener(data);
+            }
+          },
+        };
+        ptys.push(pty);
+        return pty.handle;
+      },
+      write(handle, data) {
+        const pty = ptys.find((p) => p.handle === handle);
+        pty?.writes.push(data);
+      },
+      resize() {
+        // Not exercised by these tests.
+      },
+      interrupt(handle) {
+        const pty = ptys.find((p) => p.handle === handle);
+        if (pty !== undefined) pty.interrupts += 1;
+      },
+      kill(handle) {
+        const pty = ptys.find((p) => p.handle === handle);
+        if (pty !== undefined) pty.killed = true;
+      },
+      onData(handle, callback) {
+        const pty = ptys.find((p) => p.handle === handle);
+        if (pty === undefined) throw new Error('onData for an unknown handle');
+        const listeners = dataListeners.get(pty) ?? [];
+        listeners.push(callback);
+        dataListeners.set(pty, listeners);
+        return { pty, kind: 'data' as const };
+      },
+      onExit() {
+        // Exit is not exercised by these tests.
+        return { pty: null, kind: 'exit' as const };
+      },
+      dispose() {
+        // Subscriptions are disposed on kill; not asserted here.
+      },
+    };
+
+    return { host, ptys };
+  }
+
+  /** The connection config the tests send; the model is always the fake. */
+  const CONFIG = {
+    provider: { id: 'p', name: 'p', type: 'openai-compatible' as const, baseUrl: 'http://x/v1' },
+    model: 'fake-model',
+  };
+
+  /** Wait until the service holds a pending approval, or fail. */
+  async function waitForPendingApproval(
+    service: ReturnType<typeof createAgentService>,
+  ): Promise<{ requestId: string; tool: string }> {
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      const [request] = service.pendingApprovals();
+      if (request !== undefined) return request;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    throw new Error('no approval request became pending');
+  }
+
+  /** Answer the pending approval through the real command path. */
+  async function answerPending(
+    service: ReturnType<typeof createAgentService>,
+    decision: 'approve' | 'deny',
+  ): Promise<void> {
+    const request = await waitForPendingApproval(service);
+    const answered = await service.handle({
+      ...base,
+      type: 'answer-approval',
+      requestId: request.requestId,
+      decision,
+    });
+    expect(answered.ok).toBe(true);
+  }
+
+  it('stop-all interrupts EVERY terminal across EVERY chat and kills none (shells stay open)', async () => {
+    const { host, ptys } = createFakeHost();
+    // ONE scripted client shared by both turns: the service builds a client
+    // per turn from createClient, so the script must live OUTSIDE that factory
+    // or each turn would restart at step 0. Turn 1 opens a terminal on
+    // chat-1, turn 2 opens one on chat-2, then each loop finishes.
+    const client = createFakeModel({
+      steps: [
+        { toolCalls: [{ id: 'open-1', name: 'terminal', arguments: '{"action":"open"}' }] },
+        { textChunks: ['opened one.'] },
+        { toolCalls: [{ id: 'open-2', name: 'terminal', arguments: '{"action":"open"}' }] },
+        { textChunks: ['opened two.'] },
+      ],
+    });
+    const service = createAgentService({
+      emit: () => undefined,
+      createClient: () => client,
+      agentId: 'main',
+      pty: host,
+      dataDir: '/tmp/kleio-emergency-stop-test',
+    });
+    await service.handle({ ...base, type: 'set-connection', config: CONFIG });
+
+    // Turn 1 (chat-1): open a terminal. Approve it.
+    const running1 = service.handle({ ...base, type: 'send-message', text: 'open one' });
+    await answerPending(service, 'approve');
+    await running1;
+
+    // Turn 2 (chat-2): open a terminal there too. Approve it.
+    const running2 = service.handle({
+      ...base,
+      chatId: 'chat-2',
+      type: 'send-message',
+      text: 'open one there',
+    });
+    await answerPending(service, 'approve');
+    await running2;
+
+    // Two terminals exist, one per chat.
+    expect(ptys).toHaveLength(2);
+
+    // The emergency stop: the stop-all command is what the main process sends.
+    const stopped = await service.handle({ ...base, type: 'stop-all' });
+    expect(stopped.ok).toBe(true);
+
+    // EVERY terminal got exactly one Ctrl-C; none was killed (shells open).
+    for (const pty of ptys) {
+      expect(pty.interrupts).toBe(1);
+      expect(pty.killed).toBe(false);
+    }
+
+    // The shells stay usable: a command written after the stop reaches the
+    // pty (the write + echo round-trip the requirement asks for). The write
+    // path is the manager's, reached through the `terminal-input` command
+    // (the user's tab input) — the shell is still alive and accepting input.
+    const writeResult = await service.handle({
+      ...base,
+      type: 'terminal-input',
+      terminalId: 'term-1',
+      text: 'echo still-alive\n',
+    });
+    expect(writeResult.ok).toBe(true);
+    expect(ptys[0]?.writes).toContain('echo still-alive\n');
+    // And the shell "answers": the fake emits the echo, which lands in the ring.
+    ptys[0]?.emit('still-alive\n');
+  });
+
+  it('a pending terminal approval is cancelled by stop-all (the tool path resolves as denied)', async () => {
+    const { host } = createFakeHost();
+    const events: CoreEvent[] = [];
+    const service = createAgentService({
+      emit: (event) => events.push(event),
+      createClient: () =>
+        createFakeModel({
+          steps: [
+            { toolCalls: [{ id: 'run-1', name: 'terminal', arguments: '{"action":"open"}' }] },
+            { textChunks: ['done'] },
+          ],
+        }),
+      agentId: 'main',
+      pty: host,
+      dataDir: '/tmp/kleio-emergency-stop-test',
+    });
+    await service.handle({ ...base, type: 'set-connection', config: CONFIG });
+
+    // A turn that asks for a terminal tool call; the request goes pending.
+    const running = service.handle({ ...base, type: 'send-message', text: 'run something' });
+    const request = await waitForPendingApproval(service);
+    expect(request.tool).toBe('terminal');
+
+    // The emergency stop cancels it: one approval-cancelled event, and the
+    // waiting caller resolves as denied (cancelAll's documented behaviour).
+    service.emergencyStop();
+    await running;
+
+    const cancelled = events.filter((event) => event.type === 'approval-cancelled');
+    expect(cancelled).toHaveLength(1);
+    expect(cancelled[0]).toMatchObject({ type: 'approval-cancelled', tool: 'terminal' });
+    // The turn ended as stopped (the abort landed while the call waited).
+    const finished = events.find((event) => event.type === 'turn-finished');
+    expect(finished?.type === 'turn-finished' ? finished.reason : null).toBe('stopped');
+  });
+
+  it('a terminal tool run WAITING on its approval ends promptly when stop-all fires', async () => {
+    const { host } = createFakeHost();
+    const events: CoreEvent[] = [];
+    const service = createAgentService({
+      emit: (event) => events.push(event),
+      // The model asks for a terminal `run`; the run waits for the approval.
+      createClient: () =>
+        createFakeModel({
+          steps: [
+            {
+              toolCalls: [
+                {
+                  id: 'run-1',
+                  name: 'terminal',
+                  arguments: '{"action":"run","terminalId":"term-1","command":"sleep 60"}',
+                },
+              ],
+            },
+            { textChunks: ['continued'] },
+          ],
+        }),
+      agentId: 'main',
+      pty: host,
+      dataDir: '/tmp/kleio-emergency-stop-test',
+    });
+    await service.handle({ ...base, type: 'set-connection', config: CONFIG });
+
+    // The turn asks for the run; the approval goes pending. The tool's run is
+    // WAITING here (ctx.wait on the approval), which is the state the stop must
+    // end promptly.
+    const running = service.handle({ ...base, type: 'send-message', text: 'run it' });
+    const request = await waitForPendingApproval(service);
+    expect(request.tool).toBe('terminal');
+
+    // The stop: the waiting run must end, not hang.
+    await service.handle({ ...base, type: 'stop-all' });
+    await running;
+
+    // The turn finished as stopped, and the tool call was announced + finished
+    // (the loop's tool phase ended cleanly on the abort).
+    const finished = events.find((event) => event.type === 'turn-finished');
+    expect(finished?.type === 'turn-finished' ? finished.reason : null).toBe('stopped');
+    expect(events.some((event) => event.type === 'tool-call-started')).toBe(true);
   });
 });

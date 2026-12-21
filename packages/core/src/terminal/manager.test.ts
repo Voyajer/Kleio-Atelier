@@ -350,6 +350,36 @@ describe('terminal manager (stage 2c item 1)', () => {
     expect(manager.list('chat-1')).toHaveLength(1);
   });
 
+  it('interruptAll sends Ctrl-C to every live terminal across chats and kills none (stage 2c item 4)', () => {
+    const { host, ptys } = createFakeHost();
+    const sink = createFakeSink();
+    const timer = createFakeTimer();
+    const manager = createManager(host, sink, timer);
+
+    // Terminals in TWO chats, plus a killed one that must be skipped.
+    const first = manager.create('chat-1', '/work');
+    const second = manager.create('chat-1', '/work');
+    const third = manager.create('chat-2', '/work');
+    expect(first.ok && second.ok && third.ok).toBe(true);
+    if (!first.ok || !second.ok || !third.ok) return;
+    expect(manager.kill(second.value.id).ok).toBe(true);
+
+    manager.interruptAll();
+
+    // Every LIVE terminal got exactly one Ctrl-C; the killed one got none.
+    expect(ptys[0]?.interrupts).toBe(1);
+    expect(ptys[1]?.interrupts).toBe(0);
+    expect(ptys[2]?.interrupts).toBe(1);
+    // The LIVE shells stay open (DESIGN.md "leave shells open"): interruptAll
+    // kills nothing. (ptys[1] was killed by the test itself above, to prove a
+    // killed terminal is skipped — it is not a regression.)
+    expect(ptys[0]?.killed).toBe(false);
+    expect(ptys[2]?.killed).toBe(false);
+    // The live terminals are still listed, per chat.
+    expect(manager.list('chat-1')).toHaveLength(1);
+    expect(manager.list('chat-2')).toHaveLength(1);
+  });
+
   it('output flows through the ring and the coalescer into events', () => {
     const { host, ptys } = createFakeHost();
     const sink = createFakeSink();

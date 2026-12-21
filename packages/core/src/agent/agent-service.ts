@@ -419,13 +419,16 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
   };
 
   /**
-   * The emergency stop implementation (STAGE-2.md item 2). Shared by the
-   * `stop-all` command handler and the `emergencyStop()` method on the
-   * returned service, so both paths do exactly the same thing.
+   * The emergency stop implementation (STAGE-2.md item 2, extended by stage
+   * 2c item 4 / decision 015). Shared by the `stop-all` command handler and
+   * the `emergencyStop()` method on the returned service, so both paths do
+   * exactly the same thing.
    *
    * It aborts every running turn (the per-chat controller is what `runTurn`'s
-   * one signal follows) and cancels every pending approval in the in-memory
-   * registry. It never touches the renderer, so it works while the UI is frozen.
+   * one signal follows), cancels every pending approval in the in-memory
+   * registry, and interrupts every live terminal's foreground job (Ctrl-C,
+   * shells stay open). It never touches the renderer, so it works while the
+   * UI is frozen.
    */
   const emergencyStopImpl = (): void => {
     // Abort every running turn. The per-chat controller is what `runTurn`'s
@@ -439,6 +442,13 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     // stop` (see echo.ts). The registry is in memory, so this works while the
     // UI is frozen — nothing here needs the renderer.
     approvals.cancelAll();
+    // Stage 2c item 4 (decision 015): the terminal leg. The manager owns the
+    // terminals across every chat, so it interrupts every live terminal's
+    // foreground job in one call — the service never enumerates chats to find
+    // them. Ctrl-C only; the shells are NOT killed (DESIGN.md: "send Ctrl-C
+    // to foreground jobs, leave shells open"). When no PTY host was supplied
+    // the manager is null and there are no terminals to interrupt.
+    terminalManager?.interruptAll();
   };
 
   /**
