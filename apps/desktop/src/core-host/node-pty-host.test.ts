@@ -40,7 +40,7 @@ const repoRoot = fileURLToPath(new URL('../../../..', import.meta.url));
 function ensureAddon(): void {
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
-    require(repoRoot + '/node_modules/node-pty');
+    require(`${repoRoot}/node_modules/node-pty`);
   } catch {
     execSync('pnpm run rebuild:native', { cwd: repoRoot, stdio: 'pipe' });
   }

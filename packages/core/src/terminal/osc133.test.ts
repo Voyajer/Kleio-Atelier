@@ -62,8 +62,8 @@ describe('osc133 parser (stage 2c item 1)', () => {
 
   it('holds a lone trailing ESC for the next chunk', () => {
     const parser = createOsc133Parser();
-    expect(parser.feed('text' + ESC)).toEqual([]);
-    expect(parser.feed(']133;A' + BEL)).toEqual([{ kind: 'start' }]);
+    expect(parser.feed(`text${ESC}`)).toEqual([]);
+    expect(parser.feed(`]133;A${BEL}`)).toEqual([{ kind: 'start' }]);
   });
 
   it('drops plain text and non-133 OSC sequences', () => {

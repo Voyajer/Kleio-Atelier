@@ -41,7 +41,7 @@ describe('stripForModel (stage 2c item 1)', () => {
 
   it('removes the prompt markers and the text between them', () => {
     const prompt = `${PROMPT_START_MARKER}user@host:~${PROMPT_END_MARKER}$ `;
-    expect(stripForModel(prompt + 'echo hi\n')).toBe('echo hi\n');
+    expect(stripForModel(`${prompt}echo hi\n`)).toBe('echo hi\n');
   });
 
   it('removes a stray prompt fragment with no partner', () => {
@@ -65,7 +65,7 @@ describe('stripForModel (stage 2c item 1)', () => {
     // The trailing prompt char is matched atomically with its space: `$FOO`
     // (no space) survives; `$ ` (the prompt char) goes.
     const prompt = `${PROMPT_START_MARKER}user@host:~${PROMPT_END_MARKER}$ `;
-    expect(stripForModel(prompt + 'echo $HOME\n')).toBe('echo $HOME\n');
+    expect(stripForModel(`${prompt}echo $HOME\n`)).toBe('echo $HOME\n');
   });
 
   it('is stateless per call (no accumulation)', () => {

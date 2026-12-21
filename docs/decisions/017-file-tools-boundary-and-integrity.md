@@ -23,22 +23,27 @@ Two boundaries had to be chosen before code: where the fs operations live
 (core has no Node lib, decision 008), and where the per-chat "last read"
 fingerprint lives (the file tools share state).
 
-## Decision (a): file_read does NOT ask for approval in 2c — file_edit ALWAYS asks
+## Decision (a): file_read asks for approval in 2d — reads can pull secrets into context (REVERSED from 2c)
 
-The addendum's default-trust line is read literally: the things that ask at
-first are "every command and every file edit". A READ is neither a command nor
-an edit — it changes nothing on disk — and the same line says "Reads can
-become auto later", which only makes sense if reads are not already gated.
-STAGE-2.md 2c item 5 says "Always ask" for the EDIT (the diff-approval flow);
-it attaches no such demand to the read. The stage safety rule — "Nothing may
-run a command or edit a file without an approval" — likewise covers commands
-and edits, not reads.
+**Reversed in stage 2d item 1** (commit f4c5dc6). The original 2c reasoning was:
 
-So `file_read` is declared `approval: 'never'` — EXPLICIT, with this comment —
-and `file_edit` is `approval: 'always'`. The flag is made explicit (not left
-at the registry default) precisely so the choice is visible in the definition
-a reviewer reads. When a later stage makes reads "auto" (or gated by path
-rules), that is a decision of its own; nothing here pre-commits it.
+> The addendum's default-trust line is read literally: the things that ask at
+> first are "every command and every file edit". A READ is neither a command nor
+> an edit — it changes nothing on disk — and the same line says "Reads can
+> become auto later", which only makes sense if reads are not already gated.
+
+That reading missed the exfiltration path: **a read pulls file contents into
+the model's context**. A secret in a file becomes part of the conversation and
+can be sent to a remote model or logged. The addendum's "Reads can become auto
+later" anticipated this — reads are not safe to auto-approve by default.
+
+So `file_read` is now `approval: 'always'`, same as `file_edit` and terminal.
+The file path is the `exactAction` (shown in the approval box). The flag stays
+explicit so the choice is visible in the definition a reviewer reads.
+
+The addendum's "Everything asks at first: every command and every file edit"
+is read as a MINIMUM, not a maximum: commands and edits are the things that
+must ask; reads may also ask when they carry risk (secrets, credentials).
 
 ## Decision (b): the fingerprint registry lives in the file-tools factory, keyed per chat
 
