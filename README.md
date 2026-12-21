@@ -159,6 +159,7 @@ pnpm kleio -- doctor
 ```
 
 Checks:
+
 - Node.js version (requires 20 or newer)
 - Keyring backend (DBus session for secret service)
 - Bash shell presence
@@ -170,6 +171,7 @@ Each failure shows the exact fix command.
 ### Setup page
 
 Open **Settings** → **System Checks** → **Run System Checks** to verify:
+
 - Model server reachable
 - API key stored in keyring
 - Context size detected

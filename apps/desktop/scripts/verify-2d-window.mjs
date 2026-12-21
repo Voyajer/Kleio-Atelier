@@ -199,7 +199,12 @@ async function startFakeServer(scenario, port) {
 async function launchApp(port, tempDir) {
   const child = spawn(
     'pnpm',
-    ['exec', 'electron', join(REPO_ROOT, 'apps/desktop/out/main/index.cjs'), '--remote-debugging-port=9222'],
+    [
+      'exec',
+      'electron',
+      join(REPO_ROOT, 'apps/desktop/out/main/index.cjs'),
+      '--remote-debugging-port=9222',
+    ],
     {
       cwd: REPO_ROOT,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -304,10 +309,7 @@ async function checkRuleCreate(cdp) {
   await sleep(500);
 
   // Check if the rule was created (look for rules in the store)
-  const ruleCreated = await evaluate(
-    cdp,
-    `window.__kleio_store?.getState().rules?.length > 0`,
-  );
+  const ruleCreated = await evaluate(cdp, `window.__kleio_store?.getState().rules?.length > 0`);
 
   const shot = await screenshot(cdp, 'rule-create');
   return {
