@@ -75,6 +75,7 @@ export {
   TOOL_TRIM_KEEP_CHARS,
   createToolRegistry,
   defineTool,
+  type ApprovalText,
   type ToolCall,
   type ToolCallResult,
   type ToolContext,
@@ -83,6 +84,13 @@ export {
   type ToolRegistryOptions,
   type ToolRunResult,
 } from './tools/tools.js';
+export {
+  TERMINAL_RUN_DEFAULT_TIMEOUT_MS,
+  createTerminalTool,
+  terminalInputSchema,
+  type TerminalInput,
+  type TerminalToolOptions,
+} from './tools/terminal-tool.js';
 export { NOTE_MARKER_LINE, noteMessageBody, stripNoteMarker } from './tools/note-marker.js';
 export { isUntrustedEnvelope, untrustedEnvelope } from './tools/envelope.js';
 export {
@@ -94,6 +102,7 @@ export {
   type Coalescer,
 } from './terminal/coalesce.js';
 export {
+  COMMAND_END_POLL_INTERVAL_MS,
   DEFAULT_COLS,
   DEFAULT_ROWS,
   SHELL,

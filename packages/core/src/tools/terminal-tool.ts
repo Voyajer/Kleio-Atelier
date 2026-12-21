@@ -1,0 +1,335 @@
+import { z } from 'zod';
+
+import type { ToolContext, ToolDefinition, ToolRunResult } from './tools.js';
+import { defineTool } from './tools.js';
+import type { TerminalManager } from '../terminal/manager.js';
+
+/**
+ * The terminal tool (stage 2c item 2; DESIGN.md addendum "Terminal").
+ *
+ * Seven actions over the chat's terminals: `open`, `run`, `read`,
+ * `send_input`, `interrupt`, `close`, `list`. Everything is built on the
+ * item-1 manager (decision 011): the tool never names a shell, never touches
+ * a pty, and never bypasses the approval path — it goes through the REAL
+ * registry like every 2b tool, and `approval: 'always'` is explicit here.
+ *
+ * The approval seam (decision 012): `approvalText` composes the box's text
+ * per call. For `run` the `exactAction` is EXACTLY the command text — the
+ * literal bytes that will be written to the shell, not a JSON wrapper around
+ * them (DESIGN.md §7: "exact action first and prominent"). For the other
+ * actions it is a clear literal description of the action and its target.
+ *
+ * `run` waits for the OSC 133 end marker through the manager's
+ * `waitForCommandEnd`, bounded by `ctx.wait` so the stop signal is honoured
+ * (ToolContext.wait: a bare await would ignore it). On timeout it returns
+ * "still running" WITH the terminal id, so the agent can read more, send
+ * input or interrupt. The output it returns is the manager's MODEL VIEW:
+ * trimmed, ANSI-stripped, no prompt text (readForModel / strip.ts).
+ *
+ * Safety: NOTHING runs without a UI approval — the tool travels the real
+ * registry/approvals path; the agent can never be its own decider; tool
+ * output is enveloped as untrusted data by tools.run (a forged delimiter
+ * inside terminal output is neutralised there, envelope.ts).
+ */
+
+/**
+ * How long `run` waits for the end marker before reporting "still running".
+ * Documented constant: DESIGN.md gives no number. 30 s covers the common
+ * interactive command; anything longer is a command the agent should poll or
+ * interrupt deliberately. Overridable per call through `timeoutMs` (the
+ * agent may know a command is long), clamped to [1s, 10min] so a bogus value
+ * cannot hang the tool phase or return instantly.
+ */
+export const TERMINAL_RUN_DEFAULT_TIMEOUT_MS = 30_000;
+
+/** Clamp bounds for a per-call timeout override. */
+const RUN_TIMEOUT_MIN_MS = 1_000;
+const RUN_TIMEOUT_MAX_MS = 10 * 60_000;
+
+/** The input schema: one `action` field plus the fields that action needs. */
+export const terminalInputSchema = z.discriminatedUnion('action', [
+  z.object({
+    action: z.literal('open'),
+    /**
+     * The working folder. Item 7 wires the per-chat folder; until then this
+     * is optional and defaults to the chat's first terminal's folder or the
+     * data dir's parent (see defaultCwd below).
+     */
+    cwd: z.string().min(1, 'cwd must not be empty').optional(),
+  }),
+  z.object({
+    action: z.literal('run'),
+    /** The terminal to run in. */
+    terminalId: z.string().min(1, 'terminalId must not be empty'),
+    /** The command text — EXACTLY what gets written to the shell. */
+    command: z.string().min(1, 'Nothing to run'),
+    /** Optional per-call wait bound; clamped to [RUN_TIMEOUT_MIN_MS, RUN_TIMEOUT_MAX_MS]. */
+    timeoutMs: z.number().int().positive().optional(),
+  }),
+  z.object({
+    action: z.literal('read'),
+    terminalId: z.string().min(1, 'terminalId must not be empty'),
+    /** Return output produced after this cursor (0 = everything still held). */
+    cursor: z.number().int().min(0).optional(),
+  }),
+  z.object({
+    action: z.literal('send_input'),
+    terminalId: z.string().min(1, 'terminalId must not be empty'),
+    /** The text to write to the terminal (a command, or input to a prompt). */
+    text: z.string().min(1, 'Nothing to send'),
+  }),
+  z.object({
+    action: z.literal('interrupt'),
+    terminalId: z.string().min(1, 'terminalId must not be empty'),
+  }),
+  z.object({
+    action: z.literal('close'),
+    terminalId: z.string().min(1, 'terminalId must not be empty'),
+  }),
+  z.object({
+    action: z.literal('list'),
+  }),
+]);
+
+/** The validated input type (zod's inferred shape of the union). */
+export type TerminalInput = z.infer<typeof terminalInputSchema>;
+
+export interface TerminalToolOptions {
+  /** The manager the tool drives (decision 011: injected, never imported). */
+  manager: TerminalManager;
+  /**
+   * The scheduler for the run wait's polling. REQUIRED (decision 008's rule:
+   * the core never names `setTimeout`) — the host supplies the real one,
+   * tests supply a fake.
+   */
+  schedule: (delayMs: number, callback: () => void) => { cancel(): void };
+  /**
+   * The default working folder for `open` when the call carries no cwd.
+   * Item 7 wires the per-chat folder; until then the service hands the data
+   * dir's parent (the user's home in production, a temp dir in tests).
+   */
+  defaultCwd: string;
+}
+
+/** The literal description the approval box shows for a non-run action. */
+function describeAction(input: TerminalInput): string {
+  switch (input.action) {
+    case 'open':
+      return `Open a new terminal in ${input.cwd ?? 'the default working folder'}`;
+    case 'read':
+      return (
+        `Read new terminal output from terminal ${input.terminalId}` +
+        (input.cursor !== undefined ? ` (after cursor ${String(input.cursor)})` : '')
+      );
+    case 'send_input':
+      return `Send input to terminal ${input.terminalId}: ${input.text}`;
+    case 'interrupt':
+      return `Interrupt the foreground job in terminal ${input.terminalId} (Ctrl-C)`;
+    case 'close':
+      return `Close terminal ${input.terminalId}`;
+    case 'list':
+      return "List this chat's terminals";
+    case 'run':
+      // Unreachable through approvalText (run has its own branch above);
+      // kept so the switch stays exhaustive without a duplicate case.
+      return `Run a command in terminal ${input.terminalId}`;
+  }
+}
+
+/** Compose the approval box's text for one call (decision 012's seam). */
+function approvalTextFor(input: TerminalInput): { summary: string; exactAction: string } {
+  if (input.action === 'run') {
+    // Decision 012(a): the exactAction is EXACTLY the command text — the
+    // literal bytes that will be written to the shell, byte for byte.
+    return {
+      summary: 'terminal run: run a command in a terminal',
+      exactAction: input.command,
+    };
+  }
+  return {
+    summary: `terminal ${input.action}: ${describeAction(input)}`,
+    exactAction: describeAction(input),
+  };
+}
+
+/** The run wait's outcome, as the tool reports it. */
+interface RunWaitOutcome {
+  ended: boolean;
+  exitCode: number | null;
+}
+
+/** Clamp a per-call timeout override into the documented bounds. */
+function clampTimeout(requested: number | undefined): number {
+  if (requested === undefined) return TERMINAL_RUN_DEFAULT_TIMEOUT_MS;
+  return Math.min(Math.max(requested, RUN_TIMEOUT_MIN_MS), RUN_TIMEOUT_MAX_MS);
+}
+
+/**
+ * The manager's refusal, as a readable result. Every manager operation is
+ * `{ok}` / `{ok:false, message}`; the tool turns a refusal into text the
+ * model can act on (DESIGN.md §6: tool errors are returned as text).
+ */
+function refusalText(message: string): string {
+  return `Not done: ${message}`;
+}
+
+/** Trim the model's view of output: no leading/trailing whitespace. */
+function trimModelView(text: string): string {
+  return text.trim();
+}
+
+/**
+ * Run the command and wait for the end marker. The wait goes through
+ * `ctx.wait` so the stop signal is honoured (ToolContext.wait resolves the
+ * cancellation on abort); the manager's own deadline is the run timeout.
+ */
+async function runCommand(
+  manager: TerminalManager,
+  input: Extract<TerminalInput, { action: 'run' }>,
+  ctx: ToolContext,
+  schedule: TerminalToolOptions['schedule'],
+): Promise<ToolRunResult> {
+  const info = manager.info(input.terminalId);
+  if (info === undefined) {
+    return refusalText(`unknown or closed terminal: ${input.terminalId}`);
+  }
+  if (info.inputLocked) {
+    // The input lock (DESIGN.md addendum "Terminal"): while a sudo password
+    // prompt is pending, agent input is blocked. Item 3 completes the
+    // semantics; the tool refuses with a clear message either way.
+    return refusalText(
+      `terminal ${input.terminalId} input is locked (waiting for the user to enter the password)`,
+    );
+  }
+  const cursorBefore = info.cursor;
+  const written = manager.write(input.terminalId, `${input.command}\n`);
+  if (!written.ok) {
+    return refusalText(written.message);
+  }
+  const timeoutMs = clampTimeout(input.timeoutMs);
+  const outcome = await ctx.wait(manager.waitForCommandEnd(input.terminalId, timeoutMs, schedule), {
+    ended: false,
+    exitCode: null,
+  } satisfies RunWaitOutcome);
+  // The model's view: everything produced since the command was written,
+  // stripped of ANSI/OSC/prompt text (decision 013: readForModel is the
+  // model's separate read; the tab keeps the raw bytes).
+  const view = manager.readForModel(input.terminalId, cursorBefore);
+  const text = view.ok ? trimModelView(view.value.text) : '';
+  const truncated = view.ok ? view.value.truncated : false;
+  if (!outcome.ended) {
+    return {
+      status: 'still-running',
+      terminalId: input.terminalId,
+      message:
+        `The command is still running after ${String(timeoutMs)} ms. ` +
+        `Read terminal ${input.terminalId} for more output, send input, or interrupt it.`,
+      cursor: view.ok ? view.value.cursor : cursorBefore,
+      ...(truncated ? { truncated: true } : {}),
+    };
+  }
+  return {
+    status: 'finished',
+    terminalId: input.terminalId,
+    exitCode: outcome.exitCode,
+    output: text,
+    cursor: view.ok ? view.value.cursor : cursorBefore,
+    ...(truncated ? { truncated: true } : {}),
+  };
+}
+
+/** The `read` action: output since a cursor, the model's view. */
+function readOutput(
+  manager: TerminalManager,
+  input: Extract<TerminalInput, { action: 'read' }>,
+): ToolRunResult {
+  const view = manager.readForModel(input.terminalId, input.cursor ?? 0);
+  if (!view.ok) return refusalText(view.message);
+  const text = trimModelView(view.value.text);
+  return {
+    terminalId: input.terminalId,
+    cursor: view.value.cursor,
+    ...(view.value.truncated ? { truncated: true } : {}),
+    output: text.length > 0 ? text : '(no new output)',
+  };
+}
+
+/** The `list` action: the chat's terminals with their state. */
+function listTerminals(manager: TerminalManager, ctx: ToolContext): ToolRunResult {
+  const terminals = manager.list(ctx.chatId);
+  if (terminals.length === 0) {
+    return { terminals: [], message: 'This chat has no open terminals.' };
+  }
+  return {
+    terminals: terminals.map((terminal) => ({
+      id: terminal.id,
+      cwd: terminal.cwd,
+      running: terminal.running,
+      lastExitCode: terminal.lastExitCode,
+      cursor: terminal.cursor,
+      inputLocked: terminal.inputLocked,
+      sudoPromptPending: terminal.sudoPromptPending,
+    })),
+  };
+}
+
+/**
+ * Build the terminal tool definition. One definition serves every chat: the
+ * manager enforces the cap per chat and every action is scoped to the
+ * calling chat's terminals (`ctx.chatId`).
+ */
+export function createTerminalTool(options: TerminalToolOptions): ToolDefinition {
+  const { manager, schedule } = options;
+  return defineTool({
+    name: 'terminal',
+    description:
+      'Run commands in a persistent bash terminal and manage it: open, run (waits for the command to finish and returns the exit code and output), read output, send input, interrupt, close, list. Every action asks for approval first; the approval shows the exact command that will run.',
+    input: terminalInputSchema,
+    // Stage default trust (DESIGN.md addendum "Default trust"): everything
+    // asks at first. Explicit, because the registry default is 'always'.
+    approval: 'always',
+    approvalText(input: TerminalInput) {
+      return approvalTextFor(input);
+    },
+    async run(input: TerminalInput, ctx: ToolContext): Promise<ToolRunResult> {
+      switch (input.action) {
+        case 'open': {
+          const created = manager.create(ctx.chatId, input.cwd ?? options.defaultCwd);
+          if (!created.ok) return refusalText(created.message);
+          return {
+            terminalId: created.value.id,
+            cwd: created.value.cwd,
+            message: `Terminal ${created.value.id} opened in ${created.value.cwd}.`,
+          };
+        }
+        case 'run':
+          return runCommand(manager, input, ctx, schedule);
+        case 'read':
+          return readOutput(manager, input);
+        case 'send_input': {
+          const written = manager.write(input.terminalId, input.text);
+          if (!written.ok) return refusalText(written.message);
+          return {
+            terminalId: input.terminalId,
+            message: `Input sent to terminal ${input.terminalId}.`,
+          };
+        }
+        case 'interrupt': {
+          const interrupted = manager.interrupt(input.terminalId);
+          if (!interrupted.ok) return refusalText(interrupted.message);
+          return {
+            terminalId: input.terminalId,
+            message: `Ctrl-C sent to terminal ${input.terminalId}; the shell stays open.`,
+          };
+        }
+        case 'close': {
+          const closed = manager.kill(input.terminalId);
+          if (!closed.ok) return refusalText(closed.message);
+          return { terminalId: input.terminalId, message: `Terminal ${input.terminalId} closed.` };
+        }
+        case 'list':
+          return listTerminals(manager, ctx);
+      }
+    },
+  });
+}

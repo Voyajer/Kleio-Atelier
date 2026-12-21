@@ -78,6 +78,20 @@ export interface ToolContext {
   wait<T>(promise: Promise<T>, cancellation: T): Promise<T>;
 }
 
+/**
+ * What the approval box shows for ONE call, composed by the tool itself
+ * (decision 012's `approvalText` seam). `exactAction` is the literal text
+ * that will run — for the terminal tool's `run` it is EXACTLY the command
+ * text, not a JSON wrapper around it (DESIGN.md §7: "exact action first and
+ * prominent").
+ */
+export interface ApprovalText {
+  /** One line identifying the tool and the action (the box's heading). */
+  summary: string;
+  /** The literal text that will run, shown first and prominently. */
+  exactAction: string;
+}
+
 /** One declared tool (DESIGN.md §6's `defineTool` shape). */
 export interface ToolDefinition<I = z.ZodType> {
   /** Unique name the model calls this tool by. */
@@ -93,6 +107,15 @@ export interface ToolDefinition<I = z.ZodType> {
    * `approval: 'never'` and says why.
    */
   approval?: 'always' | 'never';
+  /**
+   * Optional (decision 012): compose THIS call's approval `summary` and
+   * `exactAction`. Called with the VALIDATED input, before the request is
+   * registered. Pure — it composes text, never acts, and cannot change
+   * whether an approval is required or what runs. A tool without it keeps
+   * the default: `Run tool "<name>": <description>` and the JSON of the
+   * validated input.
+   */
+  approvalText?(input: z.infer<I>): ApprovalText;
   /**
    * Run the tool. Receives the VALIDATED input (zod's inferred type) and
    * the context. May throw; `tools.run` turns any throw into a readable
@@ -189,6 +212,26 @@ function parseArguments(call: ToolCall): { ok: true; value: unknown } | { ok: fa
 /** Turn whatever a tool returned into the text that goes to the model. */
 function resultToText(result: ToolRunResult): string {
   return typeof result === 'string' ? result : JSON.stringify(result, null, 2);
+}
+
+/**
+ * The approval box's `summary` and `exactAction` for one call
+ * (decision 012's seam). A tool with `approvalText` composes them itself —
+ * the terminal tool's `run` shows EXACTLY the command text, not a JSON
+ * wrapper (DESIGN.md §7: the exact action first and prominent). A tool
+ * without it keeps the original behaviour: the description line and the
+ * JSON of the validated input. Extracted into one helper so `tools.run`
+ * does not grow (its cognitive complexity is already at the pre-existing
+ * warning; this call replaces two inline expressions).
+ */
+function approvalFieldsFor(tool: ToolDefinition, validatedInput: unknown): ApprovalText {
+  if (tool.approvalText !== undefined) {
+    return tool.approvalText(validatedInput as never);
+  }
+  return {
+    summary: `Run tool "${tool.name}": ${tool.description}`,
+    exactAction: resultToText(validatedInput as Record<string, unknown>),
+  };
 }
 
 /**
@@ -299,14 +342,19 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
       let approveNote: string | undefined;
       let approvalRequestId: string | undefined;
       if ((tool.approval ?? 'always') === 'always') {
-        const summary = `Run tool "${tool.name}": ${tool.description}`;
+        // Decision 012's seam: the tool composes the box's text when it has
+        // `approvalText` (the terminal tool's `run` shows EXACTLY the
+        // command text); otherwise the original expressions apply unchanged.
+        // One helper call replaces the two inline expressions, so `run` does
+        // not grow.
+        const approval = approvalFieldsFor(tool, validated.data);
         log(`tools.run: ${call.name} requesting approval`);
         const settled = options.approvals.request({
           chatId: options.chatId,
           agentId: options.agentId,
           tool: tool.name,
-          summary,
-          exactAction: resultToText(validated.data as Record<string, unknown>),
+          summary: approval.summary,
+          exactAction: approval.exactAction,
           justification: `The agent asked to run "${tool.name}"`,
         });
         const decision = await waitForSettled(settled, signal, timeoutMs, log, call.name);

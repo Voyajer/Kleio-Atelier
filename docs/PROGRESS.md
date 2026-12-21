@@ -2443,3 +2443,62 @@ for one error path, which is now fixed.
     `tools.run()` complexity warning 48, all tests). **Nothing pushed.**
     `Kleio.code-workspace` remains untracked and was NOT committed.
     **Items 2–9 of Part 2c are NOT started.**
+
+- Step 2c-item2 (2026-12-20): **STAGE-2.md Part 2c item 2 ONLY** — the terminal
+  tool, the approvalText seam (decision 012), and the production wiring. Items
+  3–9 are NOT started.
+  - **Decision 012** (`docs/decisions/012-approval-text-and-diff-integrity.md`):
+    (a) IMPLEMENTED — `ToolDefinition.approvalText?(input)` composes the
+    approval's `summary`/`exactAction`; `tools.run`'s approval block calls one
+    new helper (`approvalFieldsFor`) instead of the two hardcoded expressions,
+    so its cognitive complexity stays at the pre-existing 48 (no new warnings,
+    no rule disabled). For the terminal tool's `run` the `exactAction` is
+    EXACTLY the command text (decision 012(a)); tools without the seam keep
+    the old behaviour (regression-guard test). (b) RECORDED as a commitment
+    item 6 must honour: file_edit's diff is computed in core at request time,
+    the edit applies only if the file is still byte-identical (hash of the
+    whole file), the diff is plain text never HTML, capped with a "diff
+    truncated" line, and REFUSED when too large to show.
+  - **Manager additions** (item 1's manager, extended minimally): `info(id)`
+    (a terminal's state or undefined — the tool's target resolution) and
+    `waitForCommandEnd(id, timeoutMs, schedule)` — the run wait, poll-based on
+    the terminal's own `lastExitCode` (set by the OSC 133 parser and the pty
+    exit), with the scheduler INJECTED (decision 008's rule; the core never
+    names `setTimeout`). `COMMAND_END_POLL_INTERVAL_MS = 20` is the documented
+    heartbeat.
+  - **The terminal tool** (`packages/core/src/tools/terminal-tool.ts`):
+    `defineTool` with a zod discriminated union on `action` (open, run, read,
+    send_input, interrupt, close, list). `approval: 'always'` is explicit.
+    `run` writes the command + `\n`, waits for the end marker through
+    `ctx.wait` (the stop signal is honoured), and returns the exit code plus
+    the TRIMMED, ANSI-stripped model view (the manager's `readForModel` — no
+    ANSI, no OSC, no prompt text). On timeout it returns `still-running` WITH
+    the terminal id and the current cursor, so the agent can read more, send
+    input or interrupt. `TERMINAL_RUN_DEFAULT_TIMEOUT_MS = 30_000`, per-call
+    `timeoutMs` clamped to [1 s, 10 min]. `send_input` refuses while the
+    input lock is held (the sudo seam, item 3 completes it). The tool never
+    names a shell — the manager owns that.
+  - **Wiring** (`agent-service.ts` `toolsFor`): the terminal tool is registered
+    in the PRODUCTION path only when the host supplied a PTY host AND a data
+    dir (the same condition the manager is built under, decision 011); the
+    scheduler is the same injected-timer shape as the manager's own. No
+    auto-approve path exists; the dev scenario stays double-locked (decision
+    008). `defaultCwd` is the data dir until item 7 wires the per-chat folder.
+  - **Tests.** `terminal-tool.test.ts` (14 tests, fake PtyHost + REAL registry
+    - REAL approvals + injected approver, the run-turn-tools pattern): open
+      (cap 4 enforced via the manager, the 5th refused), run (waits for the end
+      marker; exit code 0 and 3; the model's view has no ANSI/prompt text), run
+      TIMEOUT ("still running" + terminal id, then read returns more, then
+      interrupt sends Ctrl-C and the shell stays open), send_input (writes;
+      refused while locked, the locked text NOT written), close (kills, leaves
+      the chat, later actions refuse), list (only this chat's terminals), the
+      approval flow (run's exactAction is EXACTLY the command text; deny → the
+      command does NOT run; defer/dismiss per 2b; the agent cannot self-approve),
+      history persistence (the HISTORY ITSELF — `history.snapshot()` — pairs the
+      assistant tool_calls message with the role:"tool" result), and the envelope
+      (a forged delimiter inside terminal output is neutralised).
+      `tools.test.ts` gains the two approvalText seam tests (composed fields
+      verbatim; the no-seam default pinned).
+  - `pnpm run check` green (typecheck, biome with only the pre-existing
+    `tools.run()` complexity warning 48, all tests). **Nothing pushed.**
+    **Items 3–9 of Part 2c are NOT started.**

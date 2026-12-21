@@ -29,6 +29,7 @@ import { createOpenAiClient } from '../model/openai-client.js';
 import { toConnectionConfig } from '../settings/settings-store.js';
 import { createTerminalManager, type TerminalManager } from '../terminal/manager.js';
 import type { PtyHost } from '../terminal/pty-host.js';
+import { createTerminalTool } from '../tools/terminal-tool.js';
 import { createChatEventSinkRegistry, type EventSeqSink } from './event-seq.js';
 import { runTurn } from './run-turn.js';
 import {
@@ -352,8 +353,35 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
   const toolsFor = (chatId: string): ToolRegistry => {
     const chat = chatState(chatId);
     if (chat.tools !== null) return chat.tools;
+    const definitions: ToolDefinition[] = [echoToolDefinition(), ...(options.tools ?? [])];
+    // The terminal tool (stage 2c item 2) is registered in the PRODUCTION
+    // path only when the host supplied a PTY host and a data dir — the same
+    // condition the manager itself is built under (decision 011). Without
+    // them the tool is simply not advertised; there is no refusal stub and
+    // no bypass, because a tool that cannot reach a manager has nothing to
+    // ask approval for. It travels the REAL registry/approvals path like
+    // every other tool: `approval: 'always'`, the §6 order, and the
+    // agent can never be its own decider.
+    //
+    // The scheduler is the same injected-timer shape as the manager's own
+    // (decision 008's rule: the core never names setTimeout in its type
+    // environment; the host — this module, running in Node — supplies it).
+    // defaultCwd is the data dir until item 7 wires the per-chat working
+    // folder (STAGE-2.md 2c item 6: "default the user's home").
+    if (terminalManager !== null && options.dataDir !== undefined) {
+      definitions.push(
+        createTerminalTool({
+          manager: terminalManager,
+          schedule: (delayMs, callback) => {
+            const handle = setTimeout(callback, delayMs);
+            return { cancel: () => clearTimeout(handle) };
+          },
+          defaultCwd: options.dataDir,
+        }),
+      );
+    }
     chat.tools = createToolRegistry({
-      tools: [echoToolDefinition(), ...(options.tools ?? [])],
+      tools: definitions,
       approvals,
       chatId,
       agentId,

@@ -53,6 +53,15 @@ export const DEFAULT_ROWS = 24;
 /** The shell the manager starts. Bash only for now (DESIGN.md addendum). */
 export const SHELL = '/bin/bash';
 
+/**
+ * The poll interval `waitForCommandEnd` uses to check for a command end
+ * marker. Documented constant: the marker parser sets `lastExitCode` the
+ * moment the `B` marker arrives, so polling only decides how soon the wait
+ * notices — 20 ms is well under one coalescing interval and keeps the wait
+ * responsive without busy-looping.
+ */
+export const COMMAND_END_POLL_INTERVAL_MS = 20;
+
 /** One terminal's state, as the manager holds it. */
 export interface Terminal {
   /** Unique id within the manager. */
@@ -143,6 +152,13 @@ export interface TerminalManager {
     chatId: string,
     cwd: string,
   ): { ok: true; value: TerminalInfo } | { ok: false; message: string };
+  /**
+   * A terminal's current state, or undefined when the id is unknown or the
+   * terminal was killed. The terminal tool's actions resolve their target
+   * through this (stage 2c item 2) instead of poking at the manager's
+   * internals.
+   */
+  info(terminalId: string): TerminalInfo | undefined;
   /** Write text to a terminal (a command, or user input). Never logged. */
   write(terminalId: string, text: string): { ok: true } | { ok: false; message: string };
   /** Resize a terminal's pty. */
@@ -183,6 +199,26 @@ export interface TerminalManager {
   ):
     | { ok: true; value: { text: string; cursor: number; truncated: boolean } }
     | { ok: false; message: string };
+  /**
+   * Wait until the terminal reports a command END (the OSC 133 `B` marker
+   * the rcfile's hook prints after each command), or until `timeoutMs`
+   * passes — whichever comes first. This is the terminal tool's `run`
+   * waiting (stage 2c item 2): it resolves `{ ended: true, exitCode }` when
+   * the marker arrives and `{ ended: false }` on timeout, so the caller can
+   * report "still running" with the terminal id.
+   *
+   * The wait is POLL-based on the manager's own state (`lastExitCode`, set
+   * by the marker parser and the pty's exit), so it needs no new state on
+   * the terminal and cannot miss a marker that arrived mid-chunk. The
+   * scheduler is INJECTED (decision 008's rule: the core never names
+   * `setTimeout`) — the same shape as the coalescer's timer and
+   * `ApprovalsOptions.scheduleTimer`.
+   */
+  waitForCommandEnd(
+    terminalId: string,
+    timeoutMs: number,
+    schedule: (delayMs: number, callback: () => void) => { cancel(): void },
+  ): Promise<{ ended: boolean; exitCode: number | null }>;
   /** The rcfile content for a terminal (the host writes it). */
   rcfileFor(terminalId: string): string | undefined;
   /** Dispose everything (used on shutdown; kills every pty). */
@@ -329,6 +365,13 @@ export function createTerminalManager(options: TerminalManagerOptions): Terminal
     inputLocked: terminal.inputLocked,
   });
 
+  /** The terminal for an id, or undefined (unknown or killed). */
+  const infoFor = (terminalId: string): TerminalInfo | undefined => {
+    const terminal = find(terminalId);
+    if (terminal === undefined || terminal.killed) return undefined;
+    return toInfo(terminal);
+  };
+
   return {
     create(chatId: string, cwd: string) {
       const liveCount = liveFor(chatId).length;
@@ -391,6 +434,10 @@ export function createTerminalManager(options: TerminalManagerOptions): Terminal
       return liveFor(chatId).map(toInfo);
     },
 
+    info(terminalId: string): TerminalInfo | undefined {
+      return infoFor(terminalId);
+    },
+
     interrupt(terminalId: string) {
       const found = live(terminalId);
       if (!found.ok) return found;
@@ -439,7 +486,6 @@ export function createTerminalManager(options: TerminalManagerOptions): Terminal
         value: { data: read.data, cursor: cursorOf(terminal), truncated: read.truncated },
       };
     },
-
     readForModel(terminalId: string, cursor: number) {
       const terminal = find(terminalId);
       if (terminal === undefined) return refuse(`unknown terminal: ${terminalId}`);
@@ -452,6 +498,43 @@ export function createTerminalManager(options: TerminalManagerOptions): Terminal
           truncated: read.truncated,
         },
       };
+    },
+
+    waitForCommandEnd(terminalId, timeoutMs, schedule) {
+      const terminal = find(terminalId);
+      if (terminal === undefined) {
+        return Promise.resolve({ ended: false, exitCode: null });
+      }
+      return new Promise((resolve) => {
+        // The deadline is owned by the injected scheduler: when it fires the
+        // command either ended (the marker beat the timeout) or did not.
+        // `ended: false` means "no end marker seen within the bound", which
+        // is exactly what the tool reports as "still running".
+        let done = false;
+        const finish = (outcome: { ended: boolean; exitCode: number | null }): void => {
+          if (done) return;
+          done = true;
+          deadline.cancel();
+          resolve(outcome);
+        };
+        const deadline = schedule(timeoutMs, () => {
+          finish({ ended: false, exitCode: null });
+        });
+        // Each tick either sees the end marker (resolve) or re-arms. The
+        // deadline resolves the promise either way, so a late tick after the
+        // deadline is a no-op (finish guards it); the re-arm is a plain
+        // recursion, so at most one poll is ever outstanding.
+        const tick = (): void => {
+          schedule(COMMAND_END_POLL_INTERVAL_MS, () => {
+            if (terminal.lastExitCode !== null) {
+              finish({ ended: true, exitCode: terminal.lastExitCode });
+              return;
+            }
+            tick();
+          });
+        };
+        tick();
+      });
     },
 
     rcfileFor(terminalId: string): string | undefined {

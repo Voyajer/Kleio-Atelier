@@ -411,6 +411,52 @@ describe('registry advertisement (DESIGN.md §5: tools wired into the model requ
   });
 });
 
+describe('the approvalText seam (decision 012)', () => {
+  it('a tool WITH approvalText produces the composed summary/exactAction', async () => {
+    // The terminal tool's shape: the exactAction is EXACTLY the command text,
+    // not a JSON wrapper (decision 012(a)). Here the same seam is proven at
+    // the registry level with a minimal tool.
+    const tool = defineTool({
+      name: 'compose',
+      description: 'Composes its own approval text',
+      input: z.object({ command: z.string().min(1) }),
+      approvalText(input: { command: string }) {
+        return { summary: 'compose: run a command', exactAction: input.command };
+      },
+      async run(input: { command: string }) {
+        return input.command;
+      },
+    });
+    const { registry, approvals } = setup([tool]);
+    const running = registry.run(
+      call('compose', '{"command":"echo hi && ls"}'),
+      new AbortController().signal,
+    );
+    // The request the registry emitted carries the COMPOSED fields verbatim.
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const request = approvals.pending()[0];
+    expect(request?.summary).toBe('compose: run a command');
+    expect(request?.exactAction).toBe('echo hi && ls');
+    approvals.answer(request?.requestId ?? 'missing', 'user', 'approve');
+    const result = await running;
+    expect(result.status).toBe('ok');
+  });
+
+  it('a tool WITHOUT approvalText keeps the old behaviour (regression guard)', async () => {
+    // The pre-seam default: summary = 'Run tool "<name>": <description>',
+    // exactAction = the JSON of the validated input. Pinned so the seam can
+    // never silently change what a plain tool's box shows.
+    const { registry, approvals } = setup([echoTool()]);
+    const running = registry.run(call('echo', '{"text":"hi"}'), new AbortController().signal);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const request = approvals.pending()[0];
+    expect(request?.summary).toBe('Run tool "echo": Echo the given text back');
+    expect(request?.exactAction).toBe(JSON.stringify({ text: 'hi' }, null, 2));
+    approvals.answer(request?.requestId ?? 'missing', 'user', 'approve');
+    await running;
+  });
+});
+
 describe('constants are documented', () => {
   it('the default timeout and output cap are the documented constants', () => {
     expect(TOOL_DEFAULT_TIMEOUT_MS).toBe(5 * 60 * 1000);
