@@ -479,7 +479,7 @@ describe('terminal manager (stage 2c item 1)', () => {
     expect(ptys[0]?.writes).toEqual(['echo ok\n']);
   });
 
-  it('the sudo seam sets the pending flag; the end marker clears it', () => {
+  it('the sudo seam sets the pending flag AND locks input; the end marker clears both (release rule)', () => {
     const { host, ptys } = createFakeHost();
     const sink = createFakeSink();
     const timer = createFakeTimer();
@@ -488,12 +488,86 @@ describe('terminal manager (stage 2c item 1)', () => {
     const created = manager.create('chat-1', '/work');
     if (!created.ok) return;
 
+    // The prompt arrives: the flag is set AND agent input is locked from
+    // this instant (item 3: block agent input while the prompt waits).
     ptys[0]?.emit('[sudo] password for jon: ');
-    expect(manager.list('chat-1')[0]?.sudoPromptPending).toBe(true);
+    const info = manager.list('chat-1')[0];
+    expect(info?.sudoPromptPending).toBe(true);
+    expect(info?.inputLocked).toBe(true);
+    // The lock refuses agent writes while it is held.
+    const blocked = manager.write(created.value.id, 'echo nope\n');
+    expect(blocked.ok).toBe(false);
+    expect(ptys[0]?.writes).toEqual([]);
 
-    // The command ends (the user typed the password): the flag clears.
+    // The command ends (the user typed the password): the documented
+    // release rule (decision 014) clears the flag AND the lock.
     ptys[0]?.emit('\x1b]133;B;0\x07');
-    expect(manager.list('chat-1')[0]?.sudoPromptPending).toBe(false);
+    const after = manager.list('chat-1')[0];
+    expect(after?.sudoPromptPending).toBe(false);
+    expect(after?.inputLocked).toBe(false);
+    // Agent input works again after the release.
+    expect(manager.write(created.value.id, 'echo ok\n').ok).toBe(true);
+    expect(ptys[0]?.writes).toEqual(['echo ok\n']);
+  });
+
+  it('while a password prompt is pending, typed bytes are suppressed from the ring and the event stream (decision 014)', () => {
+    const { host, ptys } = createFakeHost();
+    const sink = createFakeSink();
+    const timer = createFakeTimer();
+    const manager = createManager(host, sink, timer);
+
+    const created = manager.create('chat-1', '/work');
+    if (!created.ok) return;
+
+    // The prompt itself IS captured (the model may see that a prompt is up).
+    ptys[0]?.emit('[sudo] password for jon: ');
+    // The user types the password: the pty echoes it back. The bytes must
+    // be suppressed from the CAPTURE layer — the ring (readSince /
+    // readForModel) and the coalescer (the terminal-output event).
+    ptys[0]?.emit('SENTINEL-PASSWORD-7f3a9c');
+    timer.fire();
+
+    const read = manager.readSince(created.value.id, 0);
+    expect(read.ok).toBe(true);
+    if (!read.ok) return;
+    expect(read.value.data).not.toContain('SENTINEL-PASSWORD-7f3a9c');
+    const modelView = manager.readForModel(created.value.id, 0);
+    expect(modelView.ok).toBe(true);
+    if (!modelView.ok) return;
+    expect(modelView.value.text).not.toContain('SENTINEL-PASSWORD-7f3a9c');
+    for (const event of sink.events('chat-1')) {
+      expect(event.chunk).not.toContain('SENTINEL-PASSWORD-7f3a9c');
+    }
+    // The command ends: the lock releases and normal output flows again.
+    ptys[0]?.emit('\x1b]133;B;0\x07');
+    ptys[0]?.emit('done\n');
+    timer.fire();
+    const after = manager.readSince(created.value.id, 0);
+    expect(after.ok).toBe(true);
+    if (!after.ok) return;
+    expect(after.value.data).toContain('done');
+    expect(after.value.data).not.toContain('SENTINEL-PASSWORD-7f3a9c');
+  });
+
+  it('a normal command is unaffected: no lock, no pause, output flows', () => {
+    const { host, ptys } = createFakeHost();
+    const sink = createFakeSink();
+    const timer = createFakeTimer();
+    const manager = createManager(host, sink, timer);
+
+    const created = manager.create('chat-1', '/work');
+    if (!created.ok) return;
+
+    ptys[0]?.emit('hello\n');
+    timer.fire();
+    const info = manager.list('chat-1')[0];
+    expect(info?.inputLocked).toBe(false);
+    expect(info?.sudoPromptPending).toBe(false);
+    const read = manager.readSince(created.value.id, 0);
+    expect(read.ok).toBe(true);
+    if (!read.ok) return;
+    expect(read.value.data).toBe('hello\n');
+    expect(sink.events('chat-1')).toHaveLength(1);
   });
 
   it('the exit notification records the exit code and flushes', () => {

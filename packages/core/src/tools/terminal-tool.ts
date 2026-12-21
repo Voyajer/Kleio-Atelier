@@ -158,6 +158,9 @@ interface RunWaitOutcome {
   exitCode: number | null;
 }
 
+/** The message the agent receives while a sudo password prompt waits (STAGE-2.md 2c item 3). */
+const WAITING_FOR_PASSWORD_TEXT = 'waiting for the user to enter the password';
+
 /** Clamp a per-call timeout override into the documented bounds. */
 function clampTimeout(requested: number | undefined): number {
   if (requested === undefined) return TERMINAL_RUN_DEFAULT_TIMEOUT_MS;
@@ -182,6 +185,19 @@ function trimModelView(text: string): string {
  * Run the command and wait for the end marker. The wait goes through
  * `ctx.wait` so the stop signal is honoured (ToolContext.wait resolves the
  * cancellation on abort); the manager's own deadline is the run timeout.
+ *
+ * While a sudo password prompt waits (the manager's input lock), the run
+ * returns "waiting for the user to enter the password" instead of the
+ * command's output. The approval-timer PAUSE for the prompt happens in the
+ * manager's detection seam (stage 2c item 3, decision 014): the manager
+ * calls the injected `onSudoPrompt` the moment the prompt is detected —
+ * while the approval request is still PENDING — and the host (agent-service
+ * .ts) pauses the chat's pending terminal approvals there. A pause inside
+ * this run body would be a structural no-op: the run body only starts
+ * AFTER the user answers, and the registry resolves and removes the request
+ * before it does (decision 014's evidence). The wait continues in the
+ * background: when the prompt ends (the end marker releases the lock), the
+ * command's result is returned normally.
  */
 async function runCommand(
   manager: TerminalManager,
@@ -195,11 +211,11 @@ async function runCommand(
   }
   if (info.inputLocked) {
     // The input lock (DESIGN.md addendum "Terminal"): while a sudo password
-    // prompt is pending, agent input is blocked. Item 3 completes the
-    // semantics; the tool refuses with a clear message either way.
-    return refusalText(
-      `terminal ${input.terminalId} input is locked (waiting for the user to enter the password)`,
-    );
+    // prompt is pending, agent input is blocked. The tool reports the exact
+    // text the addendum fixes. The approval timer's pause already happened
+    // in the manager's detection seam (decision 014) — there is nothing
+    // left to pause here (the request was resolved when the user answered).
+    return WAITING_FOR_PASSWORD_TEXT;
   }
   const cursorBefore = info.cursor;
   const written = manager.write(input.terminalId, `${input.command}\n`);
@@ -243,6 +259,20 @@ function readOutput(
   manager: TerminalManager,
   input: Extract<TerminalInput, { action: 'read' }>,
 ): ToolRunResult {
+  const info = manager.info(input.terminalId);
+  if (info === undefined) {
+    return refusalText(`unknown or closed terminal: ${input.terminalId}`);
+  }
+  if (info.inputLocked) {
+    // While a sudo password prompt waits, the read reports the same text
+    // the addendum fixes (STAGE-2.md 2c item 3: "return 'waiting for the
+    // user to enter the password'"). The approval timer's pause already
+    // happened in the manager's detection seam (decision 014). The bytes
+    // behind the lock are suppressed at the capture layer anyway
+    // (manager.ts onData), so no password can ride a read even if the lock
+    // were somehow bypassed.
+    return WAITING_FOR_PASSWORD_TEXT;
+  }
   const view = manager.readForModel(input.terminalId, input.cursor ?? 0);
   if (!view.ok) return refusalText(view.message);
   const text = trimModelView(view.value.text);

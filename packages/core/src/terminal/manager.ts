@@ -114,6 +114,24 @@ export interface TerminalManagerOptions {
   cancelTimer: (handle: CoalesceTimer) => void;
   /** The chat's event sink, used to stamp the output events. */
   sinkFor: (chatId: string) => EventSeqSink;
+  /**
+   * The approval-timer seam for a sudo password prompt (stage 2c item 3,
+   * decision 014): called the moment the sudo detector fires on a chunk —
+   * the same instant the manager sets the pending flag and locks agent
+   * input — and again when the OSC 133 end marker releases both. The host
+   * (agent-service.ts) wires this to the approvals registry: pause the
+   * chat's pending terminal approvals while the prompt waits, resume them
+   * when the prompt ends. OPTIONAL so item 1's tests keep their shape; the
+   * production path always supplies it (see agent-service.ts).
+   *
+   * The callback receives the chat id of the terminal the prompt arrived
+   * on. It is called at DETECTION time — not when the tool next runs —
+   * because the prompt is observed here, in the capture path, and the
+   * approval request is still pending at that moment (the tool's run body
+   * only starts after the user has answered, by which point the request is
+   * already resolved and there is no countdown left to pause).
+   */
+  onSudoPrompt?: (chatId: string, pending: boolean) => void;
 }
 
 /** The event payload the manager emits (the sink stamps identity + seq). */
@@ -282,24 +300,62 @@ export function createTerminalManager(options: TerminalManagerOptions): Terminal
   };
 
   /**
-   * Handle one raw chunk from the pty: ring first (so the cursor is exact),
-   * then the parser, the sudo seam and the coalescer. The ring append and
-   * the coalescer feed see the SAME chunk, so the cursor the event carries is
-   * the position at the end of the bytes the ring holds.
+   * Handle one raw chunk from the pty: the sudo seam FIRST, then the parser
+   * (always), then the ring (so the cursor is exact) and the coalescer. The
+   * ring append and the coalescer feed see the SAME chunk, so the cursor the
+   * event carries is the position at the end of the bytes the ring holds.
+   *
+   * The sudo prompt SUPPRESSION (stage 2c item 3, decision 014): while a
+   * password prompt is pending, the bytes the user types are ECHOED by the
+   * pty's line discipline and would otherwise ride the ring and the
+   * coalescer — every model-visible path (the ring feeds `readSince`/
+   * `readForModel`, the coalescer feeds the terminal-output event). Such
+   * bytes are dropped from the CAPTURE layer BEFORE they are stored, so the
+   * password appears nowhere: not in an event, not in the model's view, not
+   * in history, not in a replay. The TAB keeps working because the pty
+   * itself still carries the bytes to the program that reads them (the
+   * desktop host writes them straight through); only the capture layer is
+   * suppressed. The chunk that DETECTED the prompt is never dropped — the
+   * prompt itself is always captured and shown.
+   *
+   * The parser ALWAYS sees every chunk, even a suppressed one: the OSC 133
+   * end marker is what releases the lock (decision 014's release rule), and
+   * a marker can arrive inside a suppressed chunk. The suppression decision
+   * is made from the flag state AT ARRIVAL (before the parser), so a chunk
+   * carrying both password bytes and an end marker is suppressed (the
+   * password is never stored) while the marker still releases the lock.
+   * Fail-closed: a little legitimate output in the window between the
+   * password and the end marker may be suppressed from the model's view;
+   * a leaked password never is.
    */
   const onData = (terminal: Terminal, chunk: string): void => {
-    // The raw bytes go to the ring (catch-up) — this is what makes the
-    // cursor exact and the replay possible.
-    terminal.ring.append(chunk);
+    // Item 3: the sudo detector sees the chunk BEFORE anything stores it;
+    // the manager records the flag and locks agent input. The chunk is
+    // never stored by the detector (no-leak seam).
+    const promptSeen = noteSudoPrompt(chunk);
+    if (promptSeen) {
+      terminal.sudoPromptPending = true;
+      // The prompt is up: agent input is blocked from this instant (the
+      // lock is what makes `write` refuse), and the approval timer's
+      // countdown pauses through the injected seam (decision 014).
+      terminal.inputLocked = true;
+      options.onSudoPrompt?.(terminal.chatId, true);
+    }
+    // The suppression decision, from the flag state AT ARRIVAL: the prompt
+    // is pending and this chunk is NOT itself a prompt — it is the user's
+    // typing (or the program's echo of it). Such a chunk is dropped from
+    // BOTH capture paths (ring + coalescer) before storing.
+    const suppressed = terminal.sudoPromptPending && !promptSeen;
+    // The parser ALWAYS sees the chunk: an end marker inside a suppressed
+    // chunk is what releases the lock and clears the pending flag.
     const markers = terminal.parser.feed(chunk);
     for (const marker of markers) {
       applyMarker(terminal, marker);
     }
-    // Item 3 seam: the sudo detector sees the chunk; the manager records the
-    // flag. The chunk is never stored by the detector (no-leak seam).
-    if (noteSudoPrompt(chunk)) {
-      terminal.sudoPromptPending = true;
-    }
+    if (suppressed) return;
+    // The raw bytes go to the ring (catch-up) — this is what makes the
+    // cursor exact and the replay possible.
+    terminal.ring.append(chunk);
     const sizeHit = terminal.coalescer.feed(chunk);
     if (sizeHit) {
       flushTerminal(terminal);
@@ -310,10 +366,15 @@ export function createTerminalManager(options: TerminalManagerOptions): Terminal
   const applyMarker = (terminal: Terminal, marker: Osc133Marker): void => {
     if (marker.kind === 'end') {
       terminal.lastExitCode = marker.exitCode ?? 0;
-      // A command ended: a sudo prompt that was pending is over (the user
-      // typed the password, or the command finished). Item 3 clears the flag
-      // through the same seam.
+      // The documented release rule (decision 014): a command ended, so a
+      // sudo prompt that was pending is over — the user typed the password
+      // (or the command finished). Clear the pending flag AND release the
+      // input lock through the same seam, and tell the approval-timer seam
+      // to resume any countdown the pause held.
+      const wasPending = terminal.sudoPromptPending;
       terminal.sudoPromptPending = false;
+      terminal.inputLocked = false;
+      if (wasPending) options.onSudoPrompt?.(terminal.chatId, false);
     }
   };
 

@@ -292,6 +292,26 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
             clearTimeout(handle as ReturnType<typeof setTimeout>);
           },
           sinkFor: (chatId) => sinks.sinkFor(chatId),
+          // Stage 2c item 3 (decision 014): the approval-timer seam. The
+          // manager calls this the moment a sudo prompt is detected on a
+          // terminal's stream — while the chat's tool approvals are still
+          // PENDING (the run body only starts after the user answers, by
+          // which point the request is already resolved and there is no
+          // countdown left to pause). Pause the chat's pending terminal
+          // approvals; resume them when the end marker releases the prompt.
+          // The registry's pauseTimer/resumeTimer are idempotent and never
+          // throw, so a request that is gone by the time the callback runs
+          // is a clean no-op.
+          onSudoPrompt: (chatId, pending) => {
+            for (const request of approvals.pending()) {
+              if (request.chatId !== chatId || request.tool !== 'terminal') continue;
+              if (pending) {
+                approvals.pauseTimer(request.requestId);
+              } else {
+                approvals.resumeTimer(request.requestId);
+              }
+            }
+          },
         })
       : null;
 

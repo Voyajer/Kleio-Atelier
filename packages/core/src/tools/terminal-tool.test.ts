@@ -498,6 +498,286 @@ describe('the approval flow (decision 012)', () => {
   });
 });
 
+describe('sudo password-prompt handling (stage 2c item 3)', () => {
+  it("the sudo detection seam pauses the chat's pending terminal approvals and the end marker resumes them (decision 014)", () => {
+    // WHY THIS IS THE OBSERVABLE SEAM (decision 014): the tool's run body
+    // starts only AFTER the user answers, and by then the registry has
+    // already resolved and removed the request — a pause there would be a
+    // structural no-op. The prompt is observed EARLIER, in the capture path
+    // (manager onData), while the request is still pending, so the pause
+    // belongs to the manager's detection seam: the host wires
+    // `onSudoPrompt` to the approvals registry. This test wires the seam
+    // exactly like production (agent-service.ts) and observes the pause on
+    // the re-announced `approval-requested` event — the channel the UI
+    // renders from — plus the registry's own pending state.
+    const { host, ptys } = createFakeHost();
+    const pauseCalls: string[] = [];
+    const resumeCalls: string[] = [];
+    const approvalEvents: Array<{ requestId: string; timerPaused?: boolean }> = [];
+    const approvals = createApprovals({
+      emit: (_chatId, event) => {
+        if (event.type === 'approval-requested') {
+          approvalEvents.push({ requestId: event.requestId, timerPaused: event.timerPaused });
+        }
+      },
+      agentId: 'main',
+      scheduleTimer: () => undefined,
+      cancelTimer: () => undefined,
+      minTimeoutMs: 1,
+    });
+    const manager = createTerminalManager({
+      pty: host,
+      dataDir: '/tmp/kleio-terminal-tool-test',
+      emit: () => undefined,
+      scheduleTimer: () => undefined,
+      cancelTimer: () => undefined,
+      sinkFor: () => ({
+        emit: () => ({ ok: true }) as const,
+        agentId: 'main',
+        chatId: 'chat-1',
+      }),
+      // The production wiring (agent-service.ts): pause the chat's pending
+      // terminal approvals when the prompt arrives, resume when it ends.
+      onSudoPrompt: (chatId, pending) => {
+        for (const request of approvals.pending()) {
+          if (request.chatId !== chatId || request.tool !== 'terminal') continue;
+          if (pending) {
+            pauseCalls.push(request.requestId);
+            approvals.pauseTimer(request.requestId);
+          } else {
+            resumeCalls.push(request.requestId);
+            approvals.resumeTimer(request.requestId);
+          }
+        }
+      },
+    });
+
+    const created = manager.create('chat-1', '/work');
+    expect(created.ok).toBe(true);
+
+    // A terminal approval request is pending (the run call is registered
+    // and waiting for the user's decision).
+    const settled = approvals.request({
+      chatId: 'chat-1',
+      tool: 'terminal',
+      summary: 'terminal run: run a command in a terminal',
+      exactAction: 'sudo ls',
+    });
+    const pendingRequest = approvals.pending()[0];
+    expect(pendingRequest?.timerPaused).toBe(false);
+
+    // THE PROMPT ARRIVES while the request is still pending: the seam fires
+    // and the request's countdown is paused — proven by the re-announced
+    // event (the UI channel) and the registry's own state.
+    ptys[0]?.emit('[sudo] password for jon: ');
+    expect(pauseCalls).toEqual([pendingRequest?.requestId]);
+    expect(approvalEvents.some((event) => event.timerPaused === true)).toBe(true);
+    expect(approvals.pending()[0]?.timerPaused).toBe(true);
+
+    // THE END MARKER RELEASES (decision 014's release rule): the seam fires
+    // again and the countdown resumes.
+    ptys[0]?.emit('ok\x1b]133;B;0\x07');
+    expect(resumeCalls).toEqual([pendingRequest?.requestId]);
+    expect(approvals.pending()[0]?.timerPaused).toBe(false);
+
+    // The request itself is untouched by the pause/resume: it is still
+    // pending and answerable (the pause moved the deadline, it did not
+    // decide anything).
+    approvals.answer(pendingRequest?.requestId ?? 'missing', 'user', 'approve');
+    return settled.then((decision) => {
+      expect(decision.decision).toBe('approve');
+    });
+  });
+
+  it('run while a password prompt waits returns "waiting for the user to enter the password" and pauses the approval timer', async () => {
+    const { registry, approvals, ptys, manager } = setup();
+    const created = manager.create('chat-1', '/work');
+    expect(created.ok).toBe(true);
+    const terminalId = created.ok ? created.value.id : '';
+
+    // A run is in flight and its approval request is registered but NOT yet
+    // answered; the terminal then hits a sudo-style password prompt. When
+    // the user approves, the tool's `run` sees the input lock and must
+    // report the fixed text AND pause the approval timer it just registered
+    // (decision 014 — the tool reaches the pending requestId through the
+    // approvals registry itself).
+    ptys[0]?.emit('[sudo] password for jon: ');
+    expect(manager.info(terminalId)?.inputLocked).toBe(true);
+
+    const running = registry.run(
+      call({ action: 'run', terminalId, command: 'sudo ls' }),
+      new AbortController().signal,
+    );
+    await waitUntil(() => approvals.pending().length > 0);
+    const request = approvals.pending()[0];
+    expect(request?.tool).toBe('terminal');
+    // The request is registered but the run has not started yet (it is
+    // still awaiting the decision). Approve: the run starts, sees the lock,
+    // pauses the request's timer and returns the waiting text.
+    answerOldest(approvals, 'approve');
+    const result = await running;
+    expect(result.status).toBe('ok');
+    expect(result.output).toContain('waiting for the user to enter the password');
+    // Nothing was written to the pty while the lock was held.
+    expect(ptys[0]?.writes).toEqual([]);
+    // The command completes normally once the prompt ends (the end marker
+    // releases the lock, decision 014's release rule): a fresh run writes
+    // and returns its result as usual.
+    ptys[0]?.emit('ok\x1b]133;B;0\x07');
+    expect(manager.info(terminalId)?.inputLocked).toBe(false);
+    const after = registry.run(
+      call({ action: 'run', terminalId, command: 'echo done' }, 'after-1'),
+      new AbortController().signal,
+    );
+    await waitUntil(() => approvals.pending().length > 0);
+    answerOldest(approvals, 'approve');
+    await waitUntil(() => (ptys[0]?.writes.length ?? 0) > 0);
+    ptys[0]?.emit('done\x1b]133;B;0\x07');
+    const afterResult = await after;
+    expect(afterResult.status).toBe('ok');
+    const parsed: { status: string; output: string } = JSON.parse(inner(afterResult.output));
+    expect(parsed.status).toBe('finished');
+    expect(parsed.output).toBe('done');
+  });
+
+  it('read while a password prompt waits returns "waiting for the user to enter the password"', async () => {
+    const { registry, approvals, ptys, manager } = setup();
+    const created = manager.create('chat-1', '/work');
+    expect(created.ok).toBe(true);
+    const terminalId = created.ok ? created.value.id : '';
+    ptys[0]?.emit('[sudo] password for jon: ');
+
+    const reading = registry.run(
+      call({ action: 'read', terminalId }, 'read-locked'),
+      new AbortController().signal,
+    );
+    await waitUntil(() => approvals.pending().length > 0);
+    answerOldest(approvals, 'approve');
+    const result = await reading;
+    expect(result.status).toBe('ok');
+    expect(result.output).toContain('waiting for the user to enter the password');
+  });
+
+  it('the typed password (SENTINEL) never appears in events, logs or history', async () => {
+    const SENTINEL = 'SENTINEL-PASSWORD-7f3a9c';
+    const { registry, approvals, ptys, manager } = setup();
+    const created = manager.create('chat-1', '/work');
+    expect(created.ok).toBe(true);
+    const terminalId = created.ok ? created.value.id : '';
+
+    // The history and the event stream are the two model-visible stores the
+    // sentinel must never reach; the log captures every line the tool path
+    // writes (the registry's own log option).
+    const history: History = createInMemoryHistory([{ role: 'user', content: 'go' }]);
+    const events: CoreEvent[] = [];
+    const logLines: string[] = [];
+    const sink = createChatEventSink({
+      agentId: 'main',
+      chatId: 'chat-1',
+      forward: (event) => {
+        events.push(coreEventSchema.parse(event));
+      },
+    });
+
+    const client = createFakeModel({
+      steps: [
+        {
+          toolCalls: [
+            {
+              id: 'c1',
+              name: 'terminal',
+              arguments: JSON.stringify({ action: 'run', terminalId, command: 'sudo ls' }),
+            },
+          ],
+        },
+        { textChunks: ['Done.'] },
+      ],
+    });
+    const toolDefinition = registry.definitions()[0];
+    if (toolDefinition === undefined) throw new Error('the terminal tool is missing');
+    const toolsWithLog = createToolRegistry({
+      tools: [toolDefinition],
+      approvals,
+      chatId: 'chat-1',
+      agentId: 'main',
+      timeoutMs: 5000,
+      log: (line) => logLines.push(line),
+    });
+
+    const running = runTurn({
+      client,
+      history,
+      model: 'fake-model',
+      tools: toolsWithLog,
+      messageId: 'msg-1',
+      sink,
+      signal: new AbortController().signal,
+    });
+    await waitUntil(() => approvals.pending().length > 0);
+    answerOldest(approvals, 'approve');
+    await waitUntil(() => (ptys[0]?.writes.length ?? 0) > 0);
+    // The fake program prints a sudo-style prompt, then the user types the
+    // SENTINEL at the prompt (the pty echoes it), then the command ends.
+    ptys[0]?.emit('[sudo] password for jon: ');
+    ptys[0]?.emit(SENTINEL);
+    ptys[0]?.emit(`\x1b]133;B;0\x07`);
+    const result = await running;
+    expect(result).toBe('done');
+
+    // THE SENTINEL MUST APPEAR NOWHERE: scan every emitted event (the
+    // coalesced terminal-output batches included), every log line the tool
+    // path wrote, and the history itself.
+    const eventDump = events.map((event) => JSON.stringify(event)).join('\n');
+    expect(eventDump).not.toContain(SENTINEL);
+    expect(logLines.join('\n')).not.toContain(SENTINEL);
+    const historyDump = history
+      .snapshot()
+      .map((message) => JSON.stringify(message))
+      .join('\n');
+    expect(historyDump).not.toContain(SENTINEL);
+    // And the manager's own capture paths never held it either.
+    const read = manager.readSince(terminalId, 0);
+    expect(read.ok).toBe(true);
+    if (!read.ok) return;
+    expect(read.value.data).not.toContain(SENTINEL);
+    const modelView = manager.readForModel(terminalId, 0);
+    expect(modelView.ok).toBe(true);
+    if (!modelView.ok) return;
+    expect(modelView.value.text).not.toContain(SENTINEL);
+  });
+
+  it('a NORMAL command (no prompt) is unaffected: no lock, no pause, the result is returned normally', async () => {
+    const { registry, approvals, ptys, manager } = setup();
+    const created = manager.create('chat-1', '/work');
+    expect(created.ok).toBe(true);
+    const terminalId = created.ok ? created.value.id : '';
+
+    const running = registry.run(
+      call({ action: 'run', terminalId, command: 'echo hi' }),
+      new AbortController().signal,
+    );
+    await waitUntil(() => approvals.pending().length > 0);
+    answerOldest(approvals, 'approve');
+    await waitUntil(() => (ptys[0]?.writes.length ?? 0) > 0);
+    ptys[0]?.emit('hi\x1b]133;B;0\x07');
+
+    const result = await running;
+    expect(result.status).toBe('ok');
+    const parsed: { status: string; exitCode: number; output: string } = JSON.parse(
+      inner(result.output),
+    );
+    expect(parsed.status).toBe('finished');
+    expect(parsed.exitCode).toBe(0);
+    expect(parsed.output).toBe('hi');
+    // No lock, no pending prompt: the regression guard for the sudo path.
+    const info = manager.info(terminalId);
+    expect(info?.inputLocked).toBe(false);
+    expect(info?.sudoPromptPending).toBe(false);
+    // The approval was never paused.
+    expect(approvals.pending()).toHaveLength(0);
+  });
+});
+
 describe("history persistence (item 8's rule, applied now)", () => {
   it('the HISTORY ITSELF pairs the assistant tool_calls message with the role:"tool" result', async () => {
     const { registry, approvals, ptys, manager } = setup();

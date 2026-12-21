@@ -2502,3 +2502,61 @@ for one error path, which is now fixed.
   - `pnpm run check` green (typecheck, biome with only the pre-existing
     `tools.run()` complexity warning 48, all tests). **Nothing pushed.**
     **Items 3–9 of Part 2c are NOT started.**
+
+- Step 2c-item3 (2026-12-20): **STAGE-2.md Part 2c item 3 ONLY** — sudo
+  password-prompt handling. Items 4–9 are NOT started.
+  - **Decision 014** (`docs/decisions/014-sudo-password-prompt-handling.md`):
+    (a) suppression happens at the CAPTURE layer, pre-store, in the manager's
+    `onData` — typed bytes during a pending prompt are dropped BEFORE
+    `ring.append`/`coalescer.feed`, so the ring, the event stream, logs and
+    history can never hold the password (fail-closed; the pty is untouched,
+    the tab keeps working); (b) the approval-timer pause lives at DETECTION
+    time, not in the tool — the manager calls an injected `onSudoPrompt(chatId,
+    pending)` seam the moment the prompt is detected (while the request is
+    still PENDING) and again on release; the host wires it to
+    `approvals.pauseTimer`/`resumeTimer`. A pause inside the tool's run body
+    would be a structural NO-OP (the registry resolves and removes the request
+    before the run body executes — verified in tools.ts/approvals.ts);
+    (c) the requestId seam: the registry has no per-call handle, so a pending
+    request is found through `approvals.pending()` filtered by `chatId` +
+    `tool` (read-only); (d) the RELEASE RULE: the OSC 133 end marker is the
+    only release — it clears `sudoPromptPending` AND `inputLocked` and fires
+    the resume; a timeout would unlock while the password may still be
+    pending, an explicit unlock would give the agent a self-release path;
+    (e) the IDLE-TIMER FINDING (verified, not assumed): the only idle timer
+    in the codebase is the model-stream idle timeout (openai-client.ts
+    `readSseStream`), which bounds silence on an OPEN SSE stream only; during
+    a tool phase no stream is open, so there is NO idle timer to pause — the
+    approval-timer pause is the one that matters and IS implemented.
+  - **Detection** (`sudo.ts`): the stub's patterns are unchanged
+    (`[sudo] password`, `password for `); `noteSudoPrompt(chunk)` returns
+    whether the chunk IS a prompt and never stores it (no-leak seam).
+  - **Manager** (`manager.ts`): on detection `sudoPromptPending` AND
+    `inputLocked` are set and `onSudoPrompt(chatId, true)` fires; the
+    suppression decision is made from the flag state AT ARRIVAL (the parser
+    ALWAYS sees the chunk — an end marker inside a suppressed chunk still
+    releases); `applyMarker`'s `end` clears both flags and fires
+    `onSudoPrompt(chatId, false)` (decision 014's release rule). The new
+    `onSudoPrompt` option is OPTIONAL (item 1's tests keep their shape).
+  - **Tool** (`terminal-tool.ts`): `run`/`read` see `inputLocked` and return
+    the fixed text "waiting for the user to enter the password"; agent writes
+    are refused by the manager's lock (item 1's seam). The tool does NOT
+    attempt its own pause (structural no-op, decision 014(b)).
+  - **Wiring** (`agent-service.ts`): the manager is built with `onSudoPrompt`
+    wired to the approvals registry — pause the chat's pending `terminal`
+    approvals on detection, resume on release.
+  - **Tests.** `manager.test.ts`: the sudo seam sets flag+lock and the end
+    marker clears both (release rule); typed bytes are suppressed from the
+    ring AND the event stream (SENTINEL-PASSWORD-7f3a9c); a normal command is
+    unaffected. `terminal-tool.test.ts`: the detection seam pauses the chat's
+    pending terminal approvals and the end marker resumes them (observed on
+    the re-announced `approval-requested` event — the UI channel — and the
+    registry's own state); run/read while locked return the fixed text and
+    nothing is written to the pty; THE SENTINEL TEST — a unique string typed
+    at a fake prompt is scanned for in EVERY emitted event, every log line
+    (the registry's `log` option), the history itself (`history.snapshot()`),
+    `readSince` and `readForModel` — absent everywhere; a normal command is
+    unaffected (regression guard). All with the fake PtyHost, no real sudo.
+  - `pnpm run check` green (typecheck, biome with only the pre-existing
+    `tools.run()` complexity warning 48, all tests). **Nothing pushed.**
+    **Items 4–9 of Part 2c are NOT started.**
