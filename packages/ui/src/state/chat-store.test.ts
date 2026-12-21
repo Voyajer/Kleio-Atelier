@@ -1324,3 +1324,332 @@ describe('ChatStore tool calls (stage 2b item 5)', () => {
     expect(store.getState().toolCalls).toEqual([]);
   });
 });
+
+/**
+ * Stage 2c item 4 (decision 016): the terminal tab surface — tab discovery
+ * through events, catch-up through the ring-buffer command path, and the
+ * no-leak guarantee for typed input (decision 013).
+ *
+ * The event-channel store here is the same construction the approval tests
+ * use: a connection the test can push raw core events through, because the
+ * scripted fake only emits replies. The list/read/resize commands go through
+ * a fake that DOES answer them (the extended `createFakeConnection`).
+ */
+describe('ChatStore terminal tabs (stage 2c item 4)', () => {
+  /** A store over a connection the test can push raw core events through. */
+  function storeWithEventSink(): {
+    store: ChatStore;
+    sent: Command[];
+    emit: (event: CoreEvent) => void;
+  } {
+    const sent: Command[] = [];
+    const listeners = new Set<(event: CoreEvent) => void>();
+    const connection = {
+      ready: true,
+      sent,
+      send: async (command: Command): Promise<CommandResult> => {
+        sent.push(command);
+        return { ok: true };
+      },
+      onEvent: (listener: (event: CoreEvent) => void): (() => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, ids);
+    store.attach();
+    return {
+      store,
+      sent,
+      emit: (event: CoreEvent): void => {
+        for (const listener of listeners) listener(event);
+      },
+    };
+  }
+
+  const created = (
+    over: Partial<Extract<CoreEvent, { type: 'terminal-created' }>> = {},
+  ): CoreEvent => ({
+    type: 'terminal-created',
+    agentId: 'main',
+    chatId: 'chat-1',
+    seq: 0,
+    terminalId: 'term-1',
+    cwd: '/home/jon/work',
+    cursor: 0,
+    ...over,
+  });
+
+  const closed = (
+    over: Partial<Extract<CoreEvent, { type: 'terminal-closed' }>> = {},
+  ): CoreEvent => ({
+    type: 'terminal-closed',
+    agentId: 'main',
+    chatId: 'chat-1',
+    seq: 0,
+    terminalId: 'term-1',
+    ...over,
+  });
+
+  const output = (
+    over: Partial<Extract<CoreEvent, { type: 'terminal-output' }>> = {},
+  ): CoreEvent => ({
+    type: 'terminal-output',
+    agentId: 'main',
+    chatId: 'chat-1',
+    seq: 0,
+    terminalId: 'term-1',
+    cursor: 12,
+    chunk: '$ ls\r\n',
+    truncated: false,
+    ...over,
+  });
+
+  it('terminal-created appends a tab and the first becomes the active one', () => {
+    const { store, emit } = storeWithEventSink();
+
+    emit(created());
+    expect(store.getState().terminals.map((tab) => tab.terminalId)).toEqual(['term-1']);
+    expect(store.getState().activeTerminalId).toBe('term-1');
+
+    // A second terminal does NOT steal the selection: the UI owns it.
+    emit(created({ terminalId: 'term-2', cwd: '/tmp', cursor: 0 }));
+    expect(store.getState().terminals.map((tab) => tab.terminalId)).toEqual(['term-1', 'term-2']);
+    expect(store.getState().activeTerminalId).toBe('term-1');
+  });
+
+  it('a duplicate terminal-created announcement does not create a second tab', () => {
+    const { store, emit } = storeWithEventSink();
+
+    emit(created());
+    emit(created({ cwd: '/somewhere-else', cursor: 40 }));
+
+    expect(store.getState().terminals).toHaveLength(1);
+    // The first announcement's identity stays: a re-list racing the event
+    // must not reset the tab.
+    expect(store.getState().terminals[0]?.cwd).toBe('/home/jon/work');
+  });
+
+  it('terminal-closed drops the tab and reselects when the active one closed', () => {
+    const { store, emit } = storeWithEventSink();
+    emit(created());
+    emit(created({ terminalId: 'term-2', cwd: '/tmp', cursor: 0 }));
+    store.setActiveTerminal('term-2');
+
+    emit(closed({ terminalId: 'term-2' }));
+    expect(store.getState().terminals.map((tab) => tab.terminalId)).toEqual(['term-1']);
+    // The closed tab WAS active: the selection moves to the first survivor,
+    // never to a zombie.
+    expect(store.getState().activeTerminalId).toBe('term-1');
+
+    emit(closed({ terminalId: 'term-1' }));
+    expect(store.getState().terminals).toEqual([]);
+    expect(store.getState().activeTerminalId).toBeUndefined();
+  });
+
+  it('terminal-output moves the cursor and feeds the render batch', () => {
+    const { store, emit } = storeWithEventSink();
+    emit(created());
+    const batches: { terminalId: string; chunks: string[]; truncated: boolean }[] = [];
+    store.onTerminalOutput((batch) => batches.push(batch));
+
+    emit(output());
+    expect(store.getState().terminals[0]?.cursor).toBe(12);
+    expect(batches).toEqual([{ terminalId: 'term-1', chunks: ['$ ls\r\n'], truncated: false }]);
+  });
+
+  it('a truncated terminal-output marks the honest gap and queues NO chunk', () => {
+    const { store, emit } = storeWithEventSink();
+    emit(created());
+    const batches: { terminalId: string; chunks: string[]; truncated: boolean }[] = [];
+    store.onTerminalOutput((batch) => batches.push(batch));
+
+    emit(output({ cursor: 99, truncated: true, chunk: '' }));
+    // The rendered cursor jumps to the event's cursor; no chunk is queued
+    // (the bytes before it are gone and pretending otherwise would be a lie).
+    expect(store.getState().terminals[0]?.cursor).toBe(99);
+    expect(store.getState().terminals[0]?.truncated).toBe(true);
+    expect(batches).toEqual([]);
+  });
+
+  it('typed input travels on the terminal-input command and is KEPT NOWHERE (decision 013)', async () => {
+    const { connection, store } = setup();
+    connection.setTerminals(ids.chatId, [
+      { id: 'term-1', cwd: '/home/jon/work', running: true, lastExitCode: null },
+    ]);
+
+    // The sentinel: a password-shaped string that must not appear anywhere in
+    // the store state, in any event, or in any history entry.
+    const sentinel = 'SENTINEL-PASSWORD-7f3a9c';
+    const result = await store.sendTerminalInput('term-1', sentinel);
+    expect(result.ok).toBe(true);
+
+    // The command carries it (that is the ONLY place it travels)...
+    const inputCommand = connection.sent.find(
+      (command): command is Extract<Command, { type: 'terminal-input' }> =>
+        command.type === 'terminal-input',
+    );
+    expect(inputCommand?.text).toBe(sentinel);
+
+    // ...and nothing else does: no state field, no event, no history.
+    const stateJson = JSON.stringify(store.getState());
+    expect(stateJson).not.toContain(sentinel);
+    // The command list itself holds the command (unavoidable — it IS the
+    // channel), but no event was ever emitted with the sentinel...
+    const eventsJson = JSON.stringify(connection.sent.filter((c) => c.type !== 'terminal-input'));
+    expect(eventsJson).not.toContain(sentinel);
+    // ...and the store's own state is clean (the assertion above).
+    expect(store.getState().messages).toEqual([]);
+  });
+
+  it('sendTerminalInput refuses an empty string locally, without sending', async () => {
+    const { connection, store } = setup();
+    const result = await store.sendTerminalInput('term-1', '');
+    expect(result.ok).toBe(false);
+    expect(connection.sent.some((command) => command.type === 'terminal-input')).toBe(false);
+  });
+
+  it('listTerminals applies the core list; an empty chat is an empty list', async () => {
+    const { store } = setup();
+    expect(store.getState().terminals).toEqual([]);
+    await store.listTerminals();
+    expect(store.getState().terminals).toEqual([]);
+  });
+
+  it('listTerminals keeps the active tab when it still exists, else selects the first', async () => {
+    const { connection, store } = setup();
+    connection.setTerminals(ids.chatId, [
+      { id: 'term-1', cwd: '/home/jon/work', running: true, lastExitCode: null },
+      { id: 'term-2', cwd: '/tmp', running: true, lastExitCode: null },
+    ]);
+    await store.listTerminals();
+    expect(store.getState().activeTerminalId).toBe('term-1');
+
+    // The active tab survives a re-list...
+    store.setActiveTerminal('term-2');
+    await store.listTerminals();
+    expect(store.getState().activeTerminalId).toBe('term-2');
+
+    // ...but not one the core no longer holds.
+    connection.setTerminals(ids.chatId, [
+      { id: 'term-3', cwd: '/var', running: true, lastExitCode: null },
+    ]);
+    await store.listTerminals();
+    expect(store.getState().activeTerminalId).toBe('term-3');
+  });
+
+  it('readTerminal replays the ring since the tab cursor and moves the render cursor', async () => {
+    // A store over a connection that answers BOTH the terminal commands and
+    // the event channel: the tab enters through `terminal-created` (cursor 0,
+    // the late-tab position) while the fake's ring already holds bytes.
+    const sent: Command[] = [];
+    const listeners = new Set<(event: CoreEvent) => void>();
+    const connection = {
+      ready: true,
+      sent,
+      send: async (command: Command): Promise<CommandResult> => {
+        sent.push(command);
+        if (command.type === 'terminal-read' && command.terminalId === 'term-1') {
+          // A scripted ring: the bytes since the tab's cursor, with the
+          // current cursor. The first read (cursor 0) replays the whole ring;
+          // the second (cursor 15) finds nothing new.
+          const data = command.cursor === 0 ? 'first\r\nsecond\r\n' : '';
+          return { ok: true, data, cursor: 15, truncated: false };
+        }
+        return { ok: true };
+      },
+      onEvent: (listener: (event: CoreEvent) => void): (() => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, ids);
+    store.attach();
+
+    const batches: { terminalId: string; chunks: string[]; truncated: boolean }[] = [];
+    store.onTerminalOutput((batch) => batches.push(batch));
+
+    // The late tab enters the strip with cursor 0 — the position a tab that
+    // never rendered starts at (decision 013/016).
+    for (const listener of listeners) {
+      listener({
+        type: 'terminal-created',
+        agentId: 'main',
+        chatId: 'chat-1',
+        seq: 0,
+        terminalId: 'term-1',
+        cwd: '/home/jon/work',
+        cursor: 0,
+      });
+    }
+    expect(store.getState().terminals[0]?.cursor).toBe(0);
+
+    // The read asks for what comes after the tab's cursor (0): the whole ring.
+    await store.readTerminal('term-1');
+    expect(store.getState().terminals[0]?.cursor).toBe(15);
+    expect(batches).toEqual([
+      { terminalId: 'term-1', chunks: ['first\r\nsecond\r\n'], truncated: false },
+    ]);
+
+    // The read command carried the tab's cursor — the catch-up position.
+    const read = sent.find(
+      (command): command is Extract<Command, { type: 'terminal-read' }> =>
+        command.type === 'terminal-read',
+    );
+    expect(read?.cursor).toBe(0);
+
+    // A second read asks for what comes next — nothing new, no batch.
+    batches.length = 0;
+    await store.readTerminal('term-1');
+    expect(batches).toEqual([]);
+  });
+
+  it('readTerminal reports the honest gap: truncated replays mark the tab', async () => {
+    const { connection, store } = setup();
+    connection.setTerminals(ids.chatId, [
+      {
+        id: 'term-1',
+        cwd: '/home/jon/work',
+        running: true,
+        lastExitCode: null,
+        output: 'tail\r\n',
+        truncated: true,
+      },
+    ]);
+    await store.listTerminals();
+
+    await store.readTerminal('term-1');
+    expect(store.getState().terminals[0]?.truncated).toBe(true);
+  });
+
+  it('resizeTerminal sends the command; the UI never touches a pty', async () => {
+    const { connection, store } = setup();
+    await store.resizeTerminal('term-1', 120, 30);
+    const resize = connection.sent.find(
+      (command): command is Extract<Command, { type: 'terminal-resize' }> =>
+        command.type === 'terminal-resize',
+    );
+    expect(resize).toMatchObject({ terminalId: 'term-1', cols: 120, rows: 30 });
+  });
+
+  it('a failed terminal command surfaces the error like any command', async () => {
+    const { store } = setup();
+    // The fake answers an unknown terminal with an error result.
+    const result = await store.readTerminal('ghost');
+    expect(result.ok).toBe(false);
+    expect(store.getState().error?.code).toBe('invalid-command');
+  });
+
+  it('reset keeps the terminals: shells outlive a chat reset (DESIGN.md addendum)', () => {
+    const { store, emit } = storeWithEventSink();
+    emit(created());
+
+    store.reset();
+    expect(store.getState().messages).toEqual([]);
+    expect(store.getState().terminals).toHaveLength(1);
+  });
+});

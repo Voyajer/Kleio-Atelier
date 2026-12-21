@@ -1992,8 +1992,7 @@ describe('terminal tab commands (stage 2c item 4)', () => {
   function createService(host: PtyHost, events: CoreEvent[]) {
     return createAgentService({
       emit: (event) => events.push(event),
-      createClient: () =>
-        createFakeModel({ steps: [{ textChunks: ['ok'] }] }),
+      createClient: () => createFakeModel({ steps: [{ textChunks: ['ok'] }] }),
       agentId: 'main',
       pty: host,
       dataDir: '/tmp/kleio-terminal-tab-test',
@@ -2049,7 +2048,10 @@ describe('terminal tab commands (stage 2c item 4)', () => {
     expect(listed.ok).toBe(true);
     if (!('terminals' in listed)) throw new Error('unreachable');
     expect(listed.terminals).toHaveLength(1);
-    expect(listed.terminals[0]).toMatchObject({ id: 'term-1', cwd: '/tmp/kleio-terminal-tab-test' });
+    expect(listed.terminals[0]).toMatchObject({
+      id: 'term-1',
+      cwd: '/tmp/kleio-terminal-tab-test',
+    });
   });
 
   it('terminal-read returns the ring bytes since a cursor, with truncation honesty', async () => {

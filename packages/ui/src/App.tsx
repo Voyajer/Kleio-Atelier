@@ -5,6 +5,7 @@ import type { ConnectionConfig } from '@kleio/protocol';
 import { ChatView } from './features/chat/ChatView.js';
 import { SettingsForm } from './features/settings/SettingsForm.js';
 import { readSecretBackend, secretBackendWarning } from './features/settings/secret-backend.js';
+import { TerminalView } from './features/terminal/TerminalView.js';
 import type { ChatStore, ChatStoreState } from './state/chat-store.js';
 
 export interface AppProps {
@@ -18,6 +19,7 @@ export interface AppProps {
 export function App({ store }: AppProps): React.ReactNode {
   const [state, setState] = useState<ChatStoreState>(() => store.getState());
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [terminalOpen, setTerminalOpen] = useState(false);
   const [hasApiKey, setHasApiKey] = useState(false);
   const [secretWarning, setSecretWarning] = useState<string | undefined>(undefined);
 
@@ -25,6 +27,9 @@ export function App({ store }: AppProps): React.ReactNode {
     store.attach();
     const unsubscribe = store.subscribe(setState);
     void store.load();
+    // Terminal tab discovery (decision 016): a window that opens late lists
+    // the terminals that already exist; the lifecycle events cover the rest.
+    void store.listTerminals();
     void store.hasApiKey().then(setHasApiKey);
     // The bridge reply is UNTRUSTED input (stage 1.6 item 8): the desktop shell
     // sends JSON, but a store with no bridge returns the plain string
@@ -64,19 +69,23 @@ export function App({ store }: AppProps): React.ReactNode {
 
   return (
     <main className="app">
-      <ChatView
-        state={state}
-        onSend={(text) => void store.send(text)}
-        onRetry={() => void store.retry()}
-        onStop={() => void store.stop()}
-        onOpenSettings={() => setSettingsOpen(true)}
-        onAnswerApproval={(requestId, decision, note) =>
-          void store.answerApproval(requestId, decision, note)
-        }
-        onUpdateApprovalNote={(requestId, note) => store.updateApprovalNote(requestId, note)}
-        onPauseApprovalTimer={(requestId) => void store.pauseApprovalTimer(requestId)}
-        onResumeApprovalTimer={(requestId) => void store.resumeApprovalTimer(requestId)}
-      />
+      <div className="app-main-row">
+        <ChatView
+          state={state}
+          onSend={(text) => void store.send(text)}
+          onRetry={() => void store.retry()}
+          onStop={() => void store.stop()}
+          onOpenSettings={() => setSettingsOpen(true)}
+          onOpenTerminal={() => setTerminalOpen((open) => !open)}
+          onAnswerApproval={(requestId, decision, note) =>
+            void store.answerApproval(requestId, decision, note)
+          }
+          onUpdateApprovalNote={(requestId, note) => store.updateApprovalNote(requestId, note)}
+          onPauseApprovalTimer={(requestId) => void store.pauseApprovalTimer(requestId)}
+          onResumeApprovalTimer={(requestId) => void store.resumeApprovalTimer(requestId)}
+        />
+        {terminalOpen && <TerminalView store={store} state={state} />}
+      </div>
       {settingsOpen && (
         <SettingsForm
           config={state.config}

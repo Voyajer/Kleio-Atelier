@@ -2560,3 +2560,82 @@ for one error path, which is now fixed.
   - `pnpm run check` green (typecheck, biome with only the pre-existing
     `tools.run()` complexity warning 48, all tests). **Nothing pushed.**
     **Items 4–9 of Part 2c are NOT started.**
+- Step 2c-item4 (2026-12-20): **STAGE-2.md Part 2c item 4 ONLY** — the
+  Terminal tab with xterm.js under the renderer CSP. Items 5–9 are NOT
+  started.
+  - **Decision 016** (`docs/decisions/016-terminal-tab-and-xterm.md`):
+    (a) tabs are DISCOVERED through `terminal-created`/`terminal-closed`
+    events (the manager's new OPTIONAL `onLifecycle` seam, wired to the
+    chat's sink; `create()` announces after spawn, `kill()` after teardown,
+    a refused create announces NOTHING — no zombie tab) and RECONCILED
+    through the `terminal-list` command (a window that opens late lists what
+    exists; an empty chat is an empty list, not an error); (b) the late-tab
+    catch-up rides decision 013's cursor path: `terminal-read`
+    (`{terminalId, cursor}`) → `{ok, data, cursor, truncated}`, and a
+    `truncated` result marks the honest gap (the pane re-renders from
+    scratch, never pretending the dropped bytes are there); (c)
+    `terminal-resize` (`{terminalId, cols, rows}`) reaches the pty — the UI
+    never touches a pty itself; (d) xterm = `@xterm/xterm` 6.0.0 +
+    `@xterm/addon-fit` 0.11.0 (the old `xterm` package is deprecated;
+    `@xterm/xterm` is the maintained successor); (e) the CSP meta tag stays
+    UNCHANGED — xterm core is eval-free, the CSS is BUNDLED (the import in
+    `TerminalPane.tsx`, never a CDN link or runtime injection), the DOM
+    renderer is the default (no webgl/canvas addon, so no worker-src/wasm);
+    (f) the first tab surface is a MINIMAL strip (`TerminalTabs.tsx`), NOT
+    dockview — the workspace is a later stage.
+  - **Protocol** (`packages/protocol`): `terminal-created`/`terminal-closed`
+    events; `terminal-list`/`terminal-read`/`terminal-resize` commands;
+    `terminalInfoSchema`/`terminalListResultSchema`/
+    `terminalReadResultSchema` results, inserted BEFORE `okResultSchema`
+    (the bugfix-5 most-specific-first rule). 12 new protocol tests
+    (parse/pin/reject, key-pinning with stray-key stripping, the
+    okResult-branch guard, no-typed-input checks on the new events).
+  - **Core** (`packages/core`): the manager's `onLifecycle` seam (optional,
+    item 1's tests keep their shape); `agent-service.ts` gains
+    `handleTerminalList`/`handleTerminalRead`/`handleTerminalResize` and
+    wires the lifecycle events to the chat's sink. Tests: lifecycle events
+    (created announced with cursor 0, closed announced, a refused create
+    announces nothing, lifecycle events carry no typed input — sentinel
+    `SENTINEL-PASSWORD-7f3a9c`); the tab commands (list empty + populated,
+    read cursor/data/truncated + empty + unknown error, resize reaches the
+    pty + unknown error, terminal-created announced on tool open).
+  - **UI** (`packages/ui`): `TerminalView`/`TerminalTabs`/`TerminalPane`
+    (the pane: xterm + fit addon, `onData` → `sendTerminalInput`, the
+    `onTerminalOutput` render feed, `onResize` → `resizeTerminal`, mount →
+    `readTerminal` catch-up, window resize → fit); `terminal-state.ts`
+    (pure folds: `applyTerminalList`/`applyTerminalOutput`/
+    `applyTerminalCreated`/`applyTerminalClosed`); the store gains
+    `terminals`/`activeTerminalId`, the best-effort `onTerminalOutput` feed
+    (decision 013's "never delay chat events"), `listTerminals`/
+    `setActiveTerminal`/`sendTerminalInput`/`resizeTerminal`/`readTerminal`,
+    and `reset()` deliberately keeps the terminals (shells outlive a chat
+    reset). `App.tsx` gains a Terminal toggle beside Settings and lists the
+    terminals on mount. The fake connection gains terminal-list/read/resize/
+    input handling + `announceTerminalCreated`/`announceTerminalClosed`/
+    `setTerminals`.
+  - **Styles** (`apps/desktop/src/renderer/styles.css`): `.app-main-row`,
+    `.terminal-view`, `.terminal-tabs`, `.terminal-tab` (+ `-active`,
+    `-label`, `-sudo`, `-closed`), `.terminal-pane` — the house
+    `flex: 1` + `min-height: 0` + `overflow` pattern; the pane CLIPS (xterm
+    owns the viewport).
+  - **Tests.** `chat-store.test.ts` (14 new): created/closed lifecycle,
+    cursor + truncated folds, the SENTINEL TEST at the UI level (typed input
+    travels on the command and is KEPT NOWHERE — the state JSON carries no
+    sentinel), empty-input refusal, list adoption + active-tab rules,
+    readTerminal catch-up (the scripted ring: cursor 0 replays the whole
+    ring; a second read finds nothing), resize command, failed-command
+    surfacing, reset keeps the terminals. `terminal-tabs.test.tsx` (10):
+    the strip renders one tab per terminal with the active marked, click
+    selects, the sudo lock marker (decision 014), the closed marker, no
+    zombie on terminal-closed; the pane wiring with xterm STUBBED (the
+    container, the catch-up read, typed input → the command and nowhere in
+    state, output written / truncated queues nothing, resize → the command)
+    — jsdom cannot verify real xterm rendering (item 9); the honest limits
+    are recorded in the file. `terminal-layout.test.ts` (7): the workspace
+    layout contract both directions (the stage 1.6 item 5 divergence lesson)
+    - the CSP-sanity assertions (the meta tag is exactly the stage-1
+      baseline; no external link/script in the shell).
+  - `pnpm run typecheck` green; `pnpm exec biome check` on touched files
+    green; targeted vitest green; FULL `pnpm run check` green (only the
+    pre-existing `tools.run()` complexity warning 48); `pnpm run build`
+    green. **Nothing pushed.** **Items 5–9 of Part 2c are NOT started.**

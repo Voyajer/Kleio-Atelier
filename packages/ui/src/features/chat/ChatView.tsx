@@ -11,6 +11,8 @@ export interface ChatViewProps {
   onRetry: () => void;
   onStop: () => void;
   onOpenSettings: () => void;
+  /** Stage 2c item 4: toggle the terminal workspace beside the chat. */
+  onOpenTerminal: () => void;
   /** Stage 2a: answer a pending approval request. */
   onAnswerApproval: (
     requestId: string,
@@ -181,6 +183,7 @@ export function ChatView({
   onRetry,
   onStop,
   onOpenSettings,
+  onOpenTerminal,
   onAnswerApproval,
   onUpdateApprovalNote,
   onPauseApprovalTimer,
@@ -236,6 +239,12 @@ export function ChatView({
         <UsageLine usage={state.lastUsage} />
         <button type="button" onClick={onOpenSettings}>
           Settings
+        </button>
+        {/* Stage 2c item 4 (decision 016): toggle the terminal workspace beside
+            the chat. The workspace shows itself only when the chat has terminals
+            — an empty strip is the honest state, not an error. */}
+        <button type="button" onClick={onOpenTerminal}>
+          Terminal
         </button>
       </header>
 

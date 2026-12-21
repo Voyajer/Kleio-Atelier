@@ -820,84 +820,84 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     * result, never a crash. Extracted into one helper so `handle`'s switch
     * stays flat (the same shape as `handleApprovalCommand`).
     */
-   const handleTerminalInput = (command: TerminalInputCommand): CommandResult => {
-     if (terminalManager === null) {
-       return {
-         ok: false,
-         code: 'bad-request',
-         message: 'The terminal manager is not available in this host',
-       };
-     }
-     const result = terminalManager.write(command.terminalId, command.text);
-     if (!result.ok) {
-       return { ok: false, code: 'bad-request', message: result.message };
-     }
-     return { ok: true };
-   };
- 
-   /**
-    * The `terminal-list` command (stage 2c item 4, decision 016): this chat's
-    * terminals, oldest first — the tab strip's catch-up path for a client
-    * that joins late. An unknown chat is NOT an error: a chat with no
-    * terminals answers with an empty list (the same rule as `list-models`).
-    * The result carries the manager's `TerminalInfo` verbatim; none of those
-    * fields is typed input or output text (decision 013).
-    */
-   const handleTerminalList = (command: TerminalListCommand): CommandResult => {
-     if (terminalManager === null) {
-       return {
-         ok: false,
-         code: 'bad-request',
-         message: 'The terminal manager is not available in this host',
-       };
-     }
-     return { ok: true, terminals: terminalManager.list(command.chatId) };
-   };
- 
-   /**
-    * The `terminal-read` command (stage 2c item 4, decision 016): the raw
-    * bytes since a cursor — the tab's catch-up path (decision 013: a tab
-    * opened later asks for everything after N). Returns the ring's honest
-    * answer: the data, the current cursor, and `truncated` when the ring
-    * dropped bytes older than the cursor (the client re-renders from
-    * scratch). An unknown or closed terminal is an error result, never a
-    * crash. Extracted into one helper so `handle`'s switch stays flat.
-    */
-   const handleTerminalRead = (command: TerminalReadCommand): CommandResult => {
-     if (terminalManager === null) {
-       return {
-         ok: false,
-         code: 'bad-request',
-         message: 'The terminal manager is not available in this host',
-       };
-     }
-     const result = terminalManager.readSince(command.terminalId, command.cursor);
-     if (!result.ok) {
-       return { ok: false, code: 'bad-request', message: result.message };
-     }
-     return { ok: true, ...result.value };
-   };
- 
-   /**
-    * The `terminal-resize` command (stage 2c item 4, decision 016): resize a
-    * terminal's pty to the tab's new dimensions. The core owns the pty, so
-    * the resize is written there; the UI never touches a pty. An unknown or
-    * closed terminal is an error result, never a crash.
-    */
-   const handleTerminalResize = (command: TerminalResizeCommand): CommandResult => {
-     if (terminalManager === null) {
-       return {
-         ok: false,
-         code: 'bad-request',
-         message: 'The terminal manager is not available in this host',
-       };
-     }
-     const result = terminalManager.resize(command.terminalId, command.cols, command.rows);
-     if (!result.ok) {
-       return { ok: false, code: 'bad-request', message: result.message };
-     }
-     return { ok: true };
-   };
+  const handleTerminalInput = (command: TerminalInputCommand): CommandResult => {
+    if (terminalManager === null) {
+      return {
+        ok: false,
+        code: 'bad-request',
+        message: 'The terminal manager is not available in this host',
+      };
+    }
+    const result = terminalManager.write(command.terminalId, command.text);
+    if (!result.ok) {
+      return { ok: false, code: 'bad-request', message: result.message };
+    }
+    return { ok: true };
+  };
+
+  /**
+   * The `terminal-list` command (stage 2c item 4, decision 016): this chat's
+   * terminals, oldest first — the tab strip's catch-up path for a client
+   * that joins late. An unknown chat is NOT an error: a chat with no
+   * terminals answers with an empty list (the same rule as `list-models`).
+   * The result carries the manager's `TerminalInfo` verbatim; none of those
+   * fields is typed input or output text (decision 013).
+   */
+  const handleTerminalList = (command: TerminalListCommand): CommandResult => {
+    if (terminalManager === null) {
+      return {
+        ok: false,
+        code: 'bad-request',
+        message: 'The terminal manager is not available in this host',
+      };
+    }
+    return { ok: true, terminals: terminalManager.list(command.chatId) };
+  };
+
+  /**
+   * The `terminal-read` command (stage 2c item 4, decision 016): the raw
+   * bytes since a cursor — the tab's catch-up path (decision 013: a tab
+   * opened later asks for everything after N). Returns the ring's honest
+   * answer: the data, the current cursor, and `truncated` when the ring
+   * dropped bytes older than the cursor (the client re-renders from
+   * scratch). An unknown or closed terminal is an error result, never a
+   * crash. Extracted into one helper so `handle`'s switch stays flat.
+   */
+  const handleTerminalRead = (command: TerminalReadCommand): CommandResult => {
+    if (terminalManager === null) {
+      return {
+        ok: false,
+        code: 'bad-request',
+        message: 'The terminal manager is not available in this host',
+      };
+    }
+    const result = terminalManager.readSince(command.terminalId, command.cursor);
+    if (!result.ok) {
+      return { ok: false, code: 'bad-request', message: result.message };
+    }
+    return { ok: true, ...result.value };
+  };
+
+  /**
+   * The `terminal-resize` command (stage 2c item 4, decision 016): resize a
+   * terminal's pty to the tab's new dimensions. The core owns the pty, so
+   * the resize is written there; the UI never touches a pty. An unknown or
+   * closed terminal is an error result, never a crash.
+   */
+  const handleTerminalResize = (command: TerminalResizeCommand): CommandResult => {
+    if (terminalManager === null) {
+      return {
+        ok: false,
+        code: 'bad-request',
+        message: 'The terminal manager is not available in this host',
+      };
+    }
+    const result = terminalManager.resize(command.terminalId, command.cols, command.rows);
+    if (!result.ok) {
+      return { ok: false, code: 'bad-request', message: result.message };
+    }
+    return { ok: true };
+  };
   const handle = async (raw: unknown): Promise<CommandResult> => {
     const parsed = commandSchema.safeParse(raw);
     if (!parsed.success) {

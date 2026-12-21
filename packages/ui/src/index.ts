@@ -1,5 +1,13 @@
 export { App, type AppProps } from './App.js';
 export { ChatView, type ChatViewProps } from './features/chat/ChatView.js';
+export { TerminalView, type TerminalViewProps } from './features/terminal/TerminalView.js';
+export {
+  applyTerminalCreated,
+  applyTerminalClosed,
+  applyTerminalList,
+  applyTerminalOutput,
+  type TerminalTabUi,
+} from './features/terminal/terminal-state.js';
 export {
   SettingsForm,
   draftToConfig,
@@ -17,4 +25,5 @@ export {
   createFakeConnection,
   type FakeConnection,
   type FakeConnectionOptions,
+  type FakeTerminal,
 } from './connection/fake-connection.js';

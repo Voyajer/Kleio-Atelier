@@ -39,6 +39,19 @@ body {
   height: 100%;
 }
 
+/*
+ * Stage 2c item 4 (decision 016): the row that holds the chat and, when it is
+ * open, the terminal workspace side by side. The chat keeps `flex: 1`
+ * (`.chat-view`); the terminal gets a fixed share of the row.
+ */
+.app-main-row {
+  display: flex;
+  flex-direction: row;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+}
+
 /* Chat view */
 .chat-view {
   display: flex;
@@ -772,4 +785,115 @@ button.danger {
   min-height: 0;
   font-size: 12px;
   color: var(--text);
+}
+
+/*
+ * Stage 2c item 4 (decision 016): the terminal workspace — the tab strip plus
+ * the active terminal's pane.
+ *
+ * Layout contract, same house pattern as `.messages`/`.settings-form`:
+ *  - `.app-main-row` gives the workspace `flex: 1` + `min-height: 0` so it
+ *    takes the row's space and never pushes the chat out of the window;
+ *  - `.terminal-view` is the column: strip on top, pane filling the rest
+ *    (`flex: 1` + `min-height: 0`);
+ *  - `.terminal-pane` clips (`overflow: hidden`) and never scrolls: xterm
+ *    owns its own viewport/scrollback, the pane is only the container.
+ *
+ * No colour here overrides xterm's: the pane keeps the shell's own palette
+ * (DESIGN.md addendum, "Keep colors in the tab").
+ */
+.terminal-view {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  border-left: 1px solid var(--border);
+  background: var(--bg);
+}
+
+/*
+ * The FIRST tab surface in the UI: one tab per live terminal, the active one
+ * marked. Horizontal, scrollable when the strip outgrows the window (a
+ * terminal count is capped, but the strip must not widen the row).
+ */
+.terminal-tabs {
+  display: flex;
+  flex-direction: row;
+  align-items: stretch;
+  gap: 2px;
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+  overflow-x: auto;
+  overflow-y: hidden;
+  flex-shrink: 0;
+}
+
+.terminal-tab {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  max-width: 180px;
+  background: none;
+  border: 1px solid transparent;
+  border-radius: 4px 4px 0 0;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 12px;
+  padding: 4px 10px;
+}
+
+.terminal-tab:hover {
+  color: var(--text);
+  background: var(--panel-2);
+}
+
+/* The active tab is the one the pane renders; the border marks it. */
+.terminal-tab-active {
+  color: var(--text);
+  background: var(--panel-2);
+  border-color: var(--border);
+  border-bottom-color: var(--panel-2);
+}
+
+/* The label is the terminal id; long ids clip to one line instead of widening. */
+.terminal-tab-label {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/*
+ * Decision 014: while a sudo password prompt is pending, the tab says so.
+ * The user types the password HERE, in the tab; the bytes never leave through
+ * any event (decision 013).
+ */
+.terminal-tab-sudo {
+  flex-shrink: 0;
+  font-size: 11px;
+}
+
+/* The shell ended: the tab stays until the core drops it (terminal-closed). */
+.terminal-tab-closed {
+  flex-shrink: 0;
+  color: var(--muted);
+  font-size: 10px;
+  text-transform: lowercase;
+}
+
+/*
+ * The xterm container. `flex: 1` + `min-height: 0` + `overflow: hidden`:
+ * the pane takes the workspace's remaining space and lets xterm own the
+ * viewport. `min-width: 0` is the belt-and-braces half: xterm's DOM must
+ * never widen the row.
+ */
+.terminal-pane {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  padding: 4px;
 }

@@ -1,12 +1,13 @@
 import {
   coreEventSchema,
   type ApplySettingsCommand,
-  type ErrorCode,
   type Command,
   type CommandResult,
   type ConnectionConfig,
   type ConnectionState,
   type CoreEvent,
+  type ErrorCode,
+  type TerminalInfoResult,
 } from '@kleio/protocol';
 
 /**
@@ -46,6 +47,12 @@ export interface FakeConnectionOptions {
    * relying on `usage: {}` being truthy-checked the same way as a real report.
    */
   emptyUsage?: boolean;
+  /**
+   * Stage 2c item 4 (decision 016): the terminals `terminal-list` answers with.
+   * Absent by default — an empty list is the honest answer for a chat with no
+   * terminals, the same "empty is not an error" rule as `list-models`.
+   */
+  terminals?: TerminalInfoResult[];
 }
 
 export interface FakeConnection {
@@ -58,6 +65,12 @@ export interface FakeConnection {
   stop(): void;
   /** Wait until all scripted chunks have been delivered. */
   settled(): Promise<void>;
+  /** Stage 2c item 4: emit `terminal-created` (and register the terminal). */
+  announceTerminalCreated(chatId: string, terminal: FakeTerminal): void;
+  /** Stage 2c item 4: emit `terminal-closed` (and drop the terminal). */
+  announceTerminalClosed(chatId: string, terminalId: string): void;
+  /** Stage 2c item 4: replace the fake's terminal registry for a chat. */
+  setTerminals(chatId: string, terminals: FakeTerminal[]): void;
 }
 
 const DEFAULT_CONFIG: ConnectionConfig = {
@@ -70,6 +83,38 @@ const DEFAULT_CONFIG: ConnectionConfig = {
   model: '',
 };
 
+/**
+ * Stage 2c item 4 (decision 016): one scripted terminal of the fake. The fake
+ * keeps a tiny ring of output so `terminal-read` can answer the late-tab
+ * catch-up path (cursor → data, with the honest truncation flag) exactly as
+ * the core's manager does.
+ */
+export interface FakeTerminal {
+  id: string;
+  cwd: string;
+  running: boolean;
+  lastExitCode: number | null;
+  sudoPromptPending?: boolean;
+  inputLocked?: boolean;
+  /** The bytes the fake ring holds (what `terminal-read` replays). */
+  output?: string;
+  /** When set, a read reports `truncated: true` (the honest gap). */
+  truncated?: boolean;
+}
+
+function infoOf(chatId: string, terminal: FakeTerminal): TerminalInfoResult {
+  return {
+    id: terminal.id,
+    chatId,
+    cwd: terminal.cwd,
+    running: terminal.running,
+    lastExitCode: terminal.lastExitCode,
+    cursor: terminal.output?.length ?? 0,
+    sudoPromptPending: terminal.sudoPromptPending ?? false,
+    inputLocked: terminal.inputLocked ?? false,
+  };
+}
+
 export function createFakeConnection(options: FakeConnectionOptions = {}): FakeConnection {
   const listeners = new Set<(event: CoreEvent) => void>();
   const sent: Command[] = [];
@@ -79,6 +124,15 @@ export function createFakeConnection(options: FakeConnectionOptions = {}): FakeC
   let currentAgentId = 'main';
   let currentChatId = 'chat-1';
   let running = false;
+  // Stage 2c item 4: the fake's terminal registry, keyed by chat. Populated by
+  // `FakeConnectionOptions.terminals`; the lifecycle events below keep it in
+  // step so a test can emit `terminal-created` / `terminal-closed` and still
+  // see a consistent list.
+  const terminalsByChat = new Map<string, FakeTerminal[]>();
+  const terminalsFor = (chatId: string): FakeTerminal[] => terminalsByChat.get(chatId) ?? [];
+  const setTerminalsFor = (chatId: string, terminals: FakeTerminal[]): void => {
+    terminalsByChat.set(chatId, terminals);
+  };
   let abortCurrent: (() => void) | null = null;
   let pending: Promise<void> = Promise.resolve();
 
@@ -299,6 +353,54 @@ export function createFakeConnection(options: FakeConnectionOptions = {}): FakeC
           // needs the core's behaviour drives the real registry in
           // `packages/core/src/approvals/approvals.test.ts`.
           return { ok: true };
+        case 'terminal-list': {
+          // An empty chat answers with an empty list — not an error (the
+          // "empty is not an error" rule, same as `list-models`).
+          const terminals = terminalsFor(command.chatId).map((terminal) =>
+            infoOf(command.chatId, terminal),
+          );
+          return { ok: true, terminals };
+        }
+        case 'terminal-read': {
+          // The late-tab catch-up path (decision 013): replay the fake ring
+          // since the cursor, with the honest truncation flag. An unknown
+          // terminal is an error, exactly as the core's manager reports it.
+          const terminal = terminalsFor(command.chatId).find(
+            (entry) => entry.id === command.terminalId,
+          );
+          if (!terminal) {
+            return {
+              ok: false,
+              code: 'invalid-command',
+              message: `Unknown terminal ${command.terminalId}`,
+            };
+          }
+          const output = terminal.output ?? '';
+          const truncated = terminal.truncated ?? false;
+          const data = truncated ? output : output.slice(command.cursor);
+          return { ok: true, data, cursor: output.length, truncated };
+        }
+        case 'terminal-resize': {
+          // The fake has no pty; recording the request is the point (the UI's
+          // job is only to SEND it). An unknown terminal is an error.
+          const terminal = terminalsFor(command.chatId).find(
+            (entry) => entry.id === command.terminalId,
+          );
+          if (!terminal) {
+            return {
+              ok: false,
+              code: 'invalid-command',
+              message: `Unknown terminal ${command.terminalId}`,
+            };
+          }
+          return { ok: true };
+        }
+        case 'terminal-input': {
+          // Decision 013: typed bytes travel ONLY on this command — the fake
+          // records the command (via `sent`) and keeps nothing else, mirroring
+          // the core: no log, no event, no history.
+          return { ok: true };
+        }
         default:
           return { ok: false, code: 'invalid-command', message: 'Unknown command' };
       }
@@ -307,6 +409,38 @@ export function createFakeConnection(options: FakeConnectionOptions = {}): FakeC
     onEvent(listener: (event: CoreEvent) => void): () => void {
       listeners.add(listener);
       return () => listeners.delete(listener);
+    },
+
+    /**
+     * Stage 2c item 4 (decision 016): emit the terminal lifecycle events a
+     * real core emits when the terminal tool opens / kills a shell. The fake's
+     * registry is updated in the same call, so a test that emits `created`
+     * and then lists sees the new terminal.
+     */
+    announceTerminalCreated(chatId: string, terminal: FakeTerminal): void {
+      const terminals = terminalsFor(chatId);
+      if (!terminals.some((entry) => entry.id === terminal.id)) {
+        setTerminalsFor(chatId, [...terminals, terminal]);
+      }
+      emitFor({
+        type: 'terminal-created',
+        terminalId: terminal.id,
+        cwd: terminal.cwd,
+        cursor: terminal.output?.length ?? 0,
+      });
+    },
+
+    announceTerminalClosed(chatId: string, terminalId: string): void {
+      setTerminalsFor(
+        chatId,
+        terminalsFor(chatId).filter((entry) => entry.id !== terminalId),
+      );
+      emitFor({ type: 'terminal-closed', terminalId });
+    },
+
+    /** Replace the fake's terminal registry for a chat (scripted setup). */
+    setTerminals(chatId: string, terminals: FakeTerminal[]): void {
+      setTerminalsFor(chatId, terminals);
     },
 
     async settled(): Promise<void> {

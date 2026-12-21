@@ -1020,9 +1020,7 @@ describe('terminal tab protocol (stage 2c item 4)', () => {
     };
     expect(() => coreEventSchema.parse({ ...base, cwd: '/x' })).toThrow();
     expect(() => coreEventSchema.parse({ ...base, terminalId: 't' })).toThrow();
-    expect(() =>
-      coreEventSchema.parse({ ...base, terminalId: 't', cwd: '', cursor: 0 }),
-    ).toThrow();
+    expect(() => coreEventSchema.parse({ ...base, terminalId: 't', cwd: '', cursor: 0 })).toThrow();
   });
 
   it('parses a terminal-closed event through the discriminated union', () => {

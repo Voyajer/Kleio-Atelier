@@ -4,9 +4,19 @@ import type {
   ConnectionState,
   CoreEvent,
   MessageCompletedEvent,
+  TerminalClosedEvent,
+  TerminalCreatedEvent,
+  TerminalOutputEvent,
 } from '@kleio/protocol';
 
 import type { Connection } from '../connection/connection.js';
+import {
+  applyTerminalClosed,
+  applyTerminalCreated,
+  applyTerminalList,
+  applyTerminalOutput,
+  type TerminalTabUi,
+} from '../features/terminal/terminal-state.js';
 
 /**
  * The renderer's secret surface. The key itself never crosses into the UI —
@@ -209,6 +219,19 @@ export interface ChatStoreState {
    * Empty until the first tool call starts.
    */
   toolCalls: ToolCallUi[];
+  /**
+   * Stage 2c item 4 (decision 016): this chat's terminals, oldest first —
+   * one entry per LIVE terminal, rendered as one tab each. Empty until the
+   * core reports a terminal (the `terminal-list` result or a
+   * `terminal-created` event). No field carries typed input (decision 013).
+   */
+  terminals: TerminalTabUi[];
+  /**
+   * Stage 2c item 4: the terminal the tab strip shows. `undefined` means no
+   * tab is selected (no terminals, or the selected one closed). The UI keeps
+   * the selection; the core never decides it.
+   */
+  activeTerminalId: string | undefined;
 }
 
 /**
@@ -232,9 +255,23 @@ export class ChatStore {
     pendingApprovals: [],
     // Stage 2b item 5: no tool calls yet.
     toolCalls: [],
+    // Stage 2c item 4: no terminals yet; the tab strip renders nothing.
+    terminals: [],
+    activeTerminalId: undefined,
   };
 
   private readonly listeners = new Set<(state: ChatStoreState) => void>();
+  /**
+   * Stage 2c item 4: the terminal-output render feed. The pane subscribes
+   * here (NOT through `subscribe`, which fires on every state change) so a
+   * batch of terminal bytes is delivered to xterm without re-rendering the
+   * whole chat. The feed is best-effort (decision 013): a listener that
+   * throws never breaks the store — the exception is swallowed, because a
+   * terminal render must never delay or corrupt chat events.
+   */
+  private readonly terminalOutputListeners = new Set<
+    (batch: { terminalId: string; chunks: string[]; truncated: boolean }) => void
+  >();
   private unsubscribe: (() => void) | undefined;
   private agentId: string;
   private chatId: string;
@@ -306,6 +343,22 @@ export class ChatStore {
   subscribe(listener: (state: ChatStoreState) => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
+  }
+
+  /**
+   * Stage 2c item 4: subscribe to the terminal-output render feed. The pane
+   * uses this instead of `subscribe` so terminal bytes reach xterm without
+   * re-rendering the whole chat. Returns an unsubscribe function.
+   *
+   * The feed is BEST-EFFORT (decision 013): a listener that throws is
+   * swallowed here — a terminal render must never break the store or delay
+   * chat events.
+   */
+  onTerminalOutput(
+    listener: (batch: { terminalId: string; chunks: string[]; truncated: boolean }) => void,
+  ): () => void {
+    this.terminalOutputListeners.add(listener);
+    return () => this.terminalOutputListeners.delete(listener);
   }
 
   private set(patch: Partial<ChatStoreState>): void {
@@ -517,7 +570,77 @@ export class ChatStore {
         this.set({ toolCalls: updated.reverse() });
         break;
       }
+
+      case 'terminal-output':
+        this.applyTerminalOutputEvent(event);
+        break;
+
+      case 'terminal-created':
+        this.applyTerminalCreatedEvent(event);
+        break;
+
+      case 'terminal-closed':
+        this.applyTerminalClosedEvent(event);
+        break;
     }
+  }
+
+  /**
+   * Stage 2c item 4 (decision 016): one coalesced batch of a terminal's raw
+   * output. The chunk is appended to the tab's pending render queue (the pane
+   * drains it into xterm), the cursor moves to the event's cursor, and
+   * `truncated` records the ring's honest gap (decision 013: a tab whose
+   * cursor fell behind the dropped region re-renders from scratch).
+   *
+   * DECISION 013's "never delay chat events": the batch is applied to the
+   * store's terminal state only. It never touches messages, approvals or the
+   * running flag, and the render is best-effort — the pane drops chunks it
+   * cannot keep up with rather than blocking the event loop. The output
+   * stream is a DISPLAY feed; nothing here can hold up a turn or an approval.
+   */
+  private applyTerminalOutputEvent(event: TerminalOutputEvent): void {
+    const { tabs, chunks } = applyTerminalOutput(this.state.terminals, event);
+    this.set({ terminals: tabs });
+    if (chunks.length > 0) {
+      for (const listener of this.terminalOutputListeners) {
+        try {
+          listener({ terminalId: event.terminalId, chunks, truncated: event.truncated });
+        } catch {
+          // Best-effort (decision 013): a pane that cannot render a batch
+          // must not break the store or delay chat events.
+        }
+      }
+    }
+  }
+
+  /**
+   * Stage 2c item 4 (decision 016): a terminal appeared (the tool's `open`
+   * action, or any future creator). The tab strip appends a tab; the first
+   * terminal becomes the active one so a fresh chat shows a live shell
+   * without a click.
+   */
+  private applyTerminalCreatedEvent(event: TerminalCreatedEvent): void {
+    const terminals = applyTerminalCreated(this.state.terminals, event);
+    const activeTerminalId =
+      this.state.activeTerminalId ?? (terminals.length === 1 ? event.terminalId : undefined);
+    this.set({ terminals, activeTerminalId });
+  }
+
+  /**
+   * Stage 2c item 4 (decision 016): the core dropped the terminal at the same
+   * instant it emitted this, so the tab MUST go (a zombie tab would be a
+   * control the user can click against a terminal the core no longer holds —
+   * the same construction as `approval-cancelled`). If the closed tab was
+   * active, the selection moves to the first remaining tab, or nothing when
+   * the last one closed.
+   */
+  private applyTerminalClosedEvent(event: TerminalClosedEvent): void {
+    const terminals = applyTerminalClosed(this.state.terminals, event);
+    const activeTerminalId =
+      this.state.activeTerminalId === event.terminalId
+        ? (terminals[0]?.terminalId ?? undefined)
+        : this.state.activeTerminalId;
+    this.set({ terminals, activeTerminalId });
   }
 
   /**
@@ -902,6 +1025,142 @@ export class ChatStore {
   }
 
   /**
+   * Stage 2c item 4 (decision 016): catch up on this chat's terminals — the
+   * tab strip's list path. Called on mount (and after a reconnect) so a
+   * window that opened AFTER the agent opened terminals still shows them.
+   * The core's list REPLACES the UI's (a terminal the core no longer holds
+   * is gone), and the rendered cursor is preserved per terminal.
+   *
+   * A failure is surfaced like any other command result; the tab strip keeps
+   * whatever it had (an empty list is the honest answer for a chat with no
+   * terminals, not an error).
+   */
+  async listTerminals(): Promise<CommandResult> {
+    const result = await this.connection.send({
+      type: 'terminal-list',
+      agentId: this.agentId,
+      chatId: this.chatId,
+    });
+    if (result.ok && 'terminals' in result) {
+      const terminals = applyTerminalList(this.state.terminals, result.terminals);
+      // Keep the active tab when it still exists; otherwise select the first.
+      const activeTerminalId =
+        this.state.activeTerminalId !== undefined &&
+        terminals.some((tab) => tab.terminalId === this.state.activeTerminalId)
+          ? this.state.activeTerminalId
+          : (terminals[0]?.terminalId ?? undefined);
+      this.set({ terminals, activeTerminalId });
+      return result;
+    }
+    if (!result.ok) {
+      this.recordFailure(result);
+    }
+    return result;
+  }
+
+  /**
+   * Stage 2c item 4: select a terminal tab. Pure UI state — the core never
+   * decides which tab is shown.
+   */
+  setActiveTerminal(terminalId: string | undefined): void {
+    this.set({ activeTerminalId: terminalId });
+  }
+
+  /**
+   * Stage 2c item 4 (decision 013): send text the USER typed into a terminal
+   * tab. The text travels as the `terminal-input` COMMAND and is written
+   * straight to the pty — it is NEVER logged, NEVER put in an event and NEVER
+   * stored in history. The store keeps nothing: no field, no listener, no
+   * queue holds what was typed. A password typed during a sudo prompt rides
+   * this path and cannot leak (decision 013/014; the sentinel test at the UI
+   * level proves the store side).
+   *
+   * An empty string is not input and is refused locally (the protocol's
+   * `text: z.string().min(1)` would refuse it anyway). An unknown or closed
+   * terminal is an error result from the core, surfaced like any command.
+   */
+  async sendTerminalInput(terminalId: string, text: string): Promise<CommandResult> {
+    if (text.length === 0) {
+      return { ok: false, code: 'bad-request', message: 'Terminal input must not be empty' };
+    }
+    const result = await this.connection.send({
+      type: 'terminal-input',
+      agentId: this.agentId,
+      chatId: this.chatId,
+      terminalId,
+      text,
+    });
+    if (!result.ok) {
+      this.recordFailure(result);
+    }
+    return result;
+  }
+
+  /**
+   * Stage 2c item 4: ask the core to resize a terminal's pty to the tab's
+   * new dimensions (the user resized the window or the tab strip). The core
+   * owns the pty, so the resize is written there; the UI never touches a pty.
+   */
+  async resizeTerminal(terminalId: string, cols: number, rows: number): Promise<CommandResult> {
+    const result = await this.connection.send({
+      type: 'terminal-resize',
+      agentId: this.agentId,
+      chatId: this.chatId,
+      terminalId,
+      cols,
+      rows,
+    });
+    if (!result.ok) {
+      this.recordFailure(result);
+    }
+    return result;
+  }
+
+  /**
+   * Stage 2c item 4 (decision 013/016): catch up a terminal whose tab opened
+   * late — read the ring's bytes since the tab's rendered cursor and hand
+   * them to the render feed (the same feed a `terminal-output` event uses),
+   * so the pane renders the catch-up exactly like live output. `truncated`
+   * from the result marks the honest gap: the pane re-renders from scratch.
+   *
+   * The store's cursor moves to the result's cursor (the position the UI has
+   * now rendered), so a second catch-up asks for what comes next.
+   */
+  async readTerminal(terminalId: string): Promise<CommandResult> {
+    const tab = this.state.terminals.find((entry) => entry.terminalId === terminalId);
+    const cursor = tab?.cursor ?? 0;
+    const result = await this.connection.send({
+      type: 'terminal-read',
+      agentId: this.agentId,
+      chatId: this.chatId,
+      terminalId,
+      cursor,
+    });
+    if (result.ok && 'data' in result) {
+      const terminals = this.state.terminals.map((entry) =>
+        entry.terminalId === terminalId
+          ? { ...entry, cursor: result.cursor, truncated: result.truncated }
+          : entry,
+      );
+      this.set({ terminals });
+      if (result.data.length > 0) {
+        for (const listener of this.terminalOutputListeners) {
+          try {
+            listener({ terminalId, chunks: [result.data], truncated: result.truncated });
+          } catch {
+            // Best-effort (decision 013): see onTerminalOutput.
+          }
+        }
+      }
+      return result;
+    }
+    if (!result.ok) {
+      this.recordFailure(result);
+    }
+    return result;
+  }
+
+  /**
    * Mark the LAST user message as failed (stage 1.6 item 6). Returns the new
    * list, so the caller can set it in the same `set()` as the error banner —
    * one notification per event rather than two.
@@ -948,6 +1207,9 @@ export class ChatStore {
       status: 'idle',
       error: undefined,
       toolCalls: [],
+      // Stage 2c item 4: a reset clears the transcript, not the terminals —
+      // the shells outlive a chat reset (DESIGN.md addendum: shells stay
+      // open). The tab strip keeps showing them.
     });
   }
 }
