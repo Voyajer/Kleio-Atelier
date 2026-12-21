@@ -32,6 +32,9 @@ import { createOpenAiClient } from '../model/openai-client.js';
 import { toConnectionConfig } from '../settings/settings-store.js';
 import { createTerminalManager, type TerminalManager } from '../terminal/manager.js';
 import type { PtyHost } from '../terminal/pty-host.js';
+import { createFileState } from '../tools/file-state.js';
+import { createFileTools } from '../tools/file-tools.js';
+import type { FsHost } from '../tools/fs-host.js';
 import { createTerminalTool } from '../tools/terminal-tool.js';
 import { createChatEventSinkRegistry, type EventSeqSink } from './event-seq.js';
 import { runTurn } from './run-turn.js';
@@ -128,6 +131,20 @@ export interface AgentServiceOptions {
    * (`~/.local/share/kleio`). Required only when a PTY host is supplied.
    */
   dataDir?: string;
+  /**
+   * The filesystem host for the file tools (stage 2c item 5, decision 017).
+   * The real node:fs binding lives in the desktop host; the core never
+   * imports it. When absent the file tools are simply not advertised — the
+   * same fail-closed shape as the terminal tool's pty/dataDir condition.
+   */
+  fs?: FsHost;
+  /**
+   * Where file_edit backups go before an edit (STAGE-2.md 2c item 5:
+   * `~/.local/share/kleio/backups/`). Production passes `<dataDir>/backups`;
+   * tests pass a TEMP dir — never the real home. Required only when an fs
+   * host is supplied.
+   */
+  backupsDir?: string;
 }
 
 export interface AgentService {
@@ -326,6 +343,14 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         })
       : null;
 
+  /**
+   * The per-chat fingerprint state the file tools share (stage 2c item 5,
+   * decision 017(b)). Created once per service — the file tools are built
+   * per chat, but the fingerprints are keyed by chat INSIDE the state, so
+   * one instance serves every chat and both file tools see the same map.
+   */
+  const fileState = createFileState();
+
   // In-memory only. Set by the main process at startup and on keyring change;
   // never persisted, never emitted, never in a result.
   let apiKey: string | undefined = options.apiKey;
@@ -410,6 +435,23 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
           defaultCwd: options.dataDir,
         }),
       );
+    }
+    // The file tools (stage 2c item 5, decision 017) are registered in the
+    // PRODUCTION path only when the host supplied an fs host AND a backups
+    // dir — the same condition the manager is built under for the terminal
+    // tool (decision 011). Without them the tools are simply not advertised;
+    // there is no refusal stub and no bypass. They travel the REAL
+    // registry/approvals path like every other tool: `file_edit` is
+    // `approval: 'always'` with the diff in the approval box (decision
+    // 012), `file_read` is `approval: 'never'` (decision 017(a)), and the
+    // agent can never be its own decider.
+    if (options.fs !== undefined && options.backupsDir !== undefined) {
+      const fileTools = createFileTools({
+        fs: options.fs,
+        backupsDir: options.backupsDir,
+        state: fileState,
+      });
+      definitions.push(fileTools.read, fileTools.edit);
     }
     chat.tools = createToolRegistry({
       tools: definitions,

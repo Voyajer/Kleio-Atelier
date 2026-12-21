@@ -2639,3 +2639,72 @@ for one error path, which is now fixed.
     green; targeted vitest green; FULL `pnpm run check` green (only the
     pre-existing `tools.run()` complexity warning 48); `pnpm run build`
     green. **Nothing pushed.** **Items 5–9 of Part 2c are NOT started.**
+- Step 2c-item5 (2026-12-20): **STAGE-2.md Part 2c item 5 ONLY** — the
+  `file_read` and `file_edit` tools. Items 6–9 are NOT started.
+  - **Decision 017** (`docs/decisions/017-file-tools-boundary-and-integrity.md`):
+    (a) `file_read` does NOT ask for approval in 2c — the addendum's
+    "Default trust" asks for "every command and every file edit"; a READ is
+    neither, and "Reads can become auto later" only makes sense if reads are
+    not already gated. The flag is EXPLICIT (`approval: 'never'`);
+    `file_edit` is `approval: 'always'`. (b) The per-chat fingerprint
+    registry lives in the file-tools FACTORY (`createFileState()` → a
+    `Map<chatId, Map<realpath, fingerprint>>`), shared by both tool
+    definitions; keyed by REALPATH so a symlink cannot bypass it. (c) The fs
+    operations go through an injected `FsHost` interface (the SAME
+    dependency-injection shape as PtyHost, decision 011): realpath, stat,
+    readText, hashText, backupFile, writeTempThenRename — no create, no
+    delete, no listing. The real node:fs implementation lives in
+    `apps/desktop/src/core-host/node-fs-host.ts`, injected via
+    `createAgentService({ fs, backupsDir })`; without both the file tools
+    are not advertised (fail-closed, like the terminal tool). (d) Backup
+    layout: `<backupsDir>/<flattened-realpath>/<epoch-ms>-<basename>`.
+    (e) The diff is a hand-rolled LCS-based UNIFIED diff (no dependency),
+    plain text, capped at `FILE_DIFF_MAX_LINES` (400) with ONE honest
+    "diff truncated" line; the cap is ALSO the refuse threshold (decision
+    012(b)(4)+(5): one number, the rule cannot drift).
+  - **Core** (`packages/core/src/tools/`): `fs-host.ts` (the injected
+    interface), `diff.ts` (the hand-rolled unified diff + the cap constant),
+    `file-state.ts` (the per-chat fingerprint registry), `file-tools.ts`
+    (the two tool definitions). `file_read`: path + optional line range +
+    size cap with a "read more" hint, binary (NUL) refusal, registers the
+    fingerprint. `file_edit`: unique-match exact replace; the diff is
+    computed in CORE at request time through the `approvalText` seam
+    (decision 012(b)(1)) and shown as the approval box's `exactAction`; at
+    apply time it re-checks (1) the file still exists and is not
+    binary/over-cap, (2) the whole-file hash still equals what the diff was
+    computed from (decision 012(b)(2) — the diff-integrity check), (3) the
+    per-chat fingerprint still matches (item 5's changed-on-disk refusal),
+    (4) oldText still appears exactly once; then backs the original up under
+    the backups dir and writes ATOMICALLY (temp in the SAME folder, chmod to
+    the original mode, rename). NEVER creates or deletes: a non-existent
+    path refuses. `agent-service.ts` gains `fs?: FsHost` + `backupsDir?`
+    options and registers both tools when both are present.
+  - **Desktop** (`apps/desktop/src/core-host/`): `node-fs-host.ts` — the
+    real node:fs host (sha256 whole-file hash, NUL-byte binary refusal,
+    character-count cap so a multi-byte UTF-8 sequence is never split,
+    flattened-path backup layout, atomic temp+rename+chmod). Wired into
+    `index.ts` next to `createNodePtyHost` with
+    `backupsDir: <dataDir>/backups`.
+  - **Tests.** `file-tools.test.ts` (21): read (content, line range, cap +
+    hint, forged-delimiter neutralisation, non-existent refusal, binary
+    refusal, fingerprint registration), edit (unique-match success, 0- and
+    2+-times refusals, the DIFF in the approval box's exactAction, deny →
+    unchanged + no backup/write, atomic temp+rename + backup BEFORE the
+    edit, mode preserved, non-existent path refuses = NEVER create), the
+    diff-integrity check (the file mutates BETWEEN the approval request and
+    the apply → the edit does NOT run, "changed after the diff was shown"),
+    the changed-on-disk check (the file changes since file_read → the edit
+    refuses), symlink realpath resolution, history pairing (assistant
+    tool_calls + role:"tool" for BOTH tools), the approval flags.
+    `diff.test.ts` (8): splitLines, context trimming, pure add/remove,
+    identical inputs, the too-large refusal, the cap constant, renderDiff's
+    plain-text markers. `node-fs-host.test.ts` (10, REAL temp files):
+    read+size, binary refusal, cap truncation, pinned sha256, backup layout
+    - content, atomic write + mode preserved + no leftover temp, hash
+      changes on mutation (the integrity proof), symlink realpath, non-existent
+      refusal, nested backup folder.
+  - `pnpm run typecheck` green; `pnpm exec biome check` on touched files
+    green (no new warnings — the LCS avoids non-null assertions); targeted
+    vitest green; FULL `pnpm run check` green (861 tests, only the
+    pre-existing `tools.run()` complexity warning 48); `pnpm run build`
+    green. **Nothing pushed.** **Items 6–9 of Part 2c are NOT started.**

@@ -12,6 +12,7 @@ import { createAgentService } from '@kleio/core';
 import { eventEnvelopeSchema, rpcRequestSchema } from '@kleio/protocol';
 import type { CommandResult, ConnectionConfig, CoreEvent } from '@kleio/protocol';
 
+import { createNodeFsHost } from './node-fs-host.js';
 import { createNodePtyHost } from './node-pty-host.js';
 
 /**
@@ -104,6 +105,11 @@ const service = createAgentService({
   // spawns (node-pty-host.ts).
   pty: createNodePtyHost(dataDir),
   dataDir,
+  // Stage 2c item 5 (decision 017(c)): the REAL node:fs binding lives here,
+  // in the utility process; the core never imports it. Backups go under
+  // `<dataDir>/backups` (STAGE-2.md 2c item 5).
+  fs: createNodeFsHost(),
+  backupsDir: join(dataDir, 'backups'),
 });
 
 inboundPort?.on('message', ((message: unknown) => {

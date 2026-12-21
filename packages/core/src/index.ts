@@ -91,6 +91,37 @@ export {
   type TerminalInput,
   type TerminalToolOptions,
 } from './tools/terminal-tool.js';
+export {
+  FILE_DIFF_MAX_LINES,
+  buildUnifiedDiff,
+  renderDiff,
+  splitLines,
+  type DiffLine,
+  type DiffLineKind,
+  type DiffOutcome,
+} from './tools/diff.js';
+export {
+  createFileState,
+  type ChatFingerprints,
+  type FileFingerprint,
+  type FileState,
+} from './tools/file-state.js';
+export {
+  FILE_MAX_CHARS,
+  createFileTools,
+  fileEditInputSchema,
+  fileReadInputSchema,
+  type FileEditInput,
+  type FileReadInput,
+  type FileToolsOptions,
+} from './tools/file-tools.js';
+export type {
+  FsError,
+  FsHost,
+  FsReadText,
+  FsResult,
+  FsStat,
+} from './tools/fs-host.js';
 export { NOTE_MARKER_LINE, noteMessageBody, stripNoteMarker } from './tools/note-marker.js';
 export { isUntrustedEnvelope, untrustedEnvelope } from './tools/envelope.js';
 export {
