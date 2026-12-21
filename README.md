@@ -128,3 +128,50 @@ pnpm kleio -- --stop
 The socket has mode `0600` (owner read/write only), so only your user can send
 commands to it. The socket is created after the core starts, so a `stop` command
 sent immediately after launch will be delivered to a live core.
+
+## Terminal and approvals
+
+Kleio can run commands in a terminal with your approval. When the agent asks to
+run a command, you see an approval banner with the exact command text. You can:
+
+- **Approve** — run the command once.
+- **Deny** — refuse to run it.
+- **Defer** — postpone the decision (the request stays pending).
+- **Always** — create a rule to allow similar commands without asking again.
+
+The **Always** button opens a dialog where you can edit the rule words before
+saving. Rules are compared word-wise (not as string prefixes), so `ls -la` does
+not match `ls -l`. Broad prefixes like `sudo`, `bash`, `python` show a warning
+but can still be saved.
+
+Rules are stored in `~/.config/kleio/rules.json` (or the platform equivalent).
+You can view and edit them in the Settings page under "System Checks".
+
+## Doctor
+
+Kleio includes a read-only system check tool that verifies the runtime
+environment without installing or changing anything.
+
+### CLI
+
+```sh
+pnpm kleio -- doctor
+```
+
+Checks:
+- Node.js version (requires 20 or newer)
+- Keyring backend (DBus session for secret service)
+- Bash shell presence
+- node-pty availability
+- Model server reachability (checked in Setup page)
+
+Each failure shows the exact fix command.
+
+### Setup page
+
+Open **Settings** → **System Checks** → **Run System Checks** to verify:
+- Model server reachable
+- API key stored in keyring
+- Context size detected
+
+This uses the current connection state and does not change any settings.
