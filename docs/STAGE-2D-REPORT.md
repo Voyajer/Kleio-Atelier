@@ -82,6 +82,7 @@ Reversed decision 017(a): `file_read` now asks for approval like all other file 
    - App.tsx wires `onAlwaysRule={(input) => void store.createRule(input)}`
 
 **Tests:** 1075 tests pass (47 files), including:
+
 - 69 parser tests
 - 31 rule store tests
 - 11 rules file store tests
@@ -100,6 +101,7 @@ pnpm kleio -- doctor
 ```
 
 Read-only checks:
+
 - Node.js version (requires ≥ 20)
 - Keyring backend (DBus session for secret service)
 - Bash shell presence
@@ -111,6 +113,7 @@ Shows exact fix commands for failures. Never installs anything.
 **Settings page** (`packages/ui/src/features/settings/SettingsForm.tsx`):
 
 Added "System Checks" section with "Run System Checks" button. Checks:
+
 - Model server reachable (uses current probe status)
 - API key stored in keyring
 - Context size detected
@@ -144,6 +147,7 @@ Script typechecks (`tsconfig.tools.json`) but is not run by `pnpm check`.
 The Unsloth Studio is up at `http://localhost:8888/v1` with Qwen4-35B-A3B loaded. However, the end-to-end test requires manual approval of each command by hand (as specified in STAGE-2.md item 3). This cannot be done in an automated environment.
 
 To perform this test manually:
+
 1. Run `pnpm dev` to start the app
 2. Open Settings, set base URL to `http://localhost:8888/v1`, pick model `Qwen4-35B-A3B`
 3. Send message: "list the files in the working folder and tell me which is largest"
