@@ -8,7 +8,9 @@ the current `docs/STAGE-2.md` part and this file before continuing.
 
 `origin` = https://github.com/Voyajer/Kleio-Atelier.git. AGENTS.md says never push, but the user
 explicitly asked to push, so `main` was pushed on 2026-12-17 (`git push -u origin main`, all six
-stage-1 commits). Future pushes still require an explicit instruction.
+stage-1 commits) and again on 2026-12-21 after stage 2d (`git push origin main`, `1494bc6..66113a8`,
+the whole stage-2 line through the stage-2d report). Future pushes still require an explicit
+instruction.
 
 ## Plan (stage 1)
 
