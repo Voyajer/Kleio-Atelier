@@ -108,6 +108,19 @@ export interface TerminalManagerOptions {
    * truncated); the sink stamps agentId/chatId/seq and validates it.
    */
   emit: (chatId: string, event: TerminalOutputPayload) => void;
+  /**
+   * Stage 2c item 4 (decision 016): announce terminal lifecycle to clients.
+   * The manager emits `terminal-created` / `terminal-closed` through the
+   * chat's sink at the exact moments a terminal appears or goes away, so a
+   * tab strip discovers tabs through EVENTS (live) and reconciles through
+   * the `terminal-list` command (catch-up). OPTIONAL so item 1's tests keep
+   * their shape; the production path always supplies it (agent-service.ts).
+   *
+   * These events carry NO typed input and NO output text — only the id, the
+   * cwd and the ring's byte count (decision 013 keeps bytes on their own
+   * channels).
+   */
+  onLifecycle?: (chatId: string, event: TerminalLifecyclePayload) => void;
   /** Arm the coalescer's time bound. REQUIRED (the core cannot name setTimeout). */
   scheduleTimer: (delayMs: number, callback: () => void) => CoalesceTimer;
   /** Disarm a coalescer timer. REQUIRED. */
@@ -142,6 +155,27 @@ export interface TerminalOutputPayload {
   chunk: string;
   truncated: boolean;
 }
+
+/**
+ * Stage 2c item 4 (decision 016): the terminal lifecycle event payloads.
+ * The manager emits them through the chat's sink at the exact moments a
+ * terminal appears (`create`) or goes away (`kill`), so a tab strip
+ * discovers tabs through events and reconciles through `terminal-list`.
+ * Neither carries typed input or output text (decision 013).
+ */
+export interface TerminalCreatedPayload {
+  type: 'terminal-created';
+  terminalId: string;
+  cwd: string;
+  cursor: number;
+}
+
+export interface TerminalClosedPayload {
+  type: 'terminal-closed';
+  terminalId: string;
+}
+
+export type TerminalLifecyclePayload = TerminalCreatedPayload | TerminalClosedPayload;
 
 /** What `list()` returns: one entry per live terminal. */
 export interface TerminalInfo {
@@ -473,6 +507,15 @@ export function createTerminalManager(options: TerminalManagerOptions): Terminal
       };
       terminals.set(id, terminal);
       spawn(terminal);
+      // Stage 2c item 4 (decision 016): announce the new terminal through
+      // the chat's sink so tab strips discover it live. The cursor is the
+      // ring's byte count at creation (0 for a fresh terminal).
+      options.onLifecycle?.(chatId, {
+        type: 'terminal-created',
+        terminalId: id,
+        cwd,
+        cursor: cursorOf(terminal),
+      });
       return { ok: true, value: toInfo(terminal) };
     },
 
@@ -545,6 +588,14 @@ export function createTerminalManager(options: TerminalManagerOptions): Terminal
       disposeSubscriptions(terminal);
       terminal.handle = null;
       terminal.coalescer.reset();
+      // Stage 2c item 4 (decision 016): announce the closed terminal
+      // through the chat's sink so tab strips drop the tab at the same
+      // instant the core drops it (the same construction as
+      // `approval-cancelled` — the client cannot hold a zombie tab).
+      options.onLifecycle?.(terminal.chatId, {
+        type: 'terminal-closed',
+        terminalId: terminal.id,
+      });
       return { ok: true };
     },
 

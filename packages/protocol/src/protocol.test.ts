@@ -7,6 +7,7 @@ import {
   APPROVAL_TIMEOUT_DEFAULT_SECONDS,
   APPROVAL_TIMEOUT_MAX_SECONDS,
   APPROVAL_TIMEOUT_MIN_SECONDS,
+  commandResultSchema,
   commandSchema,
   connectionConfigSchema,
   connectionStateSchema,
@@ -17,7 +18,12 @@ import {
   persistedConfigSchema,
   rpcRequestSchema,
   rpcResponseSchema,
+  terminalClosedEventSchema,
+  terminalCreatedEventSchema,
+  terminalInfoSchema,
+  terminalListResultSchema,
   terminalOutputEventSchema,
+  terminalReadResultSchema,
 } from './index.js';
 
 const base = { agentId: 'main', chatId: 'chat-1' };
@@ -951,5 +957,272 @@ describe('terminal event and command (stage 2c item 1)', () => {
         text: 'x',
       }),
     ).toThrow();
+  });
+});
+
+/**
+ * Stage 2c item 4 (decision 016): the terminal-tab protocol additions —
+ * the `terminal-created` / `terminal-closed` events (tab discovery), the
+ * `terminal-list` / `terminal-read` / `terminal-resize` commands (catch-up
+ * and resizing), and their result schemas. Same pinning style as the
+ * terminal event/command tests above: declared shapes pinned, stray keys
+ * stripped, empty/invalid values refused.
+ */
+describe('terminal tab protocol (stage 2c item 4)', () => {
+  it('parses a terminal-created event through the discriminated union', () => {
+    const event = coreEventSchema.parse({
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 0,
+      type: 'terminal-created',
+      terminalId: 'term-1',
+      cwd: '/home/user',
+      cursor: 0,
+    });
+    expect(event.type).toBe('terminal-created');
+    if (event.type !== 'terminal-created') throw new Error('unreachable');
+    expect(event.terminalId).toBe('term-1');
+    expect(event.cwd).toBe('/home/user');
+    expect(event.cursor).toBe(0);
+  });
+
+  it('pins the terminal-created event keys — no stray keys', () => {
+    expect(Object.keys(terminalCreatedEventSchema.shape).sort()).toEqual([
+      'agentId',
+      'chatId',
+      'cursor',
+      'cwd',
+      'seq',
+      'terminalId',
+      'type',
+    ]);
+
+    const withStray = coreEventSchema.parse({
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 1,
+      type: 'terminal-created',
+      terminalId: 'term-1',
+      cwd: '/home/user',
+      cursor: 0,
+      password: 'smuggled',
+    });
+    expect('password' in withStray).toBe(false);
+  });
+
+  it('rejects a terminal-created event without a terminalId or cwd', () => {
+    const base = {
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 0,
+      type: 'terminal-created',
+      cursor: 0,
+    };
+    expect(() => coreEventSchema.parse({ ...base, cwd: '/x' })).toThrow();
+    expect(() => coreEventSchema.parse({ ...base, terminalId: 't' })).toThrow();
+    expect(() =>
+      coreEventSchema.parse({ ...base, terminalId: 't', cwd: '', cursor: 0 }),
+    ).toThrow();
+  });
+
+  it('parses a terminal-closed event through the discriminated union', () => {
+    const event = coreEventSchema.parse({
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 2,
+      type: 'terminal-closed',
+      terminalId: 'term-1',
+    });
+    expect(event.type).toBe('terminal-closed');
+    if (event.type !== 'terminal-closed') throw new Error('unreachable');
+    expect(event.terminalId).toBe('term-1');
+  });
+
+  it('pins the terminal-closed event keys — no stray keys', () => {
+    expect(Object.keys(terminalClosedEventSchema.shape).sort()).toEqual([
+      'agentId',
+      'chatId',
+      'seq',
+      'terminalId',
+      'type',
+    ]);
+  });
+
+  it('parses a terminal-list command and its result', () => {
+    const parsed = commandSchema.parse({ ...base, type: 'terminal-list' });
+    expect(parsed.type).toBe('terminal-list');
+
+    const result = commandResultSchema.parse({
+      ok: true,
+      terminals: [
+        {
+          id: 'term-1',
+          chatId: 'chat-1',
+          cwd: '/home/user',
+          running: true,
+          lastExitCode: null,
+          cursor: 42,
+          sudoPromptPending: false,
+          inputLocked: false,
+        },
+      ],
+    });
+    expect(result.ok).toBe(true);
+    if (!('terminals' in result)) throw new Error('unreachable');
+    expect(result.terminals).toHaveLength(1);
+    expect(result.terminals[0]?.id).toBe('term-1');
+    expect(result.terminals[0]?.cursor).toBe(42);
+
+    // An empty list is the honest answer for a chat with no terminals —
+    // not an error (the same rule as list-models).
+    const empty = commandResultSchema.parse({ ok: true, terminals: [] });
+    expect('terminals' in empty).toBe(true);
+  });
+
+  it('pins the terminal-list result keys — no stray keys', () => {
+    expect(Object.keys(terminalListResultSchema.shape).sort()).toEqual(['ok', 'terminals']);
+    expect(Object.keys(terminalInfoSchema.shape).sort()).toEqual([
+      'chatId',
+      'cursor',
+      'cwd',
+      'id',
+      'inputLocked',
+      'lastExitCode',
+      'running',
+      'sudoPromptPending',
+    ]);
+
+    // A stray key on a terminal entry is stripped, not passed through.
+    const result = commandResultSchema.parse({
+      ok: true,
+      terminals: [
+        {
+          id: 'term-1',
+          chatId: 'chat-1',
+          cwd: '/home/user',
+          running: true,
+          lastExitCode: null,
+          cursor: 0,
+          sudoPromptPending: false,
+          inputLocked: false,
+          password: 'smuggled',
+        },
+      ],
+    });
+    if (!('terminals' in result)) throw new Error('unreachable');
+    expect('password' in (result.terminals[0] ?? {})).toBe(false);
+  });
+
+  it('parses a terminal-read command and its result', () => {
+    const parsed = commandSchema.parse({
+      ...base,
+      type: 'terminal-read',
+      terminalId: 'term-1',
+      cursor: 10,
+    });
+    expect(parsed.type).toBe('terminal-read');
+    if (parsed.type !== 'terminal-read') throw new Error('unreachable');
+    expect(parsed.terminalId).toBe('term-1');
+    expect(parsed.cursor).toBe(10);
+
+    const result = commandResultSchema.parse({
+      ok: true,
+      data: 'abc',
+      cursor: 13,
+      truncated: false,
+    });
+    expect(result.ok).toBe(true);
+    if (!('data' in result)) throw new Error('unreachable');
+    expect(result.data).toBe('abc');
+    expect(result.cursor).toBe(13);
+    expect(result.truncated).toBe(false);
+  });
+
+  it('rejects a terminal-read command with a negative or fractional cursor', () => {
+    const readBase = { agentId: 'main', chatId: 'chat-1', type: 'terminal-read', terminalId: 't' };
+    expect(() => commandSchema.parse({ ...readBase, cursor: -1 })).toThrow();
+    expect(() => commandSchema.parse({ ...readBase, cursor: 1.5 })).toThrow();
+    expect(() => commandSchema.parse(readBase)).toThrow();
+  });
+
+  it('pins the terminal-read result keys — no stray keys', () => {
+    expect(Object.keys(terminalReadResultSchema.shape).sort()).toEqual([
+      'cursor',
+      'data',
+      'ok',
+      'truncated',
+    ]);
+  });
+
+  it('parses a terminal-resize command and refuses non-positive dimensions', () => {
+    const parsed = commandSchema.parse({
+      ...base,
+      type: 'terminal-resize',
+      terminalId: 'term-1',
+      cols: 120,
+      rows: 40,
+    });
+    expect(parsed.type).toBe('terminal-resize');
+    if (parsed.type !== 'terminal-resize') throw new Error('unreachable');
+    expect(parsed.cols).toBe(120);
+    expect(parsed.rows).toBe(40);
+
+    expect(() =>
+      commandSchema.parse({ ...base, type: 'terminal-resize', terminalId: 't', cols: 0, rows: 1 }),
+    ).toThrow();
+    expect(() =>
+      commandSchema.parse({ ...base, type: 'terminal-resize', terminalId: 't', cols: 1, rows: 0 }),
+    ).toThrow();
+    expect(() =>
+      commandSchema.parse({ ...base, type: 'terminal-resize', terminalId: 't', cols: -5, rows: 1 }),
+    ).toThrow();
+  });
+
+  it('pins the terminal-resize command keys — no stray keys', () => {
+    const resize = commandSchema.options.find(
+      (option) => option.shape.type?.value === 'terminal-resize',
+    );
+    expect(resize).toBeDefined();
+    expect(Object.keys(resize?.shape ?? {}).sort()).toEqual([
+      'agentId',
+      'chatId',
+      'cols',
+      'rows',
+      'terminalId',
+      'type',
+    ]);
+  });
+
+  it('keeps the terminal-list/read results OUT of the okResult branch', () => {
+    // Bugfix-5 lesson, pinned: a `{ok: true, terminals}` or `{ok: true,
+    // data}` result must not be squeezed into `okResultSchema` (which would
+    // silently strip the payload). The union orders most-specific-first.
+    const list = commandResultSchema.parse({ ok: true, terminals: [] });
+    expect('terminals' in list).toBe(true);
+    const read = commandResultSchema.parse({ ok: true, data: 'x', cursor: 1, truncated: false });
+    expect('data' in read).toBe(true);
+  });
+
+  it('keeps typed input OUT of the new terminal events (decision 013)', () => {
+    // The created/closed events carry no text field: a password typed in
+    // the tab has no new event shape to leak into.
+    const created = coreEventSchema.parse({
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 0,
+      type: 'terminal-created',
+      terminalId: 'term-1',
+      cwd: '/home/user',
+      cursor: 0,
+    });
+    expect('text' in created).toBe(false);
+    const closed = coreEventSchema.parse({
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 1,
+      type: 'terminal-closed',
+      terminalId: 'term-1',
+    });
+    expect('text' in closed).toBe(false);
   });
 });

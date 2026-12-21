@@ -44,6 +44,58 @@ export const modelsResultSchema = z.object({
   models: z.array(z.string()),
 });
 
+/**
+ * Stage 2c item 4 (decision 016): one terminal as the tab strip sees it.
+ * Mirrors the core manager's `TerminalInfo` (packages/core/src/terminal/
+ * manager.ts) field for field: id, cwd, running, lastExitCode, cursor,
+ * sudoPromptPending, inputLocked. No typed input and no output text — those
+ * travel on their own channels (decision 013).
+ */
+export const terminalInfoSchema = z.object({
+  /** The terminal's id (the manager's `TerminalInfo.id`). */
+  id: z.string().min(1),
+  /** The chat this terminal belongs to. */
+  chatId: z.string().min(1),
+  /** The working folder the terminal was opened in. */
+  cwd: z.string().min(1),
+  /** True while the shell is running (not killed, not exited). */
+  running: z.boolean(),
+  /** The last exit code, when the shell ended. Null while running. */
+  lastExitCode: z.number().nullable(),
+  /** The ring's byte count (bytes produced so far). */
+  cursor: z.number().int().nonnegative(),
+  /** True while a sudo password prompt is pending (decision 014). */
+  sudoPromptPending: z.boolean(),
+  /** True while agent input is blocked (input lock). */
+  inputLocked: z.boolean(),
+});
+
+/**
+ * The answer to `terminal-list`: this chat's terminals, oldest first. An
+ * empty array is the honest answer for a chat with no terminals (the same
+ * "empty is not an error" rule as `list-models`).
+ */
+export const terminalListResultSchema = z.object({
+  ok: z.literal(true),
+  terminals: z.array(terminalInfoSchema),
+});
+
+/**
+ * The answer to `terminal-read` (decision 016): the raw bytes since a
+ * cursor, the current cursor, and whether the ring dropped anything older.
+ * `truncated: true` means the client must re-render from scratch — the
+ * bytes it asked for are gone (decision 013's honest gap).
+ */
+export const terminalReadResultSchema = z.object({
+  ok: z.literal(true),
+  /** The raw bytes (the tab's view — colours and all), since the cursor. */
+  data: z.string(),
+  /** The terminal's current cursor after this read. */
+  cursor: z.number().int().nonnegative(),
+  /** True when the ring dropped bytes older than the requested cursor. */
+  truncated: z.boolean(),
+});
+
 export const stateResultSchema = z.object({
   ok: z.literal(true),
   history: z.array(chatMessageSchema),
@@ -79,6 +131,11 @@ export const failureResultSchema = z.object({
 export const commandResultSchema = z.union([
   stateResultSchema,
   settingsResultSchema,
+  // Stage 2c item 4 (decision 016): most-specific-first — both terminal
+  // results carry discriminating keys (`terminals` / `data`) that `okResult`
+  // would strip, so they must precede it (the bugfix-5 lesson).
+  terminalListResultSchema,
+  terminalReadResultSchema,
   modelsResultSchema,
   okResultSchema,
   failureResultSchema,
@@ -89,6 +146,9 @@ export type SettingsResult = z.infer<typeof settingsResultSchema>;
 export type ModelsResult = z.infer<typeof modelsResultSchema>;
 export type StateResult = z.infer<typeof stateResultSchema>;
 export type FailureResult = z.infer<typeof failureResultSchema>;
+export type TerminalInfoResult = z.infer<typeof terminalInfoSchema>;
+export type TerminalListResult = z.infer<typeof terminalListResultSchema>;
+export type TerminalReadResult = z.infer<typeof terminalReadResultSchema>;
 
 /**
  * Wire format for one IPC round trip. Both sides validate with Zod, so a bad or

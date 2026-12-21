@@ -1907,3 +1907,315 @@ describe('emergency stop interrupts every terminal (stage 2c item 4)', () => {
     expect(events.some((event) => event.type === 'tool-call-started')).toBe(true);
   });
 });
+
+/**
+ * Stage 2c item 4 (decision 016): the terminal-tab commands on the SERVICE
+ * path — `terminal-list` (the tab strip's catch-up), `terminal-read` (the
+ * ring-buffer catch-up since a cursor) and `terminal-resize` (the pty
+ * resize). These pin the command dispatch end to end: a real manager with a
+ * fake pty, answers through the real `handle` path, results through the
+ * real command-result union.
+ */
+describe('terminal tab commands (stage 2c item 4)', () => {
+  /** One scripted fake pty: the manager drives it, the tests script its bytes. */
+  interface FakePty {
+    readonly handle: unknown;
+    readonly writes: string[];
+    readonly resizes: Array<{ cols: number; rows: number }>;
+    killed: boolean;
+    emit(data: string): void;
+  }
+
+  /** The fake host: records spawns, writes, resizes and kills. */
+  function createFakeHost(): { host: PtyHost; ptys: FakePty[] } {
+    const ptys: FakePty[] = [];
+    const dataListeners = new Map<FakePty, Array<(data: string) => void>>();
+
+    const host: PtyHost = {
+      spawn() {
+        const pty: FakePty = {
+          handle: { id: ptys.length },
+          writes: [],
+          resizes: [],
+          killed: false,
+          emit(data: string): void {
+            for (const listener of dataListeners.get(pty) ?? []) {
+              listener(data);
+            }
+          },
+        };
+        ptys.push(pty);
+        return pty.handle;
+      },
+      write(handle, data) {
+        const pty = ptys.find((p) => p.handle === handle);
+        pty?.writes.push(data);
+      },
+      resize(handle, cols, rows) {
+        const pty = ptys.find((p) => p.handle === handle);
+        pty?.resizes.push({ cols, rows });
+      },
+      interrupt() {
+        // Not exercised by these tests.
+      },
+      kill(handle) {
+        const pty = ptys.find((p) => p.handle === handle);
+        if (pty !== undefined) pty.killed = true;
+      },
+      onData(handle, callback) {
+        const pty = ptys.find((p) => p.handle === handle);
+        if (pty === undefined) throw new Error('onData for an unknown handle');
+        const listeners = dataListeners.get(pty) ?? [];
+        listeners.push(callback);
+        dataListeners.set(pty, listeners);
+        return { pty, kind: 'data' as const };
+      },
+      onExit() {
+        // Exit is not exercised by these tests.
+        return { pty: null, kind: 'exit' as const };
+      },
+      dispose() {
+        // Subscriptions are disposed on kill; not asserted here.
+      },
+    };
+
+    return { host, ptys };
+  }
+
+  /** The connection config the tests send; the model is always the fake. */
+  const CONFIG = {
+    provider: { id: 'p', name: 'p', type: 'openai-compatible' as const, baseUrl: 'http://x/v1' },
+    model: 'fake-model',
+  };
+
+  /** A service with a real manager (fake pty) and no model script needed. */
+  function createService(host: PtyHost, events: CoreEvent[]) {
+    return createAgentService({
+      emit: (event) => events.push(event),
+      createClient: () =>
+        createFakeModel({ steps: [{ textChunks: ['ok'] }] }),
+      agentId: 'main',
+      pty: host,
+      dataDir: '/tmp/kleio-terminal-tab-test',
+    });
+  }
+
+  it('terminal-list answers with the chat terminals; an empty chat is an empty list', async () => {
+    const { host } = createFakeHost();
+    const events: CoreEvent[] = [];
+    const service = createService(host, events);
+
+    // No terminals yet: an honest empty list, not an error. (This service
+    // has no PTY host configured? No — it does; the manager exists. The
+    // assertion below is the empty-list contract.)
+    const empty = await service.handle({ ...base, type: 'terminal-list' });
+    expect(empty.ok).toBe(true);
+    if (!('terminals' in empty)) throw new Error('unreachable');
+    expect(empty.terminals).toEqual([]);
+
+    // Open one through the real terminal tool path (approval answered).
+    const client = createFakeModel({
+      steps: [
+        { toolCalls: [{ id: 'open-1', name: 'terminal', arguments: '{"action":"open"}' }] },
+        { textChunks: ['opened.'] },
+      ],
+    });
+    const service2 = createAgentService({
+      emit: (event) => events.push(event),
+      createClient: () => client,
+      agentId: 'main',
+      pty: host,
+      dataDir: '/tmp/kleio-terminal-tab-test',
+    });
+    await service2.handle({ ...base, type: 'set-connection', config: CONFIG });
+    const running = service2.handle({ ...base, type: 'send-message', text: 'open one' });
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      const [request] = service2.pendingApprovals();
+      if (request !== undefined) {
+        const answered = await service2.handle({
+          ...base,
+          type: 'answer-approval',
+          requestId: request.requestId,
+          decision: 'approve',
+        });
+        expect(answered.ok).toBe(true);
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    await running;
+
+    const listed = await service2.handle({ ...base, type: 'terminal-list' });
+    expect(listed.ok).toBe(true);
+    if (!('terminals' in listed)) throw new Error('unreachable');
+    expect(listed.terminals).toHaveLength(1);
+    expect(listed.terminals[0]).toMatchObject({ id: 'term-1', cwd: '/tmp/kleio-terminal-tab-test' });
+  });
+
+  it('terminal-read returns the ring bytes since a cursor, with truncation honesty', async () => {
+    const { host, ptys } = createFakeHost();
+    const events: CoreEvent[] = [];
+
+    // Open a terminal so a pty exists, then emit some output into its ring.
+    const client = createFakeModel({
+      steps: [
+        { toolCalls: [{ id: 'open-1', name: 'terminal', arguments: '{"action":"open"}' }] },
+        { textChunks: ['opened.'] },
+      ],
+    });
+    const service2 = createAgentService({
+      emit: (event) => events.push(event),
+      createClient: () => client,
+      agentId: 'main',
+      pty: host,
+      dataDir: '/tmp/kleio-terminal-tab-test',
+    });
+    await service2.handle({ ...base, type: 'set-connection', config: CONFIG });
+    const running = service2.handle({ ...base, type: 'send-message', text: 'open one' });
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      const [request] = service2.pendingApprovals();
+      if (request !== undefined) {
+        await service2.handle({
+          ...base,
+          type: 'answer-approval',
+          requestId: request.requestId,
+          decision: 'approve',
+        });
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    await running;
+
+    // The fake emits into the ring; the read returns exactly what came after
+    // the requested cursor, plus the current cursor.
+    ptys[0]?.emit('hello ');
+    ptys[0]?.emit('world');
+    const read = await service2.handle({
+      ...base,
+      type: 'terminal-read',
+      terminalId: 'term-1',
+      cursor: 0,
+    });
+    expect(read.ok).toBe(true);
+    if (!('data' in read)) throw new Error('unreachable');
+    expect(read.data).toBe('hello world');
+    expect(read.cursor).toBe(11);
+    expect(read.truncated).toBe(false);
+
+    // A read past the end is empty, not an error.
+    const after = await service2.handle({
+      ...base,
+      type: 'terminal-read',
+      terminalId: 'term-1',
+      cursor: 11,
+    });
+    expect(after.ok).toBe(true);
+    if (!('data' in after)) throw new Error('unreachable');
+    expect(after.data).toBe('');
+
+    // An unknown terminal is an error result, never a crash.
+    const unknown = await service2.handle({
+      ...base,
+      type: 'terminal-read',
+      terminalId: 'term-99',
+      cursor: 0,
+    });
+    expect(unknown.ok).toBe(false);
+  });
+
+  it('terminal-resize reaches the pty; an unknown terminal is an error result', async () => {
+    const { host, ptys } = createFakeHost();
+    const events: CoreEvent[] = [];
+
+    // Open a terminal first so a pty exists.
+    const client = createFakeModel({
+      steps: [
+        { toolCalls: [{ id: 'open-1', name: 'terminal', arguments: '{"action":"open"}' }] },
+        { textChunks: ['opened.'] },
+      ],
+    });
+    const service2 = createAgentService({
+      emit: (event) => events.push(event),
+      createClient: () => client,
+      agentId: 'main',
+      pty: host,
+      dataDir: '/tmp/kleio-terminal-tab-test',
+    });
+    await service2.handle({ ...base, type: 'set-connection', config: CONFIG });
+    const running = service2.handle({ ...base, type: 'send-message', text: 'open one' });
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      const [request] = service2.pendingApprovals();
+      if (request !== undefined) {
+        await service2.handle({
+          ...base,
+          type: 'answer-approval',
+          requestId: request.requestId,
+          decision: 'approve',
+        });
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    await running;
+
+    const resized = await service2.handle({
+      ...base,
+      type: 'terminal-resize',
+      terminalId: 'term-1',
+      cols: 120,
+      rows: 40,
+    });
+    expect(resized.ok).toBe(true);
+    expect(ptys[0]?.resizes).toContainEqual({ cols: 120, rows: 40 });
+
+    const unknown = await service2.handle({
+      ...base,
+      type: 'terminal-resize',
+      terminalId: 'term-99',
+      cols: 80,
+      rows: 24,
+    });
+    expect(unknown.ok).toBe(false);
+  });
+
+  it('a terminal-created event is announced when the tool opens a terminal', async () => {
+    const { host } = createFakeHost();
+    const events: CoreEvent[] = [];
+    const client = createFakeModel({
+      steps: [
+        { toolCalls: [{ id: 'open-1', name: 'terminal', arguments: '{"action":"open"}' }] },
+        { textChunks: ['opened.'] },
+      ],
+    });
+    const service = createAgentService({
+      emit: (event) => events.push(event),
+      createClient: () => client,
+      agentId: 'main',
+      pty: host,
+      dataDir: '/tmp/kleio-terminal-tab-test',
+    });
+    await service.handle({ ...base, type: 'set-connection', config: CONFIG });
+    const running = service.handle({ ...base, type: 'send-message', text: 'open one' });
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      const [request] = service.pendingApprovals();
+      if (request !== undefined) {
+        await service.handle({
+          ...base,
+          type: 'answer-approval',
+          requestId: request.requestId,
+          decision: 'approve',
+        });
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    await running;
+
+    // The tab strip's live discovery path: the open announced a
+    // terminal-created event through the chat's sink.
+    const created = events.find((event) => event.type === 'terminal-created');
+    expect(created).toBeDefined();
+    expect(created).toMatchObject({ type: 'terminal-created', terminalId: 'term-1' });
+  });
+});

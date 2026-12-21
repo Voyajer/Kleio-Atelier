@@ -428,6 +428,13 @@ describe('runTurn event sequence (characterisation)', () => {
         // by terminal, cursor and chunk length — enough to pin ordering
         // without dumping raw bytes into a test string.
         return `terminal-output:${event.terminalId}:${event.cursor}:${event.chunk.length}@${event.seq}`;
+      case 'terminal-created':
+        // Stage 2c item 4 (decision 016): a terminal appeared. Fingerprinted
+        // by id and cursor, same rule as terminal-output.
+        return `terminal-created:${event.terminalId}:${event.cursor}@${event.seq}`;
+      case 'terminal-closed':
+        // Stage 2c item 4 (decision 016): a terminal went away.
+        return `terminal-closed:${event.terminalId}@${event.seq}`;
       default: {
         // Exhaustive today; a new event type must be described here, not skipped.
         const never: never = event;

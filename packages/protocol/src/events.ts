@@ -306,6 +306,45 @@ export const terminalOutputEventSchema = eventBaseSchema.extend({
   truncated: z.boolean(),
 });
 
+/**
+ * Stage 2c item 4 (decision 016): a terminal was opened for this chat.
+ *
+ * The tab strip discovers terminals through EVENTS, not by polling: the core
+ * emits this the moment a terminal exists (the terminal tool's `open` action,
+ * or any future creator), so every client sees new tabs appear without asking.
+ * A client that joins LATE still gets the full picture by listing (the
+ * `terminal-list` command) — the event is for live discovery, the list is for
+ * catch-up. Both paths are pinned by tests.
+ *
+ * `cwd` is shown as the tab's title context; `cursor` is the ring's byte
+ * count at creation (0 for a fresh terminal). It carries no typed input and
+ * no output — those travel on their own channels (decision 013).
+ */
+export const terminalCreatedEventSchema = eventBaseSchema.extend({
+  type: z.literal('terminal-created'),
+  /** The new terminal's id (the manager's `TerminalInfo.id`). */
+  terminalId: z.string().min(1),
+  /** The working folder the terminal was opened in. */
+  cwd: z.string().min(1),
+  /** The ring's byte count at creation. 0 for a fresh terminal. */
+  cursor: z.number().int().nonnegative(),
+});
+
+/**
+ * Stage 2c item 4 (decision 016): a terminal was closed (killed, or its shell
+ * exited and the manager dropped it). The tab strip removes the tab on this
+ * event; a client that missed it reconciles through `terminal-list`.
+ *
+ * Like `approval-cancelled`, the request for a closed terminal leaves the
+ * core's live set at the same instant this fires, so a client that drops the
+ * tab on it stays consistent with the core by construction.
+ */
+export const terminalClosedEventSchema = eventBaseSchema.extend({
+  type: z.literal('terminal-closed'),
+  /** The closed terminal's id. */
+  terminalId: z.string().min(1),
+});
+
 export const coreEventSchema = z.discriminatedUnion('type', [
   textDeltaEventSchema,
   reasoningDeltaEventSchema,
@@ -320,6 +359,8 @@ export const coreEventSchema = z.discriminatedUnion('type', [
   toolCallStartedEventSchema,
   toolCallFinishedEventSchema,
   terminalOutputEventSchema,
+  terminalCreatedEventSchema,
+  terminalClosedEventSchema,
 ]);
 
 export type CoreEvent = z.infer<typeof coreEventSchema>;
@@ -336,3 +377,5 @@ export type ApprovalCancelledEvent = z.infer<typeof approvalCancelledEventSchema
 export type ToolCallStartedEvent = z.infer<typeof toolCallStartedEventSchema>;
 export type ToolCallFinishedEvent = z.infer<typeof toolCallFinishedEventSchema>;
 export type TerminalOutputEvent = z.infer<typeof terminalOutputEventSchema>;
+export type TerminalCreatedEvent = z.infer<typeof terminalCreatedEventSchema>;
+export type TerminalClosedEvent = z.infer<typeof terminalClosedEventSchema>;

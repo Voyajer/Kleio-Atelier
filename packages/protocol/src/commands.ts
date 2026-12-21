@@ -238,6 +238,68 @@ export const terminalInputCommandSchema = commandBaseSchema.extend({
   text: z.string().min(1),
 });
 
+/**
+ * Stage 2c item 4 (decision 016): list this chat's terminals, so the tab
+ * strip can catch up when a client joins late (a window opened after the
+ * agent already opened terminals) and reconcile after a missed event.
+ *
+ * Live discovery is the `terminal-created` / `terminal-closed` EVENTS; this
+ * command is the catch-up path. It returns the manager's `TerminalInfo`
+ * entries verbatim — id, cwd, running, lastExitCode, cursor,
+ * sudoPromptPending, inputLocked. None of those fields is typed input or
+ * output text: the command never carries bytes the user typed (decision
+ * 013 keeps that on the `terminal-input` command alone).
+ *
+ * An unknown chat is NOT an error: a chat with no terminals answers with an
+ * empty list, the same way `list-models` answers with an empty list.
+ */
+export const terminalListCommandSchema = commandBaseSchema.extend({
+  type: z.literal('terminal-list'),
+});
+
+/**
+ * Stage 2c item 4 (decision 016): read a terminal's output since a cursor —
+ * the tab's catch-up path (decision 013: "a tab that opens later can ask
+ * for everything after N"). Returns the raw bytes (the tab's view, colours
+ * and all), the current cursor, and `truncated` when the ring buffer dropped
+ * bytes older than the requested cursor (the client must re-render from
+ * scratch, never pretend it has everything).
+ *
+ * This is the READ path, not the event path: the live stream travels as
+ * `terminal-output` events; this command is for a terminal whose tab was
+ * opened after the stream started. It carries no typed input and never
+ * records anything about what it returns.
+ *
+ * An unknown or closed terminal is an error result, never a crash — the same
+ * rule as `terminal-input`.
+ */
+export const terminalReadCommandSchema = commandBaseSchema.extend({
+  type: z.literal('terminal-read'),
+  /** The terminal to read (from the `terminal-list` result). */
+  terminalId: z.string().min(1),
+  /** The cursor the client last saw. Everything after it comes back. */
+  cursor: z.number().int().nonnegative(),
+});
+
+/**
+ * Stage 2c item 4 (decision 016): resize a terminal's pty to the tab's new
+ * dimensions (the user resized the window or the tab strip). The core owns
+ * the pty, so the resize is written there; the UI never touches a pty.
+ *
+ * A size the manager refuses (unknown or closed terminal) is an error
+ * result, never a crash. Dimensions are clamped by the manager's pty host;
+ * the UI sends what the terminal reports.
+ */
+export const terminalResizeCommandSchema = commandBaseSchema.extend({
+  type: z.literal('terminal-resize'),
+  /** The terminal to resize (from the `terminal-list` result). */
+  terminalId: z.string().min(1),
+  /** The new width in columns. */
+  cols: z.number().int().positive(),
+  /** The new height in rows. */
+  rows: z.number().int().positive(),
+});
+
 export const commandSchema = z.discriminatedUnion('type', [
   sendMessageCommandSchema,
   stopCommandSchema,
@@ -254,6 +316,9 @@ export const commandSchema = z.discriminatedUnion('type', [
   pauseApprovalTimerCommandSchema,
   resumeApprovalTimerCommandSchema,
   terminalInputCommandSchema,
+  terminalListCommandSchema,
+  terminalReadCommandSchema,
+  terminalResizeCommandSchema,
 ]);
 
 export type Command = z.infer<typeof commandSchema>;
@@ -272,3 +337,6 @@ export type AnswerApprovalCommand = z.infer<typeof answerApprovalCommandSchema>;
 export type PauseApprovalTimerCommand = z.infer<typeof pauseApprovalTimerCommandSchema>;
 export type ResumeApprovalTimerCommand = z.infer<typeof resumeApprovalTimerCommandSchema>;
 export type TerminalInputCommand = z.infer<typeof terminalInputCommandSchema>;
+export type TerminalListCommand = z.infer<typeof terminalListCommandSchema>;
+export type TerminalReadCommand = z.infer<typeof terminalReadCommandSchema>;
+export type TerminalResizeCommand = z.infer<typeof terminalResizeCommandSchema>;

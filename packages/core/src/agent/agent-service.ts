@@ -14,6 +14,9 @@ import {
   type PauseApprovalTimerCommand,
   type ResumeApprovalTimerCommand,
   type TerminalInputCommand,
+  type TerminalListCommand,
+  type TerminalReadCommand,
+  type TerminalResizeCommand,
 } from '@kleio/protocol';
 
 import { createApprovals, type Approvals, type PendingApproval } from '../approvals/approvals.js';
@@ -285,6 +288,14 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
           pty: options.pty,
           dataDir: options.dataDir,
           emit: (chatId, event) => {
+            sinks.sinkFor(chatId).emit(event);
+          },
+          // Stage 2c item 4 (decision 016): terminal lifecycle events
+          // (terminal-created / terminal-closed) travel the chat's ONE
+          // sink, stamped and validated there — the same path every event
+          // takes, so a tab strip discovers tabs through events and
+          // reconciles through the `terminal-list` command.
+          onLifecycle: (chatId, event) => {
             sinks.sinkFor(chatId).emit(event);
           },
           scheduleTimer: (delayMs, callback) => setTimeout(callback, delayMs),
@@ -800,29 +811,93 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
   };
 
   /**
-   * The `terminal-input` command (stage 2c item 1, decision 013): text the
-   * USER typed into a terminal tab. Written straight to the pty and recorded
-   * NOWHERE — no log, no event, no history. A password typed during a sudo
-   * prompt rides this path and cannot leak (the sentinel test is item 3; the
-   * shape is built so it holds). An unknown or closed terminal is an error
-   * result, never a crash. Extracted into one helper so `handle`'s switch
-   * stays flat (the same shape as `handleApprovalCommand`).
-   */
-  const handleTerminalInput = (command: TerminalInputCommand): CommandResult => {
-    if (terminalManager === null) {
-      return {
-        ok: false,
-        code: 'bad-request',
-        message: 'The terminal manager is not available in this host',
-      };
-    }
-    const result = terminalManager.write(command.terminalId, command.text);
-    if (!result.ok) {
-      return { ok: false, code: 'bad-request', message: result.message };
-    }
-    return { ok: true };
-  };
-
+   /**
+    * The `terminal-input` command (stage 2c item 1, decision 013): text the
+    * USER typed into a terminal tab. Written straight to the pty and recorded
+    * NOWHERE — no log, no event, no history. A password typed during a sudo
+    * prompt rides this path and cannot leak (the sentinel test is item 3; the
+    * shape is built so it holds). An unknown or closed terminal is an error
+    * result, never a crash. Extracted into one helper so `handle`'s switch
+    * stays flat (the same shape as `handleApprovalCommand`).
+    */
+   const handleTerminalInput = (command: TerminalInputCommand): CommandResult => {
+     if (terminalManager === null) {
+       return {
+         ok: false,
+         code: 'bad-request',
+         message: 'The terminal manager is not available in this host',
+       };
+     }
+     const result = terminalManager.write(command.terminalId, command.text);
+     if (!result.ok) {
+       return { ok: false, code: 'bad-request', message: result.message };
+     }
+     return { ok: true };
+   };
+ 
+   /**
+    * The `terminal-list` command (stage 2c item 4, decision 016): this chat's
+    * terminals, oldest first — the tab strip's catch-up path for a client
+    * that joins late. An unknown chat is NOT an error: a chat with no
+    * terminals answers with an empty list (the same rule as `list-models`).
+    * The result carries the manager's `TerminalInfo` verbatim; none of those
+    * fields is typed input or output text (decision 013).
+    */
+   const handleTerminalList = (command: TerminalListCommand): CommandResult => {
+     if (terminalManager === null) {
+       return {
+         ok: false,
+         code: 'bad-request',
+         message: 'The terminal manager is not available in this host',
+       };
+     }
+     return { ok: true, terminals: terminalManager.list(command.chatId) };
+   };
+ 
+   /**
+    * The `terminal-read` command (stage 2c item 4, decision 016): the raw
+    * bytes since a cursor — the tab's catch-up path (decision 013: a tab
+    * opened later asks for everything after N). Returns the ring's honest
+    * answer: the data, the current cursor, and `truncated` when the ring
+    * dropped bytes older than the cursor (the client re-renders from
+    * scratch). An unknown or closed terminal is an error result, never a
+    * crash. Extracted into one helper so `handle`'s switch stays flat.
+    */
+   const handleTerminalRead = (command: TerminalReadCommand): CommandResult => {
+     if (terminalManager === null) {
+       return {
+         ok: false,
+         code: 'bad-request',
+         message: 'The terminal manager is not available in this host',
+       };
+     }
+     const result = terminalManager.readSince(command.terminalId, command.cursor);
+     if (!result.ok) {
+       return { ok: false, code: 'bad-request', message: result.message };
+     }
+     return { ok: true, ...result.value };
+   };
+ 
+   /**
+    * The `terminal-resize` command (stage 2c item 4, decision 016): resize a
+    * terminal's pty to the tab's new dimensions. The core owns the pty, so
+    * the resize is written there; the UI never touches a pty. An unknown or
+    * closed terminal is an error result, never a crash.
+    */
+   const handleTerminalResize = (command: TerminalResizeCommand): CommandResult => {
+     if (terminalManager === null) {
+       return {
+         ok: false,
+         code: 'bad-request',
+         message: 'The terminal manager is not available in this host',
+       };
+     }
+     const result = terminalManager.resize(command.terminalId, command.cols, command.rows);
+     if (!result.ok) {
+       return { ok: false, code: 'bad-request', message: result.message };
+     }
+     return { ok: true };
+   };
   const handle = async (raw: unknown): Promise<CommandResult> => {
     const parsed = commandSchema.safeParse(raw);
     if (!parsed.success) {
@@ -928,6 +1003,20 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         // Stage 2c item 1 (decision 013): handled by one helper (see above),
         // keeping `handle`'s switch flat.
         return handleTerminalInput(command);
+
+      case 'terminal-list':
+        // Stage 2c item 4 (decision 016): the tab strip's catch-up list.
+        return handleTerminalList(command);
+
+      case 'terminal-read':
+        // Stage 2c item 4 (decision 016): the tab's catch-up read since a
+        // cursor (decision 013's ring-buffer path).
+        return handleTerminalRead(command);
+
+      case 'terminal-resize':
+        // Stage 2c item 4 (decision 016): the pty resize for a tab that
+        // changed size.
+        return handleTerminalResize(command);
 
       default: {
         const exhaustive: never = command;

@@ -29,6 +29,7 @@ import {
   SHELL,
   TERMINALS_PER_CHAT_CAP,
   createTerminalManager,
+  type TerminalLifecyclePayload,
   type TerminalManager,
   type TerminalOutputPayload,
 } from './manager.js';
@@ -214,6 +215,7 @@ function createManager(
   host: PtyHost,
   sink: ReturnType<typeof createFakeSink>,
   timer: ReturnType<typeof createFakeTimer>,
+  onLifecycle?: (chatId: string, event: TerminalLifecyclePayload) => void,
 ): TerminalManager {
   return createTerminalManager({
     pty: host,
@@ -221,6 +223,7 @@ function createManager(
     emit: (chatId, payload) => {
       sink.sinkFor(chatId).emit(payload);
     },
+    ...(onLifecycle ? { onLifecycle } : {}),
     scheduleTimer: timer.scheduleTimer,
     cancelTimer: timer.cancelTimer,
     sinkFor: sink.sinkFor,
@@ -663,5 +666,104 @@ describe('terminal manager (stage 2c item 1)', () => {
     expect(rc).toBeDefined();
     expect(rc).toContain('export KLEIO_AGENT=1');
     expect(manager.rcfileFor('term-99')).toBeUndefined();
+  });
+});
+
+/**
+ * Stage 2c item 4 (decision 016): the terminal lifecycle events. The
+ * manager announces `terminal-created` / `terminal-closed` through the
+ * injected seam at the exact moments a terminal appears or goes away, so a
+ * tab strip discovers tabs through events (live) and reconciles through the
+ * `terminal-list` command (catch-up). Neither event carries typed input or
+ * output text (decision 013).
+ */
+describe('terminal lifecycle events (stage 2c item 4)', () => {
+  it('create announces terminal-created with id, cwd and cursor', () => {
+    const { host } = createFakeHost();
+    const sink = createFakeSink();
+    const timer = createFakeTimer();
+    const lifecycle: Array<{ chatId: string; event: TerminalLifecyclePayload }> = [];
+    const manager = createManager(host, sink, timer, (chatId, event) => {
+      lifecycle.push({ chatId, event });
+    });
+
+    const created = manager.create('chat-1', '/work');
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+
+    expect(lifecycle).toHaveLength(1);
+    expect(lifecycle[0]?.chatId).toBe('chat-1');
+    const event = lifecycle[0]?.event;
+    expect(event?.type).toBe('terminal-created');
+    if (event?.type !== 'terminal-created') return;
+    expect(event.terminalId).toBe(created.value.id);
+    expect(event.cwd).toBe('/work');
+    // A fresh terminal's ring holds nothing: the cursor is 0.
+    expect(event.cursor).toBe(0);
+  });
+
+  it('kill announces terminal-closed for the chat that owned it', () => {
+    const { host } = createFakeHost();
+    const sink = createFakeSink();
+    const timer = createFakeTimer();
+    const lifecycle: Array<{ chatId: string; event: TerminalLifecyclePayload }> = [];
+    const manager = createManager(host, sink, timer, (chatId, event) => {
+      lifecycle.push({ chatId, event });
+    });
+
+    const created = manager.create('chat-1', '/work');
+    if (!created.ok) return;
+    lifecycle.length = 0;
+
+    expect(manager.kill(created.value.id).ok).toBe(true);
+    expect(lifecycle).toHaveLength(1);
+    expect(lifecycle[0]?.chatId).toBe('chat-1');
+    const event = lifecycle[0]?.event;
+    expect(event?.type).toBe('terminal-closed');
+    if (event?.type !== 'terminal-closed') return;
+    expect(event.terminalId).toBe(created.value.id);
+  });
+
+  it('a refused create announces NOTHING (no zombie tab)', () => {
+    const { host } = createFakeHost();
+    const sink = createFakeSink();
+    const timer = createFakeTimer();
+    const lifecycle: Array<{ chatId: string; event: TerminalLifecyclePayload }> = [];
+    const manager = createManager(host, sink, timer, (chatId, event) => {
+      lifecycle.push({ chatId, event });
+    });
+
+    for (let i = 0; i < TERMINALS_PER_CHAT_CAP; i += 1) {
+      expect(manager.create('chat-1', '/work').ok).toBe(true);
+    }
+    lifecycle.length = 0;
+
+    // The 5th create is refused: the chat's cap is unchanged, so no event
+    // may announce a terminal that does not exist.
+    expect(manager.create('chat-1', '/work').ok).toBe(false);
+    expect(lifecycle).toHaveLength(0);
+  });
+
+  it('lifecycle events carry no typed input and no output text', () => {
+    const { host } = createFakeHost();
+    const sink = createFakeSink();
+    const timer = createFakeTimer();
+    const lifecycle: Array<{ chatId: string; event: TerminalLifecyclePayload }> = [];
+    const manager = createManager(host, sink, timer, (chatId, event) => {
+      lifecycle.push({ chatId, event });
+    });
+
+    const created = manager.create('chat-1', '/work');
+    if (!created.ok) return;
+    // Type something: it must not appear on any lifecycle event (decision
+    // 013 — typed input exists only on the terminal-input command).
+    manager.write(created.value.id, 'SENTINEL-PASSWORD-7f3a9c\n');
+    manager.kill(created.value.id);
+
+    for (const { event } of lifecycle) {
+      const json = JSON.stringify(event);
+      expect(json).not.toContain('SENTINEL-PASSWORD-7f3a9c');
+      expect('text' in event).toBe(false);
+    }
   });
 });
