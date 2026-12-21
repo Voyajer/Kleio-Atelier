@@ -2708,3 +2708,101 @@ for one error path, which is now fixed.
     vitest green; FULL `pnpm run check` green (861 tests, only the
     pre-existing `tools.run()` complexity warning 48); `pnpm run build`
     green. **Nothing pushed.** **Items 6–9 of Part 2c are NOT started.**
+- Step 2c-item9 (2026-12-21): **STAGE-2.md Part 2c item 9 ONLY** — real-window
+  verification of the terminal and file tools over CDP with a fake model
+  server. **All 7 scenarios PASS** (screenshots in `/tmp/kleio-2c-shots`,
+  numbered per scenario). One REAL bug found and fixed with tests (bug D).
+  - **Harness** (`apps/desktop/scripts/verify-2c-window.mjs`, a TOOL — nothing
+    in `packages/`/`apps/` imports it): follows `verify-2b-window.mjs` — build,
+    launch the BUILT Electron app with `--remote-debugging-port`, poll `/json`,
+    raw WebSocket CDP, real `Input.dispatchMouseEvent`/`Input.dispatchKeyEvent`
+    only (never `element.click()`), `Runtime.evaluate` snapshots, screenshots
+    as evidence, named checks. ONE PROCESS PER SCENARIO in a FRESH temp folder
+    (temp HOME / XDG_RUNTIME_DIR / KLEIO_DATA_DIR), fake server + app spawned
+    per scenario, killed and removed after. Commands are harmless by
+    construction (`echo`/`sleep`/`printf`/`cat` + an INLINE fake-sudo bash
+    program); real `sudo` is NEVER invoked. The working folder is the temp
+    HOME itself (homeDir is injected from `os.homedir()`), so no folder
+    command is needed.
+  - **Fake server** (`scripts/e2e-fake-tools-server.ts`): the 2c scenarios
+    (`term-open-run`, `term-timeout`, `term-interrupt`, `sudo-prompt`,
+    `file-diff`, `deny-terminal`, `dismiss-terminal`, `emergency-stop`) plus
+    two flags earned this session: `--sudo-timeout-ms` (the sudo run ask
+    carries a SHORT wait bound so the still-running + read asks arrive in
+    ~1s instead of racing the 30s default — the first sudo runs lost that
+    race) and `--long-command` (the timeout/interrupt scenarios' command that
+    outruns the run wait). Tests: 31 pass.
+  - **Bug D (REAL, found by the harness, fixed with tests): the sudo prompt
+    state never reached the clients.** The manager's sudo seam set the pending
+    flag and locked input (decision 014 behaviour worked), but NO event
+    carried `sudoPromptPending` to the UI, and the store re-lists terminals
+    only on mount — so the tab lock existed in core state and was invisible
+    in the window (`tabLockShown: false` on the first full sudo run). Fix:
+    new protocol event `terminal-sudo-prompt` (`{ terminalId, pending,
+    inputLocked }`) emitted by the manager at detection (in `onData`, after
+    the `onSudoPrompt` seam) and at release (the OSC-133 end marker); the UI
+    store folds it (`applyTerminalSudoPrompt`, a no-op on an unknown id).
+    The event carries NO output text and NO typed input (decision 013
+    holds). Tests: protocol (parse, pinned keys + stray-key strip, reject
+    missing fields), manager (emit at both points), store (show and hide),
+    run-turn characterisation (new fingerprint case). Polling
+    `terminal-list` was rejected as a fix: a timer-driven re-list is a smell
+    the codebase avoids and would add a leak surface.
+  - **Scenarios, all PASS** (evidence: 27 screenshots, `/tmp/kleio-2c-shots`):
+    1. open-run — open approval, run approval with the exact command, tool
+       line ok, output visible in the tab and the tool line (01–03).
+    2. timeout-read — "still running" + terminal id + ms bound, then the
+       later read (approved after the sleep finished) returns MORE output
+       including AFTER (04–07).
+    3. interrupt — Ctrl-C sent, shell stays open, the SECOND run completes
+       with its output (proves the run waited for a NEW end marker) (08–11).
+    4. sudo — the agent receives "waiting for the user to enter the
+       password", the tab lock (🔒) appears, the user types a UNIQUE
+       SENTINEL into the tab, the command completes PASSWORD-ACCEPTED, and
+       the sentinel NEVER appears on ANY scanned surface — fake-server log,
+       app stdout/stderr, renderer console (`hits: []`) (12–16).
+    5. emergency-stop — stop over the REAL control socket (`scripts/
+       send-stop.ts`, `$XDG_RUNTIME_DIR/kleio/control.sock`, `ok` reply),
+       the stop note on the tool line, status stopped, and the shells STAY
+       OPEN (a typed marker appears in the tab afterwards) (17–20).
+    6. file-diff — the file_edit approval shows the diff (`-hello world` /
+       `+hello kleio`), the driver mutates the file while the approval is
+       pending, the apply refuses ("the file changed after the diff was
+       shown — the edit was NOT applied") (21–22).
+    7. deny-dismiss — Deny produces a denied line with the note reflected;
+       Defer shows Dismiss; Dismiss produces a not-run line with the dismiss
+       text (23–27).
+  - **Observations recorded, not "fixed"** (decision 019(d)): the store
+    updates a tool line IN PLACE (the deny-dismiss second turn reuses the
+    call id — one line, correct behaviour; the DRIVER initially misread it
+    and blind-toggled the line, collapsing output it was about to read —
+    driver fixed, not the app); the hand-rolled diff has no `---`/`+++`
+    headers (per-line `-`/`+` markers only — the driver's assertion checks
+    those instead).
+  - **Earlier in the session** (before item 9 proper): REAL BUG C found and
+    fixed — `bashArgv` order was `['-i', '--rcfile', path]` (bash ignores
+    `--rcfile` after `-i`); now `['--rcfile', path, '-i']` with tests.
+    Bugs A (writeUser bypass) and B (lastExitCode reset on a second write)
+    were pre-existing and re-verified by their existing tests.
+  - **Driver fixes made this session** (all in the harness, not app code):
+    a renderer-readiness poll after CDP connect (the page target exists
+    before React mounts — the first `Settings` click raced the mount); the
+    sudo run's `timeoutMs` wiring; the file-diff file location (the working
+    folder is the temp HOME ROOT — an earlier wrong fix wrote to `<home>/
+    home` and was reverted) and its `--text a.txt` flag; the diff assertion
+    (per-line markers); the deny-dismiss dismiss read (expand only when the
+    output is not already visible). Dead code removed from the driver
+    (unused import + 4 unused functions + 16 unused `messagesBefore`
+    bindings), gating waits kept as bare awaits; all 7 checks re-run PASS
+    after the cleanup.
+  - **Decision 019** (`docs/decisions/019-real-window-verification-harness.md`):
+    the harness design — one process per scenario, harmless commands only,
+    the fake-server scenario scripts, the sudoTimeoutMs rationale, the bug D
+    event addition, the in-place-update observation, and the per-scenario
+    evidence table.
+  - `pnpm check` green: 44 test files, **919 tests passed**, exit 0. The
+    remaining diagnostics are the PRE-EXISTING warnings/infos (the
+    `tools.run()` complexity warning, the fake-server scenario complexity
+    warnings, style `useTemplate` infos) — none new. `pnpm run build` green
+    (the driver runs the BUILT app; rebuilt after every `packages/` change).
+    **Nothing pushed.** **Part 2c item 9 is COMPLETE; 2d is NOT started.**
