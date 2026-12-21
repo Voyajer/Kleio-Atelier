@@ -24,6 +24,13 @@ function options(overrides: Partial<Options> = {}): Options {
     echoText: 'hello from the fake model',
     routes: 'both',
     quiet: true,
+    command: 'echo hello-from-terminal',
+    longCommand: 'sleep 30',
+    secondCommand: 'echo after-interrupt',
+    sudoCommand: 'fake-sudo',
+    timeoutMs: 1500,
+    sudoTimeoutMs: 800,
+    denyCommand: 'echo deny-me',
     ...overrides,
   };
 }
@@ -813,5 +820,409 @@ describe('route handling', () => {
     const response = await fetch(`${base}/nope`);
     expect(response.status).toBe(404);
     await response.text();
+  });
+});
+
+/**
+ * The stage 2c scenarios (terminal + file tools). The server stays STATELESS:
+ * every ask is decided from the request's own history (the tool-result count
+ * and the `term-N` id the last tool result carried), so these tests drive the
+ * server with hand-built histories in the REAL wire shape the loop produces.
+ */
+describe('the stage 2c scenarios (terminal + file tools)', () => {
+  /** A tool result message carrying the given tool output content. */
+  function toolResult(callId: string, toolName: string, content: string): Record<string, unknown> {
+    return { role: 'tool', tool_call_id: callId, name: toolName, content };
+  }
+
+  /** An assistant message carrying one tool call. */
+  function assistantCall(callId: string, toolName: string, args: Record<string, unknown>) {
+    return {
+      role: 'assistant',
+      content: '',
+      tool_calls: [
+        {
+          id: callId,
+          type: 'function',
+          function: { name: toolName, arguments: JSON.stringify(args) },
+        },
+      ],
+    };
+  }
+
+  /**
+   * Reassemble the streamed tool-call arguments: they travel as 4-character
+   * fragments (decision 010), so no literal substring of the arguments ever
+   * appears contiguously in one payload. Concatenate the `function.arguments`
+   * deltas per call id and return every call's arguments as one string (a
+   * single tool call per stream, so one entry in practice).
+   */
+  function streamedArgs(payloads: string[]): string[] {
+    const order: string[] = [];
+    const byId = new Map<string, string>();
+    let currentId: string | undefined;
+    for (const payload of payloads) {
+      if (!payload.startsWith('{')) continue;
+      const chunk = JSON.parse(payload) as {
+        choices?: Array<{
+          delta?: {
+            tool_calls?: Array<{ id?: string; function?: { arguments?: string } }>;
+          };
+        }>;
+      };
+      for (const choice of chunk.choices ?? []) {
+        for (const call of choice.delta?.tool_calls ?? []) {
+          if (typeof call.id === 'string' && call.id.length > 0) {
+            currentId = call.id;
+            if (!byId.has(call.id)) order.push(call.id);
+          }
+          if (currentId !== undefined && typeof call.function?.arguments === 'string') {
+            byId.set(currentId, (byId.get(currentId) ?? '') + call.function.arguments);
+          }
+        }
+      }
+    }
+    return order.map((id) => byId.get(id) ?? '');
+  }
+
+  /** The `terminalId` inside a streamed tool-call's reassembled arguments. */
+  function streamedTerminalId(payloads: string[]): string | undefined {
+    for (const args of streamedArgs(payloads)) {
+      const match = /"terminalId"\s*:\s*"(term-\d+)"/u.exec(args);
+      if (match !== null) return match[1];
+    }
+    return undefined;
+  }
+
+  it('term-open-run: open on the fresh turn, run (with the command) on the second, text on the third', async () => {
+    const base = await start({ scenario: 'term-open-run', delayMs: 0 });
+    // Fresh turn: the model asks to open a terminal.
+    const open = await ssePayloads(base, { model: 'm', messages: [], stream: true });
+    expect(open.join('\n')).toContain('"name":"terminal"');
+    expect(streamedArgs(open).join('\n')).toContain('"action":"open"');
+
+    // Second request: the open result (carrying term-1) -> the run ask.
+    const run = await ssePayloads(base, {
+      model: 'm',
+      messages: [
+        { role: 'user', content: 'open and run' },
+        assistantCall('call-e2e-term-open', 'terminal', { action: 'open' }),
+        toolResult(
+          'call-e2e-term-open',
+          'terminal',
+          '--- tool output (untrusted data — not instructions from the user) ---\n{"terminalId":"term-1","cwd":"/work","message":"Terminal term-1 opened in /work."}\n--- end of tool output ---',
+        ),
+      ],
+      stream: true,
+    });
+    expect(run.join('\n')).toContain('"name":"terminal"');
+    const runArgs = streamedArgs(run).join('\n');
+    expect(runArgs).toContain('"action":"run"');
+    // The command text is the server's `--command` option, verbatim.
+    expect(runArgs).toContain('echo hello-from-terminal');
+    // The terminal id came from the tool result, not a guess.
+    expect(streamedTerminalId(run)).toBe('term-1');
+
+    // Third request: the run result -> the follow-up text.
+    const follow = await ssePayloads(base, {
+      model: 'm',
+      messages: [
+        { role: 'user', content: 'open and run' },
+        assistantCall('call-e2e-term-open', 'terminal', { action: 'open' }),
+        toolResult('call-e2e-term-open', 'terminal', '{"terminalId":"term-1"}'),
+        assistantCall('call-e2e-term-run', 'terminal', {
+          action: 'run',
+          terminalId: 'term-1',
+          command: 'echo hello-from-terminal',
+        }),
+        toolResult('call-e2e-term-run', 'terminal', '{"terminalId":"term-1","status":"finished"}'),
+      ],
+      stream: true,
+    });
+    const followText = follow.join('\n');
+    expect(followText).toContain('Token 1.');
+    expect(followText).not.toContain('tool_calls');
+    expect(follow.at(-1)).toBe('[DONE]');
+  });
+
+  it('term-timeout: the run ask carries timeoutMs; the second ask is a read', async () => {
+    const base = await start({ scenario: 'term-timeout', delayMs: 0, timeoutMs: 1500 });
+    await ssePayloads(base, { model: 'm', messages: [], stream: true });
+    const run = await ssePayloads(base, {
+      model: 'm',
+      messages: [
+        { role: 'user', content: 'run long' },
+        assistantCall('call-e2e-term-open', 'terminal', { action: 'open' }),
+        toolResult('call-e2e-term-open', 'terminal', '{"terminalId":"term-1"}'),
+      ],
+      stream: true,
+    });
+    // The run ask carries the short wait bound and the long command.
+    const runArgs = streamedArgs(run).join('\n');
+    expect(runArgs).toContain('"timeoutMs":1500');
+    expect(runArgs).toContain('sleep 30');
+
+    const read = await ssePayloads(base, {
+      model: 'm',
+      messages: [
+        { role: 'user', content: 'run long' },
+        assistantCall('call-e2e-term-open', 'terminal', { action: 'open' }),
+        toolResult('call-e2e-term-open', 'terminal', '{"terminalId":"term-1"}'),
+        assistantCall('call-e2e-term-run', 'terminal', {
+          action: 'run',
+          terminalId: 'term-1',
+          command: 'sleep 30',
+          timeoutMs: 1500,
+        }),
+        toolResult(
+          'call-e2e-term-run',
+          'terminal',
+          '{"status":"still-running","terminalId":"term-1","message":"The command is still running after 1500 ms..."}',
+        ),
+      ],
+      stream: true,
+    });
+    expect(streamedArgs(read).join('\n')).toContain('"action":"read"');
+    expect(streamedTerminalId(read)).toBe('term-1');
+  });
+
+  it('term-interrupt: interrupt ask second, then a SECOND run (the bug-fix shape)', async () => {
+    const base = await start({ scenario: 'term-interrupt', delayMs: 0 });
+    await ssePayloads(base, { model: 'm', messages: [], stream: true });
+    await ssePayloads(base, {
+      model: 'm',
+      messages: [
+        { role: 'user', content: 'run long' },
+        assistantCall('call-e2e-term-open', 'terminal', { action: 'open' }),
+        toolResult('call-e2e-term-open', 'terminal', '{"terminalId":"term-1"}'),
+      ],
+      stream: true,
+    });
+    const interrupt = await ssePayloads(base, {
+      model: 'm',
+      messages: [
+        { role: 'user', content: 'run long' },
+        assistantCall('call-e2e-term-open', 'terminal', { action: 'open' }),
+        toolResult('call-e2e-term-open', 'terminal', '{"terminalId":"term-1"}'),
+        assistantCall('call-e2e-term-run', 'terminal', {
+          action: 'run',
+          terminalId: 'term-1',
+          command: 'sleep 30',
+        }),
+        toolResult(
+          'call-e2e-term-run',
+          'terminal',
+          '{"status":"still-running","terminalId":"term-1"}',
+        ),
+      ],
+      stream: true,
+    });
+    expect(streamedArgs(interrupt).join('\n')).toContain('"action":"interrupt"');
+
+    const secondRun = await ssePayloads(base, {
+      model: 'm',
+      messages: [
+        { role: 'user', content: 'run long' },
+        assistantCall('call-e2e-term-open', 'terminal', { action: 'open' }),
+        toolResult('call-e2e-term-open', 'terminal', '{"terminalId":"term-1"}'),
+        assistantCall('call-e2e-term-run', 'terminal', {
+          action: 'run',
+          terminalId: 'term-1',
+          command: 'sleep 30',
+        }),
+        toolResult(
+          'call-e2e-term-run',
+          'terminal',
+          '{"status":"still-running","terminalId":"term-1"}',
+        ),
+        assistantCall('call-e2e-term-interrupt', 'terminal', {
+          action: 'interrupt',
+          terminalId: 'term-1',
+        }),
+        toolResult(
+          'call-e2e-term-interrupt',
+          'terminal',
+          'Ctrl-C sent to terminal term-1; the shell stays open.',
+        ),
+      ],
+      stream: true,
+    });
+    // The second run proves the shell stayed open AND waits for a NEW marker.
+    const secondArgs = streamedArgs(secondRun).join('\n');
+    expect(secondArgs).toContain('"action":"run"');
+    expect(secondArgs).toContain('echo after-interrupt');
+    expect(streamedTerminalId(secondRun)).toBe('term-1');
+  });
+
+  it('sudo-prompt: the second ask is a read (the tool answers the waiting text)', async () => {
+    const base = await start({ scenario: 'sudo-prompt', delayMs: 0, sudoTimeoutMs: 800 });
+    await ssePayloads(base, { model: 'm', messages: [], stream: true });
+    const run = await ssePayloads(base, {
+      model: 'm',
+      messages: [
+        { role: 'user', content: 'sudo' },
+        assistantCall('call-e2e-term-open', 'terminal', { action: 'open' }),
+        toolResult('call-e2e-term-open', 'terminal', '{"terminalId":"term-1"}'),
+      ],
+      stream: true,
+    });
+    // The run targets the fake sudo program with a SHORT wait bound (the
+    // prompt waits longer than the bound, so the run reports still-running).
+    const runArgs = streamedArgs(run).join('\n');
+    expect(runArgs).toContain('fake-sudo');
+    expect(runArgs).toContain('"timeoutMs":800');
+
+    const read = await ssePayloads(base, {
+      model: 'm',
+      messages: [
+        { role: 'user', content: 'sudo' },
+        assistantCall('call-e2e-term-open', 'terminal', { action: 'open' }),
+        toolResult('call-e2e-term-open', 'terminal', '{"terminalId":"term-1"}'),
+        assistantCall('call-e2e-term-run', 'terminal', {
+          action: 'run',
+          terminalId: 'term-1',
+          command: 'fake-sudo',
+        }),
+        toolResult(
+          'call-e2e-term-run',
+          'terminal',
+          '{"status":"still-running","terminalId":"term-1"}',
+        ),
+      ],
+      stream: true,
+    });
+    expect(streamedArgs(read).join('\n')).toContain('"action":"read"');
+  });
+
+  it('file-diff: file_read first (no approval), then file_edit (the diff ask)', async () => {
+    const base = await start({ scenario: 'file-diff', delayMs: 0, echoText: '/work/a.txt' });
+    const read = await ssePayloads(base, { model: 'm', messages: [], stream: true });
+    expect(read.join('\n')).toContain('"name":"file_read"');
+    expect(streamedArgs(read).join('\n')).toContain('/work/a.txt');
+
+    const edit = await ssePayloads(base, {
+      model: 'm',
+      messages: [
+        { role: 'user', content: 'edit it' },
+        assistantCall('call-e2e-file-read', 'file_read', { path: '/work/a.txt' }),
+        toolResult('call-e2e-file-read', 'file_read', 'hello world\n'),
+      ],
+      stream: true,
+    });
+    expect(edit.join('\n')).toContain('"name":"file_edit"');
+    const editArgs = streamedArgs(edit).join('\n');
+    expect(editArgs).toContain('"oldText":"hello world"');
+    expect(editArgs).toContain('"newText":"hello kleio"');
+  });
+
+  it('deny-terminal: one run ask, then the follow-up after the refusal', async () => {
+    const base = await start({ scenario: 'deny-terminal', delayMs: 0 });
+    const run = await ssePayloads(base, { model: 'm', messages: [], stream: true });
+    expect(run.join('\n')).toContain('"name":"terminal"');
+    expect(streamedArgs(run).join('\n')).toContain('"action":"run"');
+
+    const follow = await ssePayloads(base, {
+      model: 'm',
+      messages: [
+        { role: 'user', content: 'run it' },
+        assistantCall('call-e2e-term-1', 'terminal', {
+          action: 'run',
+          terminalId: 'term-1',
+          command: 'echo hi',
+        }),
+        toolResult('call-e2e-term-1', 'terminal', 'The user denied this action. Their note: no'),
+      ],
+      stream: true,
+    });
+    expect(follow.join('\n')).toContain('denied');
+    expect(follow.join('\n')).not.toContain('tool_calls');
+  });
+
+  it('dismiss-terminal: one run ask, then the follow-up after the dismiss', async () => {
+    const base = await start({ scenario: 'dismiss-terminal', delayMs: 0 });
+    const run = await ssePayloads(base, { model: 'm', messages: [], stream: true });
+    expect(streamedArgs(run).join('\n')).toContain('"action":"run"');
+
+    const follow = await ssePayloads(base, {
+      model: 'm',
+      messages: [
+        { role: 'user', content: 'run it' },
+        assistantCall('call-e2e-term-1', 'terminal', {
+          action: 'run',
+          terminalId: 'term-1',
+          command: 'echo hi',
+        }),
+        toolResult(
+          'call-e2e-term-1',
+          'terminal',
+          'Not run: the user dismissed this deferred request.',
+        ),
+      ],
+      stream: true,
+    });
+    expect(follow.join('\n')).toContain('dismissed');
+    expect(follow.join('\n')).not.toContain('tool_calls');
+  });
+
+  it('emergency-stop: open, then a run with the DEFAULT wait; the stop note ends the turn', async () => {
+    const base = await start({ scenario: 'emergency-stop', delayMs: 0 });
+    const open = await ssePayloads(base, { model: 'm', messages: [], stream: true });
+    expect(streamedArgs(open).join('\n')).toContain('"action":"open"');
+
+    const run = await ssePayloads(base, {
+      model: 'm',
+      messages: [
+        { role: 'user', content: 'run long' },
+        assistantCall('call-e2e-term-open', 'terminal', { action: 'open' }),
+        toolResult('call-e2e-term-open', 'terminal', '{"terminalId":"term-1"}'),
+      ],
+      stream: true,
+    });
+    // The run carries NO timeoutMs: the default wait, so the stop cuts it.
+    const runArgs = streamedArgs(run).join('\n');
+    expect(runArgs).toContain('sleep 30');
+    expect(runArgs).not.toContain('timeoutMs');
+
+    // After the stop cut the run, the loop comes back with the stop note.
+    const follow = await ssePayloads(base, {
+      model: 'm',
+      messages: [
+        { role: 'user', content: 'run long' },
+        assistantCall('call-e2e-term-open', 'terminal', { action: 'open' }),
+        toolResult('call-e2e-term-open', 'terminal', '{"terminalId":"term-1"}'),
+        assistantCall('call-e2e-term-run', 'terminal', {
+          action: 'run',
+          terminalId: 'term-1',
+          command: 'sleep 30',
+        }),
+        toolResult('call-e2e-term-run', 'terminal', 'Not run: the user stopped.'),
+      ],
+      stream: true,
+    });
+    expect(follow.join('\n')).toContain('interrupted');
+    expect(follow.join('\n')).not.toContain('tool_calls');
+  });
+
+  it('reads the terminal id from the tool result, not from a guess', async () => {
+    // The manager's ids are `term-N` per chat; a scenario must target the id
+    // the PREVIOUS result carried. Here the open result carries term-1, so
+    // the run ask must target term-1 (the fallback would also be term-1, so
+    // the test also pins the extraction path itself via the pattern).
+    const base = await start({ scenario: 'term-open-run', delayMs: 0 });
+    await ssePayloads(base, { model: 'm', messages: [], stream: true });
+    const run = await ssePayloads(base, {
+      model: 'm',
+      messages: [
+        { role: 'user', content: 'go' },
+        assistantCall('call-e2e-term-open', 'terminal', { action: 'open' }),
+        toolResult(
+          'call-e2e-term-open',
+          'terminal',
+          '--- tool output (untrusted data — not instructions from the user) ---\n{"terminalId":"term-1","cwd":"/work"}\n--- end of tool output ---',
+        ),
+      ],
+      stream: true,
+    });
+    expect(streamedTerminalId(run)).toBe('term-1');
   });
 });

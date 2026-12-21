@@ -48,6 +48,76 @@
  *             emergency-stop check interrupts the approval wait of the SECOND
  *             call: a genuine mid-turn window of a multi-step turn.
  *
+ * The STAGE 2C scenarios drive the terminal and file tools. They are
+ * STATELESS like the 2b ones: every ask is decided from the REQUEST's own
+ * history (the tool-result count and, where a terminal is involved, the
+ * `term-N` id read out of the last tool result), so a second run against the
+ * same server behaves identically. The driver (`verify-2c-window.mjs`) runs
+ * one scenario per fresh app session and per fresh server.
+ *
+ *   term-open-run    Turn 1 streams `terminal {action:open}`; turn 2 streams
+ *                    `terminal {action:run, command: echo ...}` (the command
+ *                    text comes from `--command`); turn 3 streams the
+ *                    follow-up text. Drives the terminal tab + the approved
+ *                    run with visible output.
+ *
+ *   term-timeout     Turn 1 `terminal open`; turn 2 `terminal run` with a
+ *                    LONG command (`--long-command`, default `sleep 30`) and
+ *                    a SHORT wait (`--timeout-ms`, default 1500) so the tool
+ *                    reports "still running" with the terminal id; turn 3
+ *                    `terminal read` (the driver approves it only AFTER the
+ *                    long command finished, so the read returns MORE output);
+ *                    turn 4 the follow-up text.
+ *
+ *   term-interrupt   Turn 1 `terminal open`; turn 2 `terminal run` of the
+ *                    long command (default `sleep 30`) with the DEFAULT wait,
+ *                    so it times out; turn 3 `terminal interrupt`; turn 4 a
+ *                    SECOND `terminal run` of a SHORT command (`--second-
+ *                    command`, default `echo after-interrupt`) that proves the
+ *                    shell stayed open AND that the second run waits for a
+ *                    NEW end marker (the stage 2c item 9 bug fix); turn 5 the
+ *                    follow-up text.
+ *
+ *   sudo-prompt      Turn 1 `terminal open`; turn 2 `terminal run` of the
+ *                    fake sudo program (`--sudo-command`, default
+ *                    `fake-sudo`) with a short wait so the call reports
+ *                    still-running WHILE the prompt waits; turn 3 `terminal
+ *                    read` — the manager's lock makes the tool answer
+ *                    "waiting for the user to enter the password"; turn 4 the
+ *                    follow-up text. The fake program (written by the driver
+ *                    into the temp cwd) prints a sudo-style prompt, reads the
+ *                    password SILENTLY (`read -rs`, so the sentinel never
+ *                    appears on screen or in a screenshot) and prints
+ *                    PASSWORD-ACCEPTED. The driver types the sentinel into
+ *                    the tab; every log surface is then scanned for it.
+ *
+ *   file-diff        Turn 1 `file_read` of a temp file (registers the
+ *                    fingerprint; no approval); turn 2 `file_edit` — the
+ *                    approval box shows the diff; the driver mutates the file
+ *                    WHILE the edit approval is pending, so apply hits the
+ *                    "changed after the diff was shown — the edit was NOT
+ *                    applied" refusal; turn 3 the follow-up text.
+ *
+ *   deny-terminal    Turn 1 streams `terminal {action:run}`; the user DENIES.
+ *                    The loop continues with the refusal text; turn 2 streams
+ *                    the follow-up. Proves Deny still works for a terminal
+ *                    command.
+ *
+ *   dismiss-terminal Turn 1 streams `terminal {action:run}`; the user DEFERS
+ *                    and then DISMISSES. The loop continues with the dismiss
+ *                    text; turn 2 streams the follow-up. Proves Dismiss still
+ *                    works for a terminal command.
+ *
+ *   emergency-stop   Turn 1 `terminal open`; turn 2 `terminal run` of a LONG
+ *                    command (`sleep 30`) with the DEFAULT wait. The driver
+ *                    clicks Approve, waits until the command is actually
+ *                    running, then sends `stop` over the REAL control socket
+ *                    (scripts/send-stop.ts). The tool phase is interrupted, so
+ *                    the loop finishes with the stop note; turn 3 (if the
+ *                    driver sends another message) streams the follow-up. The
+ *                    driver then proves the shells STAYED OPEN by typing into
+ *                    the tab and reading the xterm DOM.
+ *
  * Flags (or the KLEIO_E2E_TOOLS_* env var of the same name):
  *
  *   --port <n>            listen port.                       KLEIO_E2E_TOOLS_PORT (default 8792)
@@ -71,8 +141,19 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 /** Which route aliases the server answers (same semantics as the sibling). */
 export type RouteMode = 'both' | 'v1' | 'root';
 
-/** The three scripted scenarios (see the header). */
-export type Scenario = 'approve' | 'deny' | 'stop';
+/** The scripted scenarios (see the header). */
+export type Scenario =
+  | 'approve'
+  | 'deny'
+  | 'stop'
+  | 'term-open-run'
+  | 'term-timeout'
+  | 'term-interrupt'
+  | 'sudo-prompt'
+  | 'file-diff'
+  | 'deny-terminal'
+  | 'dismiss-terminal'
+  | 'emergency-stop';
 
 /** The knobs, all settable from the command line or the environment. */
 interface Options {
@@ -86,6 +167,20 @@ interface Options {
   /** Which of `/…` and `/v1/…` this server answers. */
   routes: RouteMode;
   quiet: boolean;
+  /** The command the term-open-run scenario runs (turn 2). */
+  command: string;
+  /** The long command the timeout/interrupt/stop scenarios run. */
+  longCommand: string;
+  /** The short command the interrupt scenario runs AFTER the interrupt. */
+  secondCommand: string;
+  /** The fake sudo program the sudo-prompt scenario runs. */
+  sudoCommand: string;
+  /** The per-call `timeoutMs` the timeout scenario asks for. */
+  timeoutMs: number;
+  /** The per-call `timeoutMs` the sudo-prompt scenario asks for. */
+  sudoTimeoutMs: number;
+  /** The command the deny/dismiss scenarios run (defaults to `command`). */
+  denyCommand: string;
 }
 
 /** The routes this mode answers, as bare path suffixes. */
@@ -166,7 +261,19 @@ function flag(argv: string[], name: string, env: string): string | undefined {
   return fromEnv === undefined || fromEnv.length === 0 ? undefined : fromEnv;
 }
 
-const SCENARIOS: Scenario[] = ['approve', 'deny', 'stop'];
+const SCENARIOS: Scenario[] = [
+  'approve',
+  'deny',
+  'stop',
+  'term-open-run',
+  'term-timeout',
+  'term-interrupt',
+  'sudo-prompt',
+  'file-diff',
+  'deny-terminal',
+  'dismiss-terminal',
+  'emergency-stop',
+];
 const ROUTE_MODES: RouteMode[] = ['both', 'v1', 'root'];
 
 /**
@@ -208,6 +315,17 @@ function parseDelay(argv: string[], env: string): number {
   return parsed;
 }
 
+/** Parse `--timeout-ms`, a positive integer, refusing to guess. */
+function parseTimeoutMs(argv: string[], env: string): number {
+  const raw = flag(argv, '--timeout-ms', env);
+  if (raw === undefined) return 1500;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isInteger(parsed) || parsed <= 0 || String(parsed) !== raw.trim()) {
+    throw new Error(`--timeout-ms must be a positive integer (got "${raw}"); refusing to guess`);
+  }
+  return parsed;
+}
+
 function parseOptions(argv: string[]): Options {
   const portRaw = flag(argv, '--port', 'KLEIO_E2E_TOOLS_PORT');
   return {
@@ -217,6 +335,14 @@ function parseOptions(argv: string[]): Options {
     echoText: flag(argv, '--text', 'KLEIO_E2E_TOOLS_TEXT') ?? DEFAULT_ECHO_TEXT,
     routes: parseRoutes(argv, 'KLEIO_E2E_TOOLS_ROUTES'),
     quiet: argv.includes('--quiet') || process.env.KLEIO_E2E_TOOLS_QUIET === '1',
+    command: flag(argv, '--command', 'KLEIO_E2E_TOOLS_COMMAND') ?? 'echo hello-from-terminal',
+    longCommand: flag(argv, '--long-command', 'KLEIO_E2E_TOOLS_LONG_COMMAND') ?? 'sleep 30',
+    secondCommand:
+      flag(argv, '--second-command', 'KLEIO_E2E_TOOLS_SECOND_COMMAND') ?? 'echo after-interrupt',
+    sudoCommand: flag(argv, '--sudo-command', 'KLEIO_E2E_TOOLS_SUDO_COMMAND') ?? 'fake-sudo',
+    timeoutMs: parseTimeoutMs(argv, 'KLEIO_E2E_TOOLS_TIMEOUT_MS'),
+    sudoTimeoutMs: parseTimeoutMs(argv, 'KLEIO_E2E_TOOLS_SUDO_TIMEOUT_MS'),
+    denyCommand: flag(argv, '--deny-command', 'KLEIO_E2E_TOOLS_DENY_COMMAND') ?? 'echo deny-me',
   };
 }
 
@@ -288,6 +414,21 @@ function fragments(payload: string, size = 4): string[] {
  * `callId` is the server's call id; the client hands it to the loop unchanged.
  */
 export function buildToolCallFrames(callId: string, argsPayload: string): string[] {
+  return buildToolCallFramesFor(callId, 'echo', argsPayload);
+}
+
+/**
+ * The tool-call frames for ONE call of ANY tool, in the OpenAI wire shape —
+ * the generalisation of `buildToolCallFrames` for the stage 2c scenarios
+ * (the terminal and file tools). Same three steps: opening fragment (id +
+ * name + first argument bytes), arguments-only fragments, and the closing
+ * `finish_reason: 'tool_calls'` chunk.
+ */
+export function buildToolCallFramesFor(
+  callId: string,
+  toolName: string,
+  argsPayload: string,
+): string[] {
   const parts = fragments(argsPayload);
   const frames: string[] = [];
   // 1. The opening fragment carries id + name + the first argument bytes.
@@ -299,7 +440,7 @@ export function buildToolCallFrames(callId: string, argsPayload: string): string
         {
           index: 0,
           id: callId,
-          function: { name: 'echo', arguments: parts[0] ?? '' },
+          function: { name: toolName, arguments: parts[0] ?? '' },
         },
       ],
     }),
@@ -310,6 +451,33 @@ export function buildToolCallFrames(callId: string, argsPayload: string): string
   }
   // 3. The call is complete.
   frames.push(frame({}, 'tool_calls'));
+  return frames;
+}
+
+/**
+ * The frames of a short text follow-up with a CUSTOM lead sentence, for the
+ * stage 2c scenarios (whose follow-up is not about the echo tool). Same wire
+ * shape as `buildFollowUpFrames`: content fragments, `finish_reason: 'stop'`,
+ * a usage chunk and `[DONE]`.
+ */
+function buildToolFollowUpFrames(lead: string): string[] {
+  const frames: string[] = [
+    frame({ role: 'assistant', content: null }),
+    frame({ content: `${lead}Here is the follow-up message. ` }),
+    frame({ content: `Token 1. ` }),
+    frame({ content: `Token 2. ` }),
+    frame({}, 'stop'),
+  ];
+  frames.push(
+    `data: ${JSON.stringify({
+      id: 'chatcmpl-e2e-tools',
+      object: 'chat.completion.chunk',
+      model: MODELS[0],
+      choices: [],
+      usage: { prompt_tokens: 30, completion_tokens: 12 },
+    })}`,
+  );
+  frames.push('data: [DONE]');
   return frames;
 }
 
@@ -406,7 +574,19 @@ interface HistoryScan {
   knownCallIds: Set<string>;
   /** Ids answered by a role:"tool" message seen SO FAR, for rule (iii). */
   answeredCallIds: Set<string>;
+  /**
+   * The LAST `term-N` id seen inside a tool result's content (stage 2c
+   * scenarios): the terminal tool's results carry `"terminalId": "term-N"`,
+   * so a later ask (run/read/interrupt) can target the terminal the previous
+   * step opened WITHOUT the server keeping state. The scan is a text match on
+   * the tool result's content — the envelope around the JSON does not change
+   * the `"terminalId": "term-N"` substring.
+   */
+  lastTerminalId: string | undefined;
 }
+
+/** The terminal id a tool result carries, if any (`"terminalId": "term-N"`). */
+const TERMINAL_ID_PATTERN = /"terminalId"\s*:\s*"(term-\d+)"/u;
 
 /**
  * Fold one message into the scan state: collect assistant call ids, collect
@@ -435,6 +615,10 @@ function scanMessage(message: WireMessage, scan: HistoryScan): void {
     if (typeof answeredId === 'string' && answeredId.length > 0) {
       scan.answeredCallIds.add(answeredId);
     }
+    // Stage 2c scenarios: remember the terminal the last step opened, so a
+    // later ask can target it without any server state.
+    const terminalMatch = TERMINAL_ID_PATTERN.exec(content);
+    if (terminalMatch !== null) scan.lastTerminalId = terminalMatch[1];
     recordToolMessageProblem(message, scan);
   }
 
@@ -499,6 +683,8 @@ function inspectHistory(raw: string): {
   toolResultCount: number;
   rejection: string | undefined;
   freshTurn: boolean;
+  /** The last `term-N` id a tool result carried (stage 2c scenarios). */
+  lastTerminalId: string | undefined;
 } {
   let body: { messages?: WireMessage[] };
   try {
@@ -510,6 +696,7 @@ function inspectHistory(raw: string): {
       toolResultCount: 0,
       rejection: undefined,
       freshTurn: true,
+      lastTerminalId: undefined,
     };
   }
   const scan: HistoryScan = {
@@ -520,6 +707,7 @@ function inspectHistory(raw: string): {
     rejection: undefined,
     knownCallIds: new Set<string>(),
     answeredCallIds: new Set<string>(),
+    lastTerminalId: undefined,
   };
   for (const message of body.messages ?? []) {
     scanMessage(message, scan);
@@ -563,6 +751,7 @@ function inspectHistory(raw: string): {
     toolResultCount: scan.toolResultCount,
     rejection: scan.rejection,
     freshTurn,
+    lastTerminalId: scan.lastTerminalId,
   };
 }
 
@@ -682,6 +871,267 @@ async function streamStopScenario(
   );
 }
 
+/**
+ * The stage 2c scenarios, decided from the request's OWN history (stateless,
+ * like the 2b scenarios): the tool-result count picks the step, and the
+ * `term-N` id the previous tool result carried (scan.lastTerminalId) targets
+ * the terminal the `open` step created. The driver approves each ask; the
+ * server only decides WHAT the model asks for next.
+ *
+ * The ask shapes mirror the real tool schemas (terminal-tool.ts, file-tools.ts)
+ * exactly, so the loop's validation and the approvals registry see real input.
+ */
+const TERMINAL_SCENARIOS: Scenario[] = [
+  'term-open-run',
+  'term-timeout',
+  'term-interrupt',
+  'sudo-prompt',
+  'emergency-stop',
+];
+const FILE_SCENARIOS: Scenario[] = ['file-diff'];
+const TERMINAL_SINGLE_SCENARIOS: Scenario[] = ['deny-terminal', 'dismiss-terminal'];
+
+/** One scripted ask: the tool call frames to stream, or the follow-up text. */
+interface StepAsk {
+  /** The frames to stream (a tool call), or undefined for the follow-up text. */
+  frames: string[] | undefined;
+  /** The follow-up lead when this step is the text reply. */
+  followUpLead: string | undefined;
+  /** A short log label for this step. */
+  label: string;
+}
+
+/** Build the ask for ONE step of a stage 2c scenario. */
+function step2cAsk(
+  scenario: Scenario,
+  options: Options,
+  freshTurn: boolean,
+  toolResultCount: number,
+  lastTerminalId: string | undefined,
+): StepAsk {
+  const terminalId = lastTerminalId ?? 'term-1';
+
+  if (TERMINAL_SINGLE_SCENARIOS.includes(scenario)) {
+    // deny-terminal / dismiss-terminal: ONE terminal run ask, then the text.
+    if (freshTurn) {
+      return {
+        frames: buildToolCallFramesFor(
+          'call-e2e-term-1',
+          'terminal',
+          JSON.stringify({ action: 'run', terminalId: 'term-1', command: options.command }),
+        ),
+        followUpLead: undefined,
+        label: 'terminal run ask',
+      };
+    }
+    return {
+      frames: undefined,
+      followUpLead: `The terminal command was ${scenario === 'deny-terminal' ? 'denied' : 'dismissed'}. `,
+      label: 'follow-up',
+    };
+  }
+
+  if (FILE_SCENARIOS.includes(scenario)) {
+    // file-diff: read (no approval) -> edit (diff in the box) -> text.
+    if (freshTurn) {
+      return {
+        frames: buildToolCallFramesFor(
+          'call-e2e-file-read',
+          'file_read',
+          JSON.stringify({ path: options.echoText }),
+        ),
+        followUpLead: undefined,
+        label: 'file_read ask',
+      };
+    }
+    if (toolResultCount === 1) {
+      return {
+        frames: buildToolCallFramesFor(
+          'call-e2e-file-edit',
+          'file_edit',
+          JSON.stringify({
+            path: options.echoText,
+            oldText: 'hello world',
+            newText: 'hello kleio',
+          }),
+        ),
+        followUpLead: undefined,
+        label: 'file_edit ask',
+      };
+    }
+    return {
+      frames: undefined,
+      followUpLead: 'The file edit was refused because the file changed on disk. ',
+      label: 'follow-up',
+    };
+  }
+
+  if (TERMINAL_SCENARIOS.includes(scenario)) {
+    // Every terminal scenario opens a terminal first (step 0), then drives
+    // the scenario's actions. `sudo-prompt` and `emergency-stop` run a command
+    // with the DEFAULT wait; `term-timeout` runs it with a SHORT wait.
+    if (freshTurn) {
+      return {
+        frames: buildToolCallFramesFor(
+          'call-e2e-term-open',
+          'terminal',
+          JSON.stringify({ action: 'open' }),
+        ),
+        followUpLead: undefined,
+        label: 'terminal open ask',
+      };
+    }
+    if (toolResultCount === 1) {
+      if (scenario === 'term-open-run') {
+        return {
+          frames: buildToolCallFramesFor(
+            'call-e2e-term-run',
+            'terminal',
+            JSON.stringify({ action: 'run', terminalId, command: options.command }),
+          ),
+          followUpLead: undefined,
+          label: 'terminal run ask',
+        };
+      }
+      if (scenario === 'term-timeout') {
+        return {
+          frames: buildToolCallFramesFor(
+            'call-e2e-term-run',
+            'terminal',
+            JSON.stringify({
+              action: 'run',
+              terminalId,
+              command: options.longCommand,
+              timeoutMs: options.timeoutMs,
+            }),
+          ),
+          followUpLead: undefined,
+          label: 'terminal run (timeout) ask',
+        };
+      }
+      if (scenario === 'sudo-prompt') {
+        // The sudo program waits for the password: the run carries a SHORT
+        // wait bound (sudoTimeoutMs) so the call reports still-running WHILE
+        // the prompt waits (the driver then asks the read). The 30s default
+        // would make the read banner arrive far too late for the check.
+        return {
+          frames: buildToolCallFramesFor(
+            'call-e2e-term-run',
+            'terminal',
+            JSON.stringify({
+              action: 'run',
+              terminalId,
+              command: options.sudoCommand,
+              timeoutMs: options.sudoTimeoutMs,
+            }),
+          ),
+          followUpLead: undefined,
+          label: 'terminal run ask',
+        };
+      }
+      if (scenario === 'term-interrupt' || scenario === 'emergency-stop') {
+        return {
+          frames: buildToolCallFramesFor(
+            'call-e2e-term-run',
+            'terminal',
+            JSON.stringify({ action: 'run', terminalId, command: options.longCommand }),
+          ),
+          followUpLead: undefined,
+          label: 'terminal run ask',
+        };
+      }
+    }
+    if (toolResultCount === 2) {
+      if (scenario === 'term-timeout') {
+        // The read: the driver approves it only AFTER the long command
+        // finished, so the read returns MORE output.
+        return {
+          frames: buildToolCallFramesFor(
+            'call-e2e-term-read',
+            'terminal',
+            JSON.stringify({ action: 'read', terminalId }),
+          ),
+          followUpLead: undefined,
+          label: 'terminal read ask',
+        };
+      }
+      if (scenario === 'term-interrupt') {
+        return {
+          frames: buildToolCallFramesFor(
+            'call-e2e-term-interrupt',
+            'terminal',
+            JSON.stringify({ action: 'interrupt', terminalId }),
+          ),
+          followUpLead: undefined,
+          label: 'terminal interrupt ask',
+        };
+      }
+      if (scenario === 'sudo-prompt') {
+        // The read while the lock is held: the tool answers "waiting for the
+        // user to enter the password" (the driver scans for that text).
+        return {
+          frames: buildToolCallFramesFor(
+            'call-e2e-term-read',
+            'terminal',
+            JSON.stringify({ action: 'read', terminalId }),
+          ),
+          followUpLead: undefined,
+          label: 'terminal read (locked) ask',
+        };
+      }
+      if (scenario === 'emergency-stop') {
+        // The stop cut the run; if the driver sends another message the loop
+        // comes back here with the stop note. Answer with the follow-up text.
+        return {
+          frames: undefined,
+          followUpLead: 'The emergency stop interrupted the terminal run. ',
+          label: 'follow-up',
+        };
+      }
+    }
+    if (toolResultCount === 3 && scenario === 'term-interrupt') {
+      // The SECOND run: proves the shell stayed open AND that the second run
+      // waits for a NEW end marker (the stage 2c item 9 bug fix).
+      return {
+        frames: buildToolCallFramesFor(
+          'call-e2e-term-run-2',
+          'terminal',
+          JSON.stringify({ action: 'run', terminalId, command: options.secondCommand }),
+        ),
+        followUpLead: undefined,
+        label: 'terminal run (after interrupt) ask',
+      };
+    }
+    // The follow-up text for every terminal scenario's last step.
+    return {
+      frames: undefined,
+      followUpLead: 'The terminal tool ran. ',
+      label: 'follow-up',
+    };
+  }
+
+  // Unreachable: the caller only invokes this for a 2c scenario.
+  return { frames: undefined, followUpLead: 'Done. ', label: 'follow-up' };
+}
+
+/** Stream one scripted step: the tool-call frames, or the follow-up text. */
+async function stream2cStep(
+  response: ServerResponse,
+  options: Options,
+  ask: StepAsk,
+  sawRefusal: boolean,
+  log: (line: string) => void,
+): Promise<void> {
+  const frames =
+    ask.frames !== undefined
+      ? ask.frames
+      : buildToolFollowUpFrames(ask.followUpLead ?? (sawRefusal ? 'The user refused. ' : 'Done. '));
+  const outcome = await streamFrames(response, frames, options.delayMs);
+  log(
+    `2c step (${ask.label}) finished: sent=${outcome.sent} disconnected=${String(outcome.disconnected)}`,
+  );
+}
+
 /** Create the server. Exported so a test or a driver can start it. */
 export function createFakeToolsServer(options: Options) {
   // How many chat requests have been served, for the log only. The
@@ -727,7 +1177,8 @@ export function createFakeToolsServer(options: Options) {
       void readBody(request)
         .then(async (raw) => {
           chatRequests += 1;
-          const { sawRefusal, toolResultCount, rejection, freshTurn } = inspectHistory(raw);
+          const { sawRefusal, toolResultCount, rejection, freshTurn, lastTerminalId } =
+            inspectHistory(raw);
           // Stage 2b fix pass 3: log the request's MESSAGE HISTORY — one line
           // per message, role + content (+ tool_call ids) — so a real-window
           // run can PROVE what the conversation carried: e.g. that the second
@@ -770,6 +1221,27 @@ export function createFakeToolsServer(options: Options) {
               `freshTurn=${String(freshTurn)} toolResults=${String(toolResultCount)} ` +
               `sawRefusal=${String(sawRefusal)}`,
           );
+
+          // The STAGE 2C scenarios: decided from the request's own history
+          // (the tool-result count + the terminal id the last result carried),
+          // stateless like the 2b scenarios. Every step's stream ENDS after
+          // its frames: the loop only reaches the tool phase (and its approval
+          // banner) once a stream has ended.
+          if (
+            TERMINAL_SCENARIOS.includes(options.scenario) ||
+            FILE_SCENARIOS.includes(options.scenario) ||
+            TERMINAL_SINGLE_SCENARIOS.includes(options.scenario)
+          ) {
+            const ask = step2cAsk(
+              options.scenario,
+              options,
+              freshTurn,
+              toolResultCount,
+              lastTerminalId,
+            );
+            await stream2cStep(response, options, ask, sawRefusal, log);
+            return;
+          }
 
           // A FRESH turn: stream the echo tool call.
           if (freshTurn && options.scenario !== 'stop') {
