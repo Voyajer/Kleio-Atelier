@@ -346,6 +346,30 @@ export const terminalClosedEventSchema = eventBaseSchema.extend({
 });
 
 /**
+ * Stage 2c item 9 (bug D fix): the sudo password-prompt state of a terminal
+ * changed. The manager sets `sudoPromptPending`/`inputLocked` the instant the
+ * prompt detector fires on a chunk and clears them when the OSC 133 end marker
+ * releases both — the tab strip must show the 🔒 marker while the prompt waits
+ * and hide it when the prompt ends. Before this event the flag existed in the
+ * core and in `terminal-list` only, so a live tab could NEVER show the lock:
+ * the store had no path to refresh the flag mid-run.
+ *
+ * Like the lifecycle events, this travels the chat's ONE sink (decision 016:
+ * live discovery through events, catch-up through commands) and carries NO
+ * typed input and NO output text — only the terminal id and the two flags
+ * (decision 013 keeps bytes on their own channels).
+ */
+export const terminalSudoPromptEventSchema = eventBaseSchema.extend({
+  type: z.literal('terminal-sudo-prompt'),
+  /** The terminal whose prompt state changed. */
+  terminalId: z.string().min(1),
+  /** True while a sudo password prompt is pending. */
+  pending: z.boolean(),
+  /** True while agent input is blocked (input lock). */
+  inputLocked: z.boolean(),
+});
+
+/**
  * Stage 2c item 6 (decision 018): the chat's WORKING FOLDER changed — the
  * folder new terminals start in and file tools resolve relative paths
  * against.
@@ -384,6 +408,7 @@ export const coreEventSchema = z.discriminatedUnion('type', [
   terminalOutputEventSchema,
   terminalCreatedEventSchema,
   terminalClosedEventSchema,
+  terminalSudoPromptEventSchema,
   workingFolderChangedEventSchema,
 ]);
 
@@ -403,4 +428,5 @@ export type ToolCallFinishedEvent = z.infer<typeof toolCallFinishedEventSchema>;
 export type TerminalOutputEvent = z.infer<typeof terminalOutputEventSchema>;
 export type TerminalCreatedEvent = z.infer<typeof terminalCreatedEventSchema>;
 export type TerminalClosedEvent = z.infer<typeof terminalClosedEventSchema>;
+export type TerminalSudoPromptEvent = z.infer<typeof terminalSudoPromptEventSchema>;
 export type WorkingFolderChangedEvent = z.infer<typeof workingFolderChangedEventSchema>;

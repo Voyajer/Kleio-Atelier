@@ -19,6 +19,8 @@
  * - dispose kills every live pty.
  */
 
+import { setTimeout as sleep } from 'node:timers/promises';
+
 import { describe, expect, it } from 'vitest';
 
 import type { EventSeqSink } from '../agent/event-seq.js';
@@ -243,10 +245,14 @@ describe('terminal manager (stage 2c item 1)', () => {
 
     const pty = ptys[0];
     expect(pty?.file).toBe(SHELL);
+    // The long option comes FIRST: bash's parser stops at the first non-option
+    // operand, so `-i --rcfile <path>` would make `--rcfile` the script file
+    // and bash would print its usage text instead of a shell (stage 2c item 9
+    // real-window run). `-i` must follow the long option.
     expect(pty?.args).toEqual([
-      '-i',
       '--rcfile',
       '/home/test/.local/share/kleio/terminal/rc-term-1.sh',
+      '-i',
     ]);
     expect(pty?.cols).toBe(DEFAULT_COLS);
     expect(pty?.rows).toBe(DEFAULT_ROWS);
@@ -512,6 +518,73 @@ describe('terminal manager (stage 2c item 1)', () => {
     expect(ptys[0]?.writes).toEqual(['echo ok\n']);
   });
 
+  it("the user's tab input bypasses the agent input lock (writeUser, stage 2c item 3)", () => {
+    const { host, ptys } = createFakeHost();
+    const sink = createFakeSink();
+    const timer = createFakeTimer();
+    const manager = createManager(host, sink, timer);
+
+    const created = manager.create('chat-1', '/work');
+    if (!created.ok) return;
+
+    // The sudo prompt locks AGENT input...
+    ptys[0]?.emit('[sudo] password for jon: ');
+    expect(manager.list('chat-1')[0]?.inputLocked).toBe(true);
+    const blocked = manager.write(created.value.id, 'echo nope\n');
+    expect(blocked.ok).toBe(false);
+
+    // ...but the USER's tab is never blocked: the password rides to the pty
+    // (the lock is the AGENT's, decision 014; the tab is the user's).
+    const typed = manager.writeUser(created.value.id, 'SENTINEL-PASSWORD-7f3a9c\n');
+    expect(typed.ok).toBe(true);
+    expect(ptys[0]?.writes).toEqual(['SENTINEL-PASSWORD-7f3a9c\n']);
+
+    // Unknown and closed terminals are refused, the same as `write`.
+    expect(manager.writeUser('term-99', 'x').ok).toBe(false);
+    manager.kill(created.value.id);
+    expect(manager.writeUser(created.value.id, 'x').ok).toBe(false);
+  });
+
+  it('a second write resets the previous exit code: waitForCommandEnd waits for a NEW end marker (stage 2c item 9 bug fix)', async () => {
+    const { host, ptys } = createFakeHost();
+    const sink = createFakeSink();
+    const timer = createFakeTimer();
+    const manager = createManager(host, sink, timer);
+    // A real scheduler for the wait (the fake timer fires everything at
+    // once, which would trip the deadline before the poll could run).
+    const schedule = (delayMs: number, callback: () => void): { cancel: () => void } => {
+      const handle = sleep(delayMs).then(callback);
+      return { cancel: () => void handle };
+    };
+
+    const created = manager.create('chat-1', '/work');
+    if (!created.ok) return;
+
+    // The first command runs and ends: the exit code is recorded.
+    expect(manager.write(created.value.id, 'echo one\n').ok).toBe(true);
+    ptys[0]?.emit('\x1b]133;B;0\x07');
+    const first = await manager.waitForCommandEnd(created.value.id, 1000, schedule);
+    expect(first).toEqual({ ended: true, exitCode: 0 });
+
+    // The second command starts: the previous exit code must NOT linger —
+    // a wait armed now must not resolve on the stale code immediately.
+    expect(manager.write(created.value.id, 'echo two\n').ok).toBe(true);
+    expect(manager.list('chat-1')[0]?.lastExitCode).toBe(null);
+
+    let settled = false;
+    const second = manager.waitForCommandEnd(created.value.id, 5000, schedule).then((outcome) => {
+      settled = true;
+      return outcome;
+    });
+    await sleep(80);
+    expect(settled).toBe(false);
+
+    // The wait resolves only when the NEW end marker arrives.
+    ptys[0]?.emit('\x1b]133;B;0\x07');
+    const outcome = await second;
+    expect(outcome).toEqual({ ended: true, exitCode: 0 });
+  });
+
   it('the sudo seam sets the pending flag AND locks input; the end marker clears both (release rule)', () => {
     const { host, ptys } = createFakeHost();
     const sink = createFakeSink();
@@ -541,6 +614,43 @@ describe('terminal manager (stage 2c item 1)', () => {
     // Agent input works again after the release.
     expect(manager.write(created.value.id, 'echo ok\n').ok).toBe(true);
     expect(ptys[0]?.writes).toEqual(['echo ok\n']);
+  });
+
+  it('the sudo prompt state travels as a terminal-sudo-prompt lifecycle event (stage 2c item 9, bug D)', () => {
+    const { host, ptys } = createFakeHost();
+    const sink = createFakeSink();
+    const timer = createFakeTimer();
+    const lifecycle: Array<{ chatId: string; event: TerminalLifecyclePayload }> = [];
+    const manager = createManager(host, sink, timer, (chatId, event) => {
+      lifecycle.push({ chatId, event });
+    });
+
+    const created = manager.create('chat-1', '/work');
+    if (!created.ok) return;
+
+    // The prompt arrives: the clients are told (pending + locked).
+    ptys[0]?.emit('[sudo] password for jon: ');
+    const prompt = lifecycle.find(({ event }) => event.type === 'terminal-sudo-prompt');
+    expect(prompt).toBeDefined();
+    if (prompt === undefined) return;
+    expect(prompt.chatId).toBe('chat-1');
+    expect(prompt.event).toEqual({
+      type: 'terminal-sudo-prompt',
+      terminalId: created.value.id,
+      pending: true,
+      inputLocked: true,
+    });
+
+    // The end marker releases the prompt: the clients are told (cleared).
+    ptys[0]?.emit('\x1b]133;B;0\x07');
+    const prompts = lifecycle.filter(({ event }) => event.type === 'terminal-sudo-prompt');
+    expect(prompts.length).toBe(2);
+    expect(prompts[1]?.event).toEqual({
+      type: 'terminal-sudo-prompt',
+      terminalId: created.value.id,
+      pending: false,
+      inputLocked: false,
+    });
   });
 
   it('while a password prompt is pending, typed bytes are suppressed from the ring and the event stream (decision 014)', () => {

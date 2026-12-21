@@ -114,11 +114,16 @@ export function rcfilePath(options: RcfileOptions): string {
 
 /**
  * The bash argv that starts an interactive shell with this rcfile. The
- * manager hands this to the PTY host's `spawn`. Bash's option is `-i` (there
- * is no `--interactive`); `--rcfile` points at the generated file. Verified
- * against real bash 5.x under the Electron runtime (the desktop integration
- * test spawns this exact argv).
+ * manager hands this to the PTY host's `spawn`.
+ *
+ * The long option comes FIRST: bash's option parser stops at the first
+ * NON-option operand, so `['--rcfile', path, '-i']` works, but
+ * `['-i', '--rcfile', path]` makes bash treat `--rcfile` as the script-file
+ * operand and print the usage text ("bash: --: invalid option") — found by
+ * the stage 2c item 9 real-window run: the terminal tab showed the bash USAGE
+ * text, not a shell. There is no `--interactive` long option; `-i` is the
+ * only spelling, and it must follow the long option.
  */
 export function bashArgv(options: RcfileOptions): string[] {
-  return ['-i', '--rcfile', rcfilePath(options)];
+  return ['--rcfile', rcfilePath(options), '-i'];
 }

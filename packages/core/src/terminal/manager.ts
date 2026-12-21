@@ -175,7 +175,25 @@ export interface TerminalClosedPayload {
   terminalId: string;
 }
 
-export type TerminalLifecyclePayload = TerminalCreatedPayload | TerminalClosedPayload;
+/**
+ * Stage 2c item 9 (bug D fix): the sudo password-prompt state changed. The
+ * manager emits it at the two moments the flag flips — the instant the
+ * detector fires on a chunk (pending = true, inputLocked = true) and when the
+ * OSC 133 end marker releases both (pending = false, inputLocked = false) —
+ * so a live tab strip can show and hide the 🔒 marker. Like the lifecycle
+ * events it carries NO typed input and NO output text (decision 013).
+ */
+export interface TerminalSudoPromptPayload {
+  type: 'terminal-sudo-prompt';
+  terminalId: string;
+  /** True while a sudo password prompt is pending. */
+  pending: boolean;
+  /** True while agent input is blocked (input lock). */
+  inputLocked: boolean;
+}
+
+export type TerminalLifecyclePayload =
+  TerminalCreatedPayload | TerminalClosedPayload | TerminalSudoPromptPayload;
 
 /** What `list()` returns: one entry per live terminal. */
 export interface TerminalInfo {
@@ -213,6 +231,13 @@ export interface TerminalManager {
   info(terminalId: string): TerminalInfo | undefined;
   /** Write text to a terminal (a command, or user input). Never logged. */
   write(terminalId: string, text: string): { ok: true } | { ok: false; message: string };
+  /**
+   * Write text from the USER's tab (stage 2c item 3: the user types the password).
+   * Unlike `write`, this bypasses the input lock: the lock blocks AGENT input
+   * while a sudo prompt is pending, but the user's tab is never blocked. The
+   * bytes still ride the same pty path and are recorded nowhere (decision 013).
+   */
+  writeUser(terminalId: string, text: string): { ok: true } | { ok: false; message: string };
   /** Resize a terminal's pty. */
   resize(
     terminalId: string,
@@ -383,6 +408,15 @@ export function createTerminalManager(options: TerminalManagerOptions): Terminal
       // countdown pauses through the injected seam (decision 014).
       terminal.inputLocked = true;
       options.onSudoPrompt?.(terminal.chatId, true);
+      // Stage 2c item 9 (bug D): tell the clients — a live tab strip must
+      // show the 🔒 marker while the prompt waits (decision 014's release
+      // rule clears it on the end marker, below).
+      options.onLifecycle?.(terminal.chatId, {
+        type: 'terminal-sudo-prompt',
+        terminalId: terminal.id,
+        pending: true,
+        inputLocked: true,
+      });
     }
     // The suppression decision, from the flag state AT ARRIVAL: the prompt
     // is pending and this chunk is NOT itself a prompt — it is the user's
@@ -417,7 +451,17 @@ export function createTerminalManager(options: TerminalManagerOptions): Terminal
       const wasPending = terminal.sudoPromptPending;
       terminal.sudoPromptPending = false;
       terminal.inputLocked = false;
-      if (wasPending) options.onSudoPrompt?.(terminal.chatId, false);
+      if (wasPending) {
+        options.onSudoPrompt?.(terminal.chatId, false);
+        // Stage 2c item 9 (bug D): the prompt is over — tell the clients so
+        // the tab strip hides the 🔒 marker.
+        options.onLifecycle?.(terminal.chatId, {
+          type: 'terminal-sudo-prompt',
+          terminalId: terminal.id,
+          pending: false,
+          inputLocked: false,
+        });
+      }
     }
   };
 
@@ -530,6 +574,26 @@ export function createTerminalManager(options: TerminalManagerOptions): Terminal
       // Typed input is written straight to the pty and recorded NOWHERE
       // (decision 013): no log, no event, no history. A password typed during
       // a sudo prompt rides this path and cannot leak.
+      options.pty.write(terminal.handle, text);
+      // A write is the start of a command: clear the PREVIOUS command's exit
+      // code so `waitForCommandEnd` waits for a NEW end marker instead of
+      // resolving immediately on the stale one (stage 2c item 9, bug fix —
+      // a second `run` on the same terminal). This also keeps the field's
+      // documented meaning ("null while running") and `toInfo.running` honest.
+      terminal.lastExitCode = null;
+      return { ok: true };
+    },
+
+    writeUser(terminalId: string, text: string) {
+      const found = live(terminalId);
+      if (!found.ok) return found;
+      const terminal = found.value;
+      // The input lock blocks AGENT input (stage 2c item 3, DESIGN.md
+      // addendum "Terminal"), NOT the user's tab: the user types the password
+      // into the tab while the lock is held. The bytes ride the same pty path
+      // and are recorded nowhere (decision 013); the capture layer's
+      // suppression still keeps them out of the ring and the event stream.
+      if (terminal.handle === null) return refuse(`terminal ${terminalId} has no pty`);
       options.pty.write(terminal.handle, text);
       return { ok: true };
     },

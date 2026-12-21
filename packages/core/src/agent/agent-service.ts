@@ -934,7 +934,11 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         message: 'The terminal manager is not available in this host',
       };
     }
-    const result = terminalManager.write(command.terminalId, command.text);
+    // The USER's tab input: `writeUser` bypasses the agent input lock
+    // (stage 2c item 3 — during a sudo prompt the agent is blocked but the
+    // user must be able to type the password into the tab). The bytes still
+    // ride the pty path and are recorded nowhere (decision 013).
+    const result = terminalManager.writeUser(command.terminalId, command.text);
     if (!result.ok) {
       return { ok: false, code: 'bad-request', message: result.message };
     }

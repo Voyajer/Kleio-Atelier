@@ -21,6 +21,7 @@ import {
   terminalClosedEventSchema,
   terminalCreatedEventSchema,
   terminalInfoSchema,
+  terminalSudoPromptEventSchema,
   terminalListResultSchema,
   terminalOutputEventSchema,
   terminalReadResultSchema,
@@ -1044,6 +1045,59 @@ describe('terminal tab protocol (stage 2c item 4)', () => {
       'terminalId',
       'type',
     ]);
+  });
+
+  it('parses a terminal-sudo-prompt event through the discriminated union', () => {
+    const event = coreEventSchema.parse({
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 3,
+      type: 'terminal-sudo-prompt',
+      terminalId: 'term-1',
+      pending: true,
+      inputLocked: true,
+    });
+    expect(event.type).toBe('terminal-sudo-prompt');
+    if (event.type !== 'terminal-sudo-prompt') throw new Error('unreachable');
+    expect(event.terminalId).toBe('term-1');
+    expect(event.pending).toBe(true);
+    expect(event.inputLocked).toBe(true);
+  });
+
+  it('pins the terminal-sudo-prompt event keys — no stray keys', () => {
+    expect(Object.keys(terminalSudoPromptEventSchema.shape).sort()).toEqual([
+      'agentId',
+      'chatId',
+      'inputLocked',
+      'pending',
+      'seq',
+      'terminalId',
+      'type',
+    ]);
+
+    const withStray = coreEventSchema.parse({
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 4,
+      type: 'terminal-sudo-prompt',
+      terminalId: 'term-1',
+      pending: true,
+      inputLocked: true,
+      password: 'smuggled',
+    });
+    expect('password' in withStray).toBe(false);
+  });
+
+  it('rejects a terminal-sudo-prompt event without the flags or terminalId', () => {
+    const base = {
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 0,
+      type: 'terminal-sudo-prompt',
+    };
+    expect(() => coreEventSchema.parse({ ...base, terminalId: 't', pending: true })).toThrow();
+    expect(() => coreEventSchema.parse({ ...base, terminalId: 't', inputLocked: false })).toThrow();
+    expect(() => coreEventSchema.parse({ ...base, pending: true, inputLocked: false })).toThrow();
   });
 
   it('parses a terminal-list command and its result', () => {

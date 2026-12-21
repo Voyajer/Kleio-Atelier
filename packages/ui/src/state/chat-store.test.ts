@@ -1474,6 +1474,38 @@ describe('ChatStore terminal tabs (stage 2c item 4)', () => {
     expect(batches).toEqual([]);
   });
 
+  it('terminal-sudo-prompt shows and hides the tab lock (stage 2c item 9, bug D)', () => {
+    const { store, emit } = storeWithEventSink();
+    emit(created());
+
+    const sudoPrompt = (
+      over: Partial<Extract<CoreEvent, { type: 'terminal-sudo-prompt' }>> = {},
+    ): CoreEvent => ({
+      type: 'terminal-sudo-prompt',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 1,
+      terminalId: 'term-1',
+      pending: true,
+      inputLocked: true,
+      ...over,
+    });
+
+    // The prompt arrives: the tab shows the lock (the 🔒 marker).
+    emit(sudoPrompt());
+    expect(store.getState().terminals[0]?.sudoPromptPending).toBe(true);
+    expect(store.getState().terminals[0]?.inputLocked).toBe(true);
+
+    // The end marker releases it: the lock hides again.
+    emit(sudoPrompt({ pending: false, inputLocked: false }));
+    expect(store.getState().terminals[0]?.sudoPromptPending).toBe(false);
+    expect(store.getState().terminals[0]?.inputLocked).toBe(false);
+
+    // An unknown terminal id is a no-op (the tab may already be gone).
+    emit(sudoPrompt({ terminalId: 'term-99' }));
+    expect(store.getState().terminals).toHaveLength(1);
+  });
+
   it('typed input travels on the terminal-input command and is KEPT NOWHERE (decision 013)', async () => {
     const { connection, store } = setup();
     connection.setTerminals(ids.chatId, [

@@ -435,6 +435,10 @@ describe('runTurn event sequence (characterisation)', () => {
       case 'terminal-closed':
         // Stage 2c item 4 (decision 016): a terminal went away.
         return `terminal-closed:${event.terminalId}@${event.seq}`;
+      case 'terminal-sudo-prompt':
+        // Stage 2c item 9 (bug D): the sudo prompt state changed. Fingerprinted
+        // by terminal id and the two flags (the whole payload).
+        return `terminal-sudo-prompt:${event.terminalId}:${String(event.pending)}:${String(event.inputLocked)}@${event.seq}`;
       case 'working-folder-changed':
         // Stage 2c item 6 (decision 018): the chat's working folder changed.
         // Fingerprinted by the folder itself (it is the whole payload).

@@ -73,9 +73,12 @@ describe('rcfile generator (stage 2c item 1)', () => {
   });
 
   it('bashArgv starts bash INTERACTIVELY with the rcfile', () => {
-    // Bash's interactive option is `-i` (there is no `--interactive`);
-    // verified against real bash under the Electron runtime.
-    expect(bashArgv(OPTIONS)).toEqual(['-i', '--rcfile', rcfilePath(OPTIONS)]);
+    // Bash's interactive option is `-i` (there is no `--interactive`), and it
+    // must come AFTER the long option: bash's parser stops at the first
+    // non-option operand, so `['-i', '--rcfile', path]` makes `--rcfile` the
+    // script-file operand and bash prints its usage text instead of a shell
+    // (the stage 2c item 9 real-window run caught exactly this).
+    expect(bashArgv(OPTIONS)).toEqual(['--rcfile', rcfilePath(OPTIONS), '-i']);
   });
 
   it('the generated rcfile is valid bash syntax (no stray quotes)', () => {

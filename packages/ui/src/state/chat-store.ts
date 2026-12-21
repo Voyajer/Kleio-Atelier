@@ -7,6 +7,7 @@ import type {
   TerminalClosedEvent,
   TerminalCreatedEvent,
   TerminalOutputEvent,
+  TerminalSudoPromptEvent,
 } from '@kleio/protocol';
 
 import type { Connection } from '../connection/connection.js';
@@ -15,6 +16,7 @@ import {
   applyTerminalCreated,
   applyTerminalList,
   applyTerminalOutput,
+  applyTerminalSudoPrompt,
   type TerminalTabUi,
 } from '../features/terminal/terminal-state.js';
 
@@ -596,6 +598,10 @@ export class ChatStore {
         this.applyTerminalClosedEvent(event);
         break;
 
+      case 'terminal-sudo-prompt':
+        this.applyTerminalSudoPromptEvent(event);
+        break;
+
       case 'working-folder-changed':
         // Stage 2c item 6 (decision 018(i)): the core announced the chat's
         // working folder changed (a successful `set-working-folder`). The UI
@@ -662,6 +668,17 @@ export class ChatStore {
         ? (terminals[0]?.terminalId ?? undefined)
         : this.state.activeTerminalId;
     this.set({ terminals, activeTerminalId });
+  }
+
+  /**
+   * Stage 2c item 9 (bug D fix): the sudo password-prompt state of a terminal
+   * changed. The tab strip shows the 🔒 marker while the prompt waits and
+   * hides it when the end marker releases both (decision 014). An unknown
+   * terminal id is a no-op (the tab may already be gone).
+   */
+  private applyTerminalSudoPromptEvent(event: TerminalSudoPromptEvent): void {
+    const terminals = applyTerminalSudoPrompt(this.state.terminals, event);
+    this.set({ terminals });
   }
 
   /**

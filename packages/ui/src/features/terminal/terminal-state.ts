@@ -150,3 +150,28 @@ export function applyTerminalClosed(
 ): TerminalTabUi[] {
   return previous.filter((tab) => tab.terminalId !== event.terminalId);
 }
+
+/**
+ * Fold a `terminal-sudo-prompt` event into the tab list (stage 2c item 9,
+ * bug D fix): update the prompt flags of one tab. The core emits this at the
+ * two moments the flags flip — the detector fires (pending = true, locked =
+ * true) and the end marker releases both (pending = false, locked = false) —
+ * so the tab strip shows and hides the 🔒 marker live. An unknown terminal
+ * id is a no-op (the tab may already be gone).
+ */
+export function applyTerminalSudoPrompt(
+  previous: TerminalTabUi[],
+  event: { terminalId: string; pending: boolean; inputLocked: boolean },
+): TerminalTabUi[] {
+  let changed = false;
+  const next = previous.map((tab) => {
+    if (tab.terminalId !== event.terminalId) return tab;
+    changed = true;
+    return {
+      ...tab,
+      sudoPromptPending: event.pending,
+      inputLocked: event.inputLocked,
+    };
+  });
+  return changed ? next : previous;
+}
