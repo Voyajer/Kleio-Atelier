@@ -19,6 +19,8 @@ export interface ChatViewProps {
     decision: 'approve' | 'deny' | 'defer' | 'dismiss',
     note?: string,
   ) => void;
+  /** Stage 2d item 1: create a rule from an approval ("Always"/"Never" buttons). */
+  onAlwaysRule?: (input: { words: string[]; decision: 'always' | 'never'; tool: string }) => void;
   /** Stage 2a: update the note draft for a pending approval. */
   onUpdateApprovalNote: (requestId: string, note: string) => void;
   /**
@@ -185,6 +187,7 @@ export function ChatView({
   onOpenSettings,
   onOpenTerminal,
   onAnswerApproval,
+  onAlwaysRule,
   onUpdateApprovalNote,
   onPauseApprovalTimer,
   onResumeApprovalTimer,
@@ -275,6 +278,7 @@ export function ChatView({
               onNoteChange={(note) => onUpdateApprovalNote(approval.requestId, note)}
               onPause={() => onPauseApprovalTimer(approval.requestId)}
               onResume={() => onResumeApprovalTimer(approval.requestId)}
+              onAlways={onAlwaysRule}
             />
           ))}
         </div>

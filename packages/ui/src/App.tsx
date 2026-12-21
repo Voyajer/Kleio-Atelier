@@ -83,6 +83,7 @@ export function App({ store }: AppProps): React.ReactNode {
           onUpdateApprovalNote={(requestId, note) => store.updateApprovalNote(requestId, note)}
           onPauseApprovalTimer={(requestId) => void store.pauseApprovalTimer(requestId)}
           onResumeApprovalTimer={(requestId) => void store.resumeApprovalTimer(requestId)}
+          onAlwaysRule={(input) => void store.createRule(input)}
         />
         {terminalOpen && <TerminalView store={store} state={state} />}
       </div>

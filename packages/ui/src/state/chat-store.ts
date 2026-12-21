@@ -133,6 +133,28 @@ export interface PendingApprovalUi {
   deferred: boolean;
   /** The optional response note the user has typed. UI-owned draft only. */
   note: string;
+  /**
+   * Stage 2d item 2 (DESIGN.md §7): the rule the banner offers when the user
+   * clicks "Always" — the tool's suggestion, taken verbatim from the core's
+   * `approval-requested` event. The UI edits the words BEFORE saving (the
+   * user sees and can change them); absent means no rule is offered and the
+   * banner shows no "Always" button. It never decides anything: saving is a
+   * `create-rule` command like any other.
+   */
+  ruleSuggestion?: { tool: string; words: string[] };
+}
+
+/**
+ * Stage 2d item 2: one stored Always/Never rule as the settings page shows
+ * it. Mirrors the core's rule shape field for field (id, words, decision,
+ * tool, createdAt); the UI renders it and sends edit/delete commands.
+ */
+export interface RuleUi {
+  id: string;
+  words: string[];
+  decision: 'always' | 'never';
+  tool: string;
+  createdAt: number;
 }
 
 /**
@@ -244,6 +266,14 @@ export interface ChatStoreState {
    * decides the folder itself.
    */
   workingFolder: string | undefined;
+  /**
+   * Stage 2d item 2: the stored Always/Never rules, oldest first — the same
+   * list `list-rules` answers with. Empty until the page loads them or the
+   * user creates the first one. Rendered by the settings page; every mutation
+   * is a `create-rule` / `edit-rule` / `delete-rule` command, never a local
+   * flip (the core's store is the single holder).
+   */
+  rules: RuleUi[];
 }
 
 /**
@@ -273,6 +303,8 @@ export class ChatStore {
     // Stage 2c item 6: the working folder is not announced until the core
     // emits a `working-folder-changed` event — undefined, never a guess.
     workingFolder: undefined,
+    // Stage 2d item 2: no rules loaded yet; the settings page loads them.
+    rules: [],
   };
 
   private readonly listeners = new Set<(state: ChatStoreState) => void>();
@@ -497,6 +529,9 @@ export class ChatStore {
           timerPaused: event.timerPaused ?? false,
           deferred: event.deferred ?? false,
           note: '',
+          // Stage 2d item 2: the tool's rule suggestion rides the event; the
+          // banner shows an "Always" button only when it is present.
+          ...(event.ruleSuggestion !== undefined ? { ruleSuggestion: event.ruleSuggestion } : {}),
         };
         this.set({
           pendingApprovals: [...this.state.pendingApprovals, approval],
@@ -1278,5 +1313,104 @@ export class ChatStore {
       // the shells outlive a chat reset (DESIGN.md addendum: shells stay
       // open). The tab strip keeps showing them.
     });
+  }
+
+  /**
+   * Stage 2d item 2: load the stored Always/Never rules from the core. The
+   * result is the same list `list-rules` answers with; the settings page
+   * renders it. An empty list is the honest answer for "no rules yet" — the
+   * same "empty is not an error" rule as `terminal-list`.
+   */
+  async loadRules(): Promise<CommandResult> {
+    const result = await this.connection.send({
+      type: 'list-rules',
+      agentId: this.agentId,
+      chatId: this.chatId,
+    });
+    if (result.ok && 'rules' in result) {
+      this.set({ rules: result.rules });
+      return result;
+    }
+    if (!result.ok) {
+      this.recordFailure(result);
+    }
+    return result;
+  }
+
+  /**
+   * Stage 2d item 2: create an Always/Never rule. The words are what the user
+   * edited in the banner's "Always" dialog BEFORE saving (DESIGN.md §7: "Show
+   * and allow editing the rule before saving") — the UI never saves the raw
+   * suggestion untouched without showing it. The result carries the new
+   * snapshot; a refusal (empty words, duplicate) is an error result.
+   */
+  async createRule(input: {
+    words: string[];
+    decision: 'always' | 'never';
+    tool: string;
+  }): Promise<CommandResult> {
+    const result = await this.connection.send({
+      type: 'create-rule',
+      agentId: this.agentId,
+      chatId: this.chatId,
+      words: input.words,
+      decision: input.decision,
+      tool: input.tool,
+    });
+    if (result.ok && 'rules' in result) {
+      this.set({ rules: result.rules });
+      return result;
+    }
+    if (!result.ok) {
+      this.recordFailure(result);
+    }
+    return result;
+  }
+
+  /**
+   * Stage 2d item 2: edit a rule's words and/or decision. The settings page
+   * shows the rule and lets the user change it before this is sent — the same
+   * "show and allow editing before saving" rule as creation.
+   */
+  async editRule(
+    id: string,
+    input: { words?: string[]; decision?: 'always' | 'never' },
+  ): Promise<CommandResult> {
+    const result = await this.connection.send({
+      type: 'edit-rule',
+      agentId: this.agentId,
+      chatId: this.chatId,
+      id,
+      ...(input.words !== undefined ? { words: input.words } : {}),
+      ...(input.decision !== undefined ? { decision: input.decision } : {}),
+    });
+    if (result.ok && 'rules' in result) {
+      this.set({ rules: result.rules });
+      return result;
+    }
+    if (!result.ok) {
+      this.recordFailure(result);
+    }
+    return result;
+  }
+
+  /**
+   * Stage 2d item 2: delete a rule. The settings page's "Remove" button.
+   */
+  async deleteRule(id: string): Promise<CommandResult> {
+    const result = await this.connection.send({
+      type: 'delete-rule',
+      agentId: this.agentId,
+      chatId: this.chatId,
+      id,
+    });
+    if (result.ok && 'rules' in result) {
+      this.set({ rules: result.rules });
+      return result;
+    }
+    if (!result.ok) {
+      this.recordFailure(result);
+    }
+    return result;
   }
 }

@@ -2,6 +2,42 @@ import { useEffect, useRef, useState } from 'react';
 
 import type { PendingApprovalUi } from '../../state/chat-store.js';
 
+/**
+ * Stage 2d item 2 (DESIGN.md §7): the commands broad enough to warn about
+ * before saving a rule — one that would hand the agent a shell or an
+ * interpreter, i.e. arbitrary code. Lives in the UI (the protocol package
+ * carries no logic, and the core's parser list is not importable from here —
+ * the UI depends only on @kleio/protocol). Kept in sync with the parser's
+ * BROAD_PREFIXES list by the shared test table in command-parser.test.ts.
+ */
+const BROAD_PREFIXES = new Set([
+  'sudo',
+  'doas',
+  'bash',
+  'sh',
+  'zsh',
+  'fish',
+  'dash',
+  'python',
+  'python2',
+  'python3',
+  'perl',
+  'ruby',
+  'node',
+  'env',
+  'nice',
+  'ionice',
+  'xargs',
+  'nohup',
+  'time',
+]);
+
+/** Whether a rule's first word is broad enough to warn about. */
+function isBroadPrefix(rule: string[]): boolean {
+  const first = rule[0];
+  return first !== undefined && BROAD_PREFIXES.has(first);
+}
+
 export interface ApprovalBannerProps {
   approval: PendingApprovalUi;
   onAnswer: (decision: 'approve' | 'deny' | 'defer' | 'dismiss') => void;
@@ -13,6 +49,32 @@ export interface ApprovalBannerProps {
   onPause: () => void;
   /** Stage 2a gap fix: ask the CORE to resume a paused countdown. */
   onResume: () => void;
+  /**
+   * Stage 2d item 2: save an "Always" rule. Called with the words the user
+   * EDITED in the dialog (DESIGN.md §7: "Show and allow editing the rule
+   * before saving"), the decision, and the tool. Absent on a connection that
+   * cannot save rules (tests, a headless host) — the banner then shows no
+   * "Always" button even when a suggestion is present.
+   */
+  onAlways?: (input: { words: string[]; decision: 'always' | 'never'; tool: string }) => void;
+}
+
+/**
+ * Split the suggestion's words into the editable field's initial text: the
+ * words joined by single spaces. The user edits this text BEFORE saving; the
+ * banner re-splits it on whitespace when saving, so what is stored is always
+ * a word list the core's parser compares word-wise (never a raw string).
+ */
+function suggestionToText(words: string[]): string {
+  return words.join(' ');
+}
+
+/** Split the edited text back into words (whitespace-separated). */
+function textToWords(text: string): string[] {
+  return text
+    .trim()
+    .split(/\s+/)
+    .filter((word) => word.length > 0);
 }
 
 /**
@@ -58,12 +120,20 @@ export function ApprovalBanner({
   onNoteChange,
   onPause,
   onResume,
+  onAlways,
 }: ApprovalBannerProps): React.ReactNode {
   const noteRef = useRef<HTMLTextAreaElement | null>(null);
   const bannerRef = useRef<HTMLFieldSetElement | null>(null);
   // A display-only clock so the derived countdown refreshes each second. It
   // never decides anything: expiry, pause and resume are the core's.
   const [nowMs, setNowMs] = useState(() => Date.now());
+  // Stage 2d item 2: the "Always" dialog state. Opened by the "Always" button,
+  // it shows the suggested words EDITABLE (DESIGN.md §7) and offers Always /
+  // Never / Cancel. The words the user edits are what gets saved — never the
+  // raw suggestion, untouched.
+  const [ruleDialogOpen, setRuleDialogOpen] = useState(false);
+  const [ruleWords, setRuleWords] = useState('');
+  const [ruleDecision, setRuleDecision] = useState<'always' | 'never'>('always');
 
   // Focus the note field when the banner mounts, so the user can type immediately.
   useEffect(() => {
@@ -114,6 +184,31 @@ export function ApprovalBanner({
 
   const handleDismiss = (): void => {
     onAnswer('dismiss');
+  };
+
+  // Stage 2d item 2: open the "Always" dialog with the suggestion's words
+  // pre-filled but EDITABLE. The dialog is the "show and allow editing the
+  // rule before saving" step (DESIGN.md §7).
+  const handleAlwaysClick = (): void => {
+    setRuleWords(suggestionToText(approval.ruleSuggestion?.words ?? []));
+    setRuleDecision('always');
+    setRuleDialogOpen(true);
+  };
+
+  const handleRuleCancel = (): void => {
+    setRuleDialogOpen(false);
+  };
+
+  const handleRuleSave = (): void => {
+    const words = textToWords(ruleWords);
+    // An empty rule would match everything: refuse to save it.
+    if (words.length === 0) return;
+    onAlways?.({
+      words,
+      decision: ruleDecision,
+      tool: approval.ruleSuggestion?.tool ?? approval.tool,
+    });
+    setRuleDialogOpen(false);
   };
 
   return (
@@ -213,9 +308,74 @@ export function ApprovalBanner({
             >
               Defer
             </button>
+            {/* Stage 2d item 2: the "Always" button, shown only when the core
+                offered a rule suggestion AND the connection can save rules.
+                It opens the editable dialog — it never saves the raw
+                suggestion untouched (DESIGN.md §7). */}
+            {approval.ruleSuggestion !== undefined && onAlways !== undefined && (
+              <button
+                type="button"
+                className="approval-always"
+                onClick={handleAlwaysClick}
+                aria-label="Always allow this command"
+              >
+                Always
+              </button>
+            )}
           </>
         )}
       </div>
+
+      {/* Stage 2d item 2: the editable rule dialog. The suggested words are
+          pre-filled but changeable; the user picks Always or Never and saves.
+          A broad prefix (sudo, bash, ...) is warned about here, from the
+          parser's own list — the warning is shown, the save still happens:
+          the user chose it. */}
+      {ruleDialogOpen && (
+        <div className="approval-rule-dialog" data-testid="approval-rule-dialog">
+          <label htmlFor={`rule-words-${approval.requestId}`}>Rule words:</label>
+          <input
+            id={`rule-words-${approval.requestId}`}
+            value={ruleWords}
+            onChange={(event) => setRuleWords(event.target.value)}
+            placeholder="e.g. pacman -Syu"
+          />
+          <div className="approval-rule-decision">
+            <label>
+              <input
+                type="radio"
+                name={`rule-decision-${approval.requestId}`}
+                checked={ruleDecision === 'always'}
+                onChange={() => setRuleDecision('always')}
+              />
+              Always (run without asking)
+            </label>
+            <label>
+              <input
+                type="radio"
+                name={`rule-decision-${approval.requestId}`}
+                checked={ruleDecision === 'never'}
+                onChange={() => setRuleDecision('never')}
+              />
+              Never (block this command)
+            </label>
+          </div>
+          {isBroadPrefix(textToWords(ruleWords)) && (
+            <p className="approval-rule-warning" data-testid="approval-rule-warning">
+              This rule covers a broad command (sudo, bash, sh, python, env and friends) — it will
+              allow many commands. Make sure you mean it.
+            </p>
+          )}
+          <div className="approval-rule-buttons">
+            <button type="button" className="approval-rule-save" onClick={handleRuleSave}>
+              Save rule
+            </button>
+            <button type="button" className="approval-rule-cancel" onClick={handleRuleCancel}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
     </fieldset>
   );
 }

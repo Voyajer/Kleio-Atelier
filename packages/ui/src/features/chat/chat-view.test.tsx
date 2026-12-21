@@ -33,6 +33,8 @@ function renderChat(
      */
     onPauseApprovalTimer?: (requestId: string) => void;
     onResumeApprovalTimer?: (requestId: string) => void;
+    /** Stage 2d item 1: "Always"/"Never" rule creation. */
+    onAlwaysRule?: (input: { words: string[]; decision: 'always' | 'never'; tool: string }) => void;
   } = {},
 ) {
   const onSend = handlers.onSend ?? (() => undefined);
@@ -42,6 +44,7 @@ function renderChat(
   const onUpdateApprovalNote = handlers.onUpdateApprovalNote ?? (() => undefined);
   const onPauseApprovalTimer = handlers.onPauseApprovalTimer ?? (() => undefined);
   const onResumeApprovalTimer = handlers.onResumeApprovalTimer ?? (() => undefined);
+  const onAlwaysRule = handlers.onAlwaysRule;
   const view = render(
     <ChatView
       state={store.getState()}
@@ -54,6 +57,7 @@ function renderChat(
       onUpdateApprovalNote={onUpdateApprovalNote}
       onPauseApprovalTimer={onPauseApprovalTimer}
       onResumeApprovalTimer={onResumeApprovalTimer}
+      onAlwaysRule={onAlwaysRule}
     />,
   );
   const unsubscribe = store.subscribe((state) =>
@@ -69,6 +73,7 @@ function renderChat(
         onUpdateApprovalNote={onUpdateApprovalNote}
         onPauseApprovalTimer={onPauseApprovalTimer}
         onResumeApprovalTimer={onResumeApprovalTimer}
+        onAlwaysRule={onAlwaysRule}
       />,
     ),
   );
@@ -1012,6 +1017,168 @@ describe('ChatView working folder (stage 2c item 6, decision 018)', () => {
     const folder = screen.getByTestId('working-folder');
     expect(folder.textContent).toContain('/tmp/work');
     expect(folder.textContent).not.toContain('/home/user/projects');
+    unsubscribe();
+  });
+});
+
+describe('ChatView Always rule button (stage 2d item 1)', () => {
+  afterEach(cleanup);
+
+  function storeWithApproval() {
+    const listeners = new Set<(event: CoreEvent) => void>();
+    const connection = {
+      ready: true,
+      sent: [] as Command[],
+      send: async (_command: Command): Promise<CommandResult> => ({ ok: true }),
+      onEvent: (listener: (event: CoreEvent) => void): (() => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, { agentId: 'main', chatId: 'chat-1' });
+    store.attach();
+    const emit = (event: CoreEvent): void => {
+      for (const listener of listeners) listener(event);
+    };
+    return { store, emit };
+  }
+
+  const approvalEvent = (ruleSuggestion?: { tool: string; words: string[] }): CoreEvent => ({
+    type: 'approval-requested',
+    agentId: 'main',
+    chatId: 'chat-1',
+    seq: 0,
+    requestId: 'req-1',
+    tool: 'terminal',
+    summary: 'run: ls -la',
+    exactAction: 'ls -la',
+    expiresAt: null,
+    ruleSuggestion,
+  });
+
+  it('shows the Always button only when the approval carries a ruleSuggestion', () => {
+    const { store, emit } = storeWithApproval();
+
+    // First: emit an approval WITH ruleSuggestion
+    const { unsubscribe: unsub1 } = renderChat(store, { onAlwaysRule: () => undefined });
+    emit(approvalEvent({ tool: 'terminal', words: ['ls'] }));
+    expect(screen.getByRole('button', { name: 'Always allow this command' })).toBeDefined();
+    unsub1();
+    cleanup();
+
+    // Second: emit an approval WITHOUT ruleSuggestion
+    const { store: store2, emit: emit2 } = storeWithApproval();
+    const { unsubscribe: unsub2 } = renderChat(store2, { onAlwaysRule: () => undefined });
+    emit2(approvalEvent());
+    expect(screen.queryByRole('button', { name: 'Always allow this command' })).toBeNull();
+    unsub2();
+  });
+
+  it('clicking Always opens a dialog with editable words', () => {
+    const { store, emit } = storeWithApproval();
+    const { unsubscribe } = renderChat(store, { onAlwaysRule: () => undefined });
+
+    emit(approvalEvent({ tool: 'terminal', words: ['ls', '-la'] }));
+    const alwaysButton = screen.getByRole('button', { name: 'Always allow this command' });
+    fireEvent.click(alwaysButton);
+
+    expect(screen.getByTestId('approval-rule-dialog')).toBeDefined();
+    expect(screen.getByLabelText('Rule words:')).toBeDefined();
+    expect((screen.getByLabelText('Rule words:') as HTMLInputElement).value).toBe('ls -la');
+
+    unsubscribe();
+  });
+
+  it('saves the EDITED words via onAlways, not the original suggestion', async () => {
+    const created: Array<{ words: string[]; decision: 'always' | 'never'; tool: string }> = [];
+    const { store, emit } = storeWithApproval();
+    const { unsubscribe } = renderChat(store, {
+      onAlwaysRule: (input) => created.push(input),
+    });
+
+    emit(approvalEvent({ tool: 'terminal', words: ['ls', '-la'] }));
+    fireEvent.click(screen.getByRole('button', { name: 'Always allow this command' }));
+
+    const input = screen.getByLabelText('Rule words:') as HTMLInputElement;
+    fireEvent.change(input, { target: { value: 'git status' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save rule' }));
+
+    await waitFor(() => {
+      expect(created.length).toBe(1);
+    });
+    expect(created[0]?.words).toEqual(['git', 'status']);
+    expect(created[0]?.decision).toBe('always');
+    expect(created[0]?.tool).toBe('terminal');
+
+    unsubscribe();
+  });
+
+  it('broad prefixes show a warning but still allow saving', async () => {
+    const created: Array<{ words: string[]; decision: 'always' | 'never'; tool: string }> = [];
+    const { store, emit } = storeWithApproval();
+    const { unsubscribe } = renderChat(store, {
+      onAlwaysRule: (input) => created.push(input),
+    });
+
+    emit(approvalEvent({ tool: 'terminal', words: ['sudo', 'rm'] }));
+    fireEvent.click(screen.getByRole('button', { name: 'Always allow this command' }));
+
+    expect(screen.getByTestId('approval-rule-warning')).toBeDefined();
+    fireEvent.click(screen.getByRole('button', { name: 'Save rule' }));
+
+    await waitFor(() => {
+      expect(created.length).toBe(1);
+    });
+    expect(created[0]?.words).toEqual(['sudo', 'rm']);
+
+    unsubscribe();
+  });
+
+  it('cancelling closes the dialog without calling onAlways', async () => {
+    let called = false;
+    const { store, emit } = storeWithApproval();
+    const { unsubscribe } = renderChat(store, {
+      onAlwaysRule: () => {
+        called = true;
+      },
+    });
+
+    emit(approvalEvent({ tool: 'terminal', words: ['ls'] }));
+    fireEvent.click(screen.getByRole('button', { name: 'Always allow this command' }));
+    expect(screen.getByTestId('approval-rule-dialog')).toBeDefined();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('approval-rule-dialog')).toBeNull();
+    });
+    expect(called).toBe(false);
+
+    unsubscribe();
+  });
+
+  it('refuses to save empty words', async () => {
+    let called = false;
+    const { store, emit } = storeWithApproval();
+    const { unsubscribe } = renderChat(store, {
+      onAlwaysRule: () => {
+        called = true;
+      },
+    });
+
+    emit(approvalEvent({ tool: 'terminal', words: ['ls'] }));
+    fireEvent.click(screen.getByRole('button', { name: 'Always allow this command' }));
+
+    const input = screen.getByLabelText('Rule words:') as HTMLInputElement;
+    fireEvent.change(input, { target: { value: '   ' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save rule' }));
+
+    // Dialog stays open, nothing created
+    expect(screen.getByTestId('approval-rule-dialog')).toBeDefined();
+    expect(called).toBe(false);
+
     unsubscribe();
   });
 });

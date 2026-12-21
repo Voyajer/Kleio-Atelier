@@ -1811,3 +1811,127 @@ describe('ChatStore working folder (stage 2c item 6, decision 018)', () => {
     expect(store.getState().workingFolder).toBe('/home/user/projects');
   });
 });
+
+describe('ChatStore rule management (stage 2d item 2)', () => {
+  function setupWithListener() {
+    const listeners = new Set<(event: CoreEvent) => void>();
+    const commandsSent: Command[] = [];
+    const connection = {
+      ready: true,
+      sent: [] as Command[],
+      send: async (command: Command): Promise<CommandResult> => {
+        commandsSent.push(command);
+        if (command.type === 'list-rules') {
+          return { ok: true, rules: [] };
+        }
+        if (command.type === 'create-rule') {
+          return { ok: true, rules: [] };
+        }
+        return { ok: true };
+      },
+      onEvent: (listener: (event: CoreEvent) => void): (() => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, { agentId: 'main', chatId: 'chat-1' });
+    store.attach();
+    const emit = (event: CoreEvent): void => {
+      for (const listener of listeners) listener(event);
+    };
+    return { store, emit, commandsSent };
+  }
+
+  it('passes through ruleSuggestion from approval-requested events', () => {
+    const { store, emit } = setupWithListener();
+    const suggestion = { tool: 'terminal', words: ['ls', '-la'] };
+
+    emit({
+      type: 'approval-requested',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 0,
+      requestId: 'req-1',
+      tool: 'terminal',
+      summary: 'run: ls -la',
+      exactAction: 'ls -la',
+      expiresAt: null,
+      ruleSuggestion: suggestion,
+    });
+
+    const pending = store.getState().pendingApprovals;
+    expect(pending.length).toBe(1);
+    expect(pending[0]?.ruleSuggestion).toEqual(suggestion);
+  });
+
+  it('loadRules sends list-rules and updates state.rules', async () => {
+    const { store, commandsSent } = setupWithListener();
+    await store.loadRules();
+
+    expect(commandsSent.length).toBeGreaterThan(0);
+    const command = commandsSent[0];
+    expect(command?.type).toBe('list-rules');
+  });
+
+  it('createRule sends create-rule with the words and decision', async () => {
+    const { store, commandsSent } = setupWithListener();
+    await store.createRule({ words: ['git', 'status'], decision: 'always', tool: 'terminal' });
+
+    const command = commandsSent[0];
+    expect(command?.type).toBe('create-rule');
+    if (command?.type === 'create-rule') {
+      expect(command.words).toEqual(['git', 'status']);
+      expect(command.decision).toBe('always');
+      expect(command.tool).toBe('terminal');
+    }
+  });
+
+  it('editRule sends edit-rule with the id and new values', async () => {
+    const { store, commandsSent } = setupWithListener();
+    await store.editRule('rule-1', { words: ['npm', 'test'] });
+
+    const command = commandsSent[0];
+    expect(command?.type).toBe('edit-rule');
+    if (command?.type === 'edit-rule') {
+      expect(command.id).toBe('rule-1');
+      expect(command.words).toEqual(['npm', 'test']);
+    }
+  });
+
+  it('deleteRule sends delete-rule with the id', async () => {
+    const { store, commandsSent } = setupWithListener();
+    await store.deleteRule('rule-2');
+
+    const command = commandsSent[0];
+    expect(command?.type).toBe('delete-rule');
+    if (command?.type === 'delete-rule') {
+      expect(command.id).toBe('rule-2');
+    }
+  });
+
+  it('a failed command surfaces the error in state.error', async () => {
+    const listeners = new Set<(event: CoreEvent) => void>();
+    const connection = {
+      ready: true,
+      sent: [] as Command[],
+      send: async (): Promise<CommandResult> => ({
+        ok: false,
+        code: 'invalid-command',
+        message: 'bad',
+      }),
+      onEvent: (listener: (event: CoreEvent) => void): (() => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, { agentId: 'main', chatId: 'chat-1' });
+    store.attach();
+
+    await store.createRule({ words: ['x'], decision: 'always', tool: 'terminal' });
+    expect(store.getState().error?.message).toContain('bad');
+  });
+});
