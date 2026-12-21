@@ -206,6 +206,38 @@ describe('Never rules beat Always (DESIGN.md §7)', () => {
     const check = store.check('ls && rm x', 'terminal');
     expect(check.outcome.kind).toBe('never-blocked');
   });
+
+  it('a compound line is blocked when ANY command matches a Never rule, whichever position', () => {
+    // Never on the LEFT side: the line is still blocked (fix item 1: the
+    // store blocks the whole line when ANY command matches).
+    const storeLeft = createRuleStore();
+    storeLeft.create({ words: ['rm'], decision: 'never', tool: 'terminal' });
+    storeLeft.create({ words: ['ls'], decision: 'always', tool: 'terminal' });
+    expect(storeLeft.check('rm x && ls', 'terminal').outcome.kind).toBe('never-blocked');
+
+    // Never on the RIGHT side of a `;` separator: same rule (fix item 1).
+    const storeRight = createRuleStore();
+    storeRight.create({ words: ['ls'], decision: 'always', tool: 'terminal' });
+    storeRight.create({ words: ['rm'], decision: 'never', tool: 'terminal' });
+    expect(storeRight.check('ls; rm x', 'terminal').outcome.kind).toBe('never-blocked');
+
+    // Never on a newline-separated line: same rule (fix item 1).
+    const storeNewline = createRuleStore();
+    storeNewline.create({ words: ['ls'], decision: 'always', tool: 'terminal' });
+    storeNewline.create({ words: ['rm'], decision: 'never', tool: 'terminal' });
+    expect(storeNewline.check('ls\nrm x', 'terminal').outcome.kind).toBe('never-blocked');
+  });
+
+  it('the blocked outcome carries the rule whose words the registry reports', () => {
+    // Fix item 1's blocked text quotes the rule's words space-joined, so the
+    // store must hand the rule through the outcome for the tool to name it.
+    const store = createRuleStore();
+    const never = store.create({ words: ['rm', '-rf'], decision: 'never', tool: 'terminal' });
+    const check = store.check('rm -rf /', 'terminal');
+    if (check.outcome.kind !== 'never-blocked') throw new Error('expected never-blocked');
+    expect(check.outcome.rule.words).toEqual(never?.words);
+    expect(check.matched.map((rule) => rule.id)).toEqual([never?.id]);
+  });
 });
 
 describe('unparseable commands never match', () => {

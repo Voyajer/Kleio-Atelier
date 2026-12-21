@@ -8,7 +8,9 @@
  *
  * THE PRECEDENCE RULE (DESIGN.md §7: "Never rules beat everything"):
  * a Never rule always wins. A command covered by both an Always and a Never
- * rule asks, because the Never rule said no.
+ * rule is REFUSED with `never-blocked` — the tool registry turns that into a
+ * refusal without an approval banner (stage 2d fix item 1: Never means
+ * blocked, never asked), because the Never rule said no.
  *
  * THE AGENT CAN NEVER CREATE, EDIT OR APPROVE A RULE (stage 2d item 2). That
  * is enforced structurally, not by convention: this module has no "create from
@@ -55,7 +57,10 @@ export interface Rule {
 export type RuleCheckOutcome =
   /** Every sub-command matched an Always rule: run without a banner. */
   | { kind: 'always'; rule: Rule }
-  /** A Never rule matched: ask, and say which rule blocked it. */
+  /**
+   * A Never rule matched: the call is refused (stage 2d fix item 1), and the
+   * outcome names the rule that blocked it.
+   */
   | { kind: 'never-blocked'; rule: Rule }
   /** Nothing matched: ask as usual. */
   | { kind: 'ask' }

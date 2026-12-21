@@ -1355,7 +1355,11 @@ describe('the rule check (stage 2d item 2)', () => {
     expect(ptys[0]?.writes).toEqual([]);
   });
 
-  it('a Never rule does NOT bypass the ask: the request still appears', async () => {
+  it('a Never rule BLOCKS: no approval request appears and the command does not run', async () => {
+    // Stage 2d fix item 1: a command matching a Never rule is REFUSED without
+    // an approval banner (DESIGN.md §7: "Never rules beat everything"). The
+    // registry refuses before the request is registered, so nothing appears
+    // for the user to answer and the command is never written to the pty.
     const { registry, approvals, ptys, manager } = setupWithRules([
       { id: 'rule-1', words: ['rm', '-rf'], decision: 'never', tool: 'terminal', createdAt: 1 },
     ]);
@@ -1367,13 +1371,116 @@ describe('the rule check (stage 2d item 2)', () => {
       call({ action: 'run', terminalId, command: 'rm -rf /' }),
       new AbortController().signal,
     );
-    // A Never rule never runs the command silently: it asks (the approval box
-    // is the only place the blocking rule can be named — decision, item 2).
+    // No approval request ever appears: the blocked path refuses directly.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(approvals.pending()).toHaveLength(0);
+    // The command does not run: nothing was written to the pty.
+    expect(ptys[0]?.writes).toEqual([]);
+
+    const result = await running;
+    expect(result.status).toBe('denied');
+    // The exact blocked text the requirement fixes — no workaround suggested.
+    expect(result.output).toBe(`Not run: blocked by the user's Never rule "rm -rf"`);
+    expect(result.requestId).toBeUndefined();
+  });
+
+  it('Never beats Always: a command both rules cover is blocked, not run', async () => {
+    // DESIGN.md §7: "Never rules beat everything." With both rules present
+    // the store's check() returns never-blocked (pinned in rules.test.ts),
+    // and the tool refuses without a banner.
+    const { registry, approvals, ptys, manager } = setupWithRules([
+      { id: 'rule-1', words: ['rm'], decision: 'always', tool: 'terminal', createdAt: 1 },
+      { id: 'rule-2', words: ['rm', '-rf'], decision: 'never', tool: 'terminal', createdAt: 2 },
+    ]);
+    const created = manager.create('chat-1', '/work');
+    expect(created.ok).toBe(true);
+    const terminalId = created.ok ? created.value.id : '';
+
+    const running = registry.run(
+      call({ action: 'run', terminalId, command: 'rm -rf /' }),
+      new AbortController().signal,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(approvals.pending()).toHaveLength(0);
+    expect(ptys[0]?.writes).toEqual([]);
+
+    const result = await running;
+    expect(result.status).toBe('denied');
+    expect(result.output).toBe(`Not run: blocked by the user's Never rule "rm -rf"`);
+  });
+
+  it('a compound line is blocked when ANY command matches a Never rule', async () => {
+    // The store checks the WHOLE line (every command); one Never match
+    // refuses the line even though another command is Always-covered.
+    const { registry, approvals, ptys, manager } = setupWithRules([
+      { id: 'rule-1', words: ['ls'], decision: 'always', tool: 'terminal', createdAt: 1 },
+      { id: 'rule-2', words: ['rm'], decision: 'never', tool: 'terminal', createdAt: 2 },
+    ]);
+    const created = manager.create('chat-1', '/work');
+    expect(created.ok).toBe(true);
+    const terminalId = created.ok ? created.value.id : '';
+
+    const running = registry.run(
+      call({ action: 'run', terminalId, command: 'ls && rm x' }),
+      new AbortController().signal,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(approvals.pending()).toHaveLength(0);
+    expect(ptys[0]?.writes).toEqual([]);
+
+    const result = await running;
+    expect(result.status).toBe('denied');
+    expect(result.output).toBe(`Not run: blocked by the user's Never rule "rm"`);
+  });
+
+  it('a Never rule for ANOTHER tool does not block a terminal run', async () => {
+    // Rules are per tool (stage 2d item 2): a Never rule on file_read says
+    // nothing about the terminal, so the run asks as usual.
+    const { registry, approvals, ptys, manager } = setupWithRules([
+      { id: 'rule-1', words: ['rm'], decision: 'never', tool: 'file_read', createdAt: 1 },
+    ]);
+    const created = manager.create('chat-1', '/work');
+    expect(created.ok).toBe(true);
+    const terminalId = created.ok ? created.value.id : '';
+
+    const running = registry.run(
+      call({ action: 'run', terminalId, command: 'rm x' }),
+      new AbortController().signal,
+    );
+    // It ASKS: the terminal rule check found nothing for this tool.
+    await waitUntil(() => approvals.pending().length > 0);
+    expect(approvals.pending()[0]?.tool).toBe('terminal');
+    answerOldest(approvals, 'deny');
+
+    const result = await running;
+    expect(result.status).toBe('denied');
+    // Denied by the USER, not blocked: the text is the denial, not the block.
+    expect(result.output).not.toContain('Never rule');
+    expect(ptys[0]?.writes).toEqual([]);
+  });
+
+  it('an unparseable command still asks, even with a Never rule present', async () => {
+    // DESIGN.md §7: "Ask when unparseable ($(), backticks, writing
+    // redirects)." An unparseable line can never match a Never rule (the
+    // parser refuses it), so it must still go through the banner.
+    const { registry, approvals, ptys, manager } = setupWithRules([
+      { id: 'rule-1', words: ['rm'], decision: 'never', tool: 'terminal', createdAt: 1 },
+    ]);
+    const created = manager.create('chat-1', '/work');
+    expect(created.ok).toBe(true);
+    const terminalId = created.ok ? created.value.id : '';
+
+    const running = registry.run(
+      call({ action: 'run', terminalId, command: 'rm -rf $(whoami)' }),
+      new AbortController().signal,
+    );
     await waitUntil(() => approvals.pending().length > 0);
     answerOldest(approvals, 'deny');
 
     const result = await running;
     expect(result.status).toBe('denied');
+    // The user's denial, not the rule block: the line was unparseable.
+    expect(result.output).not.toContain('Never rule');
     expect(ptys[0]?.writes).toEqual([]);
   });
 

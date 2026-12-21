@@ -411,6 +411,84 @@ describe('registry advertisement (DESIGN.md §5: tools wired into the model requ
   });
 });
 
+describe('the ruleCheck blocked outcome (stage 2d fix item 1)', () => {
+  /** A tool whose rule check reports a blocked call (a Never rule matched). */
+  function blockedTool(): ToolDefinition {
+    return defineTool({
+      name: 'blocked',
+      description: 'A tool blocked by a Never rule',
+      input: z.object({ text: z.string().min(1) }),
+      ruleCheck() {
+        return {
+          outcome: 'blocked',
+          note: 'blocked by Never rule "rm -rf" (id rule-9)',
+          words: ['rm', '-rf'],
+        };
+      },
+      async run() {
+        return 'should never run';
+      },
+    });
+  }
+
+  it('a blocked call is refused WITHOUT registering an approval request', async () => {
+    const { registry, approvals } = setup([blockedTool()]);
+    const result = await registry.run(
+      call('blocked', '{"text":"hi"}'),
+      new AbortController().signal,
+    );
+    // The refusal happened before any request: the registry never asked.
+    expect(approvals.pending()).toHaveLength(0);
+    expect(result.status).toBe('denied');
+    expect(result.output).toBe(`Not run: blocked by the user's Never rule "rm -rf"`);
+    // No workaround is suggested: the text is exactly the blocked line.
+    expect(result.output).not.toContain('workaround');
+    expect(result.requestId).toBeUndefined();
+  });
+
+  it('a blocked call never reaches the tool run (the tool is not executed)', async () => {
+    let ran = false;
+    const tool = defineTool({
+      name: 'blocked',
+      description: 'A tool blocked by a Never rule',
+      input: z.object({ text: z.string().min(1) }),
+      ruleCheck() {
+        return {
+          outcome: 'blocked',
+          note: 'blocked by Never rule "rm -rf" (id rule-9)',
+          words: ['rm', '-rf'],
+        };
+      },
+      async run() {
+        ran = true;
+        return 'should never run';
+      },
+    });
+    const { registry } = setup([tool]);
+    const result = await registry.run(
+      call('blocked', '{"text":"hi"}'),
+      new AbortController().signal,
+    );
+    expect(ran).toBe(false);
+    expect(result.status).toBe('denied');
+  });
+
+  it('a blocked check cannot bypass approval: the refusal is final, not a banner', async () => {
+    // The old behaviour asked (the user could approve a Never-matched call).
+    // The seam now refuses: there is no request to answer, so nothing can
+    // change the outcome.
+    const { registry, approvals } = setup([blockedTool()]);
+    const result = await registry.run(
+      call('blocked', '{"text":"hi"}'),
+      new AbortController().signal,
+    );
+    // No request appeared, so no answer could have been given.
+    expect(approvals.pending()).toHaveLength(0);
+    expect(result.status).toBe('denied');
+    expect(result.output).toContain('Never rule');
+  });
+});
+
 describe('the approvalText seam (decision 012)', () => {
   it('a tool WITH approvalText produces the composed summary/exactAction', async () => {
     // The terminal tool's shape: the exactAction is EXACTLY the command text,

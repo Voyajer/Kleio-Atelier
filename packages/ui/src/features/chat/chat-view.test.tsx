@@ -895,6 +895,39 @@ describe('ChatView tool-call lines (stage 2b item 5)', () => {
     unsubscribe();
   });
 
+  it('a blocked call (Never rule) shows the denied line and NEVER an approval banner', () => {
+    // Stage 2d fix item 1: the blocked path reuses the existing `denied`
+    // status and registers NO approval request, so the core emits
+    // tool-call-started/finished only — never approval-requested. The UI is a
+    // display: with no approval-requested event there is no banner, and the
+    // collapsed line shows the core's denied status and the blocked text.
+    const { store, emit } = storeWithToolEvents();
+    const { unsubscribe } = renderChat(store);
+
+    emit(started({ callId: 'c1', tool: 'terminal', summary: 'run "rm -rf /"' }));
+    emit(
+      finished({
+        callId: 'c1',
+        tool: 'terminal',
+        status: 'denied',
+        arguments: '{"action":"run","command":"rm -rf /"}',
+        output: `Not run: blocked by the user's Never rule "rm -rf"`,
+      }),
+    );
+
+    // The line shows the core's denied status, verbatim.
+    const line = screen.getByTestId('tool-call-line');
+    expect(line.getAttribute('data-status')).toBe('denied');
+    expect(screen.getByText('denied')).toBeTruthy();
+    // THE REQUIREMENT: no approval banner ever appears for a blocked call.
+    expect(screen.queryByRole('group', { name: /^Approval request/ })).toBeNull();
+    expect(document.querySelectorAll('.approval-banner')).toHaveLength(0);
+    // Expanding the line shows the blocked text as plain data.
+    fireEvent.click(screen.getByRole('button', { name: /Tool call terminal/ }));
+    expect(screen.getByText(`Not run: blocked by the user's Never rule "rm -rf"`)).toBeTruthy();
+    unsubscribe();
+  });
+
   it('renders one line per call, each with its own status', () => {
     const { store, emit } = storeWithToolEvents();
     const { unsubscribe } = renderChat(store);

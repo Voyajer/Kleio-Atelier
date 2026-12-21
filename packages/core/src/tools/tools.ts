@@ -147,14 +147,22 @@ export interface ToolDefinition<I = z.ZodType> {
    * by `tools.run` BEFORE the approval request is registered. A call whose
    * check says "always" (every sub-command matches an Always rule) runs
    * WITHOUT asking, and the check's `note` rides the result so the user sees
-   * which rule covered it and why. A check that says anything else — "ask",
-   * "never-blocked", "unparseable", or no check at all — asks as usual. The
-   * tool only READS its rule store here; creating, editing and deleting rules
-   * travel through the rule commands, which no tool can reach.
+   * which rule covered it and why. A check that says "blocked" (a Never rule
+   * matched — stage 2d fix item 1: NEVER means REFUSED, never asked) is
+   * refused WITHOUT an approval request: the registry returns the blocked
+   * text with the existing `denied` status and registers nothing. A check
+   * that says "ask" (including an unparseable command, DESIGN.md §7), or no
+   * check at all, asks as usual. The tool only READS its rule store here;
+   * creating, editing and deleting rules travel through the rule commands,
+   * which no tool can reach.
    */
   ruleCheck?(
     input: z.infer<I>,
-  ): { outcome: 'always'; note: string } | { outcome: 'ask' } | undefined;
+  ):
+    | { outcome: 'always'; note: string }
+    | { outcome: 'blocked'; note: string; words: string[] }
+    | { outcome: 'ask' }
+    | undefined;
   /**
    * Run the tool. Receives the VALIDATED input (zod's inferred type) and
    * the context. May throw; `tools.run` turns any throw into a readable
@@ -291,6 +299,27 @@ function trimOutput(text: string, maxChars: number): string {
 const STOPPED_TEXT = 'Not run: the user stopped.';
 
 /**
+ * The blocked result for a call the tool's rule check refused because a Never
+ * rule matched (stage 2d fix item 1, DESIGN.md §7: "Never rules beat
+ * everything"), or `undefined` when the check did not block. Extracted into
+ * one helper so `run` does not grow: the text is the exact blocked line the
+ * requirement fixes — the rule's words space-joined, no workaround suggested
+ * — and the status reuses the existing `denied` status, so the loop delivers
+ * it like any other refusal.
+ */
+function blockedResultFor(
+  covered: { outcome: 'always' | 'blocked' | 'ask'; words?: string[] } | undefined,
+  base: { callId: string; toolName: string },
+): ToolCallResult | undefined {
+  if (covered?.outcome !== 'blocked' || covered.words === undefined) return undefined;
+  return {
+    ...base,
+    status: 'denied',
+    output: `Not run: blocked by the user's Never rule "${covered.words.join(' ')}"`,
+  };
+}
+
+/**
  * Create the tool registry. One per chat's turn; it holds the definitions
  * and the approvals registry they were built with, and runs calls through
  * the DESIGN.md §6 order.
@@ -385,7 +414,18 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
       // only READS the tool's rule store; creating, editing and deleting rules
       // travel through the rule commands, which no tool can reach.
       const covered = tool.ruleCheck?.(validated.data);
-      const coveredByRule = covered !== undefined && covered.outcome === 'always';
+      // Stage 2d fix item 1: a Never rule is REFUSED, not asked (DESIGN.md §7:
+      // "Never rules beat everything"). The registry refuses WITHOUT
+      // registering an approval request and returns the blocked text with the
+      // existing `denied` status — the exact shape the loop already delivers
+      // for any other denial, so the blocked result reaches the model and the
+      // history like any other tool result. No workaround is suggested.
+      const blocked = blockedResultFor(covered, base);
+      if (blocked !== undefined) {
+        log(`tools.run: ${call.name} blocked by a Never rule`);
+        return blocked;
+      }
+      const coveredByRule = covered?.outcome === 'always';
       if ((tool.approval ?? 'always') === 'always' && !coveredByRule) {
         // Decision 012's seam: the tool composes the box's text when it has
         // `approvalText` (the terminal tool's `run` shows EXACTLY the

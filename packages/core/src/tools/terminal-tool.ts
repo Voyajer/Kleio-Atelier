@@ -345,16 +345,30 @@ export function createTerminalTool(options: TerminalToolOptions): ToolDefinition
     // Stage 2d item 2 (DESIGN.md §7): the rule check the registry consults
     // BEFORE the approval request. A `run` whose EVERY sub-command matches an
     // Always rule reports 'always' with the visible "ran under rule X" line;
-    // every other action, and every other check outcome, reports 'ask' (the
-    // registry then registers the request as usual). The tool only READS the
-    // store here: creating, editing and deleting rules travel through the rule
-    // commands, which no tool can reach.
+    // a `run` ANY command of which matches a Never rule reports 'blocked'
+    // (stage 2d fix item 1: NEVER means REFUSED — the registry refuses
+    // without an approval banner, DESIGN.md §7 "Never rules beat everything");
+    // every other action, and every other check outcome ('ask', including an
+    // unparseable command), reports 'ask' (the registry then registers the
+    // request as usual). The tool only READS the store here: creating,
+    // editing and deleting rules travel through the rule commands, which no
+    // tool can reach.
     ruleCheck(input: TerminalInput) {
       if (rules === undefined || input.action !== 'run') return undefined;
+      // The WHOLE command line is checked, not just the first command: the
+      // store's check() blocks the line when ANY of its commands matches a
+      // Never rule (DESIGN.md §7: "Check every command in a compound line").
       const check = rules.check(input.command, 'terminal');
       if (check.outcome.kind === 'always') {
         const note = `ran under Always rule "${check.outcome.rule.words.join(' ')}" (id ${check.outcome.rule.id}) — no approval needed`;
         return { outcome: 'always', note };
+      }
+      if (check.outcome.kind === 'never-blocked') {
+        return {
+          outcome: 'blocked',
+          note: `blocked by Never rule "${check.outcome.rule.words.join(' ')}" (id ${check.outcome.rule.id})`,
+          words: check.outcome.rule.words,
+        };
       }
       return { outcome: 'ask' };
     },

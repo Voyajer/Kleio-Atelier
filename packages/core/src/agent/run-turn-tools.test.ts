@@ -1876,6 +1876,112 @@ describe('the rule note lands in history (stage 2d item 2)', () => {
     expect(snapshot[noteIndex]?.content).toContain('rule-1');
   });
 
+  /** A tool whose rule check reports a blocked call (a Never rule matched). */
+  function ruleBlockedTool(): ToolDefinition {
+    return defineTool({
+      name: 'blocked',
+      description: 'A tool blocked by a Never rule',
+      input: z.object({ text: z.string().min(1) }),
+      ruleCheck() {
+        return {
+          outcome: 'blocked',
+          note: 'blocked by Never rule "rm -rf" (id rule-9)',
+          words: ['rm', '-rf'],
+        };
+      },
+      async run(input: { text: string }) {
+        return input.text;
+      },
+    });
+  }
+
+  it('a blocked call reaches the model as a role:"tool" message and lands in history (stage 2d fix item 1)', async () => {
+    // The blocked path returns the existing `denied` status, so the loop's
+    // existing tool-result delivery applies unchanged: the registry's own
+    // text rides as a role:"tool" message paired to the call id, and the
+    // phase's messages are recorded in the persisted history. The test READS
+    // THE HISTORY ITSELF (the repo rule every "recorded in history" claim
+    // follows), plus the wire view the model actually received.
+    const { registry, approvals } = registryFor([ruleBlockedTool()]);
+    const client = createFakeModel({
+      steps: [
+        { toolCalls: [{ id: 'c1', name: 'blocked', arguments: '{"text":"hi"}' }] },
+        { textChunks: ['Understood.'] },
+      ],
+    });
+    const history = createInMemoryHistory([{ role: 'user', content: 'go' }]);
+
+    const running = runTurn({
+      client,
+      history,
+      model: 'fake-model',
+      tools: registry,
+      ...base,
+      sink: collector().sink,
+      signal: new AbortController().signal,
+    });
+    // No approval was ever asked: the blocked path refused before registering.
+    await running;
+    expect(approvals.pending()).toHaveLength(0);
+
+    // (1) The WIRE view: the model received the blocked text as a role:"tool"
+    // message paired to its call id — the same shape any other result takes.
+    const messages = client.requests[1]?.messages ?? [];
+    const toolMessage = messages.find((message) => message.role === 'tool');
+    expect(toolMessage?.tool_call_id).toBe('c1');
+    expect(toolMessage?.name).toBe('blocked');
+    expect(toolMessage?.content).toBe(`Not run: blocked by the user's Never rule "rm -rf"`);
+    // No workaround is suggested: the content is exactly the blocked line.
+    expect(toolMessage?.content).not.toContain('workaround');
+
+    // (2) The HISTORY ITSELF carries the same blocked text, paired to the
+    // assistant tool_calls message — the next turn's request sees it.
+    const snapshot = history.snapshot();
+    const assistantIndex = snapshot.findIndex(
+      (message) => message.role === 'assistant' && message.tool_calls !== undefined,
+    );
+    const toolIndex = snapshot.findIndex((message) => message.role === 'tool');
+    expect(assistantIndex).toBeGreaterThanOrEqual(0);
+    expect(toolIndex).toBeGreaterThan(assistantIndex);
+    expect(snapshot[toolIndex]?.content).toBe(`Not run: blocked by the user's Never rule "rm -rf"`);
+    // The blocked result is a tool result, not a rule note: no marked
+    // user-role message rides along (the note channel is for ran actions).
+    expect(snapshot.some((message) => message.content.startsWith(NOTE_MARKER_LINE))).toBe(false);
+  });
+
+  it('a blocked call emits tool-call-finished with the denied status (no banner event)', async () => {
+    // The UI learns about the call through the events; the blocked path emits
+    // the SAME finished event shape as any denial, and NO approval-requested
+    // event ever fires (the request was never registered), so no banner can
+    // appear for it.
+    const { registry } = registryFor([ruleBlockedTool()]);
+    const client = createFakeModel({
+      steps: [
+        { toolCalls: [{ id: 'c1', name: 'blocked', arguments: '{"text":"hi"}' }] },
+        { textChunks: ['Done.'] },
+      ],
+    });
+    const { events, sink } = collector();
+
+    const running = runTurn({
+      client,
+      history: createInMemoryHistory([{ role: 'user', content: 'go' }]),
+      model: 'fake-model',
+      tools: registry,
+      ...base,
+      sink,
+      signal: new AbortController().signal,
+    });
+    await running;
+
+    // No approval-requested event: the banner never appears for a blocked call.
+    expect(events.filter((event) => event.type === 'approval-requested')).toHaveLength(0);
+    const finished = events.find((event) => event.type === 'tool-call-finished');
+    if (finished?.type !== 'tool-call-finished') throw new Error('unreachable');
+    expect(finished.status).toBe('denied');
+    expect(finished.output).toBe(`Not run: blocked by the user's Never rule "rm -rf"`);
+  });
+
   it('an uncovered run (no rule check) still asks and records no rule note', async () => {
     const { registry, approvals } = registryFor([echoTool()]);
     const client = createFakeModel({
