@@ -14,6 +14,10 @@ import {
   type PauseApprovalTimerCommand,
   type ResumeApprovalTimerCommand,
   type SetWorkingFolderCommand,
+  type CreateRuleCommand,
+  type EditRuleCommand,
+  type DeleteRuleCommand,
+  type ListRulesCommand,
   type TerminalInputCommand,
   type TerminalListCommand,
   type TerminalReadCommand,
@@ -21,6 +25,7 @@ import {
 } from '@kleio/protocol';
 
 import { createApprovals, type Approvals, type PendingApproval } from '../approvals/approvals.js';
+import type { RuleStore } from '../approvals/rules.js';
 import {
   createDevApprovalScenario,
   isDevToolsEnabled,
@@ -172,6 +177,13 @@ export interface AgentServiceOptions {
    * a temp dir — never the real home (the stage safety rule).
    */
   homeDir?: string;
+  /**
+   * The rule store for Always/Never prefix rules (stage 2d item 2). The host
+   * owns persistence (the core has no `fs`); this is the in-memory store the
+   * command handlers read and write. When absent the rule commands refuse
+   * with a readable message — the same fail-closed shape as pty/fs.
+   */
+  rules?: RuleStore;
 }
 
 export interface AgentService {
@@ -1064,6 +1076,92 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     return { ok: true };
   };
 
+  // Stage 2d item 2: the rule command handlers. USER-ONLY — these are the
+  // ONLY callers of the rule store's create/edit/remove/list. The model's tool
+  // calls travel through `tools.run`, a different channel with no path here,
+  // and no tool definition carries a rule field, so the agent cannot create,
+  // edit, delete or approve a rule.
+
+  const handleCreateRule = (command: CreateRuleCommand): CommandResult => {
+    const store = options.rules;
+    if (store === undefined) {
+      return {
+        ok: false,
+        code: 'bad-request',
+        message: 'The rule store is not available in this host',
+      };
+    }
+    const created = store.create({
+      words: command.words,
+      decision: command.decision,
+      tool: command.tool,
+    });
+    if (created === undefined) {
+      return {
+        ok: false,
+        code: 'bad-request',
+        message: 'The rule was refused (empty words or a duplicate)',
+      };
+    }
+    return { ok: true, rules: store.snapshot() };
+  };
+
+  const handleEditRule = (command: EditRuleCommand): CommandResult => {
+    const store = options.rules;
+    if (store === undefined) {
+      return {
+        ok: false,
+        code: 'bad-request',
+        message: 'The rule store is not available in this host',
+      };
+    }
+    const edited = store.edit(command.id, {
+      ...(command.words !== undefined ? { words: command.words } : {}),
+      ...(command.decision !== undefined ? { decision: command.decision } : {}),
+    });
+    if (edited === undefined) {
+      return {
+        ok: false,
+        code: 'bad-request',
+        message: `No rule with id ${command.id}, or the edit was refused`,
+      };
+    }
+    return { ok: true, rules: store.snapshot() };
+  };
+
+  const handleDeleteRule = (command: DeleteRuleCommand): CommandResult => {
+    const store = options.rules;
+    if (store === undefined) {
+      return {
+        ok: false,
+        code: 'bad-request',
+        message: 'The rule store is not available in this host',
+      };
+    }
+    const existed = store.remove(command.id);
+    if (!existed) {
+      return {
+        ok: false,
+        code: 'bad-request',
+        message: `No rule with id ${command.id}`,
+      };
+    }
+    return { ok: true, rules: store.snapshot() };
+  };
+
+  const handleListRules = (command: ListRulesCommand): CommandResult => {
+    const store = options.rules;
+    if (store === undefined) {
+      return {
+        ok: false,
+        code: 'bad-request',
+        message: 'The rule store is not available in this host',
+      };
+    }
+    const rules = command.tool !== undefined ? store.listFor(command.tool) : store.list();
+    return { ok: true, rules };
+  };
+
   const handle = async (raw: unknown): Promise<CommandResult> => {
     const parsed = commandSchema.safeParse(raw);
     if (!parsed.success) {
@@ -1191,6 +1289,23 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         // `working-folder-changed` event. USER-ONLY: no tool action reaches
         // this handler (decision 018(f)).
         return handleSetWorkingFolder(command);
+
+      case 'create-rule':
+        // Stage 2d item 2: create an Always/Never rule. USER-ONLY — the model
+        // has no path to this handler (no tool carries a rule field).
+        return handleCreateRule(command);
+
+      case 'edit-rule':
+        // Stage 2d item 2: edit a rule's words and/or decision.
+        return handleEditRule(command);
+
+      case 'delete-rule':
+        // Stage 2d item 2: delete a rule.
+        return handleDeleteRule(command);
+
+      case 'list-rules':
+        // Stage 2d item 2: list the stored rules for the UI.
+        return handleListRules(command);
 
       default: {
         const exhaustive: never = command;

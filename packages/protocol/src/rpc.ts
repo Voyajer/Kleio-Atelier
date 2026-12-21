@@ -96,6 +96,28 @@ export const terminalReadResultSchema = z.object({
   truncated: z.boolean(),
 });
 
+/**
+ * Stage 2d item 2: one stored rule, as the UI sees it. The words are a list
+ * (compared word-wise, never a string prefix — DESIGN.md §7).
+ */
+export const ruleSchema = z.object({
+  id: z.string().min(1),
+  words: z.array(z.string().min(1)).min(1),
+  decision: z.enum(['always', 'never']),
+  tool: z.string().min(1),
+  createdAt: z.number().int().nonnegative(),
+});
+
+/**
+ * The answer to `list-rules`: the stored rules, in creation order. An empty
+ * array is the honest answer for "no rules yet" (the same "empty is not an
+ * error" rule as `terminal-list`).
+ */
+export const listRulesResultSchema = z.object({
+  ok: z.literal(true),
+  rules: z.array(ruleSchema),
+});
+
 export const stateResultSchema = z.object({
   ok: z.literal(true),
   history: z.array(chatMessageSchema),
@@ -136,6 +158,9 @@ export const commandResultSchema = z.union([
   // would strip, so they must precede it (the bugfix-5 lesson).
   terminalListResultSchema,
   terminalReadResultSchema,
+  // Stage 2d item 2: the rules result carries a `rules` key that `okResult`
+  // would strip, so it must precede it too.
+  listRulesResultSchema,
   modelsResultSchema,
   okResultSchema,
   failureResultSchema,
@@ -149,6 +174,8 @@ export type FailureResult = z.infer<typeof failureResultSchema>;
 export type TerminalInfoResult = z.infer<typeof terminalInfoSchema>;
 export type TerminalListResult = z.infer<typeof terminalListResultSchema>;
 export type TerminalReadResult = z.infer<typeof terminalReadResultSchema>;
+export type RuleResult = z.infer<typeof ruleSchema>;
+export type ListRulesResult = z.infer<typeof listRulesResultSchema>;
 
 /**
  * Wire format for one IPC round trip. Both sides validate with Zod, so a bad or

@@ -332,6 +332,66 @@ export const setWorkingFolderCommandSchema = commandBaseSchema.extend({
   path: z.string().min(1, 'path must not be empty'),
 });
 
+/**
+ * Stage 2d item 2: the rule the UI offers when the user clicks "Always" on a
+ * terminal approval. The rule is a WORD LIST (compared word-wise, never a
+ * string prefix — DESIGN.md §7) plus the decision it carries.
+ *
+ * USER-ONLY, structurally (the same argument as `set-working-folder` above):
+ * this is a COMMAND dispatched from the UI, never a tool action. The model's
+ * tool calls travel through `tools.run(call, signal)` — a different channel
+ * with no path to commands — and no tool definition carries a rule field, so
+ * the agent has no action that can create, edit or approve a rule. The core's
+ * handler for these commands is the ONLY caller of the rule store's `create`,
+ * `edit` and `remove`.
+ *
+ * `words` must be non-empty: an empty rule would match everything. The core
+ * validates that before accepting.
+ */
+export const createRuleCommandSchema = commandBaseSchema.extend({
+  type: z.literal('create-rule'),
+  /** The command words the rule covers. Non-empty. */
+  words: z.array(z.string().min(1)).min(1, 'a rule needs at least one word'),
+  /** What happens when a command matches. */
+  decision: z.enum(['always', 'never']),
+  /** The tool this rule applies to (rules are per tool). */
+  tool: z.string().min(1),
+});
+
+/**
+ * Stage 2d item 2: edit an existing rule's words and/or decision. The user
+ * edits the rule BEFORE saving it (DESIGN.md §7: "Show and allow editing the
+ * rule before saving"), so this carries the same fields as creation.
+ */
+export const editRuleCommandSchema = commandBaseSchema.extend({
+  type: z.literal('edit-rule'),
+  /** The rule id (from `list-rules`). */
+  id: z.string().min(1),
+  /** New words, or undefined to leave them unchanged. */
+  words: z.array(z.string().min(1)).min(1).optional(),
+  /** New decision, or undefined to leave it unchanged. */
+  decision: z.enum(['always', 'never']).optional(),
+});
+
+/**
+ * Stage 2d item 2: delete a rule. The UI's "Remove" button on the rules list.
+ */
+export const deleteRuleCommandSchema = commandBaseSchema.extend({
+  type: z.literal('delete-rule'),
+  /** The rule id (from `list-rules`). */
+  id: z.string().min(1),
+});
+
+/**
+ * Stage 2d item 2: list the stored rules, for the UI's rules panel. The result
+ * is the rule list (see `listRulesResultSchema` in rpc.ts).
+ */
+export const listRulesCommandSchema = commandBaseSchema.extend({
+  type: z.literal('list-rules'),
+  /** Filter to one tool, or omit for all tools. */
+  tool: z.string().min(1).optional(),
+});
+
 export const commandSchema = z.discriminatedUnion('type', [
   sendMessageCommandSchema,
   stopCommandSchema,
@@ -352,6 +412,10 @@ export const commandSchema = z.discriminatedUnion('type', [
   terminalReadCommandSchema,
   terminalResizeCommandSchema,
   setWorkingFolderCommandSchema,
+  createRuleCommandSchema,
+  editRuleCommandSchema,
+  deleteRuleCommandSchema,
+  listRulesCommandSchema,
 ]);
 
 export type Command = z.infer<typeof commandSchema>;
@@ -374,3 +438,7 @@ export type TerminalListCommand = z.infer<typeof terminalListCommandSchema>;
 export type TerminalReadCommand = z.infer<typeof terminalReadCommandSchema>;
 export type TerminalResizeCommand = z.infer<typeof terminalResizeCommandSchema>;
 export type SetWorkingFolderCommand = z.infer<typeof setWorkingFolderCommandSchema>;
+export type CreateRuleCommand = z.infer<typeof createRuleCommandSchema>;
+export type EditRuleCommand = z.infer<typeof editRuleCommandSchema>;
+export type DeleteRuleCommand = z.infer<typeof deleteRuleCommandSchema>;
+export type ListRulesCommand = z.infer<typeof listRulesCommandSchema>;
