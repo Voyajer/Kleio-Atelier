@@ -1172,7 +1172,11 @@ function step2cAsk(
     // itself, carrying a cwd that does not exist. The driver approves it and
     // watches the honest failure: a refusal result, NO tab, no cap burn.
     if (scenario === 'term-failed-start') {
-      if (freshTurn) {
+      if (freshTurn && toolResultCount === 0) {
+        // The FIRST fresh turn of the scenario: the model asks to open a
+        // terminal in the cwd that does NOT exist. The shell dies at once, the
+        // manager drops the terminal and announces terminal-closed — the honest
+        // failure the driver watches for.
         return {
           frames: buildToolCallFramesFor(
             'call-e2e-term-open-bad',
@@ -1183,7 +1187,23 @@ function step2cAsk(
           label: 'terminal open (bad cwd) ask',
         };
       }
-      // The refusal came back: the follow-up text completes the turn.
+      if (freshTurn) {
+        // A SECOND fresh turn after the refusal (the driver sends "open another
+        // terminal"): the ask carries NO cwd, so the open lands in the chat's
+        // default working folder and SUCCEEDS. This is the cap-not-burned half
+        // of item 6 made observable: the failed start left no zombie AND the
+        // chat can still open a terminal afterwards.
+        return {
+          frames: buildToolCallFramesFor(
+            'call-e2e-term-open-good',
+            'terminal',
+            JSON.stringify({ action: 'open' }),
+          ),
+          followUpLead: undefined,
+          label: 'terminal open (good cwd) ask',
+        };
+      }
+      // The refusal came back (mid-turn): the follow-up text completes the turn.
       return {
         frames: undefined,
         followUpLead: 'The terminal failed to start. ',
@@ -1213,6 +1233,20 @@ function step2cAsk(
           ),
           followUpLead: undefined,
           label: 'terminal run (implicit id) ask',
+        };
+      }
+      // Stage 2g item 9 (term-read-no-ask): the run ALSO carries NO terminalId
+      // (the chat's single terminal), so the driver approves it, then the read
+      // (toolResultCount === 2) follows with no approval of its own.
+      if (scenario === 'term-read-no-ask') {
+        return {
+          frames: buildToolCallFramesFor(
+            'call-e2e-term-run',
+            'terminal',
+            JSON.stringify({ action: 'run', command: options.command }),
+          ),
+          followUpLead: undefined,
+          label: 'terminal run (no id) ask',
         };
       }
       if (scenario === 'term-open-run') {
