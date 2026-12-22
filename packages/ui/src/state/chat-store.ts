@@ -145,6 +145,31 @@ export interface UiMessage {
  * commands. There is NO `remainingMs` countdown arithmetic here and NO
  * UI-initiated defer on expiry — the core defers on its own schedule.
  */
+/**
+ * Stage 2g item 1: one segment of a command line, as the core's
+ * `approval-requested` event carries it. Mirrors `@kleio/protocol`'s
+ * `approvalRequestedEventSchema` segments entry and core's `ApprovalSegment`.
+ *
+ * The optional fields are optional because the CORE's schema makes them
+ * optional: an absent `words` means the segment could not be parsed and no
+ * rule can be offered for it. The UI never re-parses, so it can never
+ * disagree with the parser that checks the rules.
+ */
+export interface ApprovalSegmentUi {
+  /** The segment's raw text, trimmed. Shown in the dialog. */
+  text: string;
+  /** The segment's words for rule creation. Absent when unparseable. */
+  words?: string[];
+  /** How many words from the start the rule covers by default. */
+  defaultRulePrefixLength?: number;
+  /** The stored rule that already covers this segment, if any. */
+  coveringRule?: { id: string; words: string[] };
+  /** Whether the segment's first word is a broad prefix. */
+  isBroadPrefix: boolean;
+  /** Why the segment cannot be parsed, when it cannot be. */
+  unparseableReason?: string;
+}
+
 export interface PendingApprovalUi {
   requestId: string;
   agentId: string;
@@ -183,27 +208,16 @@ export interface PendingApprovalUi {
    */
   ruleSuggestion?: { tool: string; words: string[] };
   /**
-   * Stage 2g item 4: the command split into segments with the real parser.
+   * Stage 2g item 1: the command split into segments with the real parser.
    * Each segment is sent to the UI so the user can set Always/Never rules
    * per segment, not just for the whole command. This replaces `ruleSuggestion`
    * for terminal commands.
    *
-   * Each segment carries:
-   * - The segment's raw text (for display)
-   * - The segment's words (for rule creation), or undefined if unparseable
-   * - The default rule prefix length (how many words from the start)
-   * - The covering rule (id + words) if a stored rule already covers this segment
-   * - Whether the segment's first word is a broad prefix (sudo, bash, python, …)
-   * - The unparseable reason if the segment cannot be parsed ($(), backticks, etc.)
+   * Each segment carries its raw text (display), its words (rule creation),
+   * the default rule prefix length, the covering rule if one already covers
+   * it, whether its first word is a broad prefix, and the unparseable reason.
    */
-  segments?: Array<{
-    text: string;
-    words: string[] | undefined;
-    defaultRulePrefixLength: number | undefined;
-    coveringRule: { id: string; words: string[] } | undefined;
-    isBroadPrefix: boolean;
-    unparseableReason: string | undefined;
-  }>;
+  segments?: ApprovalSegmentUi[];
 }
 
 /**
@@ -642,6 +656,11 @@ export class ChatStore {
           // Stage 2d item 2: the tool's rule suggestion rides the event; the
           // banner shows an "Always" button only when it is present.
           ...(event.ruleSuggestion !== undefined ? { ruleSuggestion: event.ruleSuggestion } : {}),
+          // Stage 2g item 1: the per-segment split rides the event too, so the
+          // banner's "Always" button opens the per-segment dialog. Taken
+          // verbatim from the core — the UI never re-parses the command, so it
+          // can never disagree with the parser that checks the rules.
+          ...(event.segments !== undefined ? { segments: event.segments } : {}),
         };
         this.set({
           pendingApprovals: [...this.state.pendingApprovals, approval],

@@ -5,6 +5,7 @@ import type {
 } from '@kleio/protocol';
 
 import type { DistributiveOmit } from '../agent/event-seq.js';
+import type { ApprovalSegment } from '../tools/tools.js';
 
 /**
  * Stage 2a gap fix: pending approval requests, held IN MEMORY (STAGE-2.md item 6),
@@ -85,6 +86,16 @@ export interface PendingApproval {
    * here decides anything.
    */
   ruleSuggestion?: { tool: string; words: string[] };
+  /**
+   * Stage 2g item 1 (DESIGN.md §7): the command split into segments with the
+   * real parser, carried from the tool's `segments` seam onto the request and
+   * emitted with it, so the UI can offer a per-segment Skip/Always/Never
+   * dialog. Pure display data — it never decides anything, and the rules the
+   * dialog saves travel through the rule commands. `undefined` means no
+   * segment dialog (an unparseable line, or an action rules do not cover) and
+   * the UI falls back to the single `ruleSuggestion` row when present.
+   */
+  segments?: ApprovalSegment[];
   /**
    * Epoch-ms deadline, or null for "no expiry". An ABSOLUTE instant: pausing
    * the countdown moves this value forward (see `pauseTimer`), resuming moves
@@ -207,6 +218,13 @@ export interface Approvals {
      * onto the request and emitted with it; absent means no "Always" button.
      */
     ruleSuggestion?: { tool: string; words: string[] };
+    /**
+     * Stage 2g item 1 (DESIGN.md §7): the command split into segments with the
+     * real parser, carried from the tool's `segments` seam onto the request and
+     * emitted with it, so the UI can offer a per-segment Skip/Always/Never
+     * dialog. Pure display data — it never decides anything.
+     */
+    segments?: ApprovalSegment[];
     agentId?: string;
     expiresAt?: number | null;
     indefinite?: boolean;
@@ -346,6 +364,10 @@ export function createApprovals(options: ApprovalsOptions): Approvals {
       // Stage 2d item 2: the rule the UI offers for an "Always" button. The
       // tool's suggestion travels on the request; absent means no button.
       ...(request.ruleSuggestion !== undefined ? { ruleSuggestion: request.ruleSuggestion } : {}),
+      // Stage 2g item 1: the per-segment split travels with the request, so the
+      // UI can render one row per segment with a Skip/Always/Never selector.
+      // Absent means no segment dialog (the single ruleSuggestion row, if any).
+      ...(request.segments !== undefined ? { segments: request.segments } : {}),
     };
     options.emit(request.chatId, event);
   };
@@ -516,6 +538,9 @@ export function createApprovals(options: ApprovalsOptions): Approvals {
           // Stage 2d item 2: the tool's rule suggestion, carried onto the
           // request so the event (and the UI's "Always" button) see it.
           ...(input.ruleSuggestion !== undefined ? { ruleSuggestion: input.ruleSuggestion } : {}),
+          // Stage 2g item 1: carried from the tool's segments seam onto the
+          // request, so the emitted event (and the UI's dialog) sees it.
+          ...(input.segments !== undefined ? { segments: input.segments } : {}),
           expiresAt: effectiveExpiresAt,
           timerPaused: false,
           // Never deferred at registration: a request that starts deferred would

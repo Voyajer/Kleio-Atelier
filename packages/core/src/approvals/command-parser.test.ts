@@ -528,14 +528,14 @@ describe('stage 2g item 4: splitCommandForApproval — segment splitting', () =>
     expect(segments[0]?.words).toEqual(['rm', 'x']);
     expect(segments[0]?.isBroadPrefix).toBe(false); // 'rm' is not a broad prefix
   });
-  
+
   it('marks broad prefixes correctly when the broad command is the inner command', () => {
     const segments = splitCommandForApproval('sudo bash -c "echo test"');
     // bash is stripped too, and the inner command is 'echo test'
     expect(segments[0]?.words).toEqual(['echo', 'test']);
     expect(segments[0]?.isBroadPrefix).toBe(false); // 'echo' is not broad
   });
-  
+
   it('marks a broad prefix when the command itself is broad', () => {
     const segments = splitCommandForApproval('python script.py');
     expect(segments[0]?.words).toEqual(['python', 'script.py']);

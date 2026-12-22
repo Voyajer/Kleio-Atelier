@@ -21,6 +21,17 @@ export interface ChatViewProps {
   ) => void;
   /** Stage 2d item 1: create a rule from an approval ("Always"/"Never" buttons). */
   onAlwaysRule?: (input: { words: string[]; decision: 'always' | 'never'; tool: string }) => void;
+  /**
+   * Stage 2g item 1: save one rule per selected segment from the per-segment
+   * dialog. Called once per row the user marked Always or Never. Absent when
+   * the connection cannot save rules — the banner then shows no "Always"
+   * button even when segments are present.
+   */
+  onAlwaysSegment?: (input: {
+    words: string[];
+    decision: 'always' | 'never';
+    tool: string;
+  }) => void;
   /** Stage 2a: update the note draft for a pending approval. */
   onUpdateApprovalNote: (requestId: string, note: string) => void;
   /**
@@ -188,6 +199,7 @@ export function ChatView({
   onOpenTerminal,
   onAnswerApproval,
   onAlwaysRule,
+  onAlwaysSegment,
   onUpdateApprovalNote,
   onPauseApprovalTimer,
   onResumeApprovalTimer,
@@ -326,6 +338,7 @@ export function ChatView({
               onPauseApprovalTimer={onPauseApprovalTimer}
               onResumeApprovalTimer={onResumeApprovalTimer}
               onAlwaysRule={onAlwaysRule}
+              onAlwaysSegment={onAlwaysSegment}
             />
           ),
         )}
@@ -353,6 +366,7 @@ export function ChatView({
                 onPause={() => onPauseApprovalTimer(approval.requestId)}
                 onResume={() => onResumeApprovalTimer(approval.requestId)}
                 onAlways={onAlwaysRule}
+                onAlwaysSegment={onAlwaysSegment}
               />
             ))}
         </div>

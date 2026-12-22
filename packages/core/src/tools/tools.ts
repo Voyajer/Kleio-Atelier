@@ -110,6 +110,34 @@ export interface RuleSuggestion {
 }
 
 /**
+ * One segment of a command line, as the per-segment rule dialog shows it
+ * (stage 2g item 1). Mirrors `protocol`'s `approvalRequestedEventSchema`
+ * `segments` entry, so a tool composes it, the registry carries it and the UI
+ * reads it without a second shape.
+ */
+export interface ApprovalSegment {
+  /** The segment's raw text, trimmed. Shown in the dialog. */
+  text: string;
+  /** The segment's words for rule creation. Undefined when unparseable. */
+  words: string[] | undefined;
+  /** How many words from the start the rule covers by default. */
+  defaultRulePrefixLength: number | undefined;
+  /** The stored rule that already covers this segment, if any. */
+  coveringRule: { id: string; words: string[] } | undefined;
+  /** Whether the segment's first word is a broad prefix (sudo, bash, python, …). */
+  isBroadPrefix: boolean;
+  /** Why the segment cannot be parsed, when it cannot be. */
+  unparseableReason:
+    | 'command-substitution'
+    | 'writing-redirect'
+    | 'unsupported-operator'
+    | 'assignment-prefix'
+    | 'empty'
+    | 'wrapper-argument-unparseable'
+    | undefined;
+}
+
+/**
  * One action's usage line for a multi-action tool (decision 026(c)): what the
  * invalid-arguments error lists so a model that sent the wrong (or no)
  * arguments can correct itself in one more try. The `requiredFields` list and
@@ -176,6 +204,21 @@ export interface ToolDefinition<I = z.ZodType> {
    * cover); the UI then shows no "Always" button for this call.
    */
   ruleSuggestion?(input: z.infer<I>): RuleSuggestion | undefined;
+  /**
+   * Optional (stage 2g item 1, DESIGN.md §7): the command split into segments
+   * with the real parser, so the UI can offer a per-segment Always/Never dialog
+   * instead of one "Always" button for the whole line. Pure — it describes the
+   * split, never decides anything, and never creates a rule. `undefined` means
+   * no segment dialog (an unparseable line, or an action rules do not cover);
+   * the UI then falls back to the single `ruleSuggestion` row when present.
+   *
+   * Each segment carries its raw text (display), its words (rule creation),
+   * the default rule prefix length, the covering rule if a stored rule already
+   * covers it, whether its first word is a broad prefix, and the unparseable
+   * reason — everything the dialog needs, so it never re-parses and can never
+   * disagree with the parser that checks the rules.
+   */
+  segments?(input: z.infer<I>): ApprovalSegment[] | undefined;
   /**
    * Optional (stage 2d item 2, DESIGN.md §7): the tool's rule check, consulted
    * by `tools.run` BEFORE the approval request is registered. A call whose
@@ -543,6 +586,11 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
         // the request, so the UI can offer an editable "Always" button. Pure
         // data — it never decides anything, and absent means no button.
         const ruleSuggestion = tool.ruleSuggestion?.(validated.data);
+        // Stage 2g item 1: the per-segment split rides on the request too, so
+        // the UI can offer one row per segment. Absent for an unparseable line
+        // or an action rules do not cover, and the UI falls back to the single
+        // suggestion row when it is.
+        const segments = tool.segments?.(validated.data);
         log(`tools.run: ${call.name} requesting approval`);
         const settled = options.approvals.request({
           chatId: options.chatId,
@@ -552,6 +600,7 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
           exactAction: approval.exactAction,
           justification: `The agent asked to run "${tool.name}"`,
           ...(ruleSuggestion !== undefined ? { ruleSuggestion } : {}),
+          ...(segments !== undefined ? { segments } : {}),
         });
         const decision = await waitForSettled(settled, signal, timeoutMs, log, call.name);
         if (decision === undefined) {

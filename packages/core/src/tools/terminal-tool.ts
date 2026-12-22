@@ -1,6 +1,7 @@
 import { z } from 'zod';
 
 import { ruleSuggestionFor, type RuleStore } from '../approvals/rules.js';
+import { splitCommandForApproval } from '../approvals/command-parser.js';
 import type { ToolContext, ToolDefinition, ToolRunResult } from './tools.js';
 import { defineTool } from './tools.js';
 import type { TerminalManager } from '../terminal/manager.js';
@@ -433,11 +434,22 @@ export function createTerminalTool(options: TerminalToolOptions): ToolDefinition
     // never the raw text — so what is stored is always a word list the parser
     // compares word-wise. Undefined for an unparseable line (no rule offered)
     // and for every other action (rules are for commands).
+    //
+    // Stage 2g item 1: `segments` is the per-segment replacement for this.
+    // The suggestion stays for backwards compatibility (older clients, the
+    // single-row "Always" flow) but new UIs should prefer `segments`.
     ruleSuggestion(input: TerminalInput) {
       if (input.action !== 'run') return undefined;
       const words = ruleSuggestionFor(input.command);
       if (words === undefined) return undefined;
       return { tool: 'terminal', words };
+    },
+    // Stage 2g item 1: split the command into segments with the real parser,
+    // so the UI can show one row per segment with Skip/Always/Never selectors.
+    // Pure data — never decides anything; the UI saves through the rule commands.
+    segments(input: TerminalInput) {
+      if (input.action !== 'run' || rules === undefined) return undefined;
+      return splitCommandForApproval(input.command, rules.listFor('terminal'));
     },
     // Stage 2d item 2 (DESIGN.md §7): the rule check the registry consults
     // BEFORE the approval request. A `run` whose EVERY sub-command matches an

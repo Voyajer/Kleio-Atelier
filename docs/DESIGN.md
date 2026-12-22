@@ -337,7 +337,6 @@ Decisions made after DESIGN.md was written. Where this differs from DESIGN.md, t
 - Each stage adds its feature's checks (sway/labwc, grim, wayvnc, portals, search provider, speech providers).
 - Each failure shows the exact fix command, e.g. the `pacman` line. Never installs anything itself.
 
-
 # Design addendum 2 (decisions since the first addendum, to 2026-12-22)
 
 Paste at the bottom of docs/DESIGN.md. It overrides earlier text where they differ.

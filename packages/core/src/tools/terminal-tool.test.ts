@@ -1565,4 +1565,217 @@ describe('the rule check (stage 2d item 2)', () => {
     const result = await running;
     expect(result.status).toBe('denied');
   });
+
+  /**
+   * Stage 2g item 1: the per-segment split rides the approval request, so the
+   * UI can offer one row per segment instead of one "Always" button for the
+   * whole line. These tests read the REQUEST ITSELF (the pending entry, which
+   * is what the event is built from) and then read the rules store back after
+   * a save — the two claims the requirement pins.
+   */
+  describe('the per-segment split on the approval request (stage 2g item 1)', () => {
+    it('a run carries one segment per command, with words and prefix length', async () => {
+      const { registry, approvals, manager } = setupWithRules([]);
+      const created = manager.create('chat-1', '/work');
+      expect(created.ok).toBe(true);
+      const terminalId = created.ok ? created.value.id : '';
+
+      const running = registry.run(
+        call({ action: 'run', terminalId, command: 'cd X && find . | head -20' }),
+        new AbortController().signal,
+      );
+      await waitUntil(() => approvals.pending().length > 0);
+      const segments = approvals.pending()[0]?.segments;
+
+      expect(segments).toBeDefined();
+      // The pipe is a separator, so this is THREE segments, not two.
+      expect(segments).toHaveLength(3);
+      expect(segments?.[0]).toMatchObject({
+        text: 'cd X',
+        words: ['cd', 'X'],
+        defaultRulePrefixLength: 2,
+        isBroadPrefix: false,
+        unparseableReason: undefined,
+      });
+      expect(segments?.[1]?.words).toEqual(['find', '.']);
+      expect(segments?.[2]?.words).toEqual(['head', '-20']);
+      answerOldest(approvals, 'deny');
+      await running;
+    });
+
+    it('an unparseable segment carries the reason and no words', async () => {
+      const { registry, approvals, manager } = setupWithRules([]);
+      const created = manager.create('chat-1', '/work');
+      expect(created.ok).toBe(true);
+      const terminalId = created.ok ? created.value.id : '';
+
+      const running = registry.run(
+        call({ action: 'run', terminalId, command: 'ls && echo $(whoami)' }),
+        new AbortController().signal,
+      );
+      await waitUntil(() => approvals.pending().length > 0);
+      const segments = approvals.pending()[0]?.segments;
+
+      expect(segments).toHaveLength(2);
+      expect(segments?.[0]?.words).toEqual(['ls']);
+      expect(segments?.[1]?.words).toBeUndefined();
+      expect(segments?.[1]?.unparseableReason).toBe('command-substitution');
+      answerOldest(approvals, 'deny');
+      await running;
+    });
+
+    it('a stored rule that already covers a segment is reported on that segment', async () => {
+      const { registry, approvals, manager } = setupWithRules([
+        { id: 'rule-9', words: ['ls'], decision: 'always', tool: 'terminal', createdAt: 1 },
+      ]);
+      const created = manager.create('chat-1', '/work');
+      expect(created.ok).toBe(true);
+      const terminalId = created.ok ? created.value.id : '';
+
+      const running = registry.run(
+        call({ action: 'run', terminalId, command: 'ls && pwd' }),
+        new AbortController().signal,
+      );
+      await waitUntil(() => approvals.pending().length > 0);
+      const segments = approvals.pending()[0]?.segments;
+
+      // `ls` is covered by the stored rule; `pwd` is not.
+      expect(segments?.[0]?.coveringRule).toEqual({ id: 'rule-9', words: ['ls'] });
+      expect(segments?.[1]?.coveringRule).toBeUndefined();
+      answerOldest(approvals, 'deny');
+      await running;
+    });
+
+    it('a broad first word is flagged on the segment', async () => {
+      const { registry, approvals, manager } = setupWithRules([]);
+      const created = manager.create('chat-1', '/work');
+      expect(created.ok).toBe(true);
+      const terminalId = created.ok ? created.value.id : '';
+
+      const running = registry.run(
+        call({ action: 'run', terminalId, command: 'python script.py' }),
+        new AbortController().signal,
+      );
+      await waitUntil(() => approvals.pending().length > 0);
+      expect(approvals.pending()[0]?.segments?.[0]?.isBroadPrefix).toBe(true);
+      answerOldest(approvals, 'deny');
+      await running;
+    });
+
+    it('actions other than run carry no segments', async () => {
+      const { registry, approvals, manager } = setupWithRules([]);
+      const created = manager.create('chat-1', '/work');
+      expect(created.ok).toBe(true);
+      const terminalId = created.ok ? created.value.id : '';
+
+      const running = registry.run(
+        call({ action: 'close', terminalId }),
+        new AbortController().signal,
+      );
+      await waitUntil(() => approvals.pending().length > 0);
+      expect(approvals.pending()[0]?.segments).toBeUndefined();
+      answerOldest(approvals, 'approve');
+      await running;
+    });
+
+    it('without a rule store no segments are sent (nothing to check them against)', async () => {
+      // The segments seam reads the store; with no store the tool cannot say
+      // which rules cover what, so it offers none and the UI falls back to the
+      // single suggestion row.
+      const { registry, approvals, manager } = setup();
+      const created = manager.create('chat-1', '/work');
+      expect(created.ok).toBe(true);
+      const terminalId = created.ok ? created.value.id : '';
+
+      const running = registry.run(
+        call({ action: 'run', terminalId, command: 'ls && pwd' }),
+        new AbortController().signal,
+      );
+      await waitUntil(() => approvals.pending().length > 0);
+      expect(approvals.pending()[0]?.segments).toBeUndefined();
+      answerOldest(approvals, 'deny');
+      await running;
+    });
+
+    it('a saved rule read back from the store covers that segment on the next run', async () => {
+      // The end-to-end claim: what the dialog saves through the rule command
+      // path is what the store holds, and the store's own check() then covers
+      // that segment — read back from the STORE, not from the UI's state.
+      const { registry, approvals, rules, manager, ptys } = setupWithRules([]);
+      const created = manager.create('chat-1', '/work');
+      expect(created.ok).toBe(true);
+      const terminalId = created.ok ? created.value.id : '';
+
+      // The user saves `cd X` as Always through the rule command path.
+      const saved = rules.create({ words: ['cd', 'X'], decision: 'always', tool: 'terminal' });
+      expect(saved).toBeDefined();
+      // Read it back from the store itself.
+      expect(rules.listFor('terminal').map((rule) => rule.words)).toEqual([['cd', 'X']]);
+
+      // The next run of the SAME line is still NOT covered (only one of the
+      // three segments has a rule) — the compound-line safety property.
+      const running = registry.run(
+        call({ action: 'run', terminalId, command: 'cd X && find . | head -20' }),
+        new AbortController().signal,
+      );
+      await waitUntil(() => approvals.pending().length > 0);
+      const segments = approvals.pending()[0]?.segments;
+      expect(segments?.[0]?.coveringRule).toEqual({ id: saved?.id, words: ['cd', 'X'] });
+      expect(segments?.[1]?.coveringRule).toBeUndefined();
+      answerOldest(approvals, 'deny');
+      await running;
+      expect(ptys[0]?.writes).toEqual([]);
+    });
+
+    it('covering EVERY segment makes the next run not ask at all', async () => {
+      const { registry, approvals, rules, manager, ptys } = setupWithRules([]);
+      const created = manager.create('chat-1', '/work');
+      expect(created.ok).toBe(true);
+      const terminalId = created.ok ? created.value.id : '';
+
+      // The user saves a rule for every segment.
+      rules.create({ words: ['cd', 'X'], decision: 'always', tool: 'terminal' });
+      rules.create({ words: ['find', '.'], decision: 'always', tool: 'terminal' });
+      rules.create({ words: ['head', '-20'], decision: 'always', tool: 'terminal' });
+
+      const running = registry.run(
+        call({ action: 'run', terminalId, command: 'cd X && find . | head -20' }),
+        new AbortController().signal,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      // No approval: every segment is covered, so the run never asks.
+      expect(approvals.pending()).toHaveLength(0);
+      await waitUntil(() => (ptys[0]?.writes.length ?? 0) > 0);
+      ptys[0]?.emit('\x1b]133;B;0\x07');
+
+      const result = await running;
+      expect(result.status).toBe('ok');
+      expect(result.note).toContain('ran under Always rule');
+    });
+
+    it('a Never rule on any segment blocks the whole line', async () => {
+      // Never wins over Always (DESIGN.md §7): the line asks nothing and runs
+      // nothing when ANY of its segments matches a Never rule.
+      const { registry, approvals, rules, manager, ptys } = setupWithRules([]);
+      const created = manager.create('chat-1', '/work');
+      expect(created.ok).toBe(true);
+      const terminalId = created.ok ? created.value.id : '';
+
+      rules.create({ words: ['cd', 'X'], decision: 'always', tool: 'terminal' });
+      rules.create({ words: ['find', '.'], decision: 'always', tool: 'terminal' });
+      rules.create({ words: ['head', '-20'], decision: 'never', tool: 'terminal' });
+
+      const running = registry.run(
+        call({ action: 'run', terminalId, command: 'cd X && find . | head -20' }),
+        new AbortController().signal,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(approvals.pending()).toHaveLength(0);
+      expect(ptys[0]?.writes).toEqual([]);
+
+      const result = await running;
+      expect(result.status).toBe('denied');
+      expect(result.output).toContain('Never rule "head -20"');
+    });
+  });
 });

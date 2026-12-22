@@ -31,7 +31,11 @@ export interface ApprovalBannerProps {
    * the decision, and the tool. Never wins over Always: a row marked both is
    * saved as Never. Absent when the connection cannot save rules.
    */
-  onAlwaysSegment?: (input: { words: string[]; decision: 'always' | 'never'; tool: string }) => void;
+  onAlwaysSegment?: (input: {
+    words: string[];
+    decision: 'always' | 'never';
+    tool: string;
+  }) => void;
 }
 
 /**
@@ -172,7 +176,11 @@ export function ApprovalBanner({
   const handleAlwaysClick = (): void => {
     // Stage 2g item 1: if segments are present, open the per-segment dialog
     // instead of the old single-rule dialog.
-    if (approval.segments !== undefined && approval.segments.length > 0 && onAlwaysSegment !== undefined) {
+    if (
+      approval.segments !== undefined &&
+      approval.segments.length > 0 &&
+      onAlwaysSegment !== undefined
+    ) {
       setSegmentDialogOpen(true);
       return;
     }
@@ -199,7 +207,9 @@ export function ApprovalBanner({
 
   // Stage 2g item 1: save one rule per selected segment through the existing
   // create-rule path. Never wins over Always: a row marked both is saved as Never.
-  const handleSegmentSave = (selected: Array<{ segment: { words: string[] | undefined }; decision: 'always' | 'never' }>): void => {
+  const handleSegmentSave = (
+    selected: Array<{ segment: { words: string[] | undefined }; decision: 'always' | 'never' }>,
+  ): void => {
     if (onAlwaysSegment === undefined) return;
     for (const { segment, decision } of selected) {
       if (segment.words === undefined || segment.words.length === 0) continue;
@@ -316,17 +326,25 @@ export function ApprovalBanner({
             {/* Stage 2d item 2: the "Always" button, shown only when the core
                 offered a rule suggestion AND the connection can save rules.
                 It opens the editable dialog — it never saves the raw
-                suggestion untouched (DESIGN.md §7). */}
-            {approval.ruleSuggestion !== undefined && onAlways !== undefined && (
-              <button
-                type="button"
-                className="approval-always"
-                onClick={handleAlwaysClick}
-                aria-label="Always allow this command"
-              >
-                Always
-              </button>
-            )}
+                suggestion untouched (DESIGN.md §7).
+
+                Stage 2g item 1: `segments` is an equally valid trigger — when
+                the core split the command, the button opens the per-segment
+                dialog instead. A request that carries segments but no
+                suggestion (a line the single-rule path cannot describe) must
+                still offer the button, so the condition is "either one". */}
+            {(approval.ruleSuggestion !== undefined ||
+              (approval.segments !== undefined && approval.segments.length > 0)) &&
+              onAlways !== undefined && (
+                <button
+                  type="button"
+                  className="approval-always"
+                  onClick={handleAlwaysClick}
+                  aria-label="Always allow this command"
+                >
+                  Always
+                </button>
+              )}
           </>
         )}
       </div>

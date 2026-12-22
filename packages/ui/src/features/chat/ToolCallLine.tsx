@@ -76,6 +76,16 @@ export interface ToolCallLineProps {
   onPauseApprovalTimer?: (requestId: string) => void;
   onResumeApprovalTimer?: (requestId: string) => void;
   onAlwaysRule?: (input: { words: string[]; decision: 'always' | 'never'; tool: string }) => void;
+  /**
+   * Stage 2g item 1: save one rule per selected segment. Called once per row
+   * the user marked Always or Never. Absent when the connection cannot save
+   * rules — the banner then shows no "Always" button even with segments.
+   */
+  onAlwaysSegment?: (input: {
+    words: string[];
+    decision: 'always' | 'never';
+    tool: string;
+  }) => void;
 }
 
 export function ToolCallLine({
@@ -86,6 +96,7 @@ export function ToolCallLine({
   onPauseApprovalTimer,
   onResumeApprovalTimer,
   onAlwaysRule,
+  onAlwaysSegment,
 }: ToolCallLineProps): React.ReactNode {
   const [open, setOpen] = useState(false);
   const label = STATUS_LABELS[call.status];
@@ -117,6 +128,7 @@ export function ToolCallLine({
           onPause={() => onPauseApprovalTimer(approval.requestId)}
           onResume={() => onResumeApprovalTimer(approval.requestId)}
           onAlways={onAlwaysRule}
+          onAlwaysSegment={onAlwaysSegment}
         />
       </div>
     );

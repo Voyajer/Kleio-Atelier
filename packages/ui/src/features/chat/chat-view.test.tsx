@@ -35,6 +35,12 @@ function renderChat(
     onResumeApprovalTimer?: (requestId: string) => void;
     /** Stage 2d item 1: "Always"/"Never" rule creation. */
     onAlwaysRule?: (input: { words: string[]; decision: 'always' | 'never'; tool: string }) => void;
+    /** Stage 2g item 1: one rule per selected segment. */
+    onAlwaysSegment?: (input: {
+      words: string[];
+      decision: 'always' | 'never';
+      tool: string;
+    }) => void;
   } = {},
 ) {
   const onSend = handlers.onSend ?? (() => undefined);
@@ -45,6 +51,7 @@ function renderChat(
   const onPauseApprovalTimer = handlers.onPauseApprovalTimer ?? (() => undefined);
   const onResumeApprovalTimer = handlers.onResumeApprovalTimer ?? (() => undefined);
   const onAlwaysRule = handlers.onAlwaysRule;
+  const onAlwaysSegment = handlers.onAlwaysSegment;
   const view = render(
     <ChatView
       state={store.getState()}
@@ -58,6 +65,7 @@ function renderChat(
       onPauseApprovalTimer={onPauseApprovalTimer}
       onResumeApprovalTimer={onResumeApprovalTimer}
       onAlwaysRule={onAlwaysRule}
+      onAlwaysSegment={onAlwaysSegment}
     />,
   );
   const unsubscribe = store.subscribe((state) =>
@@ -74,6 +82,7 @@ function renderChat(
         onPauseApprovalTimer={onPauseApprovalTimer}
         onResumeApprovalTimer={onResumeApprovalTimer}
         onAlwaysRule={onAlwaysRule}
+        onAlwaysSegment={onAlwaysSegment}
       />,
     ),
   );
@@ -1554,6 +1563,340 @@ describe('ChatView Always rule button (stage 2d item 1)', () => {
     // Dialog stays open, nothing created
     expect(screen.getByTestId('approval-rule-dialog')).toBeDefined();
     expect(called).toBe(false);
+
+    unsubscribe();
+  });
+});
+
+describe('ChatView per-segment rule dialog (stage 2g item 1)', () => {
+  afterEach(cleanup);
+
+  /** The Skip/Always/Never radios of one row, in order. */
+  function selectorRadios(row: number): HTMLInputElement[] {
+    return Array.from(screen.getByTestId(`rule-dialog-selector-${row}`).querySelectorAll('input'));
+  }
+
+  /** One radio by row and index (0 = Skip, 1 = Always, 2 = Never). */
+  function radioAt(row: number, index: number): HTMLInputElement {
+    const radio = selectorRadios(row)[index];
+    if (radio === undefined) throw new Error(`expected radio ${index} on row ${row}`);
+    return radio;
+  }
+
+  function storeWithApproval() {
+    const listeners = new Set<(event: CoreEvent) => void>();
+    const connection = {
+      ready: true,
+      sent: [] as Command[],
+      send: async (_command: Command): Promise<CommandResult> => ({ ok: true }),
+      onEvent: (listener: (event: CoreEvent) => void): (() => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, { agentId: 'main', chatId: 'chat-1' });
+    store.attach();
+    const emit = (event: CoreEvent): void => {
+      for (const listener of listeners) listener(event);
+    };
+    return { store, emit };
+  }
+
+  /** An approval carrying segments: `cd X && find . | head -20` split in three. */
+  const segmentsEvent = (): CoreEvent => ({
+    type: 'approval-requested',
+    agentId: 'main',
+    chatId: 'chat-1',
+    seq: 0,
+    requestId: 'req-seg',
+    tool: 'terminal',
+    summary: 'run: cd X && find . | head -20',
+    exactAction: 'cd X && find . | head -20',
+    expiresAt: null,
+    segments: [
+      { text: 'cd X', words: ['cd', 'X'], isBroadPrefix: false },
+      { text: 'find .', words: ['find', '.'], isBroadPrefix: false },
+      { text: 'head -20', words: ['head', '-20'], isBroadPrefix: false },
+    ],
+  });
+
+  /** An approval with an unparseable segment plus a covering rule on another. */
+  const mixedEvent = (): CoreEvent => ({
+    type: 'approval-requested',
+    agentId: 'main',
+    chatId: 'chat-1',
+    seq: 0,
+    requestId: 'req-mixed',
+    tool: 'terminal',
+    summary: 'run: ls && echo $(rm x)',
+    exactAction: 'ls && echo $(rm x)',
+    expiresAt: null,
+    segments: [
+      {
+        text: 'ls',
+        words: ['ls'],
+        isBroadPrefix: false,
+        coveringRule: { id: 'rule-1', words: ['ls'] },
+      },
+      { text: 'echo $(rm x)', unparseableReason: 'command-substitution', isBroadPrefix: false },
+    ],
+  });
+
+  it('shows the Always button when segments are present even without a ruleSuggestion', () => {
+    const { store, emit } = storeWithApproval();
+    const { unsubscribe } = renderChat(store, {
+      onAlwaysRule: () => undefined,
+      onAlwaysSegment: () => undefined,
+    });
+
+    emit(segmentsEvent());
+    expect(screen.getByRole('button', { name: 'Always allow this command' })).toBeDefined();
+
+    unsubscribe();
+  });
+
+  it('clicking Always opens the per-segment dialog with one row per segment', () => {
+    const { store, emit } = storeWithApproval();
+    const { unsubscribe } = renderChat(store, {
+      onAlwaysRule: () => undefined,
+      onAlwaysSegment: () => undefined,
+    });
+
+    emit(segmentsEvent());
+    fireEvent.click(screen.getByRole('button', { name: 'Always allow this command' }));
+
+    expect(screen.getByTestId('rule-dialog')).toBeDefined();
+    expect(screen.getByTestId('rule-dialog-segment-0')).toBeDefined();
+    expect(screen.getByTestId('rule-dialog-segment-1')).toBeDefined();
+    expect(screen.getByTestId('rule-dialog-segment-2')).toBeDefined();
+    expect(screen.getByText('cd X')).toBeDefined();
+    expect(screen.getByText('find .')).toBeDefined();
+    expect(screen.getByText('head -20')).toBeDefined();
+
+    unsubscribe();
+  });
+
+  it('shows the word chips for a parseable segment', () => {
+    const { store, emit } = storeWithApproval();
+    const { unsubscribe } = renderChat(store, {
+      onAlwaysRule: () => undefined,
+      onAlwaysSegment: () => undefined,
+    });
+
+    emit(segmentsEvent());
+    fireEvent.click(screen.getByRole('button', { name: 'Always allow this command' }));
+
+    expect(screen.getByTestId('rule-dialog-chips-0')).toBeDefined();
+    expect(screen.getByText('cd')).toBeDefined();
+    expect(screen.getByText('X')).toBeDefined();
+
+    unsubscribe();
+  });
+
+  it('clicking a chip trims the rule prefix to that many words', () => {
+    const created: Array<{ words: string[]; decision: 'always' | 'never'; tool: string }> = [];
+    const { store, emit } = storeWithApproval();
+    const { unsubscribe } = renderChat(store, {
+      onAlwaysRule: () => undefined,
+      onAlwaysSegment: (input) => created.push(input),
+    });
+
+    emit(segmentsEvent());
+    fireEvent.click(screen.getByRole('button', { name: 'Always allow this command' }));
+
+    // Mark the first row Always, then click its FIRST chip (prefix = 1 word).
+    const alwaysRadio = radioAt(0, 1);
+    fireEvent.click(alwaysRadio);
+    const chips = screen.getByTestId('rule-dialog-chips-0').querySelectorAll('button');
+    const firstChip = chips[0];
+    if (firstChip === undefined) throw new Error('expected chips on row 0');
+    fireEvent.click(firstChip);
+    fireEvent.click(screen.getByRole('button', { name: 'Save rules' }));
+
+    expect(created).toHaveLength(1);
+    expect(created[0]?.words).toEqual(['cd']);
+    expect(created[0]?.decision).toBe('always');
+    expect(created[0]?.tool).toBe('terminal');
+
+    unsubscribe();
+  });
+
+  it('saves one rule per selected row, and a Skip row saves nothing', async () => {
+    const created: Array<{ words: string[]; decision: 'always' | 'never'; tool: string }> = [];
+    const { store, emit } = storeWithApproval();
+    const { unsubscribe } = renderChat(store, {
+      onAlwaysRule: () => undefined,
+      onAlwaysSegment: (input) => created.push(input),
+    });
+
+    emit(segmentsEvent());
+    fireEvent.click(screen.getByRole('button', { name: 'Always allow this command' }));
+
+    // Row 0: Always. Row 1: Never. Row 2: left on Skip (never selected).
+    fireEvent.click(radioAt(0, 1));
+    fireEvent.click(radioAt(1, 2));
+    fireEvent.click(screen.getByRole('button', { name: 'Save rules' }));
+
+    await waitFor(() => {
+      expect(created.length).toBe(2);
+    });
+    expect(created[0]?.words).toEqual(['cd', 'X']);
+    expect(created[0]?.decision).toBe('always');
+    expect(created[1]?.words).toEqual(['find', '.']);
+    expect(created[1]?.decision).toBe('never');
+
+    unsubscribe();
+  });
+
+  it('Skip clears a previous Always selection and saves nothing for that row', () => {
+    const created: Array<{ words: string[]; decision: 'always' | 'never'; tool: string }> = [];
+    const { store, emit } = storeWithApproval();
+    const { unsubscribe } = renderChat(store, {
+      onAlwaysRule: () => undefined,
+      onAlwaysSegment: (input) => created.push(input),
+    });
+
+    emit(segmentsEvent());
+    fireEvent.click(screen.getByRole('button', { name: 'Always allow this command' }));
+
+    const radios = selectorRadios(0);
+    // Select Always, then Skip: the Skip radio must UNCHECK Always.
+    const alwaysRadio = radios[1];
+    const skipRadio = radios[0];
+    if (alwaysRadio === undefined || skipRadio === undefined) {
+      throw new Error('expected three radios on row 0');
+    }
+    fireEvent.click(alwaysRadio);
+    expect(alwaysRadio.checked).toBe(true);
+    fireEvent.click(skipRadio);
+    expect(skipRadio.checked).toBe(true);
+    expect(alwaysRadio.checked).toBe(false);
+
+    // Row 1 Always, so only one rule is saved.
+    fireEvent.click(radioAt(1, 1));
+    fireEvent.click(screen.getByRole('button', { name: 'Save rules' }));
+
+    expect(created).toHaveLength(1);
+    expect(created[0]?.words).toEqual(['find', '.']);
+
+    unsubscribe();
+  });
+
+  it('shows the live coverage line: no when a segment has no rule, yes when every segment is covered', () => {
+    const { store, emit } = storeWithApproval();
+    const { unsubscribe } = renderChat(store, {
+      onAlwaysRule: () => undefined,
+      onAlwaysSegment: () => undefined,
+    });
+
+    emit(segmentsEvent());
+    fireEvent.click(screen.getByRole('button', { name: 'Always allow this command' }));
+
+    const coverage = screen.getByTestId('rule-dialog-coverage');
+    expect(coverage.textContent).toContain('no');
+
+    // Mark all three rows Always: the line must flip to yes.
+    for (let index = 0; index < 3; index += 1) {
+      fireEvent.click(radioAt(index, 1));
+    }
+    expect(coverage.textContent).toContain('yes');
+
+    unsubscribe();
+  });
+
+  it('shows the covering rule and disables the selector for an unparseable segment', () => {
+    const { store, emit } = storeWithApproval();
+    const { unsubscribe } = renderChat(store, {
+      onAlwaysRule: () => undefined,
+      onAlwaysSegment: () => undefined,
+    });
+
+    emit(mixedEvent());
+    fireEvent.click(screen.getByRole('button', { name: 'Always allow this command' }));
+
+    // Row 0 already has a covering rule.
+    expect(screen.getByTestId('rule-dialog-covering-0').textContent).toContain('ls');
+    // Row 1 is unparseable: the reason is shown and there is NO selector.
+    expect(screen.getByTestId('rule-dialog-unparseable-1').textContent).toContain(
+      'command-substitution',
+    );
+    expect(screen.queryByTestId('rule-dialog-selector-1')).toBeNull();
+
+    unsubscribe();
+  });
+
+  it('a broad prefix shows the per-row warning but still allows saving', () => {
+    const created: Array<{ words: string[]; decision: 'always' | 'never'; tool: string }> = [];
+    const { store, emit } = storeWithApproval();
+    const { unsubscribe } = renderChat(store, {
+      onAlwaysRule: () => undefined,
+      onAlwaysSegment: (input) => created.push(input),
+    });
+
+    emit({
+      type: 'approval-requested',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 0,
+      requestId: 'req-broad',
+      tool: 'terminal',
+      summary: 'run: sudo rm x',
+      exactAction: 'sudo rm x',
+      expiresAt: null,
+      segments: [{ text: 'sudo rm x', words: ['sudo', 'rm', 'x'], isBroadPrefix: true }],
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Always allow this command' }));
+
+    expect(screen.getByTestId('rule-dialog-warning-0')).toBeDefined();
+    fireEvent.click(radioAt(0, 1));
+    fireEvent.click(screen.getByRole('button', { name: 'Save rules' }));
+
+    expect(created).toHaveLength(1);
+    expect(created[0]?.words).toEqual(['sudo', 'rm', 'x']);
+
+    unsubscribe();
+  });
+
+  it('Cancel closes the dialog without saving anything', () => {
+    let called = false;
+    const { store, emit } = storeWithApproval();
+    const { unsubscribe } = renderChat(store, {
+      onAlwaysRule: () => undefined,
+      onAlwaysSegment: () => {
+        called = true;
+      },
+    });
+
+    emit(segmentsEvent());
+    fireEvent.click(screen.getByRole('button', { name: 'Always allow this command' }));
+    fireEvent.click(radioAt(0, 1));
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+
+    expect(screen.queryByTestId('rule-dialog')).toBeNull();
+    expect(called).toBe(false);
+
+    unsubscribe();
+  });
+
+  it('Save is disabled until a row is selected', () => {
+    const { store, emit } = storeWithApproval();
+    const { unsubscribe } = renderChat(store, {
+      onAlwaysRule: () => undefined,
+      onAlwaysSegment: () => undefined,
+    });
+
+    emit(segmentsEvent());
+    fireEvent.click(screen.getByRole('button', { name: 'Always allow this command' }));
+
+    expect((screen.getByRole('button', { name: 'Save rules' }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+    fireEvent.click(radioAt(0, 1));
+    expect((screen.getByRole('button', { name: 'Save rules' }) as HTMLButtonElement).disabled).toBe(
+      false,
+    );
 
     unsubscribe();
   });
