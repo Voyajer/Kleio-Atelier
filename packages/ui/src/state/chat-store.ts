@@ -906,7 +906,10 @@ export class ChatStore {
           ? { ...message, [field]: message[field] + text, streaming: true }
           : message,
       );
-      this.set({ messages, transcript: this.rebuildTranscript(this.state.toolCalls) });
+      this.set({
+        messages,
+        transcript: this.rebuildTranscriptFrom(this.state.toolCalls, messages),
+      });
       return;
     }
 
@@ -917,9 +920,10 @@ export class ChatStore {
       reasoning: field === 'reasoning' ? text : '',
       streaming: true,
     };
+    const newMessages = [...this.state.messages, created];
     this.set({
-      messages: [...this.state.messages, created],
-      transcript: this.rebuildTranscript(this.state.toolCalls),
+      messages: newMessages,
+      transcript: this.rebuildTranscriptFrom(this.state.toolCalls, newMessages),
       running: true,
     });
   }
@@ -935,7 +939,7 @@ export class ChatStore {
           }
         : message,
     );
-    this.set({ messages, transcript: this.rebuildTranscript(this.state.toolCalls) });
+    this.set({ messages, transcript: this.rebuildTranscriptFrom(this.state.toolCalls, messages) });
   }
 
   /** Send a user message. Resolves with the core's answer. */
@@ -971,9 +975,10 @@ export class ChatStore {
       streaming: false,
     };
 
+    const newMessages = [...this.state.messages, userMessage];
     this.set({
-      messages: [...this.state.messages, userMessage],
-      transcript: this.rebuildTranscript(this.state.toolCalls),
+      messages: newMessages,
+      transcript: this.rebuildTranscriptFrom(this.state.toolCalls, newMessages),
       running: true,
       error: undefined,
       status: 'connecting',
@@ -1017,7 +1022,7 @@ export class ChatStore {
     );
     this.set({
       messages,
-      transcript: this.rebuildTranscript(this.state.toolCalls),
+      transcript: this.rebuildTranscriptFrom(this.state.toolCalls, messages),
       running: true,
       error: undefined,
       status: 'connecting',

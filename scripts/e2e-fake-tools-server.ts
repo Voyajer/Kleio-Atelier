@@ -192,7 +192,8 @@ export type Scenario =
   | 'sudo-approval'
   | 'always-run'
   | 'never-block'
-  | 'rules-manage';
+  | 'rules-manage'
+  | 'transcript';
 
 /** The knobs, all settable from the command line or the environment. */
 interface Options {
@@ -316,6 +317,7 @@ const SCENARIOS: Scenario[] = [
   'always-run',
   'never-block',
   'rules-manage',
+  'transcript',
 ];
 const ROUTE_MODES: RouteMode[] = ['both', 'v1', 'root'];
 
@@ -1007,6 +1009,32 @@ interface StepAsk {
   label: string;
 }
 
+/** Build the ask for ONE step of a stage 2e transcript scenario. */
+function step2eAsk(
+  scenario: Scenario,
+  options: Options,
+  freshTurn: boolean,
+  toolResultCount: number,
+  lastTerminalId: string | undefined,
+  refusalIsLastToolResult: boolean,
+): StepAsk {
+  // The transcript scenario re-uses the 2d ask shape (open, run, re-run on a
+  // second user turn) — the four note kinds are the driver's subject, not the
+  // server's — so the dispatch routes it there.
+  if (scenario === 'transcript') {
+    return step2dAsk(
+      'always-run',
+      options,
+      freshTurn,
+      toolResultCount,
+      lastTerminalId,
+      refusalIsLastToolResult,
+    );
+  }
+  // Unreachable: the caller only invokes this for a 2e scenario.
+  return { frames: undefined, followUpLead: 'Done. ', label: 'follow-up' };
+}
+
 /** Build the ask for ONE step of a stage 2c scenario. */
 function step2cAsk(
   scenario: Scenario,
@@ -1478,6 +1506,22 @@ export function createFakeToolsServer(options: Options) {
           // re-ask the SAME command only on the second user turn.
           if (RULE_SCENARIOS.includes(options.scenario)) {
             const ask = step2dAsk(
+              options.scenario,
+              options,
+              freshTurn,
+              toolResultCount,
+              lastTerminalId,
+              refusalIsLastToolResult,
+            );
+            await stream2cStep(response, options, ask, sawRefusal, log);
+            return;
+          }
+
+          // The STAGE 2E transcript scenario: the 2d ask shape (open, run,
+          // re-run on a second user turn) — the driver decides the four note
+          // kinds, the server only scripts the ask sequence.
+          if (options.scenario === 'transcript') {
+            const ask = step2eAsk(
               options.scenario,
               options,
               freshTurn,

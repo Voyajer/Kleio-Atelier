@@ -1520,6 +1520,65 @@ describe('ChatStore transcript ordering (stage 2e item 4)', () => {
     ]);
   });
 
+  it('a multi-turn transcript keeps each turn tool calls after its own messages', () => {
+    const { store, emit } = storeWithEventSink();
+
+    // The REAL event order across turns (what the core actually emits):
+    // every assistant message is created by its text deltas, and each step's
+    // tool calls arrive BEFORE that step's message-completed. Turn 1 has a
+    // text step with a tool call; turn 2 a pure-tool step (no text) with a
+    // tool call; turn 3 a text-only reply. Every call must land after the
+    // message of ITS OWN turn — never stacked at the very end.
+    // Turn 1: user, assistant text (m1), the step's call, its result.
+    emit({
+      type: 'text-delta',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 0,
+      messageId: 'u1',
+      text: 'turn one',
+    });
+    emit(textDelta('m1', 'checking'));
+    emit(started({ callId: 'c1' }));
+    emit(finished({ callId: 'c1' }));
+    // Turn 2: user, a PURE-TOOL step (no assistant message), its call.
+    emit({
+      type: 'text-delta',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 1,
+      messageId: 'u2',
+      text: 'turn two',
+    });
+    emit(started({ callId: 'c2' }));
+    emit(finished({ callId: 'c2' }));
+    // Turn 3: user, assistant text (m3), no call.
+    emit({
+      type: 'text-delta',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 2,
+      messageId: 'u3',
+      text: 'turn three',
+    });
+    emit(textDelta('m3', 'done'));
+
+    const kinds = store
+      .getState()
+      .transcript.map((entry) =>
+        entry.kind === 'message' ? `message:${entry.message.id}` : `tool:${entry.call.callId}`,
+      );
+    expect(kinds).toEqual([
+      'message:u1',
+      'message:m1',
+      'tool:c1',
+      'message:u2',
+      'tool:c2',
+      'message:u3',
+      'message:m3',
+    ]);
+  });
+
   it('reset clears the transcript with the rest of the state', () => {
     const { store, emit } = storeWithEventSink();
     emit(textDelta('m1', 'hi'));

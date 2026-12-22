@@ -123,10 +123,12 @@ describe('defineTool / tools.run — the DESIGN.md §6 order', () => {
     const result = await running;
     expect(result.status).toBe('denied');
     expect(result.output).toContain('denied');
-    // The note rides WITH the refusal text (STAGE-2.md 2a item 7). The `note`
-    // field stays unset: the loop delivers a note as a marked message AFTER an
-    // ACTION, and a denial never ran — there is no action for it to follow.
-    expect(result.note).toBeUndefined();
+    // The note rides WITH the refusal text (STAGE-2.md 2a item 7) AND as the
+    // result's `note` (stage 2e item 6): the loop delivers a note as a marked
+    // message AFTER an ACTION, and a denial never ran — so the note is NEVER
+    // queued as a message — but the finished EVENT carries it so the chat can
+    // show the denial note on the tool line, styled as the user's denial.
+    expect(result.note).toBe('not this one');
     expect(result.output).toContain('not this one');
     expect(result.requestId).toBe('approval-1');
   });
@@ -144,9 +146,9 @@ describe('defineTool / tools.run — the DESIGN.md §6 order', () => {
     const result = await running;
     // The wait settled on the DENY (the defer kept it pending, the deny ended
     // it), so the result is the denial — and the note rides with the refusal
-    // text, not the `note` field (a denial never ran; see 2b).
+    // text AND as the result's `note` (stage 2e item 6, see 2b).
     expect(result.status).toBe('denied');
-    expect(result.note).toBeUndefined();
+    expect(result.note).toBe('never mind');
     expect(result.output).toContain('never mind');
   });
 

@@ -1448,6 +1448,71 @@ describe('the stage 2d scenarios (rules)', () => {
     expect(follow.at(-1)).toBe('[DONE]');
   });
 
+  it('transcript: open, first run ask, then the SAME command again on a second user turn', async () => {
+    const base = await start({
+      scenario: 'transcript',
+      delayMs: 0,
+      command: 'echo kleio-transcript-check',
+    });
+
+    // Fresh turn: the open ask — the transcript scenario drives the same
+    // three-step shape the driver needs (open, run, re-run).
+    const open = await ssePayloads(base, { model: 'm', messages: [], stream: true });
+    expect(firstStreamedArgs(open)).toContain('"action":"open"');
+
+    // The open result -> the FIRST run ask (the driver approves it with a
+    // note — the approve-note kind of stage 2e item 6).
+    const firstRun = await ssePayloads(base, {
+      model: 'm',
+      messages: [
+        { role: 'user', content: 'run it' },
+        assistantCall('call-e2e-term-open', 'terminal', { action: 'open' }),
+        toolResult('call-e2e-term-open', 'terminal', '{"terminalId":"term-1","cwd":"/work"}'),
+      ],
+      stream: true,
+    });
+    expect(firstStreamedArgs(firstRun)).toContain('echo kleio-transcript-check');
+
+    // The driver denied the second ask with a note: mid-phase -> follow-up text.
+    const refused = await ssePayloads(base, {
+      model: 'm',
+      messages: [
+        { role: 'user', content: 'run it' },
+        assistantCall('call-e2e-term-open', 'terminal', { action: 'open' }),
+        toolResult('call-e2e-term-open', 'terminal', '{"terminalId":"term-1","cwd":"/work"}'),
+        assistantCall('call-e2e-rule-run', 'terminal', {
+          action: 'run',
+          terminalId: 'term-1',
+          command: 'echo kleio-transcript-check',
+        }),
+        toolResult('call-e2e-rule-run', 'terminal', 'The user denied this action.'),
+      ],
+      stream: true,
+    });
+    expect(refused.join('\n')).not.toContain('tool_calls');
+
+    // The driver sends a SECOND user message: the model asks for the SAME
+    // command again (the dismiss + blocked kinds of stage 2e item 6).
+    const secondRun = await ssePayloads(base, {
+      model: 'm',
+      messages: [
+        { role: 'user', content: 'run it' },
+        assistantCall('call-e2e-term-open', 'terminal', { action: 'open' }),
+        toolResult('call-e2e-term-open', 'terminal', '{"terminalId":"term-1","cwd":"/work"}'),
+        assistantCall('call-e2e-rule-run', 'terminal', {
+          action: 'run',
+          terminalId: 'term-1',
+          command: 'echo kleio-transcript-check',
+        }),
+        toolResult('call-e2e-rule-run', 'terminal', 'The user denied this action.'),
+        { role: 'assistant', content: 'I did not run it.' },
+        { role: 'user', content: 'now run it again' },
+      ],
+      stream: true,
+    });
+    expect(firstStreamedArgs(secondRun)).toContain('echo kleio-transcript-check');
+  });
+
   it('the 2d scenario names are the ones the CLI guard accepts', () => {
     // The guard the broken 2d script hit: `parseScenario` refuses a name the
     // server does not know, so a typo can never silently drive another
@@ -1472,8 +1537,15 @@ describe('the stage 2d scenarios (rules)', () => {
       'always-run',
       'never-block',
       'rules-manage',
+      'transcript',
     ];
-    for (const name of ['sudo-approval', 'always-run', 'never-block', 'rules-manage']) {
+    for (const name of [
+      'sudo-approval',
+      'always-run',
+      'never-block',
+      'rules-manage',
+      'transcript',
+    ]) {
       expect(known).toContain(name);
     }
     expect(known).not.toContain('always-rule');

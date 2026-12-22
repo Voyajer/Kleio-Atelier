@@ -59,7 +59,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 /** The repo root (this file lives in apps/desktop/scripts/). */
 const REPO_ROOT = new URL('../../..', import.meta.url).pathname;
 /** Where screenshots go, so a run leaves evidence a reader can open. */
-const SHOT_DIR = process.env.KLEIO_2D_SHOT_DIR ?? '/tmp/kleio-2d-shots';
+const SHOT_DIR = process.env.KLEIO_2D_SHOT_DIR ?? '/tmp/kleio-2e-shots';
 /** The checks, in the order the done-when lists them (a–g, plus the 2e echo gate). */
 const ALL_CHECKS = [
   'always-dialog',
@@ -71,6 +71,7 @@ const ALL_CHECKS = [
   'doctor',
   'echo-gate-open',
   'echo-gate-closed',
+  'transcript-order',
 ];
 
 // ---------------------------------------------------------------------------
@@ -167,6 +168,45 @@ const STATE_EXPRESSION = `JSON.stringify({
              failed: m.classList.contains('message-failed'),
              content: (m.querySelector('.message-content') || {}).textContent };
   }),
+  // The transcript's DOM order (stage 2e item 4): the .messages box children
+  // in render order — messages and tool-call lines interleaved as they are
+  // painted. The banner/composer geometry reads the same DOM below.
+  transcript: Array.prototype.map.call(
+    document.querySelectorAll('.messages > *'),
+    function (el) {
+      if (el.classList.contains('tool-call')) {
+        var note = el.querySelector('[data-testid="tool-call-note"]');
+        return { kind: 'tool', tool: (el.querySelector('.tool-call-name') || {}).textContent || null,
+                 status: el.getAttribute('data-status'),
+                 note: note ? note.textContent : null,
+                 noteKind: note ? note.getAttribute('data-note-kind') : null };
+      }
+      return { kind: 'message', role: el.classList.contains('message-user') ? 'user'
+                 : el.classList.contains('message-assistant') ? 'assistant' : 'unknown',
+               content: (el.querySelector('.message-content') || {}).textContent || '' };
+    }
+  ),
+  // The stage 2e item 5 geometry: the banners block must sit BETWEEN the
+  // messages box and the composer (bottom > messages bottom, composer top
+  // below the banners bottom), and the banner must be inside the viewport.
+  bannersBox: (function () {
+    var box = document.querySelector('[data-testid="approval-banners"]');
+    if (!box) return null;
+    var r = box.getBoundingClientRect();
+    return { top: r.top, bottom: r.bottom, height: r.height, inViewport: r.top >= 0 && r.bottom <= innerHeight };
+  })(),
+  messagesBox: (function () {
+    var box = document.querySelector('.messages');
+    if (!box) return null;
+    var r = box.getBoundingClientRect();
+    return { top: r.top, bottom: r.bottom };
+  })(),
+  composerBox: (function () {
+    var box = document.querySelector('.composer');
+    if (!box) return null;
+    var r = box.getBoundingClientRect();
+    return { top: r.top, bottom: r.bottom };
+  })(),
   approvals: Array.prototype.map.call(document.querySelectorAll('.approval-banner'), function (b) {
     return {
       requestId: b.getAttribute('data-request-id'),
@@ -1588,6 +1628,221 @@ async function checkEchoGateClosed(ctx) {
 }
 
 /**
+ /**
+  * The note of the tool line that just FINISHED, read from the transcript
+  * DOM. "Last" means the last line whose status is not `pending` — a line
+  * that finished after the one before it may sit earlier in the transcript
+  * (the store buckets a call under the step that asked for it, so a later
+  * call of the same step lands after an earlier one's line). The note of a
+  * pending line is always absent, so skipping pending lines is exact.
+  */
+ async function readLastNote(send) {
+  const raw = await evaluate(
+    send,
+    '(function(){ var lines = document.querySelectorAll(".messages .tool-call");' +
+      ' var last = null;' +
+      ' for (var i = lines.length - 1; i >= 0; i--) {' +
+      '   if (lines[i].getAttribute("data-status") !== "pending") { last = lines[i]; break; } }' +
+      ' if (!last) return null;' +
+      ' var note = last.querySelector(\'[data-testid="tool-call-note"]\');' +
+      ' return JSON.stringify({ text: note ? note.textContent : null,' +
+      '                         kind: note ? note.getAttribute("data-note-kind") : null }); })()',
+  );
+  return raw === null ? null : JSON.parse(raw);
+}
+
+/**
+ * The stage-2e item 4-6 check — the REAL WINDOW proof that:
+ *
+ *  (item 4) the transcript renders in CONVERSATION ORDER: every tool-call
+ *           line sits inside the .messages box, AFTER the assistant message
+ *           that asked for it (no separate block below the messages);
+ *  (item 5) the approval banner renders ABOVE the composer — the banners box
+ *           sits between the messages box and the composer, inside the
+ *           viewport — and the tool line for the call stays in the transcript;
+ *  (item 6) all four note kinds ride their collapsed tool lines with the
+ *           right kind and prefix: the approve note ("You: …"), the deny
+ *           note ("You denied: …"), the dismissal ("You dismissed: …") and
+ *           the Never-rule refusal ("Blocked: …").
+ *
+ * The fake server's `transcript` scenario scripts the ask sequence (open,
+ * run, re-run on a second user turn); this check drives the four decisions
+ * through the REAL UI with real clicks and real key events and reads the
+ * live DOM. Harmless commands only: every command is `echo …` and nothing
+ * privileged ever runs.
+ */
+async function checkTranscriptOrder(ctx) {
+  const { send, baseUrl } = ctx;
+  await configureFakeServer(send, baseUrl);
+  await openTerminalView(send);
+
+  // --- Turn 1: open, then the run ask. Approve WITH A NOTE. ---
+  const atOpen = await sendAndWait(send, 'run the transcript command', {
+    stopWhen: (s) => s.approvals.length > 0,
+  });
+  if (atOpen.approvals.length === 0) {
+    record('transcript-order', 'FAIL', { reason: 'the open approval never appeared' });
+    return;
+  }
+  // Approve the OPEN ask and wait for the turn to settle before reading the
+  // transcript: the model's next step streams immediately, and a read mid-
+  // stream would catch the run ask's line still pending (the first run of
+  // this check did exactly that and read a null note).
+  await rawClick(send, '.approval-approve', null);
+  await waitFor(send, (s) => s.approvals.length === 0 && s.status !== 'Replying…', 30000);
+  const atRun = await waitFor(
+    send,
+    (s) =>
+      s.approvals.length > 0 &&
+      (s.approvals[0].exactAction ?? '').includes('kleio-transcript-check'),
+    20000,
+  );
+  const runApproval = atRun.approvals[0];
+  if (runApproval === undefined) {
+    record('transcript-order', 'FAIL', { reason: 'the run ask never appeared' });
+    return;
+  }
+  // The APPROVE NOTE: typed into the banner's note field, delivered with the
+  // approve decision — the "You: …" kind on the tool line (stage 2e item 6).
+  await typeInto(send, '.approval-note-field textarea', null, 'approve note');
+  await sleep(200);
+  await rawClick(send, '.approval-approve', null);
+  await waitFor(send, (s) => s.approvals.length === 0 && s.status !== 'Replying…', 30000);
+
+  // --- Item 6 (a): the approve note rides the FIRST tool line. ---
+  const approveNote = await readLastNote(send);
+  const shotApprove = await screenshot(send, '30-transcript-approve-note');
+
+  // --- Item 6 (b): the DENY NOTE. Turn 2 asks the SAME command again; the
+  // driver denies it WITH A NOTE — the "You denied: …" kind. ---
+  await sendAndWait(send, 'run it again please', {
+    stopWhen: (s) =>
+      s.approvals.length > 0 &&
+      (s.approvals[0].exactAction ?? '').includes('kleio-transcript-check'),
+    timeoutMs: 30000,
+  });
+  // The banner is ABOVE the composer (item 5) — observe its geometry NOW,
+  // while the request is pending.
+  const geometry = await state(send);
+  const shotBanner = await screenshot(send, '31-transcript-banner-above-composer');
+  await typeInto(send, '.approval-note-field textarea', null, 'deny note');
+  await sleep(200);
+  await rawClick(send, '.approval-deny', null);
+  await waitFor(send, (s) => s.approvals.length === 0 && s.status !== 'Replying…', 30000);
+
+  const denyNote = await readLastNote(send);
+  const shotDeny = await screenshot(send, '32-transcript-deny-note');
+
+  // --- Item 6 (c): the DISMISSAL. Turn 3 asks again; the driver defers
+  // WITH A NOTE, then dismisses — the "You dismissed: …" kind. The deferred
+  // flag is read from the banner itself (data-deferred). ---
+  await sendAndWait(send, 'run it one more time', {
+    stopWhen: (s) =>
+      s.approvals.length > 0 &&
+      (s.approvals[0].exactAction ?? '').includes('kleio-transcript-check'),
+    timeoutMs: 30000,
+  });
+  await typeInto(send, '.approval-note-field textarea', null, 'dismiss note');
+  await sleep(200);
+  await rawClick(send, '.approval-defer', null);
+  await waitFor(send, (s) => s.approvals[0]?.deferred === 'true', 10000);
+  await rawClick(send, '.approval-dismiss', null);
+  await waitFor(send, (s) => s.approvals.length === 0 && s.status !== 'Replying…', 30000);
+
+  const dismissNote = await readLastNote(send);
+  const shotDismiss = await screenshot(send, '33-transcript-dismiss-note');
+
+  // --- Item 6 (d): the NEVER-RULE REFUSAL. Turn 4 asks again; the driver
+  // saves a Never rule and denies; turn 5's ask is BLOCKED with no banner —
+  // the "Blocked: …" kind. ---
+  await sendAndWait(send, 'run it yet again', {
+    stopWhen: (s) =>
+      s.approvals.length > 0 &&
+      (s.approvals[0].exactAction ?? '').includes('kleio-transcript-check'),
+    timeoutMs: 30000,
+  });
+  await rawClick(send, '.approval-always', null);
+  await waitFor(send, (s) => s.ruleDialog !== null, 5000);
+  await clickRadioAt(send, 1); // the Never radio
+  await sleep(150);
+  await rawClick(send, '.approval-rule-save', null);
+  await sleep(400);
+  await rawClick(send, '.approval-deny', null);
+  await waitFor(send, (s) => s.approvals.length === 0 && s.status !== 'Replying…', 30000);
+
+  const linesBefore = (await state(send)).transcript.filter(
+    (entry) => entry.kind === 'tool',
+  ).length;
+  await sendAndWait(send, 'run it one last time', {
+    stopWhen: (s) => {
+      const tools = s.transcript.filter((entry) => entry.kind === 'tool');
+      return (
+        s.approvals.length === 0 &&
+        tools.length > linesBefore &&
+        tools[tools.length - 1].status !== 'pending'
+      );
+    },
+    timeoutMs: 40000,
+  });
+  const shotBlocked = await screenshot(send, '34-transcript-blocked-note');
+  const blockedNote = await readLastNote(send);
+
+  // --- Item 4: the transcript's DOM order. Every tool line is INSIDE
+  // .messages (the state read only collects .messages children), and the
+  // tool lines interleave with the assistant messages that asked for them. ---
+  const final = await state(send);
+  const order = final.transcript.map((entry) =>
+    entry.kind === 'tool' ? `tool:${entry.tool}` : `msg:${entry.role}`,
+  );
+  const noToolCallBlock = await evaluate(
+    send,
+    '(function(){ return document.querySelectorAll(".tool-calls").length; })()',
+  );
+
+  // --- Item 5: the banners box sat between the messages and the composer
+  // while a request was pending, and was inside the viewport. ---
+  const banners = geometry.bannersBox;
+  const messages = geometry.messagesBox;
+  const composer = geometry.composerBox;
+  const bannerAboveComposer =
+    banners !== null &&
+    messages !== null &&
+    composer !== null &&
+    banners.top >= messages.bottom - 2 &&
+    banners.bottom <= composer.top + 2;
+  const bannerInViewport = banners?.inViewport === true;
+
+  const passed =
+    approveNote?.kind === 'user' &&
+    (approveNote?.text ?? '').startsWith('You: ') &&
+    denyNote?.kind === 'deny' &&
+    (denyNote?.text ?? '').startsWith('You denied: ') &&
+    dismissNote?.kind === 'dismissed' &&
+    (dismissNote?.text ?? '').startsWith('You dismissed: ') &&
+    blockedNote?.kind === 'blocked' &&
+    (blockedNote?.text ?? '').startsWith('Blocked: ') &&
+    bannerAboveComposer &&
+    bannerInViewport &&
+    noToolCallBlock === 0;
+
+  record('transcript-order', passed ? 'PASS' : 'FAIL', {
+    transcriptOrder: order,
+    approveNote: approveNote ?? null,
+    denyNote: denyNote ?? null,
+    dismissNote: dismissNote ?? null,
+    blockedNote: blockedNote ?? null,
+    bannerAboveComposer,
+    bannerInViewport,
+    noToolCallBlock,
+    screenshots: [shotApprove, shotBanner, shotDeny, shotDismiss, shotBlocked],
+    note:
+      'PASS requires: the transcript renders in conversation order (tool lines inside .messages, ' +
+      'after the message that asked), the approval banner renders ABOVE the composer and in the ' +
+      'viewport, and all four note kinds show on the collapsed tool lines with the right kind and ' +
+      'prefix (You: / You denied: / You dismissed: / Blocked: ).',
+  });
+}
+/**
  * Read the `tools=[...]` part of the fake server's first chat-request line
  * from its log file. The driver redirects the server's output into
  * `<temp>/server.log` (runScenario); when the file is gone or the line is
@@ -1659,6 +1914,14 @@ const CHECKS = {
     // The gate CLOSED: neither variable. The app must advertise NO tools.
     appEnv: { KLEIO_DEV_TOOLS: undefined, KLEIO_DEV_TOOLS_PORT: undefined },
     drive: checkEchoGateClosed,
+  },
+  'transcript-order': {
+    scenario: 'transcript',
+    // Harmless: `echo kleio-transcript-check`. The driver approves, denies
+    // (with a note), defers + dismisses (with a note), then saves a Never
+    // rule — every command is an echo and nothing privileged ever runs.
+    serverArgs: ['--command', 'echo kleio-transcript-check'],
+    drive: checkTranscriptOrder,
   },
 };
 

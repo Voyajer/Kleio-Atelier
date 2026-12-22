@@ -564,15 +564,19 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
         if (decision.decision === 'deny') {
           log(`tools.run: ${call.name} denied by the user`);
           // The refusal carries the note (STAGE-2.md 2a item 7: "A deny note
-          // goes back with the refusal"). `note` stays unset on purpose: the
-          // loop delivers a note as a marked message AFTER an ACTION, and a
-          // denial has no action — the note belongs to the refusal text only.
+          // goes back with the refusal"). The result ALSO carries it as its
+          // `note` (stage 2e item 6): the loop delivers a note as a marked
+          // message AFTER an ACTION, and a denial has no action, so the note
+          // is never queued as a message — but the finished EVENT shows it on
+          // the tool line, styled as the user's denial. The loop's queueing
+          // rule is unchanged (it only queues for `status: 'ok'`).
           return {
             ...base,
             status: 'denied',
             output: `The user denied this action.${
               decision.note !== undefined ? ` Their note: ${decision.note}` : ''
             }`,
+            ...(decision.note !== undefined ? { note: decision.note } : {}),
             requestId: decision.requestId,
           };
         }
@@ -595,11 +599,16 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
           // dismissed it. The core dropped it, so the call does NOT run — this is
           // the honest "not run" outcome the caller receives. The text says what
           // happened and what to do next, so the model can decide to ask again.
+          // Stage 2e item 6: the result ALSO carries the dismissal note when the
+          // user typed one, so the finished event shows it on the tool line
+          // styled as the user's dismissal (the deferred/dismissed kind). The
+          // loop queues NO marked note message for a dismissal — it never ran.
           log(`tools.run: ${call.name} dismissed (not run)`);
           return {
             ...base,
             status: 'not-run',
             output: `Not run: the user dismissed this deferred request. Ask the agent to try again if you still want this action.`,
+            ...(decision.note !== undefined ? { note: decision.note } : {}),
             requestId: decision.requestId,
           };
         }

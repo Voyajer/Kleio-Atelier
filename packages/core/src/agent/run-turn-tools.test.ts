@@ -1053,6 +1053,79 @@ describe('note delivery (STAGE-2.md 2a item 7 carry-over, at the loop level)', (
     expect(messages.some((message) => message.content.startsWith(NOTE_MARKER_LINE))).toBe(false);
   });
 
+  it('a deny with a note carries it on the finished EVENT for the chat (stage 2e item 6)', async () => {
+    const { registry, approvals } = registryFor([echoTool()]);
+    const client = createFakeModel({
+      steps: [
+        { toolCalls: [{ id: 'c1', name: 'echo', arguments: '{"text":"hi"}' }] },
+        { textChunks: ['Understood.'] },
+      ],
+    });
+    const { events, sink } = collector();
+    const running = runTurn({
+      client,
+      history: createInMemoryHistory([{ role: 'user', content: 'go' }]),
+      model: 'fake-model',
+      tools: registry,
+      ...base,
+      sink,
+      signal: new AbortController().signal,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    for (const request of approvals.pending()) {
+      approvals.answer(request.requestId, 'user', 'deny', 'never mind');
+    }
+    await running;
+
+    // The refusal text carries the note (the model's view, unchanged), AND the
+    // finished event carries it as the result's note — the chat shows the
+    // denial note on the tool line, styled as the user's denial (stage 2e
+    // item 6). The loop still queues NO marked note message for a denial.
+    const finished = events.find((event) => event.type === 'tool-call-finished');
+    if (finished?.type !== 'tool-call-finished') throw new Error('unreachable');
+    expect(finished.status).toBe('denied');
+    expect(finished.note).toBe('never mind');
+    expect(events.some((event) => event.type === 'error')).toBe(false);
+  });
+
+  it('a dismiss with a note carries it on the finished EVENT for the chat (stage 2e item 6)', async () => {
+    const { registry, approvals } = registryFor([echoTool()]);
+    const client = createFakeModel({
+      steps: [
+        { toolCalls: [{ id: 'c1', name: 'echo', arguments: '{"text":"hi"}' }] },
+        { textChunks: ['Understood.'] },
+      ],
+    });
+    const { events, sink } = collector();
+    const running = runTurn({
+      client,
+      history: createInMemoryHistory([{ role: 'user', content: 'go' }]),
+      model: 'fake-model',
+      tools: registry,
+      ...base,
+      sink,
+      signal: new AbortController().signal,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    for (const request of approvals.pending()) {
+      approvals.answer(request.requestId, 'user', 'defer', 'thinking about it');
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    for (const request of approvals.pending()) {
+      approvals.answer(request.requestId, 'user', 'dismiss', 'dismiss note');
+    }
+    const result = await running;
+
+    expect(result).toBe('done');
+    // The dismissal note rides the finished event — the chat shows it on the
+    // tool line, styled as the user's dismissal (stage 2e item 6). The loop
+    // queues NO marked note message for a dismissal: it never ran.
+    const finished = events.find((event) => event.type === 'tool-call-finished');
+    if (finished?.type !== 'tool-call-finished') throw new Error('unreachable');
+    expect(finished.status).toBe('not-run');
+    expect(finished.note).toBe('dismiss note');
+  });
+
   it('a tool cannot approve itself: the registry refuses the agent as decider', async () => {
     const { registry, approvals } = registryFor([echoTool()]);
     const client = createFakeModel({
