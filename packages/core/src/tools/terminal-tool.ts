@@ -79,7 +79,9 @@ export const terminalAdvertisedSchema = z.object({
     .string()
     .optional()
     .describe(
-      'Terminal id. REQUIRED for run, read, send_input, interrupt, close. Not used by open or list.',
+      'Terminal id. OPTIONAL: when omitted the chat\u2019s single open terminal is used; ' +
+        'for "run" with no open terminal a new one is opened in the working folder. ' +
+        'Ambiguous (0 or 2+ terminals) refuses honestly. Not used by open or list.',
     ),
   command: z
     .string()
@@ -116,8 +118,13 @@ export const terminalInputSchema = z.discriminatedUnion('action', [
   }),
   z.object({
     action: z.literal('run'),
-    /** The terminal to run in. */
-    terminalId: z.string().min(1, 'terminalId must not be empty'),
+    /**
+     * The terminal to run in. OPTIONAL (stage 2g item 7, DESIGN.md:348): when
+     * omitted, the chat's single open terminal is used; when the chat has NO
+     * open terminal, `run` opens one in the working folder first. Ambiguous
+     * (2+ terminals) refuses honestly — never guesses.
+     */
+    terminalId: z.string().min(1, 'terminalId must not be empty').optional(),
     /** The command text — EXACTLY what gets written to the shell. */
     command: z.string().min(1, 'Nothing to run'),
     /** Optional per-call wait bound; clamped to [RUN_TIMEOUT_MIN_MS, RUN_TIMEOUT_MAX_MS]. */
@@ -125,23 +132,27 @@ export const terminalInputSchema = z.discriminatedUnion('action', [
   }),
   z.object({
     action: z.literal('read'),
-    terminalId: z.string().min(1, 'terminalId must not be empty'),
+    /** OPTIONAL (stage 2g item 7): the chat's single open terminal when omitted. */
+    terminalId: z.string().min(1, 'terminalId must not be empty').optional(),
     /** Return output produced after this cursor (0 = everything still held). */
     cursor: z.number().int().min(0).optional(),
   }),
   z.object({
     action: z.literal('send_input'),
-    terminalId: z.string().min(1, 'terminalId must not be empty'),
+    /** OPTIONAL (stage 2g item 7): the chat's single open terminal when omitted. */
+    terminalId: z.string().min(1, 'terminalId must not be empty').optional(),
     /** The text to write to the terminal (a command, or input to a prompt). */
     text: z.string().min(1, 'Nothing to send'),
   }),
   z.object({
     action: z.literal('interrupt'),
-    terminalId: z.string().min(1, 'terminalId must not be empty'),
+    /** OPTIONAL (stage 2g item 7): the chat's single open terminal when omitted. */
+    terminalId: z.string().min(1, 'terminalId must not be empty').optional(),
   }),
   z.object({
     action: z.literal('close'),
-    terminalId: z.string().min(1, 'terminalId must not be empty'),
+    /** OPTIONAL (stage 2g item 7): the chat's single open terminal when omitted. */
+    terminalId: z.string().min(1, 'terminalId must not be empty').optional(),
   }),
   z.object({
     action: z.literal('list'),
@@ -179,26 +190,32 @@ export interface TerminalToolOptions {
 
 /** The literal description the approval box shows for a non-run action. */
 function describeAction(input: TerminalInput): string {
+  // Stage 2g item 7: terminalId may be omitted — the approval box names what
+  // the action will do to "this chat's terminal" when the target is implicit,
+  // so the user is never asked to approve a description naming an id the
+  // agent never sent.
+  const target = (id: string | undefined): string =>
+    id === undefined ? "this chat's terminal" : `terminal ${id}`;
   switch (input.action) {
     case 'open':
       return `Open a new terminal in ${input.cwd ?? 'the default working folder'}`;
     case 'read':
       return (
-        `Read new terminal output from terminal ${input.terminalId}` +
+        `Read new terminal output from ${target(input.terminalId)}` +
         (input.cursor !== undefined ? ` (after cursor ${String(input.cursor)})` : '')
       );
     case 'send_input':
-      return `Send input to terminal ${input.terminalId}: ${input.text}`;
+      return `Send input to ${target(input.terminalId)}: ${input.text}`;
     case 'interrupt':
-      return `Interrupt the foreground job in terminal ${input.terminalId} (Ctrl-C)`;
+      return `Interrupt the foreground job in ${target(input.terminalId)} (Ctrl-C)`;
     case 'close':
-      return `Close terminal ${input.terminalId}`;
+      return `Close ${target(input.terminalId)}`;
     case 'list':
       return "List this chat's terminals";
     case 'run':
       // Unreachable through approvalText (run has its own branch above);
       // kept so the switch stays exhaustive without a duplicate case.
-      return `Run a command in terminal ${input.terminalId}`;
+      return `Run a command in ${target(input.terminalId)}`;
   }
 }
 
@@ -248,6 +265,66 @@ function trimModelView(text: string): string {
 }
 
 /**
+ * Resolve which terminal an action targets (stage 2g item 7, DESIGN.md:348).
+ *
+ * `terminalId` is OPTIONAL: when omitted, the chat's SINGLE open terminal is
+ * the target. When `run` has no terminal to target, one is OPENED first (in
+ * the working folder) and used — the DESIGN.md default. When the state is
+ * ambiguous (2+ terminals for a non-run action) or absent (0 terminals for a
+ * non-run action), the call refuses HONESTLY — the tool never guesses which
+ * terminal the agent meant, and never silently opens a second one for a
+ * read/close/interrupt.
+ *
+ * The resolution is reported back so the result carries the RESOLVED id: the
+ * agent can read more, send input or interrupt the SAME terminal on a later
+ * call without having to name it again (the single-terminal invariant makes
+ * the resolution stable).
+ */
+async function resolveTerminalId(
+  manager: TerminalManager,
+  ctx: ToolContext,
+  input: Extract<TerminalInput, { action: 'run' | 'read' | 'send_input' | 'interrupt' | 'close' }>,
+  options: { defaultCwd: string },
+): Promise<{ ok: true; terminalId: string } | { ok: false; refusal: string }> {
+  // An explicit id always wins; an unknown one is the manager's refusal to
+  // surface (the action body re-checks with info() and refuses honestly).
+  if (input.terminalId !== undefined) {
+    return { ok: true, terminalId: input.terminalId };
+  }
+  const terminals = manager.list(ctx.chatId);
+  if (terminals.length === 1) {
+    // The single-terminal case: the one open terminal IS the target.
+    const only = terminals[0];
+    if (only === undefined) {
+      return { ok: false, refusal: refusalText('no open terminal to resolve') };
+    }
+    return { ok: true, terminalId: only.id };
+  }
+  if (terminals.length === 0) {
+    if (input.action === 'run') {
+      // DESIGN.md:348 — "run with no terminal opens one in the working folder".
+      const created = manager.create(ctx.chatId, options.defaultCwd);
+      if (!created.ok) {
+        return { ok: false, refusal: refusalText(created.message) };
+      }
+      return { ok: true, terminalId: created.value.id };
+    }
+    return {
+      ok: false,
+      refusal: refusalText(
+        'no open terminal in this chat — open one first, or use run which opens one',
+      ),
+    };
+  }
+  return {
+    ok: false,
+    refusal: refusalText(
+      `ambiguous: this chat has ${String(terminals.length)} open terminals; name one with terminalId`,
+    ),
+  };
+}
+
+/**
  * Run the command and wait for the end marker. The wait goes through
  * `ctx.wait` so the stop signal is honoured (ToolContext.wait resolves the
  * cancellation on abort); the manager's own deadline is the run timeout.
@@ -270,10 +347,17 @@ async function runCommand(
   input: Extract<TerminalInput, { action: 'run' }>,
   ctx: ToolContext,
   schedule: TerminalToolOptions['schedule'],
+  options: { defaultCwd: string },
 ): Promise<ToolRunResult> {
-  const info = manager.info(input.terminalId);
+  // Stage 2g item 7: the target may be implicit — resolve it first (an
+  // explicit id wins; the single open terminal is the fallback; `run` with
+  // no open terminal opens one in the working folder, DESIGN.md:348).
+  const resolved = await resolveTerminalId(manager, ctx, input, options);
+  if (!resolved.ok) return resolved.refusal;
+  const terminalId = resolved.terminalId;
+  const info = manager.info(terminalId);
   if (info === undefined) {
-    return refusalText(`unknown or closed terminal: ${input.terminalId}`);
+    return refusalText(`unknown or closed terminal: ${terminalId}`);
   }
   if (info.inputLocked) {
     // The input lock (DESIGN.md addendum "Terminal"): while a sudo password
@@ -284,70 +368,77 @@ async function runCommand(
     return WAITING_FOR_PASSWORD_TEXT;
   }
   const cursorBefore = info.cursor;
-  const written = manager.write(input.terminalId, `${input.command}\n`);
+  const written = manager.write(terminalId, `${input.command}\n`);
   if (!written.ok) {
     return refusalText(written.message);
   }
   const timeoutMs = clampTimeout(input.timeoutMs);
-  const outcome = await ctx.wait(manager.waitForCommandEnd(input.terminalId, timeoutMs, schedule), {
+  const outcome = await ctx.wait(manager.waitForCommandEnd(terminalId, timeoutMs, schedule), {
     ended: false,
     exitCode: null,
   } satisfies RunWaitOutcome);
   // The model's view: everything produced since the command was written,
   // stripped of ANSI/OSC/prompt text (decision 013: readForModel is the
   // model's separate read; the tab keeps the raw bytes).
-  const view = manager.readForModel(input.terminalId, cursorBefore);
+  const view = manager.readForModel(terminalId, cursorBefore);
   const text = view.ok ? trimModelView(view.value.text) : '';
   const truncated = view.ok ? view.value.truncated : false;
   if (!outcome.ended) {
     return {
       status: 'still-running',
-      terminalId: input.terminalId,
+      terminalId,
       message:
         `The command is still running after ${String(timeoutMs)} ms. ` +
-        `Read terminal ${input.terminalId} for more output, send input, or interrupt it.`,
+        `Read terminal ${terminalId} for more output, send input, or interrupt it.`,
       cursor: view.ok ? view.value.cursor : cursorBefore,
       ...(truncated ? { truncated: true } : {}),
     };
   }
   return {
     status: 'finished',
-    terminalId: input.terminalId,
+    terminalId,
     exitCode: outcome.exitCode,
     output: text,
     cursor: view.ok ? view.value.cursor : cursorBefore,
     ...(truncated ? { truncated: true } : {}),
   };
 }
-
 /** The `read` action: output since a cursor, the model's view. */
 function readOutput(
   manager: TerminalManager,
   input: Extract<TerminalInput, { action: 'read' }>,
-): ToolRunResult {
-  const info = manager.info(input.terminalId);
-  if (info === undefined) {
-    return refusalText(`unknown or closed terminal: ${input.terminalId}`);
-  }
-  if (info.inputLocked) {
-    // While a sudo password prompt waits, the read reports the same text
-    // the addendum fixes (STAGE-2.md 2c item 3: "return 'waiting for the
-    // user to enter the password'"). The approval timer's pause already
-    // happened in the manager's detection seam (decision 014). The bytes
-    // behind the lock are suppressed at the capture layer anyway
-    // (manager.ts onData), so no password can ride a read even if the lock
-    // were somehow bypassed.
-    return WAITING_FOR_PASSWORD_TEXT;
-  }
-  const view = manager.readForModel(input.terminalId, input.cursor ?? 0);
-  if (!view.ok) return refusalText(view.message);
-  const text = trimModelView(view.value.text);
-  return {
-    terminalId: input.terminalId,
-    cursor: view.value.cursor,
-    ...(view.value.truncated ? { truncated: true } : {}),
-    output: text.length > 0 ? text : '(no new output)',
-  };
+  ctx: ToolContext,
+  options: { defaultCwd: string },
+): Promise<ToolRunResult> {
+  // Stage 2g item 7: resolve the target first (single-terminal fallback).
+  // `read` never opens a terminal — resolveTerminalId refuses honestly.
+  return resolveTerminalId(manager, ctx, input, options).then((resolved): ToolRunResult => {
+    if (!resolved.ok) return resolved.refusal;
+    const terminalId = resolved.terminalId;
+    const info = manager.info(terminalId);
+    if (info === undefined) {
+      return refusalText(`unknown or closed terminal: ${terminalId}`);
+    }
+    if (info.inputLocked) {
+      // While a sudo password prompt waits, the read reports the same text
+      // the addendum fixes (STAGE-2.md 2c item 3: "return 'waiting for the
+      // user to enter the password'"). The approval timer's pause already
+      // happened in the manager's detection seam (decision 014). The bytes
+      // behind the lock are suppressed at the capture layer anyway
+      // (manager.ts onData), so no password can ride a read even if the lock
+      // were somehow bypassed.
+      return WAITING_FOR_PASSWORD_TEXT;
+    }
+    const view = manager.readForModel(terminalId, input.cursor ?? 0);
+    if (!view.ok) return refusalText(view.message);
+    const text = trimModelView(view.value.text);
+    return {
+      terminalId,
+      cursor: view.value.cursor,
+      ...(view.value.truncated ? { truncated: true } : {}),
+      output: text.length > 0 ? text : '(no new output)',
+    };
+  });
 }
 
 /** The `list` action: the chat's terminals with their state. */
@@ -394,28 +485,28 @@ export function createTerminalTool(options: TerminalToolOptions): ToolDefinition
       },
       {
         action: 'run',
-        requiredFields: ['terminalId', 'command'],
-        example: '{"action":"run","terminalId":"t1","command":"ls"}',
+        requiredFields: ['command'],
+        example: '{"action":"run","command":"ls"}',
       },
       {
         action: 'read',
-        requiredFields: ['terminalId'],
-        example: '{"action":"read","terminalId":"t1"}',
+        requiredFields: [],
+        example: '{"action":"read"}',
       },
       {
         action: 'send_input',
-        requiredFields: ['terminalId', 'text'],
-        example: '{"action":"send_input","terminalId":"t1","text":"y\\n"}',
+        requiredFields: ['text'],
+        example: '{"action":"send_input","text":"y\\n"}',
       },
       {
         action: 'interrupt',
-        requiredFields: ['terminalId'],
-        example: '{"action":"interrupt","terminalId":"t1"}',
+        requiredFields: [],
+        example: '{"action":"interrupt"}',
       },
       {
         action: 'close',
-        requiredFields: ['terminalId'],
-        example: '{"action":"close","terminalId":"t1"}',
+        requiredFields: [],
+        example: '{"action":"close"}',
       },
       {
         action: 'list',
@@ -482,6 +573,10 @@ export function createTerminalTool(options: TerminalToolOptions): ToolDefinition
       return { outcome: 'ask' };
     },
     async run(input: TerminalInput, ctx: ToolContext): Promise<ToolRunResult> {
+      // Stage 2g item 7: `run`, `read`, `send_input`, `interrupt` and `close`
+      // may omit terminalId — the chat's single open terminal is the target;
+      // `run` with no open terminal opens one in the working folder
+      // (DESIGN.md:348). Ambiguous states refuse honestly (resolveTerminalId).
       switch (input.action) {
         case 'open': {
           const created = manager.create(ctx.chatId, input.cwd ?? options.defaultCwd);
@@ -493,29 +588,38 @@ export function createTerminalTool(options: TerminalToolOptions): ToolDefinition
           };
         }
         case 'run':
-          return runCommand(manager, input, ctx, schedule);
+          return runCommand(manager, input, ctx, schedule, options);
         case 'read':
-          return readOutput(manager, input);
+          return readOutput(manager, input, ctx, options);
         case 'send_input': {
-          const written = manager.write(input.terminalId, input.text);
+          const resolved = await resolveTerminalId(manager, ctx, input, options);
+          if (!resolved.ok) return resolved.refusal;
+          const terminalId = resolved.terminalId;
+          const written = manager.write(terminalId, input.text);
           if (!written.ok) return refusalText(written.message);
           return {
-            terminalId: input.terminalId,
-            message: `Input sent to terminal ${input.terminalId}.`,
+            terminalId,
+            message: `Input sent to terminal ${terminalId}.`,
           };
         }
         case 'interrupt': {
-          const interrupted = manager.interrupt(input.terminalId);
+          const resolved = await resolveTerminalId(manager, ctx, input, options);
+          if (!resolved.ok) return resolved.refusal;
+          const terminalId = resolved.terminalId;
+          const interrupted = manager.interrupt(terminalId);
           if (!interrupted.ok) return refusalText(interrupted.message);
           return {
-            terminalId: input.terminalId,
-            message: `Ctrl-C sent to terminal ${input.terminalId}; the shell stays open.`,
+            terminalId,
+            message: `Ctrl-C sent to terminal ${terminalId}; the shell stays open.`,
           };
         }
         case 'close': {
-          const closed = manager.kill(input.terminalId);
+          const resolved = await resolveTerminalId(manager, ctx, input, options);
+          if (!resolved.ok) return resolved.refusal;
+          const terminalId = resolved.terminalId;
+          const closed = manager.kill(terminalId);
           if (!closed.ok) return refusalText(closed.message);
-          return { terminalId: input.terminalId, message: `Terminal ${input.terminalId} closed.` };
+          return { terminalId, message: `Terminal ${terminalId} closed.` };
         }
         case 'list':
           return listTerminals(manager, ctx);

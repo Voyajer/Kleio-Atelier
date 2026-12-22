@@ -433,11 +433,11 @@ describe('registry advertisement (DESIGN.md §5: tools wired into the model requ
       [
         'Invalid arguments for "terminal": no arguments arrived (received {}).',
         '- action "open" (no required fields). Example: {"action":"open"}',
-        '- action "run" (required: terminalId, command). Example: {"action":"run","terminalId":"t1","command":"ls"}',
-        '- action "read" (required: terminalId). Example: {"action":"read","terminalId":"t1"}',
-        '- action "send_input" (required: terminalId, text). Example: {"action":"send_input","terminalId":"t1","text":"y\\n"}',
-        '- action "interrupt" (required: terminalId). Example: {"action":"interrupt","terminalId":"t1"}',
-        '- action "close" (required: terminalId). Example: {"action":"close","terminalId":"t1"}',
+        '- action "run" (required: command). Example: {"action":"run","command":"ls"}',
+        '- action "read" (no required fields). Example: {"action":"read"}',
+        '- action "send_input" (required: text). Example: {"action":"send_input","text":"y\\n"}',
+        '- action "interrupt" (no required fields). Example: {"action":"interrupt"}',
+        '- action "close" (no required fields). Example: {"action":"close"}',
         '- action "list" (no required fields). Example: {"action":"list"}',
       ].join('\n'),
     );
@@ -462,7 +462,7 @@ describe('registry advertisement (DESIGN.md §5: tools wired into the model requ
       '- action "open" (no required fields). Example: {"action":"open"}',
     );
     expect(result.output).toContain(
-      '- action "run" (required: terminalId, command). Example: {"action":"run","terminalId":"t1","command":"ls"}',
+      '- action "run" (required: command). Example: {"action":"run","command":"ls"}',
     );
     expect(result.output).toContain(
       '- action "list" (no required fields). Example: {"action":"list"}',

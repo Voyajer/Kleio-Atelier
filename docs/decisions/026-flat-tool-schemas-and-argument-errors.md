@@ -35,7 +35,7 @@ This keeps the model-facing schema simple and llama.cpp-friendly without weakeni
 The advertised descriptions were corrected so they agree with runtime validation:
 
 - `cwd` is optional and only used by `open`; when omitted, the chat working folder is used.
-- `terminalId` is required for `run`, `read`, `send_input`, `interrupt`, and `close`, and unused by `open` and `list`.
+- `terminalId` is OPTIONAL for `run`, `read`, `send_input`, `interrupt`, and `close` (stage 2g item 7): when omitted, the chat's single open terminal is the target; `run` with no open terminal opens one in the working folder (DESIGN.md:348). Ambiguous states (0 or 2+ terminals for a non-run action) refuse honestly. Unused by `open` and `list`.
 - `command` is required for `run`.
 - `text` is required for `send_input`.
 

@@ -1815,3 +1815,190 @@ describe('the rule check (stage 2d item 2)', () => {
     });
   });
 });
+
+/**
+ * Stage 2g item 7: `terminalId` is OPTIONAL (DESIGN.md:348). When omitted,
+ * the chat's single open terminal is the target; `run` with no open terminal
+ * opens one in the working folder first. Ambiguous states (0 or 2+ terminals
+ * for a non-run action) refuse HONESTLY — the tool never guesses. An
+ * explicit id always wins and still works exactly as before.
+ */
+describe('optional terminalId (stage 2g item 7)', () => {
+  it("run with NO terminalId targets the chat's single terminal", async () => {
+    const { registry, approvals, ptys, manager } = setup();
+    const created = manager.create('chat-1', '/work');
+    expect(created.ok).toBe(true);
+    const terminalId = created.ok ? created.value.id : '';
+
+    const running = registry.run(
+      call({ action: 'run', command: 'echo hi' }),
+      new AbortController().signal,
+    );
+    await waitUntil(() => approvals.pending().length > 0);
+    answerOldest(approvals, 'approve');
+    await waitUntil(() => (ptys[0]?.writes.length ?? 0) > 0);
+    ptys[0]?.emit('\x1b]133;B;0\x07');
+    const result = await running;
+    expect(result.status).toBe('ok');
+    const parsed: { status: string; terminalId: string } = JSON.parse(inner(result.output));
+    expect(parsed.status).toBe('finished');
+    expect(parsed.terminalId).toBe(terminalId);
+    expect(ptys[0]?.writes).toEqual(['echo hi\n']);
+  });
+
+  it('run with NO terminalId and NO terminals opens one in the working folder', async () => {
+    const { registry, approvals, ptys, manager } = setup();
+    expect(manager.list('chat-1')).toHaveLength(0);
+
+    const running = registry.run(
+      call({ action: 'run', command: 'pwd' }),
+      new AbortController().signal,
+    );
+    await waitUntil(() => approvals.pending().length > 0);
+    answerOldest(approvals, 'approve');
+    await waitUntil(() => (ptys[0]?.writes.length ?? 0) > 0);
+    ptys[0]?.emit('\x1b]133;B;0\x07');
+    const result = await running;
+    expect(result.status).toBe('ok');
+    expect(ptys).toHaveLength(1);
+    expect(ptys[0]?.writes).toEqual(['pwd\n']);
+    expect(manager.list('chat-1')).toHaveLength(1);
+    const parsed: { status: string; terminalId: string } = JSON.parse(inner(result.output));
+    expect(parsed.terminalId).toBe(manager.list('chat-1')[0]?.id);
+  });
+
+  it('read / send_input / interrupt / close with NO terminalId work on the single terminal', async () => {
+    const { registry, approvals, ptys, manager } = setup();
+    const created = manager.create('chat-1', '/work');
+    expect(created.ok).toBe(true);
+    const terminalId = created.ok ? created.value.id : '';
+
+    const reading = registry.run(call({ action: 'read' }, 'r-1'), new AbortController().signal);
+    await waitUntil(() => approvals.pending().length > 0);
+    answerOldest(approvals, 'approve');
+    const readResult = await reading;
+    expect(readResult.status).toBe('ok');
+    expect(JSON.parse(inner(readResult.output)).terminalId).toBe(terminalId);
+
+    const sending = registry.run(
+      call({ action: 'send_input', text: 'y\n' }, 's-1'),
+      new AbortController().signal,
+    );
+    await waitUntil(() => approvals.pending().length > 0);
+    answerOldest(approvals, 'approve');
+    const sendResult = await sending;
+    expect(sendResult.status).toBe('ok');
+    expect(ptys[0]?.writes).toEqual(['y\n']);
+
+    const interrupting = registry.run(
+      call({ action: 'interrupt' }, 'i-1'),
+      new AbortController().signal,
+    );
+    await waitUntil(() => approvals.pending().length > 0);
+    answerOldest(approvals, 'approve');
+    const interruptResult = await interrupting;
+    expect(interruptResult.status).toBe('ok');
+    expect(ptys[0]?.interrupts).toBe(1);
+
+    const closing = registry.run(call({ action: 'close' }, 'c-1'), new AbortController().signal);
+    await waitUntil(() => approvals.pending().length > 0);
+    answerOldest(approvals, 'approve');
+    const closeResult = await closing;
+    expect(closeResult.status).toBe('ok');
+    expect(ptys[0]?.killed).toBe(true);
+    expect(manager.info(terminalId)).toBeUndefined();
+  });
+
+  it('ambiguous (2 terminals) refuses honestly for every non-run action', async () => {
+    const { registry, approvals, manager } = setup();
+    const first = manager.create('chat-1', '/work');
+    const second = manager.create('chat-1', '/work');
+    expect(first.ok).toBe(true);
+    expect(second.ok).toBe(true);
+
+    for (const [action, extra] of [
+      ['read', {}],
+      ['send_input', { text: 'x\n' }],
+      ['interrupt', {}],
+      ['close', {}],
+    ] as const) {
+      const running = registry.run(
+        call({ action, ...extra }, `${action}-2`),
+        new AbortController().signal,
+      );
+      await waitUntil(() => approvals.pending().length > 0);
+      answerOldest(approvals, 'approve');
+      const result = await running;
+      expect(result.status).toBe('ok');
+      expect(inner(result.output)).toContain('ambiguous');
+      expect(inner(result.output)).toContain('name one with terminalId');
+    }
+  });
+
+  it('run with 2 terminals is ambiguous too — it does not guess', async () => {
+    const { registry, approvals, manager } = setup();
+    expect(manager.create('chat-1', '/work').ok).toBe(true);
+    expect(manager.create('chat-1', '/work').ok).toBe(true);
+
+    const running = registry.run(
+      call({ action: 'run', command: 'ls' }, 'amb-1'),
+      new AbortController().signal,
+    );
+    await waitUntil(() => approvals.pending().length > 0);
+    answerOldest(approvals, 'approve');
+    const result = await running;
+    expect(result.status).toBe('ok');
+    expect(inner(result.output)).toContain('ambiguous');
+  });
+
+  it('an explicit terminalId still works exactly as before', async () => {
+    const { registry, approvals, ptys, manager } = setup();
+    const created = manager.create('chat-1', '/work');
+    expect(created.ok).toBe(true);
+    const terminalId = created.ok ? created.value.id : '';
+
+    const running = registry.run(
+      call({ action: 'run', terminalId, command: 'echo explicit' }),
+      new AbortController().signal,
+    );
+    await waitUntil(() => approvals.pending().length > 0);
+    answerOldest(approvals, 'approve');
+    await waitUntil(() => (ptys[0]?.writes.length ?? 0) > 0);
+    ptys[0]?.emit('\x1b]133;B;0\x07');
+    const result = await running;
+    expect(result.status).toBe('ok');
+    expect(JSON.parse(inner(result.output)).terminalId).toBe(terminalId);
+    expect(ptys[0]?.writes).toEqual(['echo explicit\n']);
+  });
+
+  it('an explicit UNKNOWN terminalId refuses honestly (resolution does not mask it)', async () => {
+    const { registry, approvals } = setup();
+    const running = registry.run(
+      call({ action: 'run', terminalId: 'nope', command: 'ls' }),
+      new AbortController().signal,
+    );
+    await waitUntil(() => approvals.pending().length > 0);
+    answerOldest(approvals, 'approve');
+    const result = await running;
+    expect(result.status).toBe('ok');
+    expect(inner(result.output)).toContain('unknown or closed terminal: nope');
+  });
+
+  it('the approval text for an omitted id names "this chat\'s terminal", never an id', async () => {
+    const { registry, approvals, manager } = setup();
+    expect(manager.create('chat-1', '/work').ok).toBe(true);
+
+    const running = registry.run(call({ action: 'close' }, 'a-1'), new AbortController().signal);
+    await waitUntil(() => approvals.pending().length > 0);
+    const request = approvals.pending()[0];
+    expect(request).toBeDefined();
+    if (request === undefined) throw new Error('unreachable: request defined above');
+    // The approval text must NOT name a terminal id the agent never sent.
+    // (The summary carries the tool name "terminal close: ..." — that is the
+    // tool, not an id; the exactAction names no id either.)
+    expect(request.exactAction).not.toMatch(/terminal [A-Za-z0-9_-]+/);
+    expect(request.summary).toContain("this chat's terminal");
+    answerOldest(approvals, 'approve');
+    await running;
+  });
+});
