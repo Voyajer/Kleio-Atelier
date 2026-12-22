@@ -1559,6 +1559,7 @@ describe('the production tool path (stage 2b carry-over 2 and 3)', () => {
       emit: (event) => events.push(event),
       createClient: () => client,
       agentId: 'main',
+      includeEchoTool: true, // Explicitly include for this test
     });
     await service.handle({ ...base, type: 'set-connection', config: CONFIG });
 
@@ -1595,6 +1596,7 @@ describe('the production tool path (stage 2b carry-over 2 and 3)', () => {
       emit: (event) => events.push(event),
       createClient: () => client,
       agentId: 'main',
+      includeEchoTool: true, // Explicitly include for this test
     });
     await service.handle({ ...base, type: 'set-connection', config: CONFIG });
 
@@ -1633,6 +1635,7 @@ describe('the production tool path (stage 2b carry-over 2 and 3)', () => {
       emit: (event) => events.push(event),
       createClient: () => client,
       agentId: 'main',
+      includeEchoTool: true, // Explicitly include for this test
     });
     await service.handle({ ...base, type: 'set-connection', config: CONFIG });
 
