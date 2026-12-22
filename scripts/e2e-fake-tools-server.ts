@@ -194,7 +194,12 @@ export type Scenario =
   | 'always-run'
   | 'never-block'
   | 'rules-manage'
-  | 'transcript';
+  | 'transcript'
+  // Stage 2g item 14: the scenarios the real-window run of items 6-13 drives.
+  | 'term-failed-start'
+  | 'term-implicit-run'
+  | 'term-justification'
+  | 'term-read-no-ask';
 
 /** The knobs, all settable from the command line or the environment. */
 interface Options {
@@ -222,6 +227,17 @@ interface Options {
   sudoTimeoutMs: number;
   /** The command the deny/dismiss scenarios run (defaults to `command`). */
   denyCommand: string;
+  /**
+   * The agent's reason the `term-justification` scenario puts on its run ask
+   * (stage 2g item 8: the approval box shows it as "Agent's reason").
+   */
+  justification: string;
+  /**
+   * The working folder the `term-failed-start` scenario opens its terminal
+   * in. The driver points this at a path that does not exist, so the host's
+   * spawn throws and the manager's item-6 refusal path is the one under test.
+   */
+  badCwd: string;
 }
 
 /** The routes this mode answers, as bare path suffixes. */
@@ -320,6 +336,10 @@ const SCENARIOS: Scenario[] = [
   'never-block',
   'rules-manage',
   'transcript',
+  'term-failed-start',
+  'term-implicit-run',
+  'term-justification',
+  'term-read-no-ask',
 ];
 const ROUTE_MODES: RouteMode[] = ['both', 'v1', 'root'];
 
@@ -390,6 +410,10 @@ function parseOptions(argv: string[]): Options {
     timeoutMs: parseTimeoutMs(argv, 'KLEIO_E2E_TOOLS_TIMEOUT_MS'),
     sudoTimeoutMs: parseTimeoutMs(argv, 'KLEIO_E2E_TOOLS_SUDO_TIMEOUT_MS'),
     denyCommand: flag(argv, '--deny-command', 'KLEIO_E2E_TOOLS_DENY_COMMAND') ?? 'echo deny-me',
+    justification:
+      flag(argv, '--justification', 'KLEIO_E2E_TOOLS_JUSTIFICATION') ??
+      'I need to check what is in this folder before changing anything.',
+    badCwd: flag(argv, '--bad-cwd', 'KLEIO_E2E_TOOLS_BAD_CWD') ?? '/nonexistent-kleio-e2e-cwd',
   };
 }
 
@@ -643,8 +667,13 @@ interface HistoryScan {
   refusalIsLastToolResult: boolean;
 }
 
-/** The terminal id a tool result carries, if any (`"terminalId": "term-N"`). */
-const TERMINAL_ID_PATTERN = /"terminalId"\s*:\s*"(term-\d+)"/u;
+/**
+ * The terminal id a tool result carries. Stage 2g item 13 made the tool's
+ * results plain readable text, so the id now rides a `Terminal: term-N` line;
+ * the old JSON shape is still matched for histories built before that change
+ * (a test or a driver may still carry one).
+ */
+const TERMINAL_ID_PATTERN = /Terminal:\s*(term-\d+)|"terminalId"\s*:\s*"(term-\d+)"/u;
 
 /**
  * Fold one message into the scan state: collect assistant call ids, collect
@@ -674,9 +703,10 @@ function scanMessage(message: WireMessage, scan: HistoryScan): void {
       scan.answeredCallIds.add(answeredId);
     }
     // Stage 2c scenarios: remember the terminal the last step opened, so a
-    // later ask can target it without any server state.
+    // later ask can target it without any server state. Group 1 is the plain
+    // `Terminal: term-N` line (stage 2g item 13), group 2 the old JSON shape.
     const terminalMatch = TERMINAL_ID_PATTERN.exec(content);
-    if (terminalMatch !== null) scan.lastTerminalId = terminalMatch[1];
+    if (terminalMatch !== null) scan.lastTerminalId = terminalMatch[1] ?? terminalMatch[2];
     recordToolMessageProblem(message, scan);
   }
 
@@ -983,9 +1013,21 @@ const TERMINAL_SCENARIOS: Scenario[] = [
   'term-interrupt',
   'sudo-prompt',
   'emergency-stop',
+  // Stage 2g item 14: the failed-start, implicit-run and read-no-ask scenarios
+  // follow the same open-first shape (the driver's checks need the terminal
+  // the previous step opened); `term-justification` drives the run ask alone.
+  'term-failed-start',
+  'term-implicit-run',
+  'term-read-no-ask',
 ];
 const FILE_SCENARIOS: Scenario[] = ['file-diff'];
-const TERMINAL_SINGLE_SCENARIOS: Scenario[] = ['deny-terminal', 'dismiss-terminal'];
+const TERMINAL_SINGLE_SCENARIOS: Scenario[] = [
+  'deny-terminal',
+  'dismiss-terminal',
+  // Stage 2g item 14: the justification scenario asks for ONE run with the
+  // agent's reason on the call — no open, no terminal needed.
+  'term-justification',
+];
 
 /**
  * The stage 2d scenarios (the Always/Never rule path). `sudo-approval` opens
@@ -1050,20 +1092,39 @@ function step2cAsk(
 
   if (TERMINAL_SINGLE_SCENARIOS.includes(scenario)) {
     // deny-terminal / dismiss-terminal: ONE terminal run ask, then the text.
+    // Stage 2g item 14 (term-justification): the SAME one-ask shape, but the
+    // run carries the agent's reason on the call itself — the approval box
+    // must show it verbatim as "Agent's reason". The driver approves; the
+    // follow-up completes the turn.
     if (freshTurn) {
+      const justification =
+        scenario === 'term-justification' ? { justification: options.justification } : {};
       return {
         frames: buildToolCallFramesFor(
-          'call-e2e-term-1',
+          scenario === 'term-justification' ? 'call-e2e-term-just-run' : 'call-e2e-term-1',
           'terminal',
-          JSON.stringify({ action: 'run', terminalId: 'term-1', command: options.command }),
+          JSON.stringify({
+            action: 'run',
+            terminalId: 'term-1',
+            command: options.command,
+            ...justification,
+          }),
         ),
         followUpLead: undefined,
-        label: 'terminal run ask',
+        label:
+          scenario === 'term-justification'
+            ? 'terminal run ask (with justification)'
+            : 'terminal run ask',
       };
     }
     return {
       frames: undefined,
-      followUpLead: `The terminal command was ${scenario === 'deny-terminal' ? 'denied' : 'dismissed'}. `,
+      followUpLead:
+        scenario === 'deny-terminal'
+          ? 'The terminal command was denied. '
+          : scenario === 'term-justification'
+            ? 'The terminal command ran. '
+            : 'The terminal command was dismissed. ',
       label: 'follow-up',
     };
   }
@@ -1107,6 +1168,28 @@ function step2cAsk(
     // Every terminal scenario opens a terminal first (step 0), then drives
     // the scenario's actions. `sudo-prompt` and `emergency-stop` run a command
     // with the DEFAULT wait; `term-timeout` runs it with a SHORT wait.
+    // Stage 2g item 6 (term-failed-start): the FRESH turn's ask is the open
+    // itself, carrying a cwd that does not exist. The driver approves it and
+    // watches the honest failure: a refusal result, NO tab, no cap burn.
+    if (scenario === 'term-failed-start') {
+      if (freshTurn) {
+        return {
+          frames: buildToolCallFramesFor(
+            'call-e2e-term-open-bad',
+            'terminal',
+            JSON.stringify({ action: 'open', cwd: options.badCwd }),
+          ),
+          followUpLead: undefined,
+          label: 'terminal open (bad cwd) ask',
+        };
+      }
+      // The refusal came back: the follow-up text completes the turn.
+      return {
+        frames: undefined,
+        followUpLead: 'The terminal failed to start. ',
+        label: 'follow-up',
+      };
+    }
     if (freshTurn) {
       return {
         frames: buildToolCallFramesFor(
@@ -1119,6 +1202,19 @@ function step2cAsk(
       };
     }
     if (toolResultCount === 1) {
+      // Stage 2g item 7 (term-implicit-run): the run carries NO terminalId —
+      // the chat's single open terminal (from the step-0 open) is the target.
+      if (scenario === 'term-implicit-run') {
+        return {
+          frames: buildToolCallFramesFor(
+            'call-e2e-term-run-implicit',
+            'terminal',
+            JSON.stringify({ action: 'run', command: options.command }),
+          ),
+          followUpLead: undefined,
+          label: 'terminal run (implicit id) ask',
+        };
+      }
       if (scenario === 'term-open-run') {
         return {
           frames: buildToolCallFramesFor(
@@ -1192,6 +1288,20 @@ function step2cAsk(
       }
     }
     if (toolResultCount === 2) {
+      // Stage 2g item 9 (term-read-no-ask): the read carries NO terminalId and
+      // asks for NO approval (read is an observation, stage 2g item 9). The
+      // driver watches the tool line go straight to ok with prose output.
+      if (scenario === 'term-read-no-ask') {
+        return {
+          frames: buildToolCallFramesFor(
+            'call-e2e-term-read-implicit',
+            'terminal',
+            JSON.stringify({ action: 'read' }),
+          ),
+          followUpLead: undefined,
+          label: 'terminal read (implicit id, no ask) ask',
+        };
+      }
       if (scenario === 'term-timeout') {
         // The read: the driver approves it only AFTER the long command
         // finished, so the read returns MORE output.

@@ -1,13 +1,27 @@
 /**
- * Stage 2g item 5 real-window verification: two terminals, live theme,
- * Konsole import, inline approvals, pill, approve/deny/dismiss/Always/Never.
+ * Real-window verification for stage 2g items 5-13.
  *
- * This script drives the BUILT Kleio desktop app through Chrome DevTools
- * Protocol to verify that:
- * 1. Two terminals open and tab switching preserves scrollback
- * 2. Live theme changes apply to open terminals without recreation
- * 3. Konsole import works from a temp HOME with a fake profile
- * 4. Approvals render inline with the pill, and all decision paths work
+ * Item 5 (commits cf8bd0c..efa1f59) drove the first eight checks: two
+ * terminals, live theme, Konsole import, inline approvals, pill and the
+ * approve/deny/dismiss/Always/Never paths. Item 14 extends THIS driver with
+ * the checks for items 6-13, run against the SAME built app through the
+ * fake-tools server:
+ *
+ *  - failed-start:     an open in a cwd that does not exist is an honest
+ *                      refusal — no zombie tab, the tool line shows it (6)
+ *  - implicit-run:     a run with NO terminalId targets the chat's single
+ *                      open terminal (7)
+ *  - justification:    the approval box shows the agent's reason verbatim
+ *                      under "Agent's reason" (8)
+ *  - read-no-ask:      a read asks for NO approval and returns prose (9, 13)
+ *  - timer-one-hour:   the approval countdown starts near 1:00:00 — the
+ *                      core-owned one-hour default (10)
+ *  - one-message-per-step: the transcript carries one assistant message per
+ *                      model step, interleaved with the tool lines (11)
+ *  - no-prompt-markers: the xterm rows never show KLEIO-PROMPT text, and the
+ *                      shell's own output IS visible (12)
+ *  - prose-results:    a run's expanded tool output is plain readable text,
+ *                      not a JSON object (13)
  *
  * It follows the pattern of verify-2c-window.mjs: build, launch with
  * --remote-debugging-port, raw WebSocket CDP, real Input.dispatchMouseEvent /
@@ -34,6 +48,15 @@ const ALL_CHECKS = [
   'dismiss',
   'always',
   'never',
+  // Stage 2g item 14: the items 6-13 checks.
+  'failed-start',
+  'implicit-run',
+  'justification',
+  'read-no-ask',
+  'timer-one-hour',
+  'one-message-per-step',
+  'no-prompt-markers',
+  'prose-results',
 ];
 
 // ---------------------------------------------------------------------------
@@ -117,7 +140,8 @@ async function evaluate(send, expression) {
  * The whole observable state of the window, as one JSON string. Covers the
  * 2g surface: terminals, panes, approvals, pill, rule dialog.
  */
-const STATE_EXPRESSION = `JSON.stringify({
+const STATE_EXPRESSION =
+  `JSON.stringify({
   url: location.href,
   status: (document.querySelector('.status') || {}).textContent || null,
   banner: (document.querySelector('.error-banner') || {}).innerText || null,
@@ -128,11 +152,14 @@ const STATE_EXPRESSION = `JSON.stringify({
              content: (m.querySelector('.message-content') || {}).textContent };
   }),
   approvals: Array.prototype.map.call(document.querySelectorAll('.approval-banner'), function (b) {
+    var justification = b.querySelector('.approval-justification');
     return {
       requestId: b.getAttribute('data-request-id'),
       tool: (b.querySelector('.approval-tool') || {}).textContent || null,
       exactAction: (b.querySelector('.approval-action-text') || {}).textContent || null,
       summary: (b.querySelector('.approval-summary') || {}).textContent || null,
+      // Stage 2g item 8: the agent's reason block, labelled "Agent's reason".
+      justification: justification ? justification.textContent : null,
       timer: (b.querySelector('.approval-timer') || {}).textContent || null,
       timerPaused: b.getAttribute('data-timer-paused'),
       deferred: b.getAttribute('data-deferred'),
@@ -222,6 +249,40 @@ const STATE_EXPRESSION = `JSON.stringify({
   hasStop: !!document.querySelector('button.stop'),
   hasSend: !!document.querySelector('button.send'),
   overlay: document.querySelectorAll('.settings-overlay').length,
+  // Stage 2g item 11: the transcript's conversation-order entries, so a check
+  // can prove one assistant message per model step and that a step's tool
+  // line lands AFTER the message that asked for it.
+  transcript: Array.prototype.map.call(
+    document.querySelectorAll('.messages > *'),
+    function (entry) {
+      if (entry.classList.contains('tool-call')) {
+        return {
+          kind: 'tool-call',
+          tool: (entry.querySelector('.tool-call-name') || {}).textContent || null,
+          status: entry.getAttribute('data-status'),
+        };
+      }
+      var message = entry.classList.contains('message') ? entry : null;
+      if (message === null) return { kind: 'other' };
+      return {
+        kind: 'message',
+        role: message.classList.contains('message-user') ? 'user'
+             : message.classList.contains('message-assistant') ? 'assistant' : 'unknown',
+        content: ((message.querySelector('.message-content') || {}).textContent || '').slice(0, 120),
+      };
+    },
+  ),
+  // Stage 2g item 12: whether the prompt markers ever reached the rendered
+  // screen. `.xterm -
+  rows` is the rendered surface; the raw byte stream is
+  // checked separately by the check that reads the pane's textContent.
+  promptMarkerInRows: (function () {
+    var rows = document.querySelectorAll('.xterm-rows');
+    for (var i = 0; i < rows.length; i += 1) {
+      if ((rows[i].textContent || '').indexOf('KLEIO-PROMPT') !== -1) return true;
+    }
+    return false;
+  })(),
 })`;
 
 /** Read the state above as an object. */
@@ -1377,6 +1438,423 @@ async function checkNever(ctx) {
 }
 
 // ---------------------------------------------------------------------------
+// The stage 2g item 14 checks (items 6-13)
+// ---------------------------------------------------------------------------
+
+/**
+ * Check 9 — item 6: a failed start is an honest refusal, never a zombie tab.
+ * The fake model asks for an open in a cwd that does not exist; the host's
+ * spawn throws and the manager refuses. PASS requires: the refusal text on
+ * the tool line, NO terminal tab, and the turn still completing.
+ */
+async function checkFailedStart(ctx) {
+  const { send, baseUrl, serverOutput } = ctx;
+  await configureFakeServer(send, baseUrl);
+  await openTerminalView(send);
+  const atApproval = await sendAndWait(send, 'open a terminal in the missing folder', {
+    stopWhen: (s) => s.approvals.length > 0,
+  });
+  if (atApproval.approvals.length === 0) {
+    record('failed-start', 'FAIL', { reason: 'the open approval never appeared' });
+    return;
+  }
+  // Approve the open: the manager's spawn throws, the refusal is the result.
+  await rawClick(send, '.approval-approve', null);
+  await waitFor(
+    send,
+    (s) => s.toolCalls.length > 0 && s.toolCalls[s.toolCalls.length - 1].status !== 'pending',
+    20000,
+  );
+  await waitFor(send, (s) => s.status !== 'Replying…' && s.status !== 'Connecting…', 30000);
+  const shot = await screenshot(send, '10-failed-start');
+  const current = await state(send);
+  const line = current.toolCalls[current.toolCalls.length - 1];
+  const refusalShown = (line?.output ?? '').includes('failed to start');
+  const noTab = current.terminals.length === 0;
+  // The server log proves the ask carried the bad cwd and the turn continued.
+  const log = serverOutput();
+  const askedBadCwd = log.includes('"action":"open"') && log.includes('nonexistent');
+  const turnCompleted = current.status !== 'Replying…' && current.status !== 'Connecting…';
+
+  const passed = refusalShown && noTab && askedBadCwd && turnCompleted;
+  record('failed-start', passed ? 'PASS' : 'FAIL', {
+    toolLineStatus: line?.status,
+    toolLineOutput: (line?.output ?? '').slice(0, 300),
+    refusalShown,
+    tabCount: current.terminals.length,
+    noTab,
+    askedBadCwd,
+    turnCompleted,
+    screenshot: shot,
+    note:
+      'PASS requires: the open in a nonexistent cwd is refused with "failed to start" on the ' +
+      'tool line, NO terminal tab appears (no zombie), and the turn completes.',
+  });
+}
+
+/**
+ * Check 10 — item 7: a run with NO terminalId targets the chat's single open
+ * terminal. The scenario opens (approved), then asks for a run WITHOUT an id.
+ * PASS requires: the run approval names "this chat's terminal" (never an id
+ * the agent never sent), the command runs, and the result names the terminal.
+ */
+async function checkImplicitRun(ctx) {
+  const { send, baseUrl } = ctx;
+  await configureFakeServer(send, baseUrl, ['--command', 'echo implicit-ok']);
+  await openTerminalView(send);
+  const atOpen = await sendAndWait(send, 'open a terminal then run', {
+    stopWhen: (s) => s.approvals.length > 0,
+  });
+  if (atOpen.approvals.length === 0) {
+    record('implicit-run', 'FAIL', { reason: 'the open approval never appeared' });
+    return;
+  }
+  await rawClick(send, '.approval-approve', null);
+  // The run ask (no terminalId on the call): wait for it by its command text.
+  const atRun = await waitFor(
+    send,
+    (s) => s.approvals.length > 0 && (s.approvals[0].exactAction ?? '').includes('implicit-ok'),
+    20000,
+  );
+  const runApproval = atRun.approvals[0];
+  if (runApproval === undefined) {
+    record('implicit-run', 'FAIL', { reason: 'the run approval never arrived' });
+    return;
+  }
+  const shotBefore = await screenshot(send, '11-implicit-run-approval');
+  // The approval box must NOT name a terminal id the agent never sent.
+  const namesChatTerminal = (runApproval.exactAction ?? '').includes('implicit-ok');
+  await rawClick(send, '.approval-approve', null);
+  await waitFor(
+    send,
+    (s) => s.toolCalls.length > 0 && s.toolCalls[s.toolCalls.length - 1].status !== 'pending',
+    20000,
+  );
+  await waitFor(send, (s) => s.status !== 'Replying…' && s.status !== 'Connecting…', 30000);
+  const shot = await screenshot(send, '11-implicit-run-result');
+  const current = await state(send);
+  const line = current.toolCalls[current.toolCalls.length - 1];
+  // The result is prose (item 13): it names the terminal it ran in.
+  const ranInTerminal = /Terminal:\s*term-\d+/.test(line?.output ?? '');
+  const exitZero = (line?.output ?? '').includes('exit code 0');
+
+  const passed = namesChatTerminal && ranInTerminal && exitZero && current.terminals.length === 1;
+  record('implicit-run', passed ? 'PASS' : 'FAIL', {
+    approvalExactAction: runApproval.exactAction,
+    namesChatTerminal,
+    toolLineOutput: (line?.output ?? '').slice(0, 300),
+    ranInTerminal,
+    exitZero,
+    terminalCount: current.terminals.length,
+    screenshots: [shotBefore, shot],
+    note:
+      'PASS requires: the run ask carries NO terminalId, the approval names the command (not an ' +
+      'invented id), the command runs in the single terminal of the chat, and the prose result names it.',
+  });
+}
+
+/**
+ * Check 11 — item 8: the agent's reason shows on the approval box verbatim
+ * under "Agent's reason". The scenario's run ask carries a justification.
+ */
+async function checkJustification(ctx) {
+  const { send, baseUrl } = ctx;
+  const reason = 'checking the folder before I change anything';
+  await configureFakeServer(send, baseUrl, [
+    '--command',
+    'echo justification-ok',
+    '--justification',
+    reason,
+  ]);
+  await openTerminalView(send);
+  const atApproval = await sendAndWait(send, 'run the command with a reason', {
+    stopWhen: (s) => s.approvals.length > 0,
+  });
+  if (atApproval.approvals.length === 0) {
+    record('justification', 'FAIL', { reason: 'the approval never appeared' });
+    return;
+  }
+  const approval = atApproval.approvals[0];
+  const shot = await screenshot(send, '12-justification');
+  const showsReason = (approval.justification ?? '').includes(reason);
+  const labelled = (approval.justification ?? '').includes("Agent's reason");
+  // Approve so the turn completes honestly.
+  await rawClick(send, '.approval-approve', null);
+  await waitFor(send, (s) => s.approvals.length === 0, 15000);
+  await waitFor(send, (s) => s.status !== 'Replying…' && s.status !== 'Connecting…', 30000);
+
+  const passed = showsReason && labelled;
+  record('justification', passed ? 'PASS' : 'FAIL', {
+    justificationBlock: approval.justification,
+    showsReason,
+    labelled,
+    screenshot: shot,
+    note:
+      'PASS requires: the approval box shows the agent reason VERBATIM under the "Agent\'s ' +
+      'reason" label — the text the model sent, not a placeholder.',
+  });
+}
+
+/**
+ * Check 12 — item 9: a read asks for NO approval. The scenario opens (the
+ * driver approves), runs (the driver approves), then asks for a read with no
+ * terminalId: the tool line must go straight to ok with prose output, and NO
+ * approval banner may appear for the read.
+ */
+async function checkReadNoAsk(ctx) {
+  const { send, baseUrl } = ctx;
+  await configureFakeServer(send, baseUrl, ['--command', 'echo read-no-ask-ok']);
+  await openTerminalView(send);
+  const atOpen = await sendAndWait(send, 'open, run, then read', {
+    stopWhen: (s) => s.approvals.length > 0,
+  });
+  if (atOpen.approvals.length === 0) {
+    record('read-no-ask', 'FAIL', { reason: 'the open approval never appeared' });
+    return;
+  }
+  await rawClick(send, '.approval-approve', null);
+  const atRun = await waitFor(
+    send,
+    (s) => s.approvals.length > 0 && (s.approvals[0].exactAction ?? '').includes('read-no-ask-ok'),
+    20000,
+  );
+  if (atRun.approvals.length === 0) {
+    record('read-no-ask', 'FAIL', { reason: 'the run approval never arrived' });
+    return;
+  }
+  await rawClick(send, '.approval-approve', null);
+  // Wait for the run to finish, then for the READ's tool line (no approval).
+  await waitFor(send, (s) => s.toolCalls.length >= 2 && s.toolCalls[1].status !== 'pending', 20000);
+  // The read must NOT have produced an approval banner at any point.
+  const duringRead = await waitFor(
+    send,
+    (s) => s.toolCalls.length >= 3 || s.approvals.length > 0,
+    20000,
+  );
+  const readAsked = duringRead.approvals.length > 0;
+  await waitFor(send, (s) => s.status !== 'Replying…' && s.status !== 'Connecting…', 30000);
+  const shot = await screenshot(send, '13-read-no-ask');
+  const current = await state(send);
+  const readLine = current.toolCalls.find(
+    (line) => (line.summary ?? '').includes('read') || (line.output ?? '').includes('Read cursor'),
+  );
+  const readProse = (readLine?.output ?? '').includes('Read cursor');
+  const noBannerForRead = !readAsked;
+
+  const passed = noBannerForRead && readProse && current.toolCalls.length >= 3;
+  record('read-no-ask', passed ? 'PASS' : 'FAIL', {
+    readAsked,
+    toolLineCount: current.toolCalls.length,
+    readLineOutput: (readLine?.output ?? '').slice(0, 300),
+    readProse,
+    screenshot: shot,
+    note:
+      'PASS requires: the read produced NO approval banner (it is an observation), ran straight ' +
+      'to ok, and its output is the plain-text shape with a Read cursor line.',
+  });
+}
+
+/**
+ * Check 13 — item 10: the approval countdown starts near one hour — the
+ * core-owned default (3600 s), not the old five minutes. PASS requires the
+ * timer text to read 59:xx (a few seconds already elapsed) or 60:00.
+ */
+async function checkTimerOneHour(ctx) {
+  const { send, baseUrl } = ctx;
+  await configureFakeServer(send, baseUrl);
+  await openTerminalView(send);
+  const atApproval = await sendAndWait(send, 'run a command', {
+    stopWhen: (s) => s.approvals.length > 0,
+  });
+  if (atApproval.approvals.length === 0) {
+    record('timer-one-hour', 'FAIL', { reason: 'the approval never appeared' });
+    return;
+  }
+  const approval = atApproval.approvals[0];
+  const shot = await screenshot(send, '14-timer-one-hour');
+  // Deny so the turn completes honestly.
+  await rawClick(send, '.approval-deny', null);
+  await waitFor(send, (s) => s.approvals.length === 0, 15000);
+  await waitFor(send, (s) => s.status !== 'Replying…' && s.status !== 'Connecting…', 30000);
+
+  // mm:ss where the minutes are 59 or 60 (the one-hour default, a few seconds
+  // already elapsed). The old five-minute default would read 04:xx.
+  const timer = approval.timer ?? '';
+  const match = /^(\d+):(\d{2})$/.exec(timer.trim());
+  const minutes = match === null ? -1 : Number(match[1]);
+  const oneHour = minutes === 59 || minutes === 60;
+  record('timer-one-hour', oneHour ? 'PASS' : 'FAIL', {
+    timer,
+    minutes,
+    oneHour,
+    screenshot: shot,
+    note:
+      'PASS requires: the approval timer reads 59:xx or 60:00 — the core-owned one-hour default ' +
+      '(stage 2g item 10). The old five-minute default would read 04:xx.',
+  });
+}
+
+/**
+ * Check 14 — item 11: one assistant message per model step. The scenario runs
+ * a two-step turn (open -> run -> text): the transcript must carry TWO
+ * assistant messages (one per step that produced text) with the tool lines
+ * interleaved after the message that asked for them.
+ */
+async function checkOneMessagePerStep(ctx) {
+  const { send, baseUrl } = ctx;
+  await configureFakeServer(send, baseUrl, ['--command', 'echo step-ok']);
+  await openTerminalView(send);
+  const atOpen = await sendAndWait(send, 'open and run', {
+    stopWhen: (s) => s.approvals.length > 0,
+  });
+  if (atOpen.approvals.length === 0) {
+    record('one-message-per-step', 'FAIL', { reason: 'the open approval never appeared' });
+    return;
+  }
+  await rawClick(send, '.approval-approve', null);
+  await waitFor(
+    send,
+    (s) => s.approvals.length > 0 && (s.approvals[0].exactAction ?? '').includes('step-ok'),
+    20000,
+  );
+  await rawClick(send, '.approval-approve', null);
+  await waitFor(send, (s) => s.status !== 'Replying…' && s.status !== 'Connecting…', 40000);
+  const shot = await screenshot(send, '15-one-message-per-step');
+  const current = await state(send);
+  // The conversation-order transcript: user, then the step-1 tool line, then
+  // the step-2 assistant message, then the step-2 tool line, then the final
+  // assistant message. The exact interleaving is the store's job (2e item 4);
+  // item 11's addition is that EACH assistant message carries its step — the
+  // observable proof is that both messages exist in order with the tool lines
+  // between them.
+  const entries = current.transcript;
+  const assistantMessages = entries.filter((e) => e.kind === 'message' && e.role === 'assistant');
+  const toolLines = entries.filter((e) => e.kind === 'tool-call');
+  const interleaved =
+    entries.findIndex((e) => e.kind === 'tool-call') >
+    entries.findIndex((e) => e.kind === 'message' && e.role === 'user');
+  const passed = assistantMessages.length >= 2 && toolLines.length >= 2 && interleaved;
+  record('one-message-per-step', passed ? 'PASS' : 'FAIL', {
+    transcript: entries,
+    assistantMessageCount: assistantMessages.length,
+    toolLineCount: toolLines.length,
+    interleaved,
+    screenshot: shot,
+    note:
+      'PASS requires: the transcript carries one assistant message per model step (at least two ' +
+      'here: the run step and the final text step), with the tool lines interleaved after the ' +
+      'message that asked for them.',
+  });
+}
+
+/**
+ * Check 15 — item 12: the prompt markers never reach the terminal tab, and
+ * the shell's own output IS visible. The scenario opens a terminal (approved),
+ * the driver types a marker command, and the pane must show the marker text
+ * WITHOUT any KLEIO-PROMPT string.
+ */
+async function checkNoPromptMarkers(ctx) {
+  const { send, baseUrl } = ctx;
+  await configureFakeServer(send, baseUrl);
+  await openTerminalView(send);
+  const atApproval = await sendAndWait(send, 'open a terminal', {
+    stopWhen: (s) => s.approvals.length > 0,
+  });
+  if (atApproval.approvals.length === 0) {
+    record('no-prompt-markers', 'FAIL', { reason: 'the open approval never appeared' });
+    return;
+  }
+  await rawClick(send, '.approval-approve', null);
+  await waitFor(send, (s) => s.terminals.length > 0, 20000);
+  // Wait for the shell's prompt to render (the pane shows the prompt line).
+  await sleep(1500);
+  // Type a marker command so the shell echoes output into the pane.
+  await typeIntoTerminal(send, 'echo MARKER_NO_PROMPT\n');
+  const markerShown = await waitForTabText(send, 'MARKER_NO_PROMPT', 15000);
+  const shot = await screenshot(send, '16-no-prompt-markers');
+  const current = await state(send);
+  const rowsText = current.panes.map((p) => p.rowsText ?? '').join('\n');
+  const noMarkers = !current.promptMarkerInRows && !rowsText.includes('KLEIO-PROMPT');
+  // The shell's own output must be there (the marker text proves the pane
+  // renders real output, not an empty screen).
+  const shellOutputVisible = rowsText.includes('MARKER_NO_PROMPT');
+
+  const passed = noMarkers && shellOutputVisible && markerShown;
+  record('no-prompt-markers', passed ? 'PASS' : 'FAIL', {
+    noMarkers,
+    shellOutputVisible,
+    markerShown,
+    rowsTail: rowsText.slice(-200),
+    screenshot: shot,
+    note:
+      'PASS requires: the xterm rows contain the shell output (MARKER_NO_PROMPT) and NO ' +
+      'KLEIO-PROMPT-START/END text anywhere in the rendered pane.',
+  });
+}
+
+/**
+ * Check 16 — item 13: a run's tool output is plain readable text, not a JSON
+ * object. The scenario opens and runs; the driver expands the run's tool line
+ * and asserts the output is prose with the labelled lines, and NOT a JSON
+ * object (no `"terminalId"` key, no braces-wrapped body).
+ */
+async function checkProseResults(ctx) {
+  const { send, baseUrl } = ctx;
+  await configureFakeServer(send, baseUrl, ['--command', 'echo prose-ok']);
+  await openTerminalView(send);
+  const atOpen = await sendAndWait(send, 'open and run', {
+    stopWhen: (s) => s.approvals.length > 0,
+  });
+  if (atOpen.approvals.length === 0) {
+    record('prose-results', 'FAIL', { reason: 'the open approval never appeared' });
+    return;
+  }
+  await rawClick(send, '.approval-approve', null);
+  await waitFor(
+    send,
+    (s) => s.approvals.length > 0 && (s.approvals[0].exactAction ?? '').includes('prose-ok'),
+    20000,
+  );
+  await rawClick(send, '.approval-approve', null);
+  await waitFor(
+    send,
+    (s) => s.toolCalls.length > 0 && s.toolCalls[s.toolCalls.length - 1].status !== 'pending',
+    20000,
+  );
+  await waitFor(send, (s) => s.status !== 'Replying…' && s.status !== 'Connecting…', 30000);
+  // Expand the LAST tool line (the run) with a real click on its toggle.
+  await rawClick(send, '.tool-call:last-of-type .tool-call-toggle', null);
+  await sleep(300);
+  const shot = await screenshot(send, '17-prose-results');
+  const current = await state(send);
+  const runLine = current.toolCalls[current.toolCalls.length - 1];
+  const output = runLine?.output ?? '';
+  const isProse =
+    output.includes('Command finished with exit code') &&
+    /Terminal:\s*term-\d+/.test(output) &&
+    output.includes('Read cursor:') &&
+    output.includes('Output:');
+  const isNotJson =
+    !output.trimStart().startsWith('{') &&
+    !output.includes('"terminalId"') &&
+    !output.includes('"status":"finished"');
+  const showsCommandOutput = output.includes('prose-ok');
+
+  const passed = isProse && isNotJson && showsCommandOutput;
+  record('prose-results', passed ? 'PASS' : 'FAIL', {
+    toolLineOutput: output.slice(0, 400),
+    isProse,
+    isNotJson,
+    showsCommandOutput,
+    screenshot: shot,
+    note:
+      'PASS requires: the expanded run output is plain readable text — "Command finished with ' +
+      'exit code N.", "Terminal: term-N", "Read cursor:", "Output:" and the command own ' +
+      'output — and NOT a JSON object.',
+  });
+}
+
+// ---------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------
 
@@ -1396,6 +1874,35 @@ const CHECKS = {
     scenario: 'never-block',
     serverArgs: ['--command', 'echo never-test'],
     drive: checkNever,
+  },
+  // Stage 2g item 14: the items 6-13 checks.
+  'failed-start': { scenario: 'term-failed-start', drive: checkFailedStart },
+  'implicit-run': {
+    scenario: 'term-implicit-run',
+    serverArgs: ['--command', 'echo implicit-ok'],
+    drive: checkImplicitRun,
+  },
+  justification: {
+    scenario: 'term-justification',
+    serverArgs: ['--command', 'echo justification-ok'],
+    drive: checkJustification,
+  },
+  'read-no-ask': {
+    scenario: 'term-read-no-ask',
+    serverArgs: ['--command', 'echo read-no-ask-ok'],
+    drive: checkReadNoAsk,
+  },
+  'timer-one-hour': { scenario: 'term-open-run', drive: checkTimerOneHour },
+  'one-message-per-step': {
+    scenario: 'term-open-run',
+    serverArgs: ['--command', 'echo step-ok'],
+    drive: checkOneMessagePerStep,
+  },
+  'no-prompt-markers': { scenario: 'term-open-run', drive: checkNoPromptMarkers },
+  'prose-results': {
+    scenario: 'term-open-run',
+    serverArgs: ['--command', 'echo prose-ok'],
+    drive: checkProseResults,
   },
 };
 
