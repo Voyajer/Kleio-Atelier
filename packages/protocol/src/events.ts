@@ -180,12 +180,66 @@ export const approvalRequestedEventSchema = eventBaseSchema.extend({
    * command's words, never the raw text). The UI shows it in an editable
    * field BEFORE saving; absent means no rule is offered (an unparseable
    * command, or an action rules do not cover). It never decides anything.
+   *
+   * DEPRECATED in stage 2g item 4: replaced by `segments`. Kept for backwards
+   * compatibility; new code should use `segments` instead.
    */
   ruleSuggestion: z
     .object({
       tool: z.string().min(1),
       words: z.array(z.string().min(1)).min(1),
     })
+    .optional(),
+  /**
+   * Stage 2g item 4: the command split into segments with the real parser.
+   * Each segment is sent to the UI so the user can set Always/Never rules
+   * per segment, not just for the whole command. This replaces `ruleSuggestion`
+   * for terminal commands.
+   *
+   * Each segment carries:
+   * - The segment's raw text (for display)
+   * - The segment's words (for rule creation), or undefined if unparseable
+   * - The default rule prefix length (how many words from the start)
+   * - The covering rule (id + words) if a stored rule already covers this segment
+   * - Whether the segment's first word is a broad prefix (sudo, bash, python, …)
+   * - The unparseable reason if the segment cannot be parsed ($(), backticks, etc.)
+   *
+   * The UI shows one row per segment with a Skip/Always/Never selector, word
+   * chips clickable to set the rule prefix, per-row broad warnings, and a live
+   * line "This whole command will run without asking next time: yes/no" using
+   * the SAME all-segments-covered logic as the parser.
+   */
+  segments: z
+    .array(
+      z.object({
+        /** The segment's raw text, trimmed. Shown in the dialog. */
+        text: z.string(),
+        /** The segment's words, whitespace-split and quote-stripped. Undefined if unparseable. */
+        words: z.array(z.string().min(1)).optional(),
+        /** The default rule prefix length: how many words from the start. Undefined if unparseable. */
+        defaultRulePrefixLength: z.number().int().min(1).optional(),
+        /** The covering rule (id + words) if a stored rule already covers this segment. */
+        coveringRule: z
+          .object({
+            id: z.string().min(1),
+            words: z.array(z.string().min(1)).min(1),
+          })
+          .optional(),
+        /** Whether the segment's first word is a broad prefix (sudo, bash, python, …). */
+        isBroadPrefix: z.boolean(),
+        /** The unparseable reason if the segment cannot be parsed. */
+        unparseableReason: z
+          .enum([
+            'command-substitution',
+            'writing-redirect',
+            'unsupported-operator',
+            'assignment-prefix',
+            'empty',
+            'wrapper-argument-unparseable',
+          ])
+          .optional(),
+      })
+    )
     .optional(),
 });
 

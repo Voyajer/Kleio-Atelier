@@ -279,6 +279,104 @@ export function needsWrapperNote(command: ParsedCommand): boolean {
   return command.wrappers.length > 0;
 }
 
+/**
+ * Stage 2g item 4: split an approved command into segments with the real parser.
+ * Each segment is sent to the UI with the approval request so the user can set
+ * Always/Never rules per segment, not just for the whole command.
+ *
+ * Returns an array of segment descriptors, one per segment. Each descriptor
+ * carries:
+ * - The segment's raw text (for display)
+ * - The segment's words (for rule creation)
+ * - The default rule prefix length (how many words from the start)
+ * - The covering rule (id + words) if a stored rule already covers this segment
+ * - Whether the segment's first word is a broad prefix (sudo, bash, python, …)
+ * - The unparseable reason if the segment cannot be parsed ($(), backticks, etc.)
+ *
+ * This is the SAME parser that checks commands against rules, so the segments
+ * the UI shows are exactly the segments the rules will be checked against.
+ */
+export interface CommandSegment {
+  /** The segment's raw text, trimmed. Shown in the dialog. */
+  text: string;
+  /** The segment's words, whitespace-split and quote-stripped. Undefined if unparseable. */
+  words: string[] | undefined;
+  /** The default rule prefix length: how many words from the start. Undefined if unparseable. */
+  defaultRulePrefixLength: number | undefined;
+  /** The covering rule (id + words) if a stored rule already covers this segment. */
+  coveringRule: { id: string; words: string[] } | undefined;
+  /** Whether the segment's first word is a broad prefix (sudo, bash, python, …). */
+  isBroadPrefix: boolean;
+  /** The unparseable reason if the segment cannot be parsed. */
+  unparseableReason: UnparseableReason | undefined;
+}
+
+/**
+ * Split a command into segments for the per-segment rule dialog.
+ * Uses the real parser, so the segments are exactly what the rules will match.
+ */
+export function splitCommandForApproval(
+  command: string,
+  storedRules: Array<{ id: string; words: string[] }> = []
+): CommandSegment[] {
+  const segments: CommandSegment[] = [];
+  const rawSegments = splitOnSeparators(command);
+
+  for (const rawSegment of rawSegments) {
+    const trimmed = rawSegment.trim();
+    if (trimmed.length === 0) {
+      // Empty segment (e.g. `ls && ` has nothing after the separator). Skip it.
+      continue;
+    }
+
+    // Parse the segment with the real parser.
+    const parsed = parseCommandLine(trimmed);
+
+    if (!parsed.ok) {
+      // Unparseable: send the reason to the UI so it can disable the row.
+      segments.push({
+        text: trimmed,
+        words: undefined,
+        defaultRulePrefixLength: undefined,
+        coveringRule: undefined,
+        isBroadPrefix: false,
+        unparseableReason: parsed.reason,
+      });
+      continue;
+    }
+
+    // Parseable: the first command is the one the rule will cover.
+    const firstCommand = parsed.commands[0];
+    if (!firstCommand) {
+      // Should not happen, but be defensive.
+      continue;
+    }
+
+    const words = firstCommand.words.filter((word) => !BENIGN_PREFIXES.has(word));
+    if (words.length === 0) {
+      // Only benign prefixes (e.g. `! echo`). Skip.
+      continue;
+    }
+
+    // Check if a stored rule covers this segment.
+    const coveringRule = storedRules.find((rule) => ruleMatches(rule.words, firstCommand));
+
+    // Check if the first word is broad.
+    const isBroad = isBroadPrefix(words);
+
+    segments.push({
+      text: trimmed,
+      words,
+      defaultRulePrefixLength: words.length,
+      coveringRule: coveringRule ? { id: coveringRule.id, words: coveringRule.words } : undefined,
+      isBroadPrefix: isBroad,
+      unparseableReason: undefined,
+    });
+  }
+
+  return segments;
+}
+
 // ---------------------------------------------------------------------------
 // Internals
 // ---------------------------------------------------------------------------
