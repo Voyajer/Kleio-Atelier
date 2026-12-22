@@ -14,7 +14,9 @@ explicitly asked to push, so `main` was pushed on 2026-12-17 (`git push -u origi
 stage-1 commits), again on 2026-12-21 after stage 2d (`git push origin main`, `1494bc6..66113a8`,
 the whole stage-2 line through the stage-2d report), and again on 2026-12-22 on the user's explicit
 request (`git push origin main`, `1137123..827ceed`: the doctor CLI fix `0bb8be7` and the model-shape
-follow-up `827ceed`). Future pushes still require an explicit instruction.
+follow-up `827ceed`), and again on 2026-12-22 for the stage-2 live-testing fix pass items 1–3
+(`205daa1` flat advertised schema, `b1fce21` echo tool excluded from production, `5279364` + `4bd0d95`
+repeated-failure brake). Future pushes still require an explicit instruction.
 
 ## Plan (stage 1)
 
