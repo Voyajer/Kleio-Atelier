@@ -120,6 +120,36 @@ export interface Draft {
    * deadline nobody can read.
    */
   approvalTimeoutSeconds: string;
+  /**
+   * Stage 2g item 2: the terminal theme settings. Includes font family, font
+   * size, and color scheme. Undefined means the default theme.
+   */
+  terminalTheme?: {
+    fontFamily: string;
+    fontSize: number;
+    colors: {
+      background: string;
+      foreground: string;
+      cursor: string;
+      selection: string;
+      black: string;
+      red: string;
+      green: string;
+      yellow: string;
+      blue: string;
+      magenta: string;
+      cyan: string;
+      white: string;
+      brightBlack: string;
+      brightRed: string;
+      brightGreen: string;
+      brightYellow: string;
+      brightBlue: string;
+      brightMagenta: string;
+      brightCyan: string;
+      brightWhite: string;
+    };
+  };
 }
 
 const EMPTY_DRAFT: Draft = {
@@ -130,6 +160,35 @@ const EMPTY_DRAFT: Draft = {
   idleTimeoutSeconds: '',
   approvalTimeoutSeconds: '',
 };
+
+/**
+ * Stage 2g item 2: default terminal colors. These are the app's own colors
+ * (from the CSS variables) mapped to the terminal theme format.
+ */
+function defaultTerminalColors() {
+  return {
+    background: '#14161a',
+    foreground: '#e6e8ec',
+    cursor: '#e6e8ec',
+    selection: '#7aa2f7',
+    black: '#14161a',
+    red: '#f7768e',
+    green: '#9ece6a',
+    yellow: '#e0af68',
+    blue: '#7aa2f7',
+    magenta: '#bb9af7',
+    cyan: '#7dcfff',
+    white: '#e6e8ec',
+    brightBlack: '#565f89',
+    brightRed: '#f7768e',
+    brightGreen: '#9ece6a',
+    brightYellow: '#e0af68',
+    brightBlue: '#7aa2f7',
+    brightMagenta: '#bb9af7',
+    brightCyan: '#7dcfff',
+    brightWhite: '#ffffff',
+  };
+}
 
 function toDraft(config: ConnectionConfig | undefined): Draft {
   if (!config) return EMPTY_DRAFT;
@@ -934,6 +993,77 @@ export function SettingsForm({
                 ))}
               </div>
             )}
+          </div>
+
+          {/* Stage 2g item 2: Terminal theme settings. */}
+          <div className="settings-section">
+            <h3>Terminal</h3>
+            <p className="settings-hint">
+              Configure the terminal appearance. Default: app's own colors and monospace font.
+            </p>
+            <div className="settings-field">
+              <label htmlFor="terminal-font-family">Font family</label>
+              <input
+                id="terminal-font-family"
+                type="text"
+                data-testid="terminal-font-family"
+                value={draft.terminalTheme?.fontFamily ?? 'Monospace'}
+                onChange={(event) => {
+                  const current = draft.terminalTheme ?? {
+                    fontFamily: 'Monospace',
+                    fontSize: 13,
+                    colors: defaultTerminalColors(),
+                  };
+                  setDraft({
+                    ...draft,
+                    terminalTheme: {
+                      ...current,
+                      fontFamily: event.target.value,
+                    },
+                  });
+                }}
+              />
+            </div>
+            <div className="settings-field">
+              <label htmlFor="terminal-font-size">Font size</label>
+              <input
+                id="terminal-font-size"
+                type="number"
+                min={8}
+                max={32}
+                data-testid="terminal-font-size"
+                value={draft.terminalTheme?.fontSize ?? 13}
+                onChange={(event) => {
+                  const current = draft.terminalTheme ?? {
+                    fontFamily: 'Monospace',
+                    fontSize: 13,
+                    colors: defaultTerminalColors(),
+                  };
+                  setDraft({
+                    ...draft,
+                    terminalTheme: {
+                      ...current,
+                      fontSize: parseInt(event.target.value, 10) || 13,
+                    },
+                  });
+                }}
+              />
+            </div>
+            <div className="settings-field">
+              <button
+                type="button"
+                data-testid="import-konsole-theme"
+                onClick={() => {
+                  // TODO: Implement Konsole import via IPC
+                  alert('Konsole import will be implemented in a future update');
+                }}
+              >
+                Import from Konsole
+              </button>
+              <p className="settings-hint">
+                Read your Konsole profile and color scheme, and apply them to the terminal.
+              </p>
+            </div>
           </div>
         </div>
 
