@@ -1636,7 +1636,7 @@ async function checkEchoGateClosed(ctx) {
   * call of the same step lands after an earlier one's line). The note of a
   * pending line is always absent, so skipping pending lines is exact.
   */
- async function readLastNote(send) {
+async function readLastNote(send) {
   const raw = await evaluate(
     send,
     '(function(){ var lines = document.querySelectorAll(".messages .tool-call");' +
