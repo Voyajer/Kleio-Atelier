@@ -336,3 +336,56 @@ Decisions made after DESIGN.md was written. Where this differs from DESIGN.md, t
 - `kleio doctor` and a Setup page. Read-only. Checks only what is needed: stage 2 starts with Node version, keyring backend, model server reachable and a model detected, bash present, node-pty built.
 - Each stage adds its feature's checks (sway/labwc, grim, wayvnc, portals, search provider, speech providers).
 - Each failure shows the exact fix command, e.g. the `pacman` line. Never installs anything itself.
+
+
+# Design addendum 2 (decisions since the first addendum, to 2026-12-22)
+
+Paste at the bottom of docs/DESIGN.md. It overrides earlier text where they differ.
+
+## Tools and approvals (as built and amended in stage 2)
+
+- **Wire shape.** A model step that asks for tools is stored and sent as an assistant message with its `tool_calls`, followed by one `role: tool` message per call carrying the call id. Every call gets a result, including calls skipped by Stop ("Not run: the user stopped.") or by the brake. Tool text is wrapped in an envelope that cannot be closed from inside; the approval note is a separate, clearly marked user-role message after the result, and the marker is stripped from all tool output.
+- **Flat advertised schemas.** Every tool is advertised as one flat object schema (`type: object`, `properties`, `required`, no `$schema`; `action` as an enum for multi-action tools). Validation stays strict inside the tool. Invalid-argument errors list the valid actions with required fields and an example; `{}` is reported as "no arguments arrived". Three consecutive invalid-argument results for one tool, across steps, end the turn with a visible notice.
+- **Defaults.** Everything that runs a command or edits a file asks, including `file_read`. The terminal's `list` and `read` do not ask; `open`, `run`, `send_input`, `interrupt`, `close` do. `terminalId` is optional when the chat has exactly one terminal, and `run` with no terminal opens one in the working folder. Tools take an optional `justification` shown as the agent's claim (nothing is shown when absent; rules never read it).
+- **Deferred approvals** are a dead end by design: Dismiss only; the user tells the agent in chat to try again, which creates a fresh request.
+- **Rules.** Prefix rules per tool, compared whole word by whole word, checking every command of a compound line. Wrappers (`env`, `sudo`, `bash -c`, `xargs`, `find -exec`) are parsed through; assignment prefixes, `$()`, backticks, process substitution and writing redirects are unparseable and ask. **Never blocks** (no banner; the agent is told it was blocked by the user's rule); Never beats Always. The Always dialog works per segment of the command, with chips to choose the prefix length and a live "whole command covered" line. Rules are managed in Settings.
+- **Timer.** The approval timeout is a Settings value (default 3600 s by the user's choice; floor 30 s for agent-set values; indefinite allowed) owned by the core.
+- **Approvals inline** in the transcript at their tool line, with a pill above the composer when one is out of view; no layout jump, no focus stealing.
+- **Terminal.** Persistent per-terminal views, replay from the output ring buffer, themable (own colors by default, importable from the user's Konsole profile).
+
+## Prompts and models
+
+- **System prompt layers**, in request order: the global system prompt (Settings), then the character's own prompt (stage 5; added on top, never replacing), then tools, then memory and summaries, then recent messages. Subagents inherit the global prompt. A global prompt cannot be overridden by a card.
+- **Capability flags per model profile:** vision, audio input, thinking and how it is switched, native tool calls, parallel tool calls, structured output, system role, preserve reasoning in history. Detected where the server says, manual switch wins. Warn instead of failing.
+- **Utility model** (global, stage 3): titles, later recaps, shortening, memory suggestions, web condensing; falls back to the chat's model with a notice. **Vision model** (global, optional, stage 3c): describes images for text-only models, cached by hash.
+
+## Storage (stage 3)
+
+- SQLite through an injected database interface; SQL lives in `core/store`. WAL, UUIDv7 ids, integer-millisecond times, forward-only migrations with a copy before each, a daily copy keeping seven, trash purged after 30 days.
+- A message row is exactly what the model conversation contains, with typed parts; one assistant message per model step; reasoning always stored, sent back only when the profile says so.
+- Crash safety: the user message is saved first; a streaming reply is saved periodically as incomplete; at startup calls with no result get "Not run: Kleio restarted", running turns are not resumed (the chat comes back idle with a notice), approvals still pending are marked cancelled because their turn is gone, terminals are gone.
+- Search is FTS5 over titles and message text; tool output and reasoning are excluded by default with a toggle.
+- Titles: utility model, after the first finished turn, `NONE` means retry, three tries, never overwrite a typed title.
+
+## Rendering (stage 3b)
+
+GitHub-flavoured markdown for assistant messages, Shiki highlighting with copy and collapse, math only as `$$…$$`, `\(…\)` and `\[…\]`, Mermaid stays a code block. User messages plain except code; per-message raw/markdown toggle. No raw HTML, remote images blocked until clicked, links external only (`http`, `https`, `mailto`) with the real URL shown, local paths inert. Streaming renders finished blocks once and keeps scroll stable. Edit, delete and regenerate act on whole tool-call groups; swipes only on the latest reply; branching copies into a new chat; rewinding never undoes actions on the computer and says so.
+
+## Attachments and files (stage 3c and 4 onward)
+
+- **Images:** pasted, dropped or attached; stored as files, referenced from messages; sent at full resolution by default (an optional cap in Settings; the server may still limit tokens). Tool-produced images travel as a marked user-role message after the tool text. A crop and zoom action lets the agent look at a region at full resolution (stage 4). No vision: warn, or use the vision model.
+- **Documents (stage 4):** reading a big file returns a map first (PDF outline or the first line of each page, headings, sheet names and sizes, slide titles, archive listing), then ranges on request. Tables come back as text tables; figures are listed with page, caption and alt text; slide notes and Word comments are included; a figure or page can be rendered as an image at a chosen resolution. Formats: PDF, docx, xlsx, pptx, csv, OpenDocument (odt, ods, odp), legacy doc/xls/ppt through LibreOffice, rtf, epub, ipynb, plain text, SQLite (schema and sample rows, read-only).
+- **Extractor setting** per format family: Auto (system tool when installed, else built-in), Built-in only, System tools only (poppler, pandoc, LibreOffice, p7zip, optionally tesseract). The doctor reports what is installed. Documents are read, never executed (macros ignored), with size, time and decompressed-size limits.
+- **Archives** (zip, tar.gz, 7z): list, read single members on request, never extract everything automatically; refuse path traversal, cap decompressed size, say when encrypted.
+- **Email** (`.eml` first, then `.mbox` and `.msg`): headers and body as text, attachments become attachments again with a depth cap, remote content never fetched.
+- **Audio and video (stage 6, with speech):** subtitles first (sidecar srt/vtt/ass or embedded tracks), Whisper as fallback, the source stated. A video becomes a timeline: duration, chapters, scene changes with timestamps, transcript lines per time window; frames are sent as images only when asked, with a cap. Long jobs run as background tasks with progress.
+- **3D:** STL statistics (bounding box, volume, triangles, watertight) may be built in; rendering and STEP go through an MCP server or skill driving Blender, FreeCAD or OpenSCAD, not the core.
+- Everything read from a file, page, email or image is marked as not necessarily from the user.
+
+## MCP, skills, extensions
+
+MCP is the extension mechanism for tools: Kleio is an MCP client (stage 8) with a settings list of servers (command, args, env), per-tool permissions and an off switch; servers run as separate processes, their output is untrusted, and the emergency stop reaches them. No separate plugin API. Skills carry instructions and may bundle a small script; weather and RSS news are skills over web fetch. A "bundle" (server plus skill plus default permissions) is a convention, not a system. Servers we write are standalone packages that import nothing from `core`. Email is an open question for stage 8: built-in IMAP/SMTP (send always asks, drafts by default, mail bodies untrusted) or a vetted MCP server.
+
+## Placement changes
+
+Utility model setting and titles: stage 3. Capability flags and images: stage 3c. Summaries, usage and price tracking, document readers, crop and zoom, context panel: stage 4. Web condensing, audio and video: stage 6. Self-documentation is a built-in read-only skill around stage 8.
