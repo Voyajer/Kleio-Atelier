@@ -510,6 +510,10 @@ async function runToolPhase(
   const { tools, signal, history } = options;
   const messages: ChatMessage[] = [];
   if (tools === undefined) return { messages, result: undefined, ran: false };
+  
+  // Track consecutive invalid-arguments results to implement the repeated failure brake
+  let consecutiveInvalidArgs = 0;
+  const MAX_CONSECUTIVE_INVALID_ARGS = 3;
 
   // (a) The assistant message WITH its tool_calls goes in BEFORE any tool
   // result, so the model sees the calls it made in the conversation it is
@@ -584,6 +588,21 @@ async function runToolPhase(
       break;
     }
     events.toolCallFinished(callSpec, result);
+    
+    // Track consecutive invalid-arguments results for the repeated failure brake
+    if (result.status === 'invalid-arguments') {
+      consecutiveInvalidArgs += 1;
+      if (consecutiveInvalidArgs >= MAX_CONSECUTIVE_INVALID_ARGS) {
+        // End the turn with a visible notice to the user
+        events.failed('invalid-arguments', `Tool "${call.name}" produced ${String(MAX_CONSECUTIVE_INVALID_ARGS)} consecutive invalid-arguments results. Ending turn to prevent infinite loop.`, false);
+        recordPhaseMessages(history, messages);
+        return { messages, result: 'error', ran: true };
+      }
+    } else {
+      // Reset the counter on any other result status
+      consecutiveInvalidArgs = 0;
+    }
+    
     // (b) The tool's own text, marked as untrusted data, goes back as a
     // `role: "tool"` message carrying `tool_call_id` — the shape the model
     // pairs its call against. The envelope already stripped the note marker
