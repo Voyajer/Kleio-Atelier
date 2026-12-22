@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { App, ChatStore } from '@kleio/ui';
 
 import {
+  createDoctorBridge,
   createEmergencyStopBridge,
   createIpcConnection,
   createSecretsBridge,
@@ -23,11 +24,12 @@ function main(): void {
   const connection = createIpcConnection(api);
   const secrets = createSecretsBridge(api);
   const emergency = createEmergencyStopBridge(api);
+  const doctor = createDoctorBridge(api);
   const store = new ChatStore(connection, { agentId: 'main', chatId: 'main' }, secrets, emergency);
 
   createRoot(container).render(
     <StrictMode>
-      <App store={store} />
+      <App store={store} doctor={doctor} />
     </StrictMode>,
   );
 }

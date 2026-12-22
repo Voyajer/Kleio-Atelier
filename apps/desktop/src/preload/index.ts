@@ -7,6 +7,7 @@ import {
   rpcResponseSchema,
 } from '@kleio/protocol';
 import type { Command, CommandResult, CoreEvent } from '@kleio/protocol';
+import type { DoctorCheck } from '../main/doctor.js';
 
 import { IPC } from '../shared/ipc.js';
 
@@ -37,6 +38,11 @@ export interface KleioApi {
    * component and works while the UI is otherwise busy.
    */
   emergencyStop(): Promise<boolean>;
+  /**
+   * Run the doctor system checks (stage 2d fix item 3).
+   * Returns an array of check results. Read-only, never installs anything.
+   */
+  doctorRun(): Promise<DoctorCheck[]>;
 }
 
 let nextId = 0;
@@ -91,6 +97,10 @@ const api: KleioApi = {
 
   async emergencyStop(): Promise<boolean> {
     return ipcRenderer.invoke(IPC.emergencyStop) as Promise<boolean>;
+  },
+
+  async doctorRun(): Promise<DoctorCheck[]> {
+    return ipcRenderer.invoke(IPC.doctorRun) as Promise<DoctorCheck[]>;
   },
 };
 

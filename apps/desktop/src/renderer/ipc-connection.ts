@@ -1,6 +1,7 @@
 import type { Command, CommandResult, CoreEvent } from '@kleio/protocol';
 import type { Connection } from '@kleio/ui';
 
+import type { DoctorCheck } from '../main/doctor.js';
 import type { KleioApi } from '../preload/index.js';
 
 /**
@@ -54,6 +55,19 @@ export function createEmergencyStopBridge(api: KleioApi): {
 } {
   return {
     emergencyStop: () => api.emergencyStop(),
+  };
+}
+
+/**
+ * Stage 2d fix item 3: the renderer's doctor surface. It goes through the
+ * preload bridge to the main process, which runs the SAME checks as the CLI
+ * (`kleio doctor`). Read-only, never installs anything.
+ */
+export function createDoctorBridge(api: KleioApi): {
+  runDoctor(): Promise<DoctorCheck[]>;
+} {
+  return {
+    runDoctor: () => api.doctorRun(),
   };
 }
 

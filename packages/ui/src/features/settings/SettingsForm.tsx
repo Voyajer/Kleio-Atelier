@@ -90,6 +90,12 @@ export interface SettingsFormProps {
   onEditRule?: (id: string, input: { words?: string[]; decision?: 'always' | 'never' }) => void;
   /** Stage 2d fix item 2: delete a rule. */
   onDeleteRule?: (id: string) => void;
+  /**
+   * Stage 2d fix item 3: run the doctor system checks. Returns an array of
+   * check results. This is the SAME module the CLI uses, so the Settings page
+   * and CLI share one implementation.
+   */
+  onRunDoctor?: () => Promise<Array<{ name: string; ok: boolean; detail: string; fix?: string }>>;
   onClose: () => void;
 }
 
@@ -373,6 +379,7 @@ export function SettingsForm({
   onLoadRules,
   onEditRule,
   onDeleteRule,
+  onRunDoctor,
   onClose,
 }: SettingsFormProps): React.ReactNode {
   const [keyDraft, setKeyDraft] = useState('');
@@ -408,53 +415,17 @@ export function SettingsForm({
   const adopted = useRef<string | undefined>(undefined);
 
   /** Stage 2d item 3: doctor results (read-only system checks). */
-  interface DoctorCheck {
-    name: string;
-    ok: boolean;
-    detail?: string;
-    fix?: string;
-  }
-  const [doctorResults, setDoctorResults] = useState<DoctorCheck[] | undefined>(undefined);
+  const [doctorResults, setDoctorResults] = useState<
+    Array<{ name: string; ok: boolean; detail: string; fix?: string }> | undefined
+  >(undefined);
 
-  /** Run the read-only system checks (stage 2d item 3). */
+  /** Run the read-only system checks (stage 2d item 3) via IPC. */
   const runDoctor = (): void => {
-    const checks: DoctorCheck[] = [];
-
-    // 1. Model server reachable (using the current connection state)
-    checks.push({
-      name: 'Model server',
-      ok: probeStatus === 'reachable',
-      detail:
-        probeStatus === 'reachable'
-          ? 'Server reachable'
-          : probeStatus === 'unreachable'
-            ? 'Server not reachable'
-            : 'Not checked yet',
-      fix: probeStatus === 'reachable' ? undefined : 'Check your connection settings above',
-    });
-
-    // 2. API key stored
-    checks.push({
-      name: 'API key',
-      ok: hasApiKey,
-      detail: hasApiKey ? 'Stored in keyring' : 'No API key stored',
-      fix: hasApiKey ? undefined : 'Set an API key above if your server requires one',
-    });
-
-    // 3. Context size detected
-    checks.push({
-      name: 'Context size',
-      ok: detectedContextSize !== undefined,
-      detail:
-        detectedContextSize !== undefined
-          ? `Detected: ${detectedContextSize}`
-          : contextSizeDetectionFailed
-            ? 'Detection failed'
-            : 'Not detected',
-      fix: detectedContextSize !== undefined ? undefined : 'Enter a context size manually above',
-    });
-
-    setDoctorResults(checks);
+    if (!onRunDoctor) {
+      setDoctorResults([]);
+      return;
+    }
+    void onRunDoctor().then(setDoctorResults);
   };
 
   /**
@@ -950,9 +921,9 @@ export function SettingsForm({
             </button>
             {doctorResults && (
               <div className="doctor-results" data-testid="doctor-results">
-                {doctorResults.map((check, index) => (
+                {doctorResults.map((check) => (
                   <div
-                    key={index}
+                    key={check.name}
                     className={`doctor-check ${check.ok ? 'doctor-ok' : 'doctor-fail'}`}
                   >
                     <span className="doctor-status">{check.ok ? '✓' : '✗'}</span>

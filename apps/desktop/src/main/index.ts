@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import type { Rule } from '@kleio/core';
 import type { Command, ConnectionConfig } from '@kleio/protocol';
 
+import { runAllChecks } from './doctor.js';
 import { CoreProcess } from './core-process.js';
 import { createControlSocket, type ControlSocket } from './control-socket.js';
 import { createTray, type TrayHandle } from './tray.js';
@@ -294,6 +295,16 @@ function registerIpc(): void {
   ipcMain.handle(IPC.hasApiKey, async () => {
     const value = await getSecret(API_KEY_SECRET);
     return value !== undefined && value.length > 0;
+  });
+
+  /**
+   * Stage 2d fix item 3: run the doctor system checks.
+   * Returns an array of check results. Read-only, never installs anything.
+   * This runs the SAME checks as the CLI (`kleio doctor`), so the Settings page
+   * and CLI share one implementation.
+   */
+  ipcMain.handle(IPC.doctorRun, async () => {
+    return runAllChecks();
   });
 }
 

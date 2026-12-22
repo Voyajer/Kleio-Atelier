@@ -10,13 +10,21 @@ import type { ChatStore, ChatStoreState } from './state/chat-store.js';
 
 export interface AppProps {
   store: ChatStore;
+  /**
+   * Stage 2d fix item 3: the doctor bridge for running system checks.
+   * This is the SAME module the CLI uses, so the Settings page and CLI share
+   * one implementation.
+   */
+  doctor?: {
+    runDoctor(): Promise<Array<{ name: string; ok: boolean; detail: string; fix?: string }>>;
+  };
 }
 
 /**
  * Wires the store to the views. Stage 1 has one chat and a settings panel; the
  * docked workspace and chat list arrive in later stages.
  */
-export function App({ store }: AppProps): React.ReactNode {
+export function App({ store, doctor }: AppProps): React.ReactNode {
   const [state, setState] = useState<ChatStoreState>(() => store.getState());
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [terminalOpen, setTerminalOpen] = useState(false);
@@ -111,6 +119,7 @@ export function App({ store }: AppProps): React.ReactNode {
           onLoadRules={() => void store.loadRules()}
           onEditRule={(id, input) => void store.editRule(id, input)}
           onDeleteRule={(id) => void store.deleteRule(id)}
+          onRunDoctor={doctor?.runDoctor}
           onClose={() => setSettingsOpen(false)}
         />
       )}

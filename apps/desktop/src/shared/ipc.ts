@@ -29,4 +29,9 @@ export const IPC = {
    * main-process -> core port, which never touches the renderer.
    */
   emergencyStop: 'kleio:emergency-stop',
+  /**
+   * Renderer -> main: run the doctor system checks (stage 2d fix item 3).
+   * Returns an array of check results. Read-only, never installs anything.
+   */
+  doctorRun: 'kleio:doctor-run',
 } as const;
