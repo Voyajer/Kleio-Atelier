@@ -24,6 +24,36 @@ export interface TerminalPaneProps {
   isActive: boolean;
   /** Ref to the container div, so the parent can track pane visibility. */
   ref?: React.Ref<HTMLDivElement>;
+  /**
+   * Stage 2g item 2: the terminal theme to apply. When this changes, the
+   * theme is applied to the xterm instance live.
+   */
+  theme?: {
+    fontFamily: string;
+    fontSize: number;
+    colors: {
+      background: string;
+      foreground: string;
+      cursor: string;
+      selection: string;
+      black: string;
+      red: string;
+      green: string;
+      yellow: string;
+      blue: string;
+      magenta: string;
+      cyan: string;
+      white: string;
+      brightBlack: string;
+      brightRed: string;
+      brightGreen: string;
+      brightYellow: string;
+      brightBlue: string;
+      brightMagenta: string;
+      brightCyan: string;
+      brightWhite: string;
+    };
+  };
 }
 
 /**
@@ -64,7 +94,7 @@ export interface TerminalPaneProps {
  * the Terminal class and asserts the wiring; the honest limits are recorded
  * there.
  */
-export function TerminalPane({ store, terminalId, isActive, ref }: TerminalPaneProps): React.ReactNode {
+export function TerminalPane({ store, terminalId, isActive, ref, theme }: TerminalPaneProps): React.ReactNode {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const terminalRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
@@ -88,11 +118,35 @@ export function TerminalPane({ store, terminalId, isActive, ref }: TerminalPaneP
       // kept (DESIGN.md addendum: "Keep colors in the tab").
       cursorBlink: true,
       scrollback: 5000,
-      fontFamily: 'ui-monospace, "Cascadia Mono", "Segoe UI Mono", monospace',
-      fontSize: 13,
+      fontFamily: theme?.fontFamily ?? 'ui-monospace, "Cascadia Mono", "Segoe UI Mono", monospace',
+      fontSize: theme?.fontSize ?? 13,
       // The terminal is the user's input surface: stdin is enabled so
       // keystrokes reach xterm's onData, which sends them to the core.
       disableStdin: false,
+      // Stage 2g item 2: apply the theme colors if provided.
+      ...(theme && {
+        theme: {
+          background: theme.colors.background,
+          foreground: theme.colors.foreground,
+          cursor: theme.colors.cursor,
+          black: theme.colors.black,
+          red: theme.colors.red,
+          green: theme.colors.green,
+          yellow: theme.colors.yellow,
+          blue: theme.colors.blue,
+          magenta: theme.colors.magenta,
+          cyan: theme.colors.cyan,
+          white: theme.colors.white,
+          brightBlack: theme.colors.brightBlack,
+          brightRed: theme.colors.brightRed,
+          brightGreen: theme.colors.brightGreen,
+          brightYellow: theme.colors.brightYellow,
+          brightBlue: theme.colors.brightBlue,
+          brightMagenta: theme.colors.brightMagenta,
+          brightCyan: theme.colors.brightCyan,
+          brightWhite: theme.colors.brightWhite,
+        },
+      }),
     });
     terminal.open(container);
 
