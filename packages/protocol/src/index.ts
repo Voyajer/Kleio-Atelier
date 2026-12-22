@@ -9,3 +9,4 @@ export * from './events.js';
 export * from './ids.js';
 export * from './messages.js';
 export * from './rpc.js';
+export * from './rule-coverage.js';
