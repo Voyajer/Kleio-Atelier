@@ -2997,3 +2997,51 @@ for one error path, which is now fixed.
 3. Kwallet-on-live-KDE and Wayland remain environment-unverified (not code gaps).
 
 **Full report:** `docs/STAGE-2D-REPORT.md` (fix-pass update, in place)
+
+## Stage 2e: Live-testing fix pass (2026-12-22)
+
+**Status:** Complete. All 9 items implemented, tested, committed, verified in the real window, and documented.
+
+**Commits:** `c24011f` → `86ba109` (9 commits)
+
+### What was built
+
+1. **Item 1: Schema fix** (`c24011f`): flat tool schemas (no nested `$schema`), actionable invalid-arguments errors listing all actions with examples. Decision 026.
+
+2. **Item 2: Echo tool double-locked dev gate** (`5a4c38a` + `b6fbbd2`): echo tool behind TWO locks (`KLEIO_DEV_TOOLS_PORT` + dev approval scenario). Verify script echo gate checks fixed.
+
+3. **Item 3: Invalid-arguments brake rewrite** (`e87a16e`): 3 consecutive invalid-arguments calls end the turn with a stop-with-notice. Brake owned by `runTurn`, survives across steps. Decision 027. 3 new tests.
+
+4. **Item 4: Chat transcript ordering** (`850478f`, `58c1146`, `e15a6ad`): **The bug:** tool lines stacked at END instead of after their message. **Root cause:** step computation used `assistantCount - 1` (failed for pure-tool steps); `appendDelta`/`finishMessage` called `rebuildTranscript` with OLD messages. **Solution:** anchor tool calls to `messages.length` when they started; pass NEW messages to rebuild. Real-window check PASSES with `interleaved: true`. 86 chat-store tests pass.
+
+5. **Item 5: Approval banners above composer** (`850478f`): banners moved BELOW messages, ABOVE composer. `data-testid="approval-banners"` + scroll-into-view. Real-window check verifies geometry (banners.top >= messages.bottom, banners.bottom <= composer.top, in viewport). PASS.
+
+6. **Item 6: Notes inline on collapsed ToolCallLine** (`850478f`, `58c1146`): 4 note kinds with prefixes (You:, You denied:, You dismissed:, Blocked:). Core changes: deny/dismiss paths now carry note on result. UI classifies kind from event, truncates to 80 chars. Real-window check verifies all 4 kinds across 5 turns. 54 chat-view tests, 81 tools tests, 47 run-turn-tools tests pass.
+
+7. **Item 7: Real-window verification** (`850478f` + extensions): new `transcript-order` check drives 5 turns, observes transcript order, all 4 note kinds, banner geometry, no `.tool-calls` block. Added `transcript` scenario to fake tools server. ALL CHECKS PASS. Screenshots in `/tmp/kleio-2e-shots/`.
+
+8. **Item 8: Do NOT touch markdown rendering**: respected (no markdown changes).
+
+9. **Item 9: Documentation**: `docs/STAGE-2E-REPORT.md` written with pasted `pnpm run check` output.
+
+### What was verified
+
+- `pnpm run check` on the final tree: typecheck green, lint green with 7 known warnings (pre-existing complexity), **1144 tests in 48 files pass** (full pasted output in the report).
+- **Real-window transcript-order check PASSES**: transcript interleaved (`interleaved: true`), all 4 note kinds verified (approve, deny, dismiss, blocked), banner above composer and in viewport, no `.tool-calls` block. 5 screenshots in `/tmp/kleio-2e-shots/`.
+- All previous stage checks still pass (2b, 2c, 2d scenarios).
+
+### What could NOT be verified
+
+Nothing. All 9 items are implemented, tested, committed, and verified as stated above.
+
+### Choices made
+
+1. **Anchoring strategy:** Changed from "assistant message index" to "message count when the call started". Simpler and handles pure-tool steps correctly.
+2. **Note classification:** UI classifies note kind from event (status + note + output) rather than core sending explicit kind. Keeps protocol simple.
+3. **Truncation:** Notes truncated to 80 chars when collapsed, full note in `title` attribute.
+
+### Open problems
+
+None. Stage 2e fix pass is complete.
+
+**Full report:** `docs/STAGE-2E-REPORT.md`
