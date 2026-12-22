@@ -159,7 +159,10 @@ async function run() {
 
   console.log(`Temp folder: ${tempDir}`);
 
-  // Spawn the app with the temp environment
+  // Spawn the app with the temp environment. Force X11: the session env may
+  // carry XDG_SESSION_TYPE=wayland, and then Electron tries Wayland first
+  // (with the temp HOME there is no Wayland socket) and exits.
+  // `--ozone-platform=x11` + DISPLAY pin the platform.
   const app = spawn(
     'env',
     [
@@ -168,8 +171,10 @@ async function run() {
       'pnpm',
       'exec',
       'electron',
+      '--ozone-platform=x11',
       'apps/desktop/out/main/index.cjs',
       `--remote-debugging-port=${PORT}`,
+      '--no-sandbox',
     ],
     {
       cwd: REPO_ROOT,
@@ -179,6 +184,7 @@ async function run() {
         XDG_RUNTIME_DIR: tempRuntime,
         KLEIO_DATA_DIR: tempData,
         DISPLAY: process.env.DISPLAY ?? ':1',
+        XDG_SESSION_TYPE: 'x11',
       },
       stdio: 'inherit',
     },
