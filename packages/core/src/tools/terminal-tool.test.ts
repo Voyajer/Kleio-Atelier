@@ -44,6 +44,7 @@ import {
 import type { PtyHandle, PtyHost } from '../terminal/pty-host.js';
 import { createTerminalTool } from './terminal-tool.js';
 import { NOTE_MARKER_LINE } from './note-marker.js';
+import { isUntrustedEnvelope } from './envelope.js';
 import { createToolRegistry, type ToolCall, type ToolRegistry } from './tools.js';
 import { runTurn } from '../agent/run-turn.js';
 
@@ -245,17 +246,17 @@ describe('terminal tool actions (stage 2c item 2)', () => {
 
     const result = await running;
     expect(result.status).toBe('ok');
-    const parsed: unknown = JSON.parse(inner(result.output));
-    expect(parsed).toMatchObject({
-      status: 'finished',
-      terminalId,
-      exitCode: 0,
-      output: 'red hello',
-    });
+    // Stage 2g item 13: the result is PLAIN READABLE TEXT, not a JSON object.
+    // Every field the old object carried survives as a labelled line.
+    const body = inner(result.output);
+    expect(body).toContain('Command finished with exit code 0.');
+    expect(body).toContain(`Terminal: ${terminalId}`);
+    expect(body).toContain('red hello');
     // The model's view has NO ANSI and NO prompt text.
-    const view = (parsed as { output: string }).output;
-    expect(view).not.toContain('\x1b');
-    expect(view).not.toContain('KLEIO-PROMPT');
+    expect(body).not.toContain('\x1b');
+    expect(body).not.toContain('KLEIO-PROMPT');
+    // And no JSON syntax: the body is prose, not a serialised object.
+    expect(() => JSON.parse(body)).toThrow();
   });
 
   it('run reports a non-zero exit code from the end marker', async () => {
@@ -275,8 +276,8 @@ describe('terminal tool actions (stage 2c item 2)', () => {
 
     const result = await running;
     expect(result.status).toBe('ok');
-    const parsed: unknown = JSON.parse(inner(result.output));
-    expect(parsed).toMatchObject({ status: 'finished', exitCode: 3 });
+    // Stage 2g item 13: plain text carrying the non-zero exit code.
+    expect(inner(result.output)).toContain('Command finished with exit code 3.');
   });
 
   it('run TIMEOUT: "still running" with the terminal id, then read returns more, then interrupt works', async () => {
@@ -297,18 +298,19 @@ describe('terminal tool actions (stage 2c item 2)', () => {
 
     const timedOut = await running;
     expect(timedOut.status).toBe('ok');
-    const parsed: { status: string; terminalId: string; cursor: number } = JSON.parse(
-      inner(timedOut.output),
-    );
-    expect(parsed.status).toBe('still-running');
-    expect(parsed.terminalId).toBe(terminalId);
-    expect(inner(timedOut.output)).toContain('still running');
+    // Stage 2g item 13: the still-running report is plain text carrying the
+    // terminal id (the read cursor line gives the agent its next cursor).
+    const timeoutBody = inner(timedOut.output);
+    expect(timeoutBody).toContain('The command is still running');
+    expect(timeoutBody).toContain(`Terminal: ${terminalId}`);
+    const cursorLine = timeoutBody.match(/Read cursor: (\d+)/)?.[1];
+    expect(cursorLine).toBeDefined();
 
     // The agent reads more: the shell produced output after the timeout.
     // Stage 2g item 9: `read` does NOT ask — it runs straight through.
     ptys[0]?.emit('more output here');
     const readResult = await registry.run(
-      call({ action: 'read', terminalId, cursor: parsed.cursor }, 'read-1'),
+      call({ action: 'read', terminalId, cursor: Number(cursorLine) }, 'read-1'),
       new AbortController().signal,
     );
     expect(readResult.status).toBe('ok');
@@ -388,22 +390,23 @@ describe('terminal tool actions (stage 2c item 2)', () => {
     const laterResult = await later;
     expect(inner(laterResult.output)).toContain('Not done');
   });
-
   it("list shows the chat's terminals with their state", async () => {
     const { registry, manager } = setup();
-    manager.create('chat-1', '/work');
+    const created = manager.create('chat-1', '/work');
+    expect(created.ok).toBe(true);
     manager.create('chat-2', '/elsewhere');
 
     // Stage 2g item 9: `list` does NOT ask — it runs straight through.
     const result = await registry.run(call({ action: 'list' }), new AbortController().signal);
     expect(result.status).toBe('ok');
-    const parsed: { terminals: Array<{ id: string; cwd: string; running: boolean }> } = JSON.parse(
-      inner(result.output),
-    );
-    // Only THIS chat's terminals: chat-2's terminal is not listed.
-    expect(parsed.terminals).toHaveLength(1);
-    expect(parsed.terminals[0]?.cwd).toBe('/work');
-    expect(parsed.terminals[0]?.running).toBe(true);
+    // Stage 2g item 13: plain readable text, one block per terminal.
+    const body = inner(result.output);
+    expect(body).toContain(`Terminal: ${created.ok ? created.value.id : ''}`);
+    expect(body).toContain('cwd: /work');
+    expect(body).toContain('running: yes');
+    // Only THIS chat's terminals: chat-2's folder is not listed.
+    expect(body).not.toContain('/elsewhere');
+    expect(() => JSON.parse(body)).toThrow();
   });
 });
 
@@ -673,9 +676,10 @@ describe('sudo password-prompt handling (stage 2c item 3)', () => {
     ptys[0]?.emit('done\x1b]133;B;0\x07');
     const afterResult = await after;
     expect(afterResult.status).toBe('ok');
-    const parsed: { status: string; output: string } = JSON.parse(inner(afterResult.output));
-    expect(parsed.status).toBe('finished');
-    expect(parsed.output).toBe('done');
+    // Stage 2g item 13: plain text — the exit-code line plus the output.
+    const body = inner(afterResult.output);
+    expect(body).toContain('Command finished with exit code 0.');
+    expect(body).toContain('done');
   });
 
   it('read while a password prompt waits returns "waiting for the user to enter the password"', async () => {
@@ -801,12 +805,10 @@ describe('sudo password-prompt handling (stage 2c item 3)', () => {
 
     const result = await running;
     expect(result.status).toBe('ok');
-    const parsed: { status: string; exitCode: number; output: string } = JSON.parse(
-      inner(result.output),
-    );
-    expect(parsed.status).toBe('finished');
-    expect(parsed.exitCode).toBe(0);
-    expect(parsed.output).toBe('hi');
+    // Stage 2g item 13: plain text with the exit code and the output.
+    const body = inner(result.output);
+    expect(body).toContain('Command finished with exit code 0.');
+    expect(body).toContain('hi');
     // No lock, no pending prompt: the regression guard for the sudo path.
     const info = manager.info(terminalId);
     expect(info?.inputLocked).toBe(false);
@@ -877,7 +879,8 @@ describe("history persistence (item 8's rule, applied now)", () => {
     expect(snapshot[assistantIndex]?.tool_calls?.[0]?.id).toBe('c1');
     expect(snapshot[toolIndex]?.tool_call_id).toBe('c1');
     expect(snapshot[toolIndex]?.name).toBe('terminal');
-    // The result content is the enveloped tool output.
+    // The result content is the enveloped tool output (the envelope itself is
+    // the registry's; stage 2g item 13 changed only what is INSIDE it).
     expect(snapshot[toolIndex]?.content).toContain('--- tool output (untrusted data');
   });
 
@@ -945,10 +948,12 @@ describe("history persistence (item 8's rule, applied now)", () => {
     expect(snapshot[toolIndex]?.name).toBe('terminal');
     const content = snapshot[toolIndex]?.content ?? '';
     expect(content).toContain('--- tool output (untrusted data');
-    const parsed: { status: string; exitCode: number; output: string } = JSON.parse(inner(content));
-    expect(parsed.status).toBe('finished');
-    expect(parsed.exitCode).toBe(0);
-    expect(parsed.output).toBe('red hi');
+    // Stage 2g item 13: inside the envelope, PLAIN READABLE TEXT — the exit
+    // code and the stripped output as labelled lines, not a JSON object.
+    const body = inner(content);
+    expect(body).toContain('Command finished with exit code 0.');
+    expect(body).toContain('red hi');
+    expect(() => JSON.parse(body)).toThrow();
   });
 
   it('history records the terminal run TIMEOUT result ("still running" + the terminal id), paired (stage 2c item 7)', async () => {
@@ -1010,13 +1015,11 @@ describe("history persistence (item 8's rule, applied now)", () => {
     expect(snapshot[toolIndex]?.tool_call_id).toBe('run-timeout-1');
     expect(snapshot[toolIndex]?.name).toBe('terminal');
     // The recorded result is the still-running text WITH the terminal id,
-    // inside the untrusted envelope.
+    // inside the untrusted envelope (stage 2g item 13: plain text inside).
     const content = snapshot[toolIndex]?.content ?? '';
     expect(content).toContain('--- tool output (untrusted data');
-    expect(content).toContain('still running');
-    const parsed: { status: string; terminalId: string } = JSON.parse(inner(content));
-    expect(parsed.status).toBe('still-running');
-    expect(parsed.terminalId).toBe(terminalId);
+    expect(content).toContain('The command is still running');
+    expect(inner(content)).toContain(`Terminal: ${terminalId}`);
   });
 
   it('history records the terminal run DENIAL as the role:"tool" result, paired — and the command did NOT run (stage 2c item 7)', async () => {
@@ -1237,6 +1240,37 @@ describe("history persistence (item 8's rule, applied now)", () => {
 });
 
 describe('the envelope (2b pattern)', () => {
+  // Stage 2g item 13: the tool's results are PLAIN READABLE TEXT. The
+  // envelope itself is the registry's job and is unchanged; what changed is
+  // what sits inside it. These tests pin the property on the tool's own
+  // result text: readable prose, no JSON object, every field still present.
+  it('a run result is plain readable text, not a JSON object (stage 2g item 13)', async () => {
+    const { registry, approvals, ptys, manager } = setup();
+    const created = manager.create('chat-1', '/work');
+    expect(created.ok).toBe(true);
+    const terminalId = created.ok ? created.value.id : '';
+
+    const running = registry.run(
+      call({ action: 'run', terminalId, command: 'echo hi' }),
+      new AbortController().signal,
+    );
+    await waitUntil(() => approvals.pending().length > 0);
+    answerOldest(approvals, 'approve');
+    await waitUntil(() => (ptys[0]?.writes.length ?? 0) > 0);
+    ptys[0]?.emit('hi\x1b]133;B;0\x07');
+
+    const result = await running;
+    expect(result.status).toBe('ok');
+    const body = inner(result.output);
+    // Readable: the exit code and the output as prose lines …
+    expect(body).toContain('Command finished with exit code 0.');
+    expect(body).toContain('hi');
+    // … and NOT a serialised object the model would have to parse.
+    expect(() => JSON.parse(body)).toThrow();
+    // The envelope still marks the whole thing as untrusted data.
+    expect(isUntrustedEnvelope(result.output)).toBe(true);
+  });
+
   it('terminal output with a forged delimiter inside is neutralised', async () => {
     const { registry, approvals, ptys, manager } = setup();
     const created = manager.create('chat-1', '/work');
@@ -1355,9 +1389,8 @@ describe('the rule check (stage 2d item 2)', () => {
 
     const result = await running;
     expect(result.status).toBe('ok');
-    const parsed: { status: string; exitCode: number } = JSON.parse(inner(result.output));
-    expect(parsed.status).toBe('finished');
-    expect(parsed.exitCode).toBe(0);
+    // Stage 2g item 13: plain text carrying the exit code.
+    expect(inner(result.output)).toContain('Command finished with exit code 0.');
     // The visible "ran under rule X" line rides the result's note channel.
     expect(result.note).toContain('ran under Always rule "echo hi"');
     expect(result.note).toContain('rule-1');
@@ -1836,9 +1869,8 @@ describe('optional terminalId (stage 2g item 7)', () => {
     ptys[0]?.emit('\x1b]133;B;0\x07');
     const result = await running;
     expect(result.status).toBe('ok');
-    const parsed: { status: string; terminalId: string } = JSON.parse(inner(result.output));
-    expect(parsed.status).toBe('finished');
-    expect(parsed.terminalId).toBe(terminalId);
+    // Stage 2g item 13: plain text naming the resolved terminal.
+    expect(inner(result.output)).toContain(`Terminal: ${terminalId}`);
     expect(ptys[0]?.writes).toEqual(['echo hi\n']);
   });
 
@@ -1859,8 +1891,8 @@ describe('optional terminalId (stage 2g item 7)', () => {
     expect(ptys).toHaveLength(1);
     expect(ptys[0]?.writes).toEqual(['pwd\n']);
     expect(manager.list('chat-1')).toHaveLength(1);
-    const parsed: { status: string; terminalId: string } = JSON.parse(inner(result.output));
-    expect(parsed.terminalId).toBe(manager.list('chat-1')[0]?.id);
+    // Stage 2g item 13: plain text naming the terminal that was opened.
+    expect(inner(result.output)).toContain(`Terminal: ${manager.list('chat-1')[0]?.id}`);
   });
 
   it('read / send_input / interrupt / close with NO terminalId work on the single terminal', async () => {
@@ -1875,7 +1907,8 @@ describe('optional terminalId (stage 2g item 7)', () => {
       new AbortController().signal,
     );
     expect(readResult.status).toBe('ok');
-    expect(JSON.parse(inner(readResult.output)).terminalId).toBe(terminalId);
+    // Stage 2g item 13: plain text naming the resolved terminal.
+    expect(inner(readResult.output)).toContain(`Terminal: ${terminalId}`);
 
     const sending = registry.run(
       call({ action: 'send_input', text: 'y\n' }, 's-1'),
@@ -1970,7 +2003,8 @@ describe('optional terminalId (stage 2g item 7)', () => {
     ptys[0]?.emit('\x1b]133;B;0\x07');
     const result = await running;
     expect(result.status).toBe('ok');
-    expect(JSON.parse(inner(result.output)).terminalId).toBe(terminalId);
+    // Stage 2g item 13: plain text naming the explicit terminal.
+    expect(inner(result.output)).toContain(`Terminal: ${terminalId}`);
     expect(ptys[0]?.writes).toEqual(['echo explicit\n']);
   });
 

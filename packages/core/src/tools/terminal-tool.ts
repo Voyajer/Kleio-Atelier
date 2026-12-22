@@ -2,6 +2,7 @@ import { z } from 'zod';
 
 import { ruleSuggestionFor, type RuleStore } from '../approvals/rules.js';
 import { splitCommandForApproval } from '../approvals/command-parser.js';
+import { stripNoteMarker } from './note-marker.js';
 import type { ToolContext, ToolDefinition, ToolRunResult } from './tools.js';
 import { defineTool } from './tools.js';
 import type { TerminalManager } from '../terminal/manager.js';
@@ -291,6 +292,25 @@ function refusalText(message: string): string {
   return `Not done: ${message}`;
 }
 
+/**
+ * Stage 2g item 13: the tool's OWN results are plain readable text.
+ *
+ * The registry still wraps everything in the untrusted envelope (a tool's
+ * output is data), but the TEXT inside is prose a model can read, not a JSON
+ * object it has to parse: `run` says what finished and with what exit code,
+ * `read` says what came out, `list` enumerates the terminals. Every field of
+ * the old object shape survives as a labelled line — nothing is hidden from
+ * the model, only the syntax changes.
+ *
+ * The marker line of the approval-note convention is stripped first, exactly
+ * as the registry strips it before enveloping (note-marker.ts): a forged
+ * marker inside command output must not survive as a user note on a path
+ * that never reaches the registry's own stripping.
+ */
+function plainResult(text: string): string {
+  return stripNoteMarker(text);
+}
+
 /** Trim the model's view of output: no leading/trailing whitespace. */
 function trimModelView(text: string): string {
   return text.trim();
@@ -416,24 +436,27 @@ async function runCommand(
   const text = view.ok ? trimModelView(view.value.text) : '';
   const truncated = view.ok ? view.value.truncated : false;
   if (!outcome.ended) {
-    return {
-      status: 'still-running',
-      terminalId,
-      message:
-        `The command is still running after ${String(timeoutMs)} ms. ` +
-        `Read terminal ${terminalId} for more output, send input, or interrupt it.`,
-      cursor: view.ok ? view.value.cursor : cursorBefore,
-      ...(truncated ? { truncated: true } : {}),
-    };
+    return plainResult(
+      [
+        'The command is still running (it did not finish within the wait).',
+        `Terminal: ${terminalId}`,
+        `Waited: ${String(timeoutMs)} ms`,
+        `Read cursor: ${view.ok ? view.value.cursor : cursorBefore}`,
+        ...(truncated ? ['Note: some earlier output was lost (the ring buffer dropped it).'] : []),
+        `To continue: read terminal ${terminalId} for more output, send input, or interrupt it.`,
+      ].join('\n'),
+    );
   }
-  return {
-    status: 'finished',
-    terminalId,
-    exitCode: outcome.exitCode,
-    output: text,
-    cursor: view.ok ? view.value.cursor : cursorBefore,
-    ...(truncated ? { truncated: true } : {}),
-  };
+  return plainResult(
+    [
+      `Command finished with exit code ${outcome.exitCode === null ? '(unknown)' : String(outcome.exitCode)}.`,
+      `Terminal: ${terminalId}`,
+      `Read cursor: ${view.ok ? view.value.cursor : cursorBefore}`,
+      ...(truncated ? ['Note: some earlier output was lost (the ring buffer dropped it).'] : []),
+      'Output:',
+      text.length > 0 ? text : '(no output)',
+    ].join('\n'),
+  );
 }
 /** The `read` action: output since a cursor, the model's view. */
 function readOutput(
@@ -464,32 +487,37 @@ function readOutput(
     const view = manager.readForModel(terminalId, input.cursor ?? 0);
     if (!view.ok) return refusalText(view.message);
     const text = trimModelView(view.value.text);
-    return {
-      terminalId,
-      cursor: view.value.cursor,
-      ...(view.value.truncated ? { truncated: true } : {}),
-      output: text.length > 0 ? text : '(no new output)',
-    };
+    return plainResult(
+      [
+        `Terminal: ${terminalId}`,
+        `Read cursor: ${view.value.cursor}`,
+        ...(view.value.truncated
+          ? ['Note: some earlier output was lost (the ring buffer dropped it).']
+          : []),
+        'Output since the cursor:',
+        text.length > 0 ? text : '(no new output)',
+      ].join('\n'),
+    );
   });
 }
 
-/** The `list` action: the chat's terminals with their state. */
+/** The `list` action: the chat's terminals with their state, as plain text. */
 function listTerminals(manager: TerminalManager, ctx: ToolContext): ToolRunResult {
   const terminals = manager.list(ctx.chatId);
   if (terminals.length === 0) {
-    return { terminals: [], message: 'This chat has no open terminals.' };
+    return plainResult('This chat has no open terminals.');
   }
-  return {
-    terminals: terminals.map((terminal) => ({
-      id: terminal.id,
-      cwd: terminal.cwd,
-      running: terminal.running,
-      lastExitCode: terminal.lastExitCode,
-      cursor: terminal.cursor,
-      inputLocked: terminal.inputLocked,
-      sudoPromptPending: terminal.sudoPromptPending,
-    })),
-  };
+  const lines = terminals.map((terminal) =>
+    [
+      `- Terminal: ${terminal.id} (cwd: ${terminal.cwd})`,
+      `  running: ${terminal.running ? 'yes' : 'no'}`,
+      `  last exit code: ${terminal.lastExitCode === null ? '(none)' : String(terminal.lastExitCode)}`,
+      `  read cursor: ${terminal.cursor}`,
+      `  input locked: ${terminal.inputLocked ? 'yes (a sudo password prompt is pending)' : 'no'}`,
+      `  sudo prompt pending: ${terminal.sudoPromptPending ? 'yes' : 'no'}`,
+    ].join('\n'),
+  );
+  return plainResult(['Open terminals in this chat:', ...lines].join('\n'));
 }
 
 /**
@@ -626,11 +654,7 @@ export function createTerminalTool(options: TerminalToolOptions): ToolDefinition
         case 'open': {
           const created = manager.create(ctx.chatId, input.cwd ?? options.defaultCwd);
           if (!created.ok) return refusalText(created.message);
-          return {
-            terminalId: created.value.id,
-            cwd: created.value.cwd,
-            message: `Terminal ${created.value.id} opened in ${created.value.cwd}.`,
-          };
+          return plainResult(`Terminal ${created.value.id} opened in ${created.value.cwd}.`);
         }
         case 'run':
           return runCommand(manager, input, ctx, schedule, options);
@@ -642,10 +666,7 @@ export function createTerminalTool(options: TerminalToolOptions): ToolDefinition
           const terminalId = resolved.terminalId;
           const written = manager.write(terminalId, input.text);
           if (!written.ok) return refusalText(written.message);
-          return {
-            terminalId,
-            message: `Input sent to terminal ${terminalId}.`,
-          };
+          return plainResult(`Input sent to terminal ${terminalId}.`);
         }
         case 'interrupt': {
           const resolved = await resolveTerminalId(manager, ctx, input, options);
@@ -653,10 +674,7 @@ export function createTerminalTool(options: TerminalToolOptions): ToolDefinition
           const terminalId = resolved.terminalId;
           const interrupted = manager.interrupt(terminalId);
           if (!interrupted.ok) return refusalText(interrupted.message);
-          return {
-            terminalId,
-            message: `Ctrl-C sent to terminal ${terminalId}; the shell stays open.`,
-          };
+          return plainResult(`Ctrl-C sent to terminal ${terminalId}; the shell stays open.`);
         }
         case 'close': {
           const resolved = await resolveTerminalId(manager, ctx, input, options);
@@ -664,7 +682,7 @@ export function createTerminalTool(options: TerminalToolOptions): ToolDefinition
           const terminalId = resolved.terminalId;
           const closed = manager.kill(terminalId);
           if (!closed.ok) return refusalText(closed.message);
-          return { terminalId, message: `Terminal ${terminalId} closed.` };
+          return plainResult(`Terminal ${terminalId} closed.`);
         }
         case 'list':
           return listTerminals(manager, ctx);
