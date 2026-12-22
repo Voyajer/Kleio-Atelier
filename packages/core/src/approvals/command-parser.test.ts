@@ -7,6 +7,7 @@ import {
   isBroadPrefix,
   parseCommandLine,
   ruleMatches,
+  splitCommandForApproval,
   suggestedRuleWords,
 } from './command-parser.js';
 
@@ -395,5 +396,168 @@ describe('realistic commands parse cleanly', () => {
     const commands = parseOk('wc -l < file.txt');
     expect(commands).toHaveLength(1);
     expect(commands[0]?.words).toEqual(['wc', '-l', '<', 'file.txt']);
+  });
+});
+
+describe('stage 2g item 4: splitCommandForApproval — segment splitting', () => {
+  it('splits a simple command into one segment', () => {
+    const segments = splitCommandForApproval('ls -la');
+    expect(segments).toHaveLength(1);
+    expect(segments[0]?.text).toBe('ls -la');
+    expect(segments[0]?.words).toEqual(['ls', '-la']);
+    expect(segments[0]?.defaultRulePrefixLength).toBe(2);
+    expect(segments[0]?.unparseableReason).toBeUndefined();
+    expect(segments[0]?.isBroadPrefix).toBe(false);
+  });
+
+  it('splits cd X && find ... | head -20 into three segments', () => {
+    const segments = splitCommandForApproval('cd X && find . | head -20');
+    // The parser splits on | as well, so we get 3 segments: cd X, find ., head -20
+    expect(segments).toHaveLength(3);
+    expect(segments[0]?.text).toBe('cd X');
+    expect(segments[0]?.words).toEqual(['cd', 'X']);
+    expect(segments[1]?.text).toBe('find .');
+    expect(segments[1]?.words).toEqual(['find', '.']);
+    expect(segments[2]?.text).toBe('head -20');
+    expect(segments[2]?.words).toEqual(['head', '-20']);
+  });
+
+  it('splits ls; ls into two segments', () => {
+    const segments = splitCommandForApproval('ls; ls');
+    expect(segments).toHaveLength(2);
+    expect(segments[0]?.text).toBe('ls');
+    expect(segments[1]?.text).toBe('ls');
+  });
+
+  it('splits a || b into two segments', () => {
+    const segments = splitCommandForApproval('a || b');
+    expect(segments).toHaveLength(2);
+    expect(segments[0]?.text).toBe('a');
+    expect(segments[1]?.text).toBe('b');
+  });
+
+  it('splits a & b into two segments', () => {
+    const segments = splitCommandForApproval('a & b');
+    expect(segments).toHaveLength(2);
+    expect(segments[0]?.text).toBe('a');
+    expect(segments[1]?.text).toBe('b');
+  });
+
+  it('splits newline-separated commands', () => {
+    const segments = splitCommandForApproval('ls\nrm x\npwd');
+    expect(segments).toHaveLength(3);
+    expect(segments.map((s) => s.text)).toEqual(['ls', 'rm x', 'pwd']);
+  });
+
+  it('marks a segment unparseable when it contains $()', () => {
+    const segments = splitCommandForApproval('echo $(rm x)');
+    expect(segments).toHaveLength(1);
+    expect(segments[0]?.text).toBe('echo $(rm x)');
+    expect(segments[0]?.unparseableReason).toBe('command-substitution');
+    expect(segments[0]?.words).toBeUndefined();
+    expect(segments[0]?.defaultRulePrefixLength).toBeUndefined();
+  });
+
+  it('marks a segment unparseable when it contains backticks', () => {
+    const segments = splitCommandForApproval('echo `rm x`');
+    expect(segments).toHaveLength(1);
+    expect(segments[0]?.unparseableReason).toBe('command-substitution');
+  });
+
+  it('marks a segment unparseable when it contains <()', () => {
+    const segments = splitCommandForApproval('cat <(rm x)');
+    expect(segments).toHaveLength(1);
+    expect(segments[0]?.unparseableReason).toBe('command-substitution');
+  });
+
+  it('marks a segment unparseable when it contains a writing redirect', () => {
+    const segments = splitCommandForApproval('cat a > b');
+    expect(segments).toHaveLength(1);
+    expect(segments[0]?.unparseableReason).toBe('writing-redirect');
+  });
+
+  it('marks a segment unparseable when it contains an assignment prefix', () => {
+    const segments = splitCommandForApproval('FOO=1 rm x');
+    expect(segments).toHaveLength(1);
+    expect(segments[0]?.unparseableReason).toBe('assignment-prefix');
+  });
+
+  it('handles quoted operators correctly (quoted && is one argument)', () => {
+    const segments = splitCommandForApproval('echo "a && b"');
+    expect(segments).toHaveLength(1);
+    expect(segments[0]?.text).toBe('echo "a && b"');
+    expect(segments[0]?.words).toEqual(['echo', 'a && b']);
+  });
+
+  it('handles wrappers: sudo is stripped and recorded', () => {
+    const segments = splitCommandForApproval('sudo rm x');
+    expect(segments).toHaveLength(1);
+    expect(segments[0]?.words).toEqual(['rm', 'x']);
+  });
+
+  it('handles wrappers: bash -c parses through', () => {
+    const segments = splitCommandForApproval('bash -c "rm x"');
+    expect(segments).toHaveLength(1);
+    expect(segments[0]?.words).toEqual(['rm', 'x']);
+  });
+
+  it('handles wrappers: xargs parses through', () => {
+    const segments = splitCommandForApproval('ls | xargs rm');
+    expect(segments).toHaveLength(2);
+    expect(segments[0]?.text).toBe('ls');
+    expect(segments[1]?.text).toBe('xargs rm');
+    expect(segments[1]?.words).toEqual(['rm']);
+  });
+
+  it('handles wrappers: find -exec parses through', () => {
+    const segments = splitCommandForApproval('find . -exec rm {} ;');
+    expect(segments).toHaveLength(1);
+    expect(segments[0]?.words).toEqual(['rm']);
+  });
+
+  it('skips empty segments (e.g. trailing separator)', () => {
+    const segments = splitCommandForApproval('ls && ');
+    expect(segments).toHaveLength(1);
+    expect(segments[0]?.text).toBe('ls');
+  });
+
+  it('marks broad prefixes correctly (sudo is stripped, so the inner command is checked)', () => {
+    // sudo is stripped by the parser, so the words are ['rm', 'x'], not ['sudo', 'rm', 'x']
+    // The isBroadPrefix check is on the FIRST WORD of the words array, which is 'rm' (not broad)
+    const segments = splitCommandForApproval('sudo rm x');
+    expect(segments[0]?.words).toEqual(['rm', 'x']);
+    expect(segments[0]?.isBroadPrefix).toBe(false); // 'rm' is not a broad prefix
+  });
+  
+  it('marks broad prefixes correctly when the broad command is the inner command', () => {
+    const segments = splitCommandForApproval('sudo bash -c "echo test"');
+    // bash is stripped too, and the inner command is 'echo test'
+    expect(segments[0]?.words).toEqual(['echo', 'test']);
+    expect(segments[0]?.isBroadPrefix).toBe(false); // 'echo' is not broad
+  });
+  
+  it('marks a broad prefix when the command itself is broad', () => {
+    const segments = splitCommandForApproval('python script.py');
+    expect(segments[0]?.words).toEqual(['python', 'script.py']);
+    expect(segments[0]?.isBroadPrefix).toBe(true); // 'python' is broad
+  });
+
+  it('does not mark ordinary commands as broad', () => {
+    const segments = splitCommandForApproval('ls -la');
+    expect(segments[0]?.isBroadPrefix).toBe(false);
+  });
+
+  it('detects covering rules', () => {
+    const storedRules = [{ id: 'rule-1', words: ['ls', '-la'] }];
+    const segments = splitCommandForApproval('ls -la', storedRules);
+    expect(segments).toHaveLength(1);
+    expect(segments[0]?.coveringRule).toEqual({ id: 'rule-1', words: ['ls', '-la'] });
+  });
+
+  it('does not detect a covering rule when it does not match', () => {
+    const storedRules = [{ id: 'rule-1', words: ['pwd'] }];
+    const segments = splitCommandForApproval('ls -la', storedRules);
+    expect(segments).toHaveLength(1);
+    expect(segments[0]?.coveringRule).toBeUndefined();
   });
 });
