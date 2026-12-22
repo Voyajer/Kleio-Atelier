@@ -7,6 +7,36 @@ import { TerminalTabs } from './TerminalTabs.js';
 export interface TerminalViewProps {
   store: ChatStore;
   state: ChatStoreState;
+  /**
+   * Stage 2g item 2: the terminal theme from the settings. Applied to all
+   * terminal panes.
+   */
+  theme?: {
+    fontFamily: string;
+    fontSize: number;
+    colors: {
+      background: string;
+      foreground: string;
+      cursor: string;
+      selection: string;
+      black: string;
+      red: string;
+      green: string;
+      yellow: string;
+      blue: string;
+      magenta: string;
+      cyan: string;
+      white: string;
+      brightBlack: string;
+      brightRed: string;
+      brightGreen: string;
+      brightYellow: string;
+      brightBlue: string;
+      brightMagenta: string;
+      brightCyan: string;
+      brightWhite: string;
+    };
+  };
 }
 
 /**
@@ -31,7 +61,7 @@ export interface TerminalViewProps {
  * Renders NOTHING when the chat has no terminals — an empty workspace is the
  * honest state, not an error (the tab strip renders nothing either).
  */
-export function TerminalView({ store, state }: TerminalViewProps): React.ReactNode {
+export function TerminalView({ store, state, theme }: TerminalViewProps): React.ReactNode {
   // Track which panes have been created, so we can keep them alive
   const paneRefs = useRef<Map<string, { container: HTMLDivElement | null }>>(new Map());
 
@@ -55,6 +85,7 @@ export function TerminalView({ store, state }: TerminalViewProps): React.ReactNo
           store={store}
           terminalId={tab.terminalId}
           isActive={tab.terminalId === state.activeTerminalId}
+          theme={theme}
           ref={(container) => {
             if (container) {
               paneRefs.current.set(tab.terminalId, { container });

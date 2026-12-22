@@ -93,7 +93,13 @@ export function App({ store, doctor }: AppProps): React.ReactNode {
           onResumeApprovalTimer={(requestId) => void store.resumeApprovalTimer(requestId)}
           onAlwaysRule={(input) => void store.createRule(input)}
         />
-        {terminalOpen && <TerminalView store={store} state={state} />}
+        {terminalOpen && (
+          <TerminalView
+            store={store}
+            state={state}
+            theme={state.config?.terminalTheme}
+          />
+        )}
       </div>
       {settingsOpen && (
         <SettingsForm
