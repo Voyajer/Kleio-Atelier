@@ -182,6 +182,7 @@ export type Scenario =
   | 'deny'
   | 'stop'
   | 'term-open-run'
+  | 'term-two-open'
   | 'term-timeout'
   | 'term-interrupt'
   | 'sudo-prompt'
@@ -306,6 +307,7 @@ const SCENARIOS: Scenario[] = [
   'deny',
   'stop',
   'term-open-run',
+  'term-two-open',
   'term-timeout',
   'term-interrupt',
   'sudo-prompt',
@@ -976,6 +978,7 @@ async function streamStopScenario(
  */
 const TERMINAL_SCENARIOS: Scenario[] = [
   'term-open-run',
+  'term-two-open',
   'term-timeout',
   'term-interrupt',
   'sudo-prompt',
@@ -1127,6 +1130,19 @@ function step2cAsk(
           label: 'terminal run ask',
         };
       }
+      if (scenario === 'term-two-open') {
+        // The second open: a DIFFERENT call id, so the driver can approve both
+        // opens and observe two terminals in the workspace.
+        return {
+          frames: buildToolCallFramesFor(
+            'call-e2e-term-open-2',
+            'terminal',
+            JSON.stringify({ action: 'open' }),
+          ),
+          followUpLead: undefined,
+          label: 'terminal open (second) ask',
+        };
+      }
       if (scenario === 'term-timeout') {
         return {
           frames: buildToolCallFramesFor(
@@ -1234,6 +1250,14 @@ function step2cAsk(
         ),
         followUpLead: undefined,
         label: 'terminal run (after interrupt) ask',
+      };
+    }
+    if (scenario === 'term-two-open' && toolResultCount >= 2) {
+      // Both opens approved: the follow-up text completes the turn.
+      return {
+        frames: undefined,
+        followUpLead: 'Both terminals opened. ',
+        label: 'follow-up',
       };
     }
     // The follow-up text for every terminal scenario's last step.

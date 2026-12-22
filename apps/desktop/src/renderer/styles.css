@@ -820,6 +820,183 @@ button.danger {
 }
 
 /*
+ * Stage 2g item 1: a tool call that carries an approval is wrapped in a
+ * container that makes the approval visually attached to the call. The banner
+ * sits inside the tool-call wrapper, not in the separate `.approval-banners`
+ * area above the composer. This keeps the approval contextually tied to the
+ * tool call that triggered it.
+ */
+.tool-call-with-approval {
+  position: relative;
+}
+
+/*
+ * Stage 2g item 3: the approvals pill above the composer. It shows how many
+ * approvals are waiting and, when clicked, scrolls to the first anchored
+ * approval's card. The pill is always visible when there are pending approvals,
+ * so the user never loses track of them even when scrolled up.
+ */
+.approvals-pill {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  margin: 0 16px 12px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 13px;
+  color: var(--text);
+  transition: background 0.15s;
+}
+
+.approvals-pill:hover {
+  background: var(--panel-2);
+}
+
+.approvals-pill-count {
+  font-weight: 600;
+  color: var(--accent);
+}
+
+/*
+ * Stage 2g item 1: the per-segment rule dialog. This dialog appears when the
+ * user clicks "Always" on an approval that has segments (a compound command).
+ * It shows each segment with its words and lets the user mark each one as
+ * Skip, Always, or Never. The dialog is a modal overlay with a form inside.
+ */
+.rule-dialog {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background: rgba(0, 0, 0, 0.5);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 1000;
+}
+
+.rule-dialog-content {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 24px;
+  max-width: 600px;
+  max-height: 80vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.rule-dialog-header {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.rule-dialog-segment {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+
+.rule-dialog-segment-header {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.rule-dialog-chip {
+  display: inline-block;
+  padding: 4px 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font-family: monospace;
+  font-size: 12px;
+  color: var(--text);
+}
+
+.rule-dialog-selector {
+  display: flex;
+  gap: 12px;
+  margin-top: 4px;
+}
+
+.rule-dialog-selector label {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.rule-dialog-selector input[type="radio"] {
+  cursor: pointer;
+}
+
+.rule-dialog-outcome {
+  font-size: 13px;
+  color: var(--muted);
+  padding: 8px;
+  background: var(--bg);
+  border-radius: 4px;
+}
+
+.rule-dialog-coverage {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.rule-dialog-buttons {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+  margin-top: 8px;
+}
+
+.rule-dialog-buttons button {
+  padding: 8px 16px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--panel-2);
+  color: var(--text);
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.rule-dialog-buttons button:hover {
+  background: var(--border);
+}
+
+.rule-dialog-save {
+  border-color: var(--ok);
+  color: var(--ok);
+}
+
+.rule-dialog-save:hover {
+  background: rgba(158, 206, 106, 0.15);
+}
+
+.rule-dialog-cancel {
+  border-color: var(--muted);
+}
+
+.rule-dialog-cancel:hover {
+  background: var(--border);
+}
+
+/*
  * Stage 2c item 4 (decision 016): the terminal workspace — the tab strip plus
  * the active terminal's pane.
  *

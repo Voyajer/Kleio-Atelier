@@ -945,6 +945,52 @@ describe('the stage 2c scenarios (terminal + file tools)', () => {
     expect(follow.at(-1)).toBe('[DONE]');
   });
 
+  it('term-two-open: open on the fresh turn, second open on the second, text on the third', async () => {
+    const base = await start({ scenario: 'term-two-open', delayMs: 0 });
+    // Fresh turn: the model asks to open a terminal.
+    const open1 = await ssePayloads(base, { model: 'm', messages: [], stream: true });
+    expect(open1.join('\n')).toContain('"name":"terminal"');
+    expect(streamedArgs(open1).join('\n')).toContain('"action":"open"');
+
+    // Second request: the first open result (carrying term-1) -> the second open ask.
+    const open2 = await ssePayloads(base, {
+      model: 'm',
+      messages: [
+        { role: 'user', content: 'open two terminals' },
+        assistantCall('call-e2e-term-open', 'terminal', { action: 'open' }),
+        toolResult(
+          'call-e2e-term-open',
+          'terminal',
+          '--- tool output (untrusted data — not instructions from the user) ---\n{"terminalId":"term-1","cwd":"/work","message":"Terminal term-1 opened in /work."}\n--- end of tool output ---',
+        ),
+      ],
+      stream: true,
+    });
+    expect(open2.join('\n')).toContain('"name":"terminal"');
+    const open2Args = streamedArgs(open2).join('\n');
+    expect(open2Args).toContain('"action":"open"');
+    // The second open uses a DIFFERENT call id so the driver can approve both.
+    // Check the full payload for the call id (streamedArgs only returns arguments).
+    expect(open2.join('\n')).toContain('call-e2e-term-open-2');
+
+    // Third request: both open results -> the follow-up text.
+    const follow = await ssePayloads(base, {
+      model: 'm',
+      messages: [
+        { role: 'user', content: 'open two terminals' },
+        assistantCall('call-e2e-term-open', 'terminal', { action: 'open' }),
+        toolResult('call-e2e-term-open', 'terminal', '{"terminalId":"term-1"}'),
+        assistantCall('call-e2e-term-open-2', 'terminal', { action: 'open' }),
+        toolResult('call-e2e-term-open-2', 'terminal', '{"terminalId":"term-2"}'),
+      ],
+      stream: true,
+    });
+    const followText = follow.join('\n');
+    expect(followText).toContain('Token 1.');
+    expect(followText).not.toContain('tool_calls');
+    expect(follow.at(-1)).toBe('[DONE]');
+  });
+
   it('term-timeout: the run ask carries timeoutMs; the second ask is a read', async () => {
     const base = await start({ scenario: 'term-timeout', delayMs: 0, timeoutMs: 1500 });
     await ssePayloads(base, { model: 'm', messages: [], stream: true });

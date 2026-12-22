@@ -18,13 +18,48 @@ export interface AppProps {
   doctor?: {
     runDoctor(): Promise<Array<{ name: string; ok: boolean; detail: string; fix?: string }>>;
   };
+  /**
+   * Stage 2g item 5: the Konsole theme import surface. Reads the user's Konsole
+   * profile and colorscheme, converts them to a terminal theme. The UI only sets
+   * the DRAFT; the user must still Save to apply and persist.
+   */
+  konsoleImport?: () => Promise<{
+    ok: boolean;
+    theme?: {
+      fontFamily: string;
+      fontSize: number;
+      colors: {
+        background: string;
+        foreground: string;
+        cursor: string;
+        selection: string;
+        black: string;
+        red: string;
+        green: string;
+        yellow: string;
+        blue: string;
+        magenta: string;
+        cyan: string;
+        white: string;
+        brightBlack: string;
+        brightRed: string;
+        brightGreen: string;
+        brightYellow: string;
+        brightBlue: string;
+        brightMagenta: string;
+        brightCyan: string;
+        brightWhite: string;
+      };
+    };
+    message?: string;
+  }>;
 }
 
 /**
  * Wires the store to the views. Stage 1 has one chat and a settings panel; the
  * docked workspace and chat list arrive in later stages.
  */
-export function App({ store, doctor }: AppProps): React.ReactNode {
+export function App({ store, doctor, konsoleImport }: AppProps): React.ReactNode {
   const [state, setState] = useState<ChatStoreState>(() => store.getState());
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [terminalOpen, setTerminalOpen] = useState(false);
@@ -92,6 +127,7 @@ export function App({ store, doctor }: AppProps): React.ReactNode {
           onPauseApprovalTimer={(requestId) => void store.pauseApprovalTimer(requestId)}
           onResumeApprovalTimer={(requestId) => void store.resumeApprovalTimer(requestId)}
           onAlwaysRule={(input) => void store.createRule(input)}
+          onAlwaysSegment={(input) => void store.createRule(input)}
         />
         {terminalOpen && (
           <TerminalView store={store} state={state} theme={state.config?.terminalTheme} />
@@ -122,6 +158,8 @@ export function App({ store, doctor }: AppProps): React.ReactNode {
           onEditRule={(id, input) => void store.editRule(id, input)}
           onDeleteRule={(id) => void store.deleteRule(id)}
           onRunDoctor={doctor?.runDoctor}
+          // Stage 2g item 5: Konsole theme import.
+          onImportKonsoleTheme={konsoleImport}
           onClose={() => setSettingsOpen(false)}
         />
       )}

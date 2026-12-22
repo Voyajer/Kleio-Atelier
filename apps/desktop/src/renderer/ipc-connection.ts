@@ -71,6 +71,83 @@ export function createDoctorBridge(api: KleioApi): {
   };
 }
 
+/**
+ * Stage 2g item 5: the Konsole theme import surface. It goes through the
+ * preload bridge to the main process, which reads the user's Konsole profile
+ * and colorscheme, then converts them to a terminal theme. The UI only sets
+ * the DRAFT; the user must still Save to apply and persist.
+ */
+export function createKonsoleImportBridge(api: KleioApi): {
+  konsoleImport(): Promise<{
+    ok: boolean;
+    theme?: {
+      fontFamily: string;
+      fontSize: number;
+      colors: {
+        background: string;
+        foreground: string;
+        cursor: string;
+        selection: string;
+        black: string;
+        red: string;
+        green: string;
+        yellow: string;
+        blue: string;
+        magenta: string;
+        cyan: string;
+        white: string;
+        brightBlack: string;
+        brightRed: string;
+        brightGreen: string;
+        brightYellow: string;
+        brightBlue: string;
+        brightMagenta: string;
+        brightCyan: string;
+        brightWhite: string;
+      };
+    };
+    message?: string;
+  }>;
+} {
+  return {
+    konsoleImport: async () => {
+      const result = await api.konsoleImport();
+      // Normalize the shape: the main process returns { ok, theme?, message? }.
+      // We pass through as-is; the UI handles the optional fields.
+      return result as {
+        ok: boolean;
+        theme?: {
+          fontFamily: string;
+          fontSize: number;
+          colors: {
+            background: string;
+            foreground: string;
+            cursor: string;
+            selection: string;
+            black: string;
+            red: string;
+            green: string;
+            yellow: string;
+            blue: string;
+            magenta: string;
+            cyan: string;
+            white: string;
+            brightBlack: string;
+            brightRed: string;
+            brightGreen: string;
+            brightYellow: string;
+            brightBlue: string;
+            brightMagenta: string;
+            brightCyan: string;
+            brightWhite: string;
+          };
+        };
+        message?: string;
+      };
+    },
+  };
+}
+
 /** The API the preload script exposes. Typed here so a missing bridge is caught. */
 export function requireKleioApi(): KleioApi {
   const candidate = (globalThis as { kleio?: Partial<KleioApi> }).kleio;

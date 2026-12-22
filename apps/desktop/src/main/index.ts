@@ -3,6 +3,7 @@ import { join } from 'node:path';
 
 import {
   findKonsoleProfiles,
+  findKonsoleColorScheme,
   readKonsoleColorScheme,
   konsoleSchemeToTheme,
   parseKonsoleProfile,
@@ -340,13 +341,26 @@ function registerIpc(): void {
         return { ok: false, message: 'Profile has no ColorScheme setting' };
       }
 
-      const schemePath = profile.colorScheme;
+      // profile.colorScheme is a scheme NAME (e.g. "Breeze"), not a path.
+      // Resolve it to the actual .colorscheme file path.
+      const schemePath = findKonsoleColorScheme(profile.colorScheme);
+      if (!schemePath) {
+        return {
+          ok: false,
+          message: `Could not find colorscheme file for: ${profile.colorScheme}`,
+        };
+      }
+
       const scheme = readKonsoleColorScheme(schemePath);
       if (!scheme) {
         return { ok: false, message: `Could not read colorscheme: ${schemePath}` };
       }
 
       const theme = konsoleSchemeToTheme(scheme);
+      if (!theme) {
+        return { ok: false, message: 'Colorscheme is missing required colors' };
+      }
+
       return { ok: true, theme };
     } catch (error) {
       return { ok: false, message: error instanceof Error ? error.message : String(error) };
