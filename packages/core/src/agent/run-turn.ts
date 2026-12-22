@@ -594,7 +594,8 @@ async function runToolPhase(
       consecutiveInvalidArgs += 1;
       if (consecutiveInvalidArgs >= MAX_CONSECUTIVE_INVALID_ARGS) {
         // End the turn with a visible notice to the user
-        events.failed('invalid-arguments', `Tool "${call.name}" produced ${String(MAX_CONSECUTIVE_INVALID_ARGS)} consecutive invalid-arguments results. Ending turn to prevent infinite loop.`, false);
+        // Use 'bad-request' as the error code since it's the closest available
+        events.failed('bad-request', `Tool "${call.name}" produced ${String(MAX_CONSECUTIVE_INVALID_ARGS)} consecutive invalid-arguments results. Ending turn to prevent infinite loop.`, false);
         recordPhaseMessages(history, messages);
         return { messages, result: 'error', ran: true };
       }
