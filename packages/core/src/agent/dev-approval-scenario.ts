@@ -66,16 +66,22 @@ declare const process: { readonly env: Record<string, string | undefined> };
  */
 export interface DevToolsEnv {
   readonly KLEIO_DEV_TOOLS?: string | undefined;
+  readonly KLEIO_DEV_TOOLS_PORT?: string | undefined;
 }
 
 /**
- * The one gate. Fail closed: anything other than the literal string `"1"` is
- * off, including an unset variable. Read at CALL time from the environment
- * handed in (defaulting to the real one), never cached at module load, so a
- * test can flip it between calls and the answer is always the current one.
+ * The one gate. Fail closed: both the exact `KLEIO_DEV_TOOLS=1` value AND a
+ * positive `KLEIO_DEV_TOOLS_PORT` are required. Read at CALL time from the
+ * environment handed in (defaulting to the real one), never cached at module
+ * load, so a test can flip it between calls and the answer is always current.
  */
 export function isDevToolsEnabled(env: DevToolsEnv = process.env): boolean {
-  return env.KLEIO_DEV_TOOLS === '1';
+  if (env.KLEIO_DEV_TOOLS !== '1') return false;
+  const rawPort = env.KLEIO_DEV_TOOLS_PORT;
+  if (rawPort === undefined || rawPort.length === 0) return false;
+  if (!/^\d+$/.test(rawPort)) return false;
+  const port = Number(rawPort);
+  return Number.isSafeInteger(port) && port > 0 && port <= 65535;
 }
 
 /** What the scenario needs to emit one tool call through the real registry. */

@@ -141,16 +141,6 @@ export interface AgentServiceOptions {
    */
   tools?: ToolDefinition[];
   /**
-   * Include the echo tool in the advertised tool list (stage 2a item 8).
-   * The echo tool is a fake tool that always asks for approval, used to prove
-   * the whole approval path (request, UI, answer, timeout/defer, stop) with
-   * tests and in the real window. By default it is NOT included in production
-   * runs; set this to true only for tests and the double-locked dev scenario
-   * (decision 008). When false, the echo tool is excluded from the tool list
-   * entirely.
-   */
-  includeEchoTool?: boolean;
-  /**
    * The PTY host for the terminal manager (stage 2c item 1, decision 011).
    * The real node-pty binding lives in the desktop host (Electron's ABI);
    * the core never imports it. When absent the terminal commands refuse with
@@ -485,9 +475,9 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
   /**
    * The chat's tool registry, created on first use (stage 2b carry-over 2: the
    * REAL approvals registry is the production path). The echo tool is included
-   * only when `options.includeEchoTool` is true (tests and dev scenario); by
-   * default it is excluded from production runs. `options.tools` extends the
-   * set. Duplicate names are refused at creation, never silently replaced
+   * only when the double-locked dev-tools gate is open at request time; it is
+   * excluded from normal production runs. `options.tools` extends the set.
+   * Duplicate names are refused at creation, never silently replaced
    * (createToolRegistry's own check).
    *
    * Every tool in the registry asks before running (the stage default trust,
@@ -500,9 +490,8 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
   const toolsFor = (chatId: string): ToolRegistry => {
     const chat = chatState(chatId);
     if (chat.tools !== null) return chat.tools;
-    // The echo tool is only included when explicitly requested (tests and dev scenario)
     const definitions: ToolDefinition[] = [
-      ...(options.includeEchoTool === true ? [echoToolDefinition()] : []),
+      ...(isDevToolsEnabled(options.env) ? [echoToolDefinition()] : []),
       ...(options.tools ?? []),
     ];
     // The terminal tool (stage 2c item 2) is registered in the PRODUCTION

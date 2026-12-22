@@ -47,26 +47,37 @@ function setupRegistry(agentId = 'main') {
 }
 
 describe('the dev tools gate', () => {
-  it('is off when the variable is unset — fail closed', () => {
+  it('is off when either variable is unset — fail closed', () => {
     expect(isDevToolsEnabled({})).toBe(false);
+    expect(isDevToolsEnabled({ KLEIO_DEV_TOOLS: '1' })).toBe(false);
+    expect(isDevToolsEnabled({ KLEIO_DEV_TOOLS_PORT: '9333' })).toBe(false);
   });
 
-  it('is off for every value other than the exact "1"', () => {
+  it('is off for every KLEIO_DEV_TOOLS value other than the exact "1"', () => {
     // No inference: "true", "yes", "on", "0", "2", "" and whitespace are all off.
     for (const value of ['true', 'TRUE', 'yes', 'on', '0', '2', '', ' 1', '1 ']) {
-      expect(isDevToolsEnabled({ KLEIO_DEV_TOOLS: value })).toBe(false);
+      expect(isDevToolsEnabled({ KLEIO_DEV_TOOLS: value, KLEIO_DEV_TOOLS_PORT: '9333' })).toBe(false);
     }
   });
 
-  it('is on only for the exact "1"', () => {
-    expect(isDevToolsEnabled({ KLEIO_DEV_TOOLS: '1' })).toBe(true);
+  it('is off for every port other than a positive integer in range', () => {
+    for (const value of ['', '0', '-1', '65536', '99999', 'abc', '1.5', ' 9333', '9333 ']) {
+      expect(isDevToolsEnabled({ KLEIO_DEV_TOOLS: '1', KLEIO_DEV_TOOLS_PORT: value })).toBe(false);
+    }
+  });
+
+  it('is on only for the exact flag and a valid port', () => {
+    expect(isDevToolsEnabled({ KLEIO_DEV_TOOLS: '1', KLEIO_DEV_TOOLS_PORT: '1' })).toBe(true);
+    expect(isDevToolsEnabled({ KLEIO_DEV_TOOLS: '1', KLEIO_DEV_TOOLS_PORT: '9333' })).toBe(true);
+    expect(isDevToolsEnabled({ KLEIO_DEV_TOOLS: '1', KLEIO_DEV_TOOLS_PORT: '65535' })).toBe(true);
   });
 
   it('reads the environment at call time, not at module load', () => {
     // A mutable env proves the gate is re-read: flipping it changes the answer.
-    const env: { KLEIO_DEV_TOOLS?: string } = {};
+    const env: { KLEIO_DEV_TOOLS?: string; KLEIO_DEV_TOOLS_PORT?: string } = {};
     expect(isDevToolsEnabled(env)).toBe(false);
     env.KLEIO_DEV_TOOLS = '1';
+    env.KLEIO_DEV_TOOLS_PORT = '9333';
     expect(isDevToolsEnabled(env)).toBe(true);
     delete env.KLEIO_DEV_TOOLS;
     expect(isDevToolsEnabled(env)).toBe(false);
@@ -131,7 +142,7 @@ describe('the scenario itself', () => {
  */
 describe('the service gate', () => {
   /** A service over a real registry, with an injectable environment. */
-  function serviceWith(env: { KLEIO_DEV_TOOLS?: string }) {
+  function serviceWith(env: { KLEIO_DEV_TOOLS?: string; KLEIO_DEV_TOOLS_PORT?: string }) {
     const events: CoreEvent[] = [];
     const service = createAgentService({
       emit: (event) => events.push(event),
@@ -141,28 +152,38 @@ describe('the service gate', () => {
     return { service, events };
   }
 
-  it('refuses and emits nothing when the variable is unset', async () => {
-    const { service, events } = serviceWith({});
+  it('refuses and emits nothing when either variable is unset', async () => {
+    const cases = [
+      {},
+      { KLEIO_DEV_TOOLS: '1' },
+      { KLEIO_DEV_TOOLS_PORT: '9333' },
+    ];
 
-    const result = await service.runDevApprovalScenario('chat-1');
+    for (const env of cases) {
+      const { service, events } = serviceWith(env);
+      const result = await service.runDevApprovalScenario('chat-1');
 
-    expect(result.ok).toBe(false);
-    expect(result.ok === false ? result.code : null).toBe('bad-request');
-    // NOTHING was emitted: with no `approval-requested` there is no banner.
-    expect(events).toEqual([]);
+      expect(result.ok).toBe(false);
+      expect(result.ok === false ? result.code : null).toBe('bad-request');
+      // NOTHING was emitted: with no `approval-requested` there is no banner.
+      expect(events).toEqual([]);
+    }
   });
 
-  it('refuses for a value that is not exactly "1"', async () => {
-    const { service, events } = serviceWith({ KLEIO_DEV_TOOLS: 'true' });
-
+  it('refuses for a value that is not exactly "1" or a valid port', async () => {
+    const { service, events } = serviceWith({ KLEIO_DEV_TOOLS: 'true', KLEIO_DEV_TOOLS_PORT: '9333' });
     const result = await service.runDevApprovalScenario('chat-1');
-
     expect(result.ok).toBe(false);
     expect(events).toEqual([]);
+
+    const badPort = serviceWith({ KLEIO_DEV_TOOLS: '1', KLEIO_DEV_TOOLS_PORT: '0' });
+    const badPortResult = await badPort.service.runDevApprovalScenario('chat-1');
+    expect(badPortResult.ok).toBe(false);
+    expect(badPort.events).toEqual([]);
   });
 
-  it('emits approval-requested when the gate is open', async () => {
-    const { service, events } = serviceWith({ KLEIO_DEV_TOOLS: '1' });
+  it('emits approval-requested when the double-locked gate is open', async () => {
+    const { service, events } = serviceWith({ KLEIO_DEV_TOOLS: '1', KLEIO_DEV_TOOLS_PORT: '9333' });
 
     const result = await service.runDevApprovalScenario('chat-1');
 
@@ -185,15 +206,15 @@ describe('the service gate', () => {
     expect(answered).toHaveLength(0);
   });
 
-  it('the gate is not reachable through any command', async () => {
-    // Even with the gate OPEN, no command produces an approval request: the
+  it('the scenario gate is not reachable through any command', async () => {
+    // Even with the gate OPEN, no command triggers the no-model scenario: the
     // scenario is a separate dev action, not a command handler. A normal run
     // therefore cannot reach it by sending messages. A fake model answers the
     // turn so the test does not reach for the network.
     const events: CoreEvent[] = [];
     const service = createAgentService({
       emit: (event) => events.push(event),
-      env: { KLEIO_DEV_TOOLS: '1' },
+      env: { KLEIO_DEV_TOOLS: '1', KLEIO_DEV_TOOLS_PORT: '9333' },
       agentId: 'main',
       createClient: () => createFakeModel({ textChunks: ['ok'] }),
     });

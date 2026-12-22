@@ -158,7 +158,9 @@ if (inboundPort) {
  * listens, so a normal run has no way in at all. `KLEIO_DEV_TOOLS=1` is the
  * gate the service enforces; without it the endpoint answers a refusal and
  * emits nothing. Neither is a command, a UI control or a settings value, and
- * the renderer cannot reach either.
+ * the renderer cannot reach either. The same two values also control whether
+ * the echo tool is advertised to a model request (item 2 of the live-testing
+ * fix pass): the gate is read at request time, never frozen at startup.
  *
  * What it does: emits ONE echo tool call through the REAL approvals registry,
  * so `approval-requested` reaches the real UI banner. The request stays
@@ -170,7 +172,7 @@ const DEV_SCENARIO_PORT = Number(process.env.KLEIO_DEV_TOOLS_PORT ?? 0);
 function startDevScenarioEndpoint(): void {
   // Fail closed: no port, no listener. The gate in the service is the second
   // lock — both must be open before a single event can be emitted.
-  if (!Number.isFinite(DEV_SCENARIO_PORT) || DEV_SCENARIO_PORT <= 0) return;
+  if (!Number.isInteger(DEV_SCENARIO_PORT) || DEV_SCENARIO_PORT <= 0 || DEV_SCENARIO_PORT > 65535) return;
   void import('node:http').then(({ createServer }) => {
     const server = createServer((request, response) => {
       if (request.method !== 'POST' || request.url !== '/dev-approval-scenario') {

@@ -1180,7 +1180,7 @@ describe('emergency stop (stage 2a item 2)', () => {
     const service = createAgentService({
       emit: (event) => events.push(event),
       createClient: () => createFakeModel(),
-      env: { KLEIO_DEV_TOOLS: '1' },
+      env: { KLEIO_DEV_TOOLS: '1', KLEIO_DEV_TOOLS_PORT: '9333' },
       agentId: 'main',
     });
 
@@ -1269,7 +1269,7 @@ describe('one per-chat seq counter across turn and approval events (stage 2b ite
     const service = createAgentService({
       emit: (event) => events.push(event),
       createClient: () => createFakeModel({ textChunks: ['ok'] }),
-      env: { KLEIO_DEV_TOOLS: '1' },
+      env: { KLEIO_DEV_TOOLS: '1', KLEIO_DEV_TOOLS_PORT: '9333' },
       agentId: 'main',
     });
 
@@ -1305,7 +1305,7 @@ describe('one per-chat seq counter across turn and approval events (stage 2b ite
     const service = createAgentService({
       emit: (event) => events.push(event),
       createClient: () => createFakeModel(),
-      env: { KLEIO_DEV_TOOLS: '1' },
+      env: { KLEIO_DEV_TOOLS: '1', KLEIO_DEV_TOOLS_PORT: '9333' },
       agentId: 'main',
     });
 
@@ -1340,7 +1340,7 @@ describe('the approval deadline comes from settings (stage 2a gap 4)', () => {
     const service = createAgentService({
       emit: (event) => events.push(event),
       createClient: () => createFakeModel(),
-      env: { KLEIO_DEV_TOOLS: '1' },
+      env: { KLEIO_DEV_TOOLS: '1', KLEIO_DEV_TOOLS_PORT: '9333' },
       agentId: 'main',
     });
     return { service, events };
@@ -1550,7 +1550,23 @@ describe('the production tool path (stage 2b carry-over 2 and 3)', () => {
     expect(answered.ok).toBe(true);
   }
 
-  it('the echo tool is advertised and a turn can ask for it', async () => {
+  it('does not advertise echo when the dev-tools gate is closed', async () => {
+    const events: CoreEvent[] = [];
+    const client = createFakeModel({ textChunks: ['No tools needed.'] });
+    const service = createAgentService({
+      emit: (event) => events.push(event),
+      createClient: () => client,
+      agentId: 'main',
+      env: {},
+    });
+    await service.handle({ ...base, type: 'set-connection', config: CONFIG });
+    await service.handle({ ...base, type: 'send-message', text: 'hello' });
+
+    expect(client.requests[0]?.tools ?? []).toEqual([]);
+    expect(events).not.toContainEqual(expect.objectContaining({ type: 'approval-requested' }));
+  });
+
+  it('advertises echo when the double-locked dev-tools gate is open and a turn can ask for it', async () => {
     const events: CoreEvent[] = [];
     const client = createFakeModel({
       steps: [{ toolCalls: [ECHO_CALL] }, { textChunks: ['The tool echoed it.'] }],
@@ -1559,7 +1575,7 @@ describe('the production tool path (stage 2b carry-over 2 and 3)', () => {
       emit: (event) => events.push(event),
       createClient: () => client,
       agentId: 'main',
-      includeEchoTool: true, // Explicitly include for this test
+      env: { KLEIO_DEV_TOOLS: '1', KLEIO_DEV_TOOLS_PORT: '9333' },
     });
     await service.handle({ ...base, type: 'set-connection', config: CONFIG });
 
@@ -1596,7 +1612,7 @@ describe('the production tool path (stage 2b carry-over 2 and 3)', () => {
       emit: (event) => events.push(event),
       createClient: () => client,
       agentId: 'main',
-      includeEchoTool: true, // Explicitly include for this test
+      env: { KLEIO_DEV_TOOLS: '1', KLEIO_DEV_TOOLS_PORT: '9333' },
     });
     await service.handle({ ...base, type: 'set-connection', config: CONFIG });
 
@@ -1635,7 +1651,7 @@ describe('the production tool path (stage 2b carry-over 2 and 3)', () => {
       emit: (event) => events.push(event),
       createClient: () => client,
       agentId: 'main',
-      includeEchoTool: true, // Explicitly include for this test
+      env: { KLEIO_DEV_TOOLS: '1', KLEIO_DEV_TOOLS_PORT: '9333' },
     });
     await service.handle({ ...base, type: 'set-connection', config: CONFIG });
 
