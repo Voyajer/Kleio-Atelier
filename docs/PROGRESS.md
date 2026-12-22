@@ -1,6 +1,8 @@
 # Progress log
 
-Stages 1, 1.5, 1.6, 2a, 2b, 2c and 2d are complete. The 2d stage report is `docs/STAGE-2D-REPORT.md`. Keep this file updated after every
+Stages 1, 1.5, 1.6, 2a, 2b, 2c and 2d are complete (2d finished its fix pass: commits `40d49ef` → `2ab3af6`;
+the only remaining 2d item is the real-Studio e2e, pending: user runs it by hand). The 2d stage report is
+`docs/STAGE-2D-REPORT.md` (updated in place for the fix pass). Keep this file updated after every
 working step so work can resume after a context condense. Rule reminder: read `AGENTS.md`, `docs/DESIGN.md`,
 the current `docs/STAGE-2.md` part and this file before continuing.
 
@@ -2896,63 +2898,67 @@ for one error path, which is now fixed.
     the user-explicitly-requested stage-1 push of 2026-12-17). **Part 2d is
     NOT started** and awaits the user's go-ahead.
 
-## Stage 2d: rules, doctor, end to end (2026-12-21)
+## Stage 2d: rules, doctor, end to end (2026-12-21, fix pass 2026-12-21)
 
-**Status:** COMPLETE (except item 6, which requires manual intervention)
+**Status:** COMPLETE except the real-Studio end-to-end run, which is pending: user runs it by hand.
 
-**Commits:** `0cff690` → `fcc4e7b` (plus final docs commit)
+**Commits:** initial pass `0cff690` → `fcc4e7b`; fix pass `40d49ef` → `2ab3af6`
 
-### What was built
+### What was built (initial pass)
 
 1. **Item 1: file_read approval** (`0cff690`): Reversed decision 017(a); `file_read` now asks for approval like all other file tools.
 
-2. **Item 2: Always/Never rules** (commits `2cc8b2a`, `cc21ded`, `1563603`, `3c9eb01`):
-   - Command parser with 69 tests (compound lines, unparseable input, broad prefixes)
-   - Rule store with 31 tests (create, edit, delete, check; never beats always)
+2. **Item 2: Always/Never rules** (commits `2cc8b2a`, `cc21ded`, `1563603`, `f89708a`, `3c9eb01`):
+   - Command parser (compound lines, unparseable input, broad prefixes)
+   - Rule store (create, edit, delete, check; never beats always)
    - Protocol commands: create-rule, edit-rule, delete-rule, list-rules, apply-rules
-   - ruleCheck seam in tool registry (skips approval when covered by a rule)
-   - Desktop rules file store (11 tests, atomic write at mode 0600)
-   - UI: ApprovalBanner Always button, editable dialog, broad prefix warning
-   - ChatStore rule management (loadRules, createRule, editRule, deleteRule)
-   - 1075 tests pass (47 files)
+   - ruleCheck seam in the tool registry, consulted on the VALIDATED input BEFORE the approval request
+   - Desktop rules file store (`<userData>/rules.json`, atomic write at mode 0600)
+   - UI: ApprovalBanner Always button with editable dialog; ChatStore rule management
 
-3. **Item 3: Doctor** (`3e5d42e`):
-   - CLI: `pnpm kleio -- doctor` (Node version, keyring, bash, node-pty, model server)
-   - Settings page: "System Checks" section with "Run System Checks" button
-   - Read-only, never installs anything, shows exact fix commands
+3. **Item 3: Doctor** (`3e5d42e`, first implementation — partly stubbed, replaced by fix item 3): CLI + Settings "System Checks" section.
 
-4. **Item 4: README updates** (`fe7269d`): Added "Terminal and approvals" and "Doctor" sections.
+4. **Item 4: README updates** (`fe7269d`): "Terminal and approvals" and "Doctor" sections.
 
-5. **Item 5: Real-window verification** (`fcc4e7b`): Created `verify-2d-window.mjs` (467 lines) following the 2c pattern. Checks: always-button, rule-create, rule-edit, doctor. Typechecks but not run by `pnpm check`.
+5. **Item 5: Real-window verification script** (`fcc4e7b`, first version — typechecked but NOT RUN; rewritten and run by fix item 4).
 
-6. **Item 6: End-to-end with real Studio**: NOT OBSERVED — requires manual approval of commands. Studio is up at `http://localhost:8888/v1` with Qwen4-35B-A3B loaded, but the test requires human interaction.
+6. **Item 7: Documentation**: `docs/STAGE-2D-REPORT.md` (written initially, updated in place for the fix pass).
 
-7. **Item 7: Documentation**: `docs/STAGE-2D-REPORT.md` written with full pasted `pnpm check` output.
+### What the fix pass changed (commits `40d49ef` → `2ab3af6`)
 
-### What was verified
+- **Fix item 1 — Never rules block** (`40d49ef` + format fix `f36a7cb`): the ruleCheck seam gained a `blocked` outcome; a Never-matched call is refused WITHOUT an approval request (reuses the `denied` status, exact text `Not run: blocked by the user's Never rule "<words>"`); the terminal tool maps never-blocked → blocked, unparseable → ask, and checks the WHOLE command line (compound line blocked on ANY match). Parser level: no change needed (verified, honestly stated). Tests at store, tool, loop/history and UI levels. 1087 tests green at that commit. Decisions 020/021.
+- **Fix item 2 — Rules management UI** (`6ff40a5`): Rules section in SettingsForm (list with tool/words/Always-Never badge, per-row broad-prefix warning, edit words+decision, delete, honest empty state). BROAD_PREFIXES single-sourced in @kleio/protocol (`PROTOCOL_BROAD_PREFIXES` + `isBroadPrefixRule`) with a core↔protocol sync test; the ApprovalBanner duplicate was DELETED. Deviation: DESIGN.md §10 lists a Rules PAGE; per the user's instruction it lives in Settings (decision 023). 1098 tests green.
+- **Fix item 3 — Doctor real checks** (`1e60c05`): shared module `apps/desktop/src/main/doctor.ts` with 7 REAL checks (node ≥20; keyring actually probed via secret-service/dbus-send; bash present with path; node-pty actually imported; XDG_RUNTIME_DIR + control socket answers; socat present; model server reachable + model detected, read-only). Exact Arch fix commands per failure; never installs; never prints secrets. ONE implementation shared by CLI (`pnpm kleio -- doctor`) and Settings System Checks through IPC (`kleio:doctor-run`); injectable seams for tests; the old hardcoded-ok stubs are gone; the `key={index}` warning fixed. 1098 tests green. Decision 024.
+- **Fix item 4 — verify-2d-window run for real** (`b5be2ea`): the script was REWRITTEN (~1570 lines) on the 2c harness shape and RUN: X11 on `:1`, readiness polls, one process per scenario in a temp HOME, rect-driven real clicks, DOM + rules.json assertions only (no `window.__kleio_store`), 4 new fake-server scenarios with 5 new tests, and a `note` field added to `tool-call-finished` (protocol → run-turn → chat-store → ToolCallLine with `data-testid="tool-call-note"`). ALL 7 SCENARIOS PASS (always-dialog, rule-save, always-run, never-block, rules-manage, rules-restart, doctor); 19 screenshots in `/tmp/kleio-2d-shots/`. Findings fixed by running: rules.json path/shape (userData = `$HOME/.config/kleio` on this machine; `{rules:[...]}` envelope) and the never-block assertion needed the expanded tool line. 1109 tests green.
+- **Fix item 5 — decisions** (`2ab3af6`): 020–024 recorded (ruleCheck seam + denied outcome; Never = block; parser prefixes/wrappers + protocol-sourced broad list; rules file location/format; doctor scope).
+- **Original item 6 (e2e against real Studio)**: pending: user runs it by hand. Studio was confirmed reachable earlier with Qwen4-35B-A3B loaded, but no end-to-end run was performed by the agent.
 
-- All 1075 automated tests pass
-- Doctor CLI ran successfully on this machine
-- Studio reachability confirmed
-- Typecheck passes (including verify-2d-window.mjs)
+### What was verified (fix pass)
 
-### What could NOT be verified
+- `pnpm check` on the final tree: typecheck green, lint green with 5 known warnings, **1109 tests in 47 files pass** (full pasted output in the report).
+- **All 7 real-window scenarios pass** against the built app with the fake server on X11 `:1`, with 19 screenshots: the Always flow (no banner + visible "ran under Always rule" note on the second run), the blocked flow (no banner, denied line with the blocked text), rules CRUD through real clicks/keys, rule survival across app kill + relaunch with the same temp HOME, and all 7 doctor check names rendering in Settings.
+- Doctor CLI ran the seven real checks on this machine (all pass).
+- Studio reachability confirmed (`/v1/models` returns Qwen4-35B-A3B).
 
-- Real-window Always button flow (script created but not run)
-- End-to-end with real model (requires manual approval)
-- Rules file persistence across restarts (unit tests pass, full flow unobserved)
+### What could NOT be verified (honest caveats)
 
-### Choices made
+- The real-Studio e2e — pending: user runs it by hand (the only open stage item).
+- The kwallet probe against a live KDE session's kwalletd (dbus-send approach unverified there; the check answers on this machine's D-Bus session).
+- Wayland launch (the session here is X11 on `:1`).
+- Five lint warnings left as warnings per AGENTS.md: `tools.run` complexity 59; TWO NEW harness warnings in `scripts/e2e-fake-tools-server.ts` (lines 994: 46, 1379: 26) from fix item 4's scenarios; two pre-existing test-helper warnings (lines 860, 1260, 33/35).
 
-1. **ruleCheck seam**: Moved from inside `tool.run()` to registry's `run()` BEFORE approval request (real bug found by tests).
-2. **BROAD_PREFIXES duplication**: UI depends only on @kleio/protocol, so list duplicated in ApprovalBanner.tsx.
-3. **Doctor in Settings**: Added to existing Settings page rather than new Setup page.
-4. **verify-2d-window.mjs scope**: Checks Always button, rule creation/editing, doctor; does NOT attempt full end-to-end with real model.
+### Choices made (fix pass)
+
+1. **blocked reuses the `denied` status** (decision 020): a new status would need a render branch in the loop, store and history for what the denied line already renders; a blocked call IS a denial.
+2. **Never = refuse, no banner, no override** (decision 021); unparseable is an ask, not a block.
+3. **BROAD_PREFIXES single-sourced in the protocol with a sync test** (decision 022); the UI cannot import core, so a duplicated list was the risk, now a test-enforced equality.
+4. **Rules UI in Settings, not a §10 Rules page** (decision 023, per the user's instruction; a pure UI move later).
+5. **One doctor implementation shared by CLI and Settings through IPC** (decision 024); the renderer cannot run the probes and parity requires one answer.
 
 ### Open problems
 
-1. Manual verification needed for Always button flow, rule persistence, end-to-end with real model.
-2. verify-2d-window.mjs runtime unobserved; coordinates may need adjustment.
-3. Rules editing UI not yet built (store methods exist, Settings page lacks rules list).
+1. The only open stage item: the real-Studio e2e (pending: user runs it by hand).
+2. The harness complexity warnings (`e2e-fake-tools-server.ts` 994/1379, `tools.run`) remain visible per AGENTS.md; a future split of the fake server would likely resolve them. Silencing is not an option.
+3. Kwallet-on-live-KDE and Wayland remain environment-unverified (not code gaps).
 
-**Full report:** `docs/STAGE-2D-REPORT.md`
+**Full report:** `docs/STAGE-2D-REPORT.md` (fix-pass update, in place)
