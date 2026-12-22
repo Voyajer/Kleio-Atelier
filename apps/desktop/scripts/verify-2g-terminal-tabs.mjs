@@ -228,10 +228,7 @@ async function run() {
     console.log(`  Terminal view rendered: ${terminalViewExists}`);
 
     // Step 3: Check if we have terminals (the agent may have opened some)
-    const terminalCount = await evaluate(
-      send,
-      `document.querySelectorAll('.terminal-tab').length`,
-    );
+    const terminalCount = await evaluate(send, `document.querySelectorAll('.terminal-tab').length`);
     console.log(`  Terminals found: ${terminalCount}`);
 
     if (terminalCount < 2) {
@@ -278,10 +275,7 @@ async function run() {
 
     // Step 7: Verify the fix - check that panes are kept alive
     console.log('\nStep 7: Verifying persistent panes');
-    const paneCount = await evaluate(
-      send,
-      `document.querySelectorAll('.terminal-pane').length`,
-    );
+    const paneCount = await evaluate(send, `document.querySelectorAll('.terminal-pane').length`);
     console.log(`  Panes rendered: ${paneCount}`);
     console.log(`  This should equal the number of terminals (not just 1)`);
 

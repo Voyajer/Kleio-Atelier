@@ -94,11 +94,7 @@ export function App({ store, doctor }: AppProps): React.ReactNode {
           onAlwaysRule={(input) => void store.createRule(input)}
         />
         {terminalOpen && (
-          <TerminalView
-            store={store}
-            state={state}
-            theme={state.config?.terminalTheme}
-          />
+          <TerminalView store={store} state={state} theme={state.config?.terminalTheme} />
         )}
       </div>
       {settingsOpen && (

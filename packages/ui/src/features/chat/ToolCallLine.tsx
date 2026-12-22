@@ -98,9 +98,18 @@ export function ToolCallLine({
   // the agent's claim, a note field, the countdown, and Approve/Deny/Defer/Always
   // buttons. When the approval resolves, the card collapses back to a normal
   // tool line with the note.
-  if (approval && onAnswerApproval && onUpdateApprovalNote && onPauseApprovalTimer && onResumeApprovalTimer) {
+  if (
+    approval &&
+    onAnswerApproval &&
+    onUpdateApprovalNote &&
+    onPauseApprovalTimer &&
+    onResumeApprovalTimer
+  ) {
     return (
-      <div className={`tool-call tool-call-${call.status} tool-call-with-approval`} data-testid="tool-call-line">
+      <div
+        className={`tool-call tool-call-${call.status} tool-call-with-approval`}
+        data-testid="tool-call-line"
+      >
         <ApprovalBanner
           approval={approval}
           onAnswer={(decision) => onAnswerApproval(approval.requestId, decision, approval.note)}

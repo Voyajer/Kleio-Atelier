@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 
 import type { ChatStoreState, UiMessage } from '../../state/chat-store.js';
+import { ApprovalBanner } from './ApprovalBanner.js';
 import { ToolCallLine } from './ToolCallLine.js';
 
 export interface ChatViewProps {
@@ -317,9 +318,9 @@ export function ChatView({
             <ToolCallLine
               key={entry.call.key}
               call={entry.call}
-              approval={
-                state.pendingApprovals.find((approval) => approval.toolCallKey === String(entry.call.key))
-              }
+              approval={state.pendingApprovals.find(
+                (approval) => approval.toolCallKey === String(entry.call.key),
+              )}
               onAnswerApproval={onAnswerApproval}
               onUpdateApprovalNote={onUpdateApprovalNote}
               onPauseApprovalTimer={onPauseApprovalTimer}
@@ -332,17 +333,25 @@ export function ChatView({
 
       {/* Stage 2e item 5 (REPLACED by stage 2g item 5): the approval banners used
           to sit above the composer. Now they render INLINE in the transcript at
-          the tool call's position (see above). The old banner container is kept
-          for backwards compatibility and for the "pill" that appears when an
-          approval is off-viewport, but it no longer renders the approval cards
-          themselves. */}
-      {state.pendingApprovals.length > 0 && (
+          the tool call's position (see above). However, for backwards compatibility
+          and for approvals that are NOT linked to a tool call (e.g. approvals from
+          older events or from tools that don't have a transcript line), we still
+          render the banners above the composer. */}
+      {state.pendingApprovals.filter((approval) => approval.toolCallKey === undefined).length > 0 && (
         <div className="approval-banners" data-testid="approval-banners" ref={bannerRef}>
-          {/* Stage 2g item 5: if all approvals are off-viewport, show a pill above
-              the composer. The pill says "1 approval waiting" (or "2 approvals
-              waiting") and clicking it scrolls to the first approval. When the
-              approval is visible, the pill disappears. */}
-          {/* TODO: Implement off-viewport detection and pill */}
+          {state.pendingApprovals
+            .filter((approval) => approval.toolCallKey === undefined)
+            .map((approval) => (
+              <ApprovalBanner
+                key={approval.requestId}
+                approval={approval}
+                onAnswer={(decision) => onAnswerApproval(approval.requestId, decision, approval.note)}
+                onNoteChange={(note) => onUpdateApprovalNote(approval.requestId, note)}
+                onPause={() => onPauseApprovalTimer(approval.requestId)}
+                onResume={() => onResumeApprovalTimer(approval.requestId)}
+                onAlways={onAlwaysRule}
+              />
+            ))}
         </div>
       )}
 

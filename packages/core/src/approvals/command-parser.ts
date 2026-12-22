@@ -317,7 +317,7 @@ export interface CommandSegment {
  */
 export function splitCommandForApproval(
   command: string,
-  storedRules: Array<{ id: string; words: string[] }> = []
+  storedRules: Array<{ id: string; words: string[] }> = [],
 ): CommandSegment[] {
   const segments: CommandSegment[] = [];
   const rawSegments = splitOnSeparators(command);

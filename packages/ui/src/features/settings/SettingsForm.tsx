@@ -108,7 +108,11 @@ export interface SettingsFormProps {
    * Reads the user's Konsole profile and colorscheme files, parses them,
    * and returns the theme in xterm format. Read-only, never writes to Konsole's files.
    */
-  onImportKonsoleTheme?: () => Promise<{ ok: boolean; theme?: Draft['terminalTheme']; message?: string }>;
+  onImportKonsoleTheme?: () => Promise<{
+    ok: boolean;
+    theme?: Draft['terminalTheme'];
+    message?: string;
+  }>;
   onClose: () => void;
 }
 

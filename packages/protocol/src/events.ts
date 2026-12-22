@@ -238,7 +238,7 @@ export const approvalRequestedEventSchema = eventBaseSchema.extend({
             'wrapper-argument-unparseable',
           ])
           .optional(),
-      })
+      }),
     )
     .optional(),
 });

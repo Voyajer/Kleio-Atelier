@@ -94,7 +94,13 @@ export interface TerminalPaneProps {
  * the Terminal class and asserts the wiring; the honest limits are recorded
  * there.
  */
-export function TerminalPane({ store, terminalId, isActive, ref, theme }: TerminalPaneProps): React.ReactNode {
+export function TerminalPane({
+  store,
+  terminalId,
+  isActive,
+  ref,
+  theme,
+}: TerminalPaneProps): React.ReactNode {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const terminalRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
@@ -196,7 +202,7 @@ export function TerminalPane({ store, terminalId, isActive, ref, theme }: Termin
       terminalRef.current = null;
       fitRef.current = null;
     };
-  }, [store, terminalId]);
+  }, [store, terminalId, theme]);
 
   // Re-fit when the window (or the tab strip) changes size: the pty follows
   // through the resize command on the next onResize.

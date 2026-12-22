@@ -13,6 +13,7 @@ Fixed the tool schema advertising to use flat schemas (no nested `$schema` field
 ### Item 2: Echo tool double-locked dev gate (commits `5a4c38a` + `b6fbbd2`)
 
 The echo tool is now behind TWO locks:
+
 1. `KLEIO_DEV_TOOLS_PORT` environment variable must be set
 2. The dev approval scenario must be enabled
 
@@ -39,6 +40,7 @@ Tests: 3 new tests in `run-turn-tools.test.ts` pinning the brake behaviour.
 3. **Commit `e15a6ad`:** Changed the anchoring strategy from "assistant message index" to "message count when the call started". A tool call with `step: N` now lands after the Nth message (0-indexed), so it appears in the conversation where it actually happened, even as new messages arrive in later turns. This handles pure-tool steps correctly.
 
 **Real-window verification:** The `transcript-order` check now PASSES with `interleaved: true`. The transcript shows tool lines interleaved with messages:
+
 ```
 [msg:user, tool:terminal×3, msg:assistant, msg:user, msg:assistant, ...]
 ```
@@ -50,6 +52,7 @@ Tests: 86 chat-store tests pass (including 6 transcript-ordering tests), 1144 to
 Moved the approval banners from above the messages to BELOW the messages, ABOVE the composer. The banners box now has `data-testid="approval-banners"` and a scroll-into-view effect ensures the banner is visible when it appears.
 
 **Real-window verification:** The `transcript-order` check observes the banner geometry while a request is pending and asserts:
+
 - `banners.top >= messages.bottom - 2` (banners below messages)
 - `banners.bottom <= composer.top + 2` (banners above composer)
 - `banners.inViewport === true` (banner is visible)
@@ -59,6 +62,7 @@ All assertions PASS.
 ### Item 6: Notes inline on collapsed ToolCallLine (commits `850478f`, `58c1146`)
 
 Tool calls now show the user's note (approve, deny, dismiss, blocked) inline on the collapsed line, with the right prefix and styling:
+
 - **Approve note:** `You: <note>` (kind: `user`)
 - **Deny note:** `You denied: <note>` (kind: `deny`)
 - **Dismiss note:** `You dismissed: <note>` (kind: `dismissed`)
@@ -69,6 +73,7 @@ Tool calls now show the user's note (approve, deny, dismiss, blocked) inline on 
 **UI changes:** The `ToolCallLine` component classifies the note kind from the event (status + note + output) and renders it with the right prefix and CSS class (`tool-call-note-${kind}`). The note is truncated to 80 characters when collapsed, with the full note in the `title` attribute.
 
 **Real-window verification:** The `transcript-order` check tests all 4 note kinds across 5 turns:
+
 1. Turn 1: approve with note → reads `You: approve note`
 2. Turn 2: deny with note → reads `You denied: deny note`
 3. Turn 3: defer then dismiss with note → reads `You dismissed: dismiss note`
@@ -82,6 +87,7 @@ Tests: 54 chat-view tests pass (including 4 note-kind tests), 81 tools tests pas
 ### Item 7: Real-window verification (commit `850478f` + extensions)
 
 Extended `verify-2d-window.mjs` with a new `transcript-order` check that drives 5 turns through the fake tools server and observes:
+
 - Transcript DOM order (tool lines interleaved with messages)
 - All 4 note kinds with correct prefixes
 - Banner geometry (above composer, in viewport)

@@ -75,7 +75,7 @@ UNCHANGED CSP; the first tab surface is a minimal strip, not dockview.**
   The pane renders for the ACTIVE terminal only (a later stage can keep every
   terminal warm). The full dockview workspace is a later stage; item 4's
   surface is the honest minimum.
-  
+
   **STAGE 2G ITEM 1 UPDATE**: Terminal tabs are now PERSISTENT. Every terminal
   keeps its xterm instance alive; switching tabs shows/hides the pane instead
   of destroying and recreating it. This fixes the bug where switching tabs

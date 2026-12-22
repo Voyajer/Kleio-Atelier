@@ -14,8 +14,8 @@ This ordering is what makes prefix caching work: the server sees the same prefix
 
 **Why not the alternatives:**
 
-- *Appending the global prompt after character prompts*: this would break prefix caching, because the cached prefix would include the character prompt, which changes per character. The whole point is to cache the GLOBAL prompt, which never changes across characters.
-- *Merging the global and character prompts into one string*: this would make it impossible to tell which part came from where, and would complicate the layering logic when characters or subagents are added. Keeping them as separate messages preserves the layering structure.
+- _Appending the global prompt after character prompts_: this would break prefix caching, because the cached prefix would include the character prompt, which changes per character. The whole point is to cache the GLOBAL prompt, which never changes across characters.
+- _Merging the global and character prompts into one string_: this would make it impossible to tell which part came from where, and would complicate the layering logic when characters or subagents are added. Keeping them as separate messages preserves the layering structure.
 
 ## Decision (b): character cards add ON TOP, never replace
 
@@ -30,8 +30,8 @@ The character prompt NEVER replaces the global prompt. It is always additive.
 
 **Why not the alternatives:**
 
-- *Character prompt replaces global*: this would violate the user's requirement that the global prompt is always present. The user might have important instructions in the global prompt (like "you are Kleio, running on Arch Linux") that should never be lost.
-- *Character prompt prepends global*: this would put the character's identity before the user's global instructions, which could cause the model to prioritize the character over the user's explicit instructions. The user's global prompt should always have the highest priority.
+- _Character prompt replaces global_: this would violate the user's requirement that the global prompt is always present. The user might have important instructions in the global prompt (like "you are Kleio, running on Arch Linux") that should never be lost.
+- _Character prompt prepends global_: this would put the character's identity before the user's global instructions, which could cause the model to prioritize the character over the user's explicit instructions. The user's global prompt should always have the highest priority.
 
 ## Decision (c): subagents inherit the global prompt
 
@@ -42,8 +42,8 @@ When subagents are implemented (later stage), they will inherit the global syste
 
 **Why not the alternatives:**
 
-- *Subagent gets no global prompt*: this would break the user's expectation that the global prompt applies everywhere. The user set the global prompt for a reason (like "you are a local assistant on my Linux machine"), and that reason applies to subagents too.
-- *Subagent gets the parent's full message stack*: this would be wasteful and could cause confusion. The subagent should only inherit the global prompt, not the parent's conversation history or character card.
+- _Subagent gets no global prompt_: this would break the user's expectation that the global prompt applies everywhere. The user set the global prompt for a reason (like "you are a local assistant on my Linux machine"), and that reason applies to subagents too.
+- _Subagent gets the parent's full message stack_: this would be wasteful and could cause confusion. The subagent should only inherit the global prompt, not the parent's conversation history or character card.
 
 ## What this is NOT
 

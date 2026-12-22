@@ -333,7 +333,7 @@ function registerIpc(): void {
 
     try {
       const profileContent = await import('node:fs').then((fs) =>
-        fs.readFileSync(profilePath, 'utf-8')
+        fs.readFileSync(profilePath, 'utf-8'),
       );
       const profile = parseKonsoleProfile(profileContent);
       if (!profile.colorScheme) {
