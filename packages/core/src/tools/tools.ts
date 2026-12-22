@@ -118,6 +118,16 @@ export interface ToolDefinition<I = z.ZodType> {
   /** Zod schema for the tool's input. Validated before anything else runs. */
   input: I;
   /**
+   * Optional: a flat schema used for ADVERTISING to the model, while `input`
+   * remains the strict discriminated union for validation. This separates
+   * what the model SEES (a flat object with all possible fields) from what
+   * the tool ACCEPTS (a union where each action has its required fields).
+   * Used by tools with multiple actions where the model's tool grammar
+   * cannot understand a top-level `oneOf`. If absent, `input` is used for
+   * both advertising and validation.
+   */
+  advertisedSchema?: z.ZodType;
+  /**
    * Whether the tool requires a user approval before running. Stage 2
    * default trust (DESIGN.md addendum): everything asks at first, so tools
    * default to asking; a tool that genuinely needs no permission sets
@@ -345,7 +355,7 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
       return [...tools.values()].map((tool) => ({
         name: tool.name,
         description: tool.description,
-        parameters: z.toJSONSchema(tool.input, { io: 'input' }) as Record<string, unknown>,
+        parameters: z.toJSONSchema(tool.advertisedSchema ?? tool.input, { io: 'input' }) as Record<string, unknown>,
       }));
     },
 
@@ -383,14 +393,37 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
           output: `Invalid arguments for "${call.name}": the arguments text is not valid JSON. Raw text: ${parsedArgs.raw}`,
         };
       }
+      
       const validated = tool.input.safeParse(parsedArgs.value);
       if (!validated.success) {
         const issues = validated.error.issues.map((issue) => issue.message).join('; ');
         log(`tools.run: ${call.name} input rejected: ${issues}`);
+        
+        // Build a helpful error message with examples
+        let helpText = `Invalid arguments for "${call.name}": ${issues}`;
+        
+        // If this is a discriminated union error, add helpful context
+        if (issues.includes('Invalid discriminator value')) {
+          helpText += '. Valid actions are: ';
+          if (tool.advertisedSchema) {
+            // Extract enum values from the advertised schema if available
+            helpText += 'see tool description for available actions';
+          } else {
+            helpText += 'see tool description for available actions';
+          }
+          helpText += '. Example: {"action": "list"}';
+        }
+        
+        // Check for empty arguments - this is a common model error
+        const isEmptyObject = typeof parsedArgs.value === 'object' && parsedArgs.value !== null && Object.keys(parsedArgs.value).length === 0;
+        if (isEmptyObject) {
+          helpText = `Invalid arguments for "${call.name}": no arguments received (empty {}). This tool requires arguments. See the tool description for the required fields.`;
+        }
+        
         return {
           ...base,
           status: 'invalid-arguments',
-          output: `Invalid arguments for "${call.name}": ${issues}`,
+          output: helpText,
         };
       }
 

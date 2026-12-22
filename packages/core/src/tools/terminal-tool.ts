@@ -47,6 +47,25 @@ export const TERMINAL_RUN_DEFAULT_TIMEOUT_MS = 30_000;
 const RUN_TIMEOUT_MIN_MS = 1_000;
 const RUN_TIMEOUT_MAX_MS = 10 * 60_000;
 
+/**
+ * The advertised schema: one flat object schema so the model's tool grammar
+ * (llama.cpp, OpenAI template) can see the parameter names. Previously this
+ * was a discriminated union that produced a top-level `oneOf` with no
+ * `type: object` / `properties`, causing the model to emit empty arguments
+ * because it couldn't see what parameters were available.
+ */
+export const terminalAdvertisedSchema = z.object({
+  action: z.enum(['open', 'run', 'read', 'send_input', 'interrupt', 'close', 'list']).describe(
+    'The terminal action to perform',
+  ),
+  cwd: z.string().optional().describe('Working folder (required for open, optional for others)'),
+  terminalId: z.string().optional().describe('Terminal ID (required for run, read, send_input, interrupt, close)'),
+  command: z.string().optional().describe('Command to run (required for run)'),
+  timeoutMs: z.number().optional().describe('Timeout in milliseconds for run action'),
+  cursor: z.number().optional().describe('Cursor position for read action (0 = everything)'),
+  text: z.string().optional().describe('Text to send (required for send_input)'),
+});
+
 /** The input schema: one `action` field plus the fields that action needs. */
 export const terminalInputSchema = z.discriminatedUnion('action', [
   z.object({
@@ -325,6 +344,7 @@ export function createTerminalTool(options: TerminalToolOptions): ToolDefinition
     description:
       'Run commands in a persistent bash terminal and manage it: open, run (waits for the command to finish and returns the exit code and output), read output, send input, interrupt, close, list. Every action asks for approval first; the approval shows the exact command that will run. A run whose every sub-command matches an Always rule runs without asking, and the result says which rule covered it.',
     input: terminalInputSchema,
+    advertisedSchema: terminalAdvertisedSchema,
     // Stage default trust (DESIGN.md addendum "Default trust"): everything
     // asks at first. Explicit, because the registry default is 'always'.
     approval: 'always',
