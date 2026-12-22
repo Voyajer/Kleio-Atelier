@@ -60,6 +60,39 @@ export const APPROVAL_TIMEOUT_DEFAULT_SECONDS = 300;
 export const contextSizeOverrideSchema = z.number().int().positive();
 
 /**
+ * Stage 2g item 2: the terminal theme schema. Includes font family, font
+ * size, and color scheme. The color scheme maps to xterm's theme format:
+ * background, foreground, cursor, selection, and the 16 ANSI colors.
+ * Colors are in "#rrggbb" format.
+ */
+export const terminalThemeSchema = z.object({
+  fontFamily: z.string().min(1),
+  fontSize: z.number().int().min(8).max(32),
+  colors: z.object({
+    background: z.string().regex(/^#[0-9a-fA-F]{6}$/),
+    foreground: z.string().regex(/^#[0-9a-fA-F]{6}$/),
+    cursor: z.string().regex(/^#[0-9a-fA-F]{6}$/),
+    selection: z.string().regex(/^#[0-9a-fA-F]{6}$/),
+    black: z.string().regex(/^#[0-9a-fA-F]{6}$/),
+    red: z.string().regex(/^#[0-9a-fA-F]{6}$/),
+    green: z.string().regex(/^#[0-9a-fA-F]{6}$/),
+    yellow: z.string().regex(/^#[0-9a-fA-F]{6}$/),
+    blue: z.string().regex(/^#[0-9a-fA-F]{6}$/),
+    magenta: z.string().regex(/^#[0-9a-fA-F]{6}$/),
+    cyan: z.string().regex(/^#[0-9a-fA-F]{6}$/),
+    white: z.string().regex(/^#[0-9a-fA-F]{6}$/),
+    brightBlack: z.string().regex(/^#[0-9a-fA-F]{6}$/),
+    brightRed: z.string().regex(/^#[0-9a-fA-F]{6}$/),
+    brightGreen: z.string().regex(/^#[0-9a-fA-F]{6}$/),
+    brightYellow: z.string().regex(/^#[0-9a-fA-F]{6}$/),
+    brightBlue: z.string().regex(/^#[0-9a-fA-F]{6}$/),
+    brightMagenta: z.string().regex(/^#[0-9a-fA-F]{6}$/),
+    brightCyan: z.string().regex(/^#[0-9a-fA-F]{6}$/),
+    brightWhite: z.string().regex(/^#[0-9a-fA-F]{6}$/),
+  }),
+});
+
+/**
  * The legacy field name (stage 1.5 …1.6 item 1) that meant "a context window
  * in tokens" without saying whether the user chose it or a probe filled it in.
  * Old settings files on disk carry it, so it is migrated to
@@ -111,6 +144,13 @@ export const connectionConfigSchema = z.object({
     .min(APPROVAL_TIMEOUT_MIN_SECONDS)
     .max(APPROVAL_TIMEOUT_MAX_SECONDS)
     .optional(),
+  /**
+   * Stage 2g item 2: the terminal theme settings. Includes font family, font
+   * size, and color scheme (background, foreground, cursor, selection, and the
+   * 16 ANSI colors). The theme can be imported from Konsole profiles.
+   * Omitted means the default theme (app's own colors and monospace font).
+   */
+  terminalTheme: terminalThemeSchema.optional(),
 });
 
 /**
@@ -145,6 +185,8 @@ export const persistedConfigSchema = z.object({
     .min(APPROVAL_TIMEOUT_MIN_SECONDS)
     .max(APPROVAL_TIMEOUT_MAX_SECONDS)
     .optional(),
+  /** See `terminalTheme` on the live config. Persisted as typed. */
+  terminalTheme: terminalThemeSchema.optional(),
 });
 
 /**
@@ -255,5 +297,6 @@ export type PersistedConnectionConfig = z.infer<typeof persistedConfigSchema>;
 export type ProviderSettings = z.infer<typeof providerSettingsSchema>;
 export type ConnectionConfig = z.infer<typeof connectionConfigSchema>;
 export type ConnectionState = z.infer<typeof connectionStateSchema>;
+export type TerminalTheme = z.infer<typeof terminalThemeSchema>;
 export type SettingsLoadProblem = z.infer<typeof settingsLoadProblemSchema>;
 export type SettingsResultPayload = z.infer<typeof settingsResultPayloadSchema>;
