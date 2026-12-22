@@ -2205,3 +2205,203 @@ describe('the agent reason (stage 2g item 8)', () => {
     expect(interruptResult.status).toBe('ok');
   });
 });
+
+describe('cwd resolution and validation (stage 2h item 2)', () => {
+  it('~ expands to the temp home and works', async () => {
+    const { registry, approvals } = setup();
+    const originalHome = process.env.HOME;
+    const tempHome = '/tmp/kleio-test-home';
+
+    try {
+      // Set up a temp home directory
+      process.env.HOME = tempHome;
+      const fs = require('node:fs');
+      // path is not used in this test
+
+      // Create the temp home directory
+      fs.mkdirSync(tempHome, { recursive: true });
+
+      // Test that ~ expands to the temp home
+      const running = registry.run(
+        call({ action: 'open', cwd: '~' }, 'cwd-1'),
+        new AbortController().signal,
+      );
+      await waitUntil(() => approvals.pending().length > 0);
+      answerOldest(approvals, 'approve');
+      const result = await running;
+
+      expect(result.status).toBe('ok');
+      expect(inner(result.output)).toContain(tempHome);
+    } finally {
+      // Restore the original HOME
+      if (originalHome !== undefined) {
+        process.env.HOME = originalHome;
+      } else {
+        delete process.env.HOME;
+      }
+    }
+  });
+
+  it('~/sub expands and works when sub exists', async () => {
+    const { registry, approvals } = setup();
+    const originalHome = process.env.HOME;
+    const tempHome = '/tmp/kleio-test-home-sub';
+
+    try {
+      // Set up a temp home directory with a subdirectory
+      process.env.HOME = tempHome;
+      const fs = require('node:fs');
+      const path = require('node:path');
+
+      // Create the temp home directory and a subdirectory
+      fs.mkdirSync(path.join(tempHome, 'sub'), { recursive: true });
+
+      // Test that ~/sub expands correctly
+      const running = registry.run(
+        call({ action: 'open', cwd: '~/sub' }, 'cwd-2'),
+        new AbortController().signal,
+      );
+      await waitUntil(() => approvals.pending().length > 0);
+      answerOldest(approvals, 'approve');
+      const result = await running;
+
+      expect(result.status).toBe('ok');
+      expect(inner(result.output)).toContain(path.join(tempHome, 'sub'));
+    } finally {
+      // Restore the original HOME
+      if (originalHome !== undefined) {
+        process.env.HOME = originalHome;
+      } else {
+        delete process.env.HOME;
+      }
+    }
+  });
+
+  it('$HOME/sub expands and works', async () => {
+    const { registry, approvals } = setup();
+    const originalHome = process.env.HOME;
+    const tempHome = '/tmp/kleio-test-home-dollar';
+
+    try {
+      // Set up a temp home directory with a subdirectory
+      process.env.HOME = tempHome;
+      const fs = require('node:fs');
+      const path = require('node:path');
+
+      // Create the temp home directory and a subdirectory
+      fs.mkdirSync(path.join(tempHome, 'sub'), { recursive: true });
+
+      // Test that $HOME/sub expands correctly
+      const running = registry.run(
+        call({ action: 'open', cwd: '$HOME/sub' }, 'cwd-3'),
+        new AbortController().signal,
+      );
+      await waitUntil(() => approvals.pending().length > 0);
+      answerOldest(approvals, 'approve');
+      const result = await running;
+
+      expect(result.status).toBe('ok');
+      expect(inner(result.output)).toContain(path.join(tempHome, 'sub'));
+    } finally {
+      // Restore the original HOME
+      if (originalHome !== undefined) {
+        process.env.HOME = originalHome;
+      } else {
+        delete process.env.HOME;
+      }
+    }
+  });
+
+  it('a missing folder refuses with a message naming the path', async () => {
+    const { registry, approvals } = setup();
+
+    // Test that a missing folder refuses with a clear message
+    const running = registry.run(
+      call({ action: 'open', cwd: '/nonexistent/path' }, 'cwd-4'),
+      new AbortController().signal,
+    );
+    await waitUntil(() => approvals.pending().length > 0);
+    answerOldest(approvals, 'approve');
+    const result = await running;
+
+    expect(result.status).toBe('ok');
+    expect(inner(result.output)).toContain(
+      'Not done: Path does not exist or is not accessible: /nonexistent/path',
+    );
+  });
+
+  it('a file instead of a folder refuses with a message naming the path', async () => {
+    const { registry, approvals } = setup();
+    const tempFile = '/tmp/kleio-test-file.txt';
+
+    try {
+      // Create a temporary file
+      const fs = require('node:fs');
+      fs.writeFileSync(tempFile, 'test content');
+
+      // Test that a file refuses with a clear message
+      const running = registry.run(
+        call({ action: 'open', cwd: tempFile }, 'cwd-5'),
+        new AbortController().signal,
+      );
+      await waitUntil(() => approvals.pending().length > 0);
+      answerOldest(approvals, 'approve');
+      const result = await running;
+
+      expect(result.status).toBe('ok');
+      expect(inner(result.output)).toContain(
+        'Not done: Path is not a directory: /tmp/kleio-test-file.txt',
+      );
+    } finally {
+      // Clean up the temporary file
+      const fs = require('node:fs');
+      if (fs.existsSync(tempFile)) {
+        fs.unlinkSync(tempFile);
+      }
+    }
+  });
+
+  it('a relative path resolves against the working folder and works', async () => {
+    const { approvals, manager } = setup();
+    const workingFolder = '/tmp/kleio-test-working';
+
+    try {
+      // Create the working folder and a subdirectory
+      const fs = require('node:fs');
+      const path = require('node:path');
+      fs.mkdirSync(path.join(workingFolder, 'subdir'), { recursive: true });
+
+      // Update the tool's default cwd to use our working folder
+      const tool = createTerminalTool({
+        manager,
+        schedule: realSchedule,
+        defaultCwd: workingFolder,
+      });
+      const registryWithNewCwd = createToolRegistry({
+        tools: [tool],
+        approvals,
+        chatId: 'chat-1',
+        agentId: 'main',
+        timeoutMs: 5000,
+      });
+
+      // Test that a relative path resolves against the working folder
+      const running = registryWithNewCwd.run(
+        call({ action: 'open', cwd: 'subdir' }, 'cwd-6'),
+        new AbortController().signal,
+      );
+      await waitUntil(() => approvals.pending().length > 0);
+      answerOldest(approvals, 'approve');
+      const result = await running;
+
+      expect(result.status).toBe('ok');
+      expect(inner(result.output)).toContain(path.join(workingFolder, 'subdir'));
+    } finally {
+      // Clean up
+      const fs = require('node:fs');
+      if (fs.existsSync(workingFolder)) {
+        fs.rmSync(workingFolder, { recursive: true });
+      }
+    }
+  });
+});

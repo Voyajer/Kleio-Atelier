@@ -1,4 +1,7 @@
 import { z } from 'zod';
+import * as os from 'node:os';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 
 import { ruleSuggestionFor, type RuleStore } from '../approvals/rules.js';
 import { splitCommandForApproval } from '../approvals/command-parser.js';
@@ -34,6 +37,56 @@ import type { TerminalManager } from '../terminal/manager.js';
  * output is enveloped as untrusted data by tools.run (a forged delimiter
  * inside terminal output is neutralised there, envelope.ts).
  */
+
+/**
+ * Stage 2h item 2: resolve and validate a cwd argument.
+ *
+ * Expands a leading `~` or `$HOME` to the user's home directory, resolves
+ * relative paths against the working folder, and checks that the path exists
+ * and is a directory before allowing a terminal to spawn there.
+ *
+ * Returns either the resolved absolute path or a clear refusal message
+ * naming the path that failed validation.
+ */
+function resolveCwd(
+  rawCwd: string | undefined,
+  workingFolder: string,
+): { ok: true; resolved: string } | { ok: false; message: string } {
+  // If no cwd provided, use the working folder (already validated elsewhere)
+  if (rawCwd === undefined) {
+    return { ok: true, resolved: workingFolder };
+  }
+
+  let expanded = rawCwd;
+
+  // Expand ~ at the start to home directory
+  if (expanded.startsWith('~')) {
+    const home = os.homedir();
+    expanded = path.join(home, expanded.slice(1));
+  }
+
+  // Expand $HOME at the start to home directory
+  const homeEnv = process.env.HOME;
+  if (homeEnv && expanded.startsWith('$HOME')) {
+    expanded = path.join(homeEnv, expanded.slice('$HOME'.length));
+  }
+
+  // Resolve relative paths against the working folder
+  const resolved = path.isAbsolute(expanded) ? expanded : path.join(workingFolder, expanded);
+
+  // Check the path exists and is a directory
+  try {
+    const stats = fs.statSync(resolved);
+    if (!stats.isDirectory()) {
+      return { ok: false, message: `Path is not a directory: ${resolved}` };
+    }
+  } catch {
+    // Path doesn't exist or is inaccessible
+    return { ok: false, message: `Path does not exist or is not accessible: ${resolved}` };
+  }
+
+  return { ok: true, resolved };
+}
 
 /**
  * How long `run` waits for the end marker before reporting "still running".
@@ -354,8 +407,13 @@ async function resolveTerminalId(
   }
   if (terminals.length === 0) {
     if (input.action === 'run') {
+      // Stage 2h item 2: expand and validate the working folder before spawning
       // DESIGN.md:348 — "run with no terminal opens one in the working folder".
-      const created = manager.create(ctx.chatId, options.defaultCwd);
+      const cwdResolution = resolveCwd(undefined, options.defaultCwd);
+      if (!cwdResolution.ok) {
+        return { ok: false, refusal: refusalText(cwdResolution.message) };
+      }
+      const created = manager.create(ctx.chatId, cwdResolution.resolved);
       if (!created.ok) {
         return { ok: false, refusal: refusalText(created.message) };
       }
@@ -652,7 +710,10 @@ export function createTerminalTool(options: TerminalToolOptions): ToolDefinition
       // (DESIGN.md:348). Ambiguous states refuse honestly (resolveTerminalId).
       switch (input.action) {
         case 'open': {
-          const created = manager.create(ctx.chatId, input.cwd ?? options.defaultCwd);
+          // Stage 2h item 2: expand and validate the cwd before spawning
+          const cwdResolution = resolveCwd(input.cwd, options.defaultCwd);
+          if (!cwdResolution.ok) return refusalText(cwdResolution.message);
+          const created = manager.create(ctx.chatId, cwdResolution.resolved);
           if (!created.ok) return refusalText(created.message);
           return plainResult(`Terminal ${created.value.id} opened in ${created.value.cwd}.`);
         }
