@@ -4,6 +4,8 @@ import { isBroadPrefixRule } from '@kleio/protocol';
 
 import type { PendingApprovalUi } from '../../state/chat-store.js';
 
+import { RuleDialog } from './RuleDialog.js';
+
 export interface ApprovalBannerProps {
   approval: PendingApprovalUi;
   onAnswer: (decision: 'approve' | 'deny' | 'defer' | 'dismiss') => void;
@@ -23,6 +25,13 @@ export interface ApprovalBannerProps {
    * "Always" button even when a suggestion is present.
    */
   onAlways?: (input: { words: string[]; decision: 'always' | 'never'; tool: string }) => void;
+  /**
+   * Stage 2g item 1: save one rule per selected segment. Called once per row
+   * the user marked Always or Never, with the (possibly chip-trimmed) words,
+   * the decision, and the tool. Never wins over Always: a row marked both is
+   * saved as Never. Absent when the connection cannot save rules.
+   */
+  onAlwaysSegment?: (input: { words: string[]; decision: 'always' | 'never'; tool: string }) => void;
 }
 
 /**
@@ -87,6 +96,7 @@ export function ApprovalBanner({
   onPause,
   onResume,
   onAlways,
+  onAlwaysSegment,
 }: ApprovalBannerProps): React.ReactNode {
   const noteRef = useRef<HTMLTextAreaElement | null>(null);
   const bannerRef = useRef<HTMLFieldSetElement | null>(null);
@@ -100,6 +110,10 @@ export function ApprovalBanner({
   const [ruleDialogOpen, setRuleDialogOpen] = useState(false);
   const [ruleWords, setRuleWords] = useState('');
   const [ruleDecision, setRuleDecision] = useState<'always' | 'never'>('always');
+  // Stage 2g item 1: the per-segment rule dialog state. Opened by the "Always"
+  // button when segments are present. Shows one row per segment with Skip/
+  // Always/Never, word chips, warnings, and the live coverage line.
+  const [segmentDialogOpen, setSegmentDialogOpen] = useState(false);
 
   // Focus the note field when the banner mounts, so the user can type immediately.
   useEffect(() => {
@@ -156,6 +170,12 @@ export function ApprovalBanner({
   // pre-filled but EDITABLE. The dialog is the "show and allow editing the
   // rule before saving" step (DESIGN.md §7).
   const handleAlwaysClick = (): void => {
+    // Stage 2g item 1: if segments are present, open the per-segment dialog
+    // instead of the old single-rule dialog.
+    if (approval.segments !== undefined && approval.segments.length > 0 && onAlwaysSegment !== undefined) {
+      setSegmentDialogOpen(true);
+      return;
+    }
     setRuleWords(suggestionToText(approval.ruleSuggestion?.words ?? []));
     setRuleDecision('always');
     setRuleDialogOpen(true);
@@ -175,6 +195,25 @@ export function ApprovalBanner({
       tool: approval.ruleSuggestion?.tool ?? approval.tool,
     });
     setRuleDialogOpen(false);
+  };
+
+  // Stage 2g item 1: save one rule per selected segment through the existing
+  // create-rule path. Never wins over Always: a row marked both is saved as Never.
+  const handleSegmentSave = (selected: Array<{ segment: { words: string[] | undefined }; decision: 'always' | 'never' }>): void => {
+    if (onAlwaysSegment === undefined) return;
+    for (const { segment, decision } of selected) {
+      if (segment.words === undefined || segment.words.length === 0) continue;
+      onAlwaysSegment({
+        words: segment.words,
+        decision,
+        tool: approval.tool,
+      });
+    }
+    setSegmentDialogOpen(false);
+  };
+
+  const handleSegmentCancel = (): void => {
+    setSegmentDialogOpen(false);
   };
 
   return (
@@ -291,6 +330,19 @@ export function ApprovalBanner({
           </>
         )}
       </div>
+
+      {/* Stage 2g item 1: the per-segment rule dialog. Shown when the user
+          clicks "Always" and segments are present. Shows one row per segment
+          with Skip/Always/Never, word chips, warnings, and the live coverage
+          line. Saves one rule per selected row through the existing
+          create-rule path. Never wins over Always. */}
+      {segmentDialogOpen && approval.segments !== undefined && (
+        <RuleDialog
+          segments={approval.segments}
+          onSave={handleSegmentSave}
+          onCancel={handleSegmentCancel}
+        />
+      )}
 
       {/* Stage 2d item 2: the editable rule dialog. The suggested words are
           pre-filled but changeable; the user picks Always or Never and saves.

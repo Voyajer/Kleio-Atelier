@@ -182,6 +182,28 @@ export interface PendingApprovalUi {
    * `create-rule` command like any other.
    */
   ruleSuggestion?: { tool: string; words: string[] };
+  /**
+   * Stage 2g item 4: the command split into segments with the real parser.
+   * Each segment is sent to the UI so the user can set Always/Never rules
+   * per segment, not just for the whole command. This replaces `ruleSuggestion`
+   * for terminal commands.
+   *
+   * Each segment carries:
+   * - The segment's raw text (for display)
+   * - The segment's words (for rule creation), or undefined if unparseable
+   * - The default rule prefix length (how many words from the start)
+   * - The covering rule (id + words) if a stored rule already covers this segment
+   * - Whether the segment's first word is a broad prefix (sudo, bash, python, …)
+   * - The unparseable reason if the segment cannot be parsed ($(), backticks, etc.)
+   */
+  segments?: Array<{
+    text: string;
+    words: string[] | undefined;
+    defaultRulePrefixLength: number | undefined;
+    coveringRule: { id: string; words: string[] } | undefined;
+    isBroadPrefix: boolean;
+    unparseableReason: string | undefined;
+  }>;
 }
 
 /**
