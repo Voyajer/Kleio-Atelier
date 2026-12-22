@@ -34,7 +34,14 @@ import {
   type DevToolsEnv,
 } from './dev-approval-scenario.js';
 import { createGuidance, type Guidance } from './guidance.js';
-import { createInMemoryHistory, type History } from '../history/in-memory-history.js';
+import {
+  createInMemoryHistory,
+  type History,
+  type HistoryAppendMeta,
+} from '../history/in-memory-history.js';
+import { createDbHistory } from '../store/chat-history.js';
+import type { Database } from '../store/database.js';
+import { preserveReasoningFor, type ModelProfiles } from '../store/model-profiles.js';
 import { ModelError, type ModelClient } from '../model/client.js';
 import { createOpenAiClient } from '../model/openai-client.js';
 import { toConnectionConfig } from '../settings/settings-store.js';
@@ -184,6 +191,22 @@ export interface AgentServiceOptions {
    * with a readable message — the same fail-closed shape as pty/fs.
    */
   rules?: RuleStore;
+  /**
+   * The database for the DB-backed chat history (stage 3a item 2). When
+   * present, every chat's history is a {@link createDbHistory} over this
+   * database (the chat row is created lazily on first write). When absent
+   * the service falls back to the in-memory history exactly as before —
+   * the fail-closed shape of the pty/fs/rules conditions. The core owns the
+   * SQL; the connection is the injected `Database` seam (decision 008).
+   */
+  database?: Database;
+  /**
+   * Per-model profiles (stage 3a item 2, minimal slice). The DB history
+   * reads the CURRENT model's `preserveReasoning` at snapshot time to
+   * decide whether a stored reasoning part rides back onto the wire.
+   * Absent means every model reads the default: off.
+   */
+  modelProfiles?: ModelProfiles;
   /**
    * Called after the rule store changes (stage 2d item 2). The host uses this
    * to persist the new rules; the core itself never touches the file. The
@@ -446,8 +469,21 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     // approvals registry — is numbered by the same monotonic counter (stage
     // 1.6 item 7, extended by stage 2b item 4). The registry memoises it, so a
     // sink created here is the SAME one an approval event for this chat uses.
+    //
+    // Stage 3a item 2: the history is DB-backed when the host supplied a
+    // database (the chat row is created lazily on the first write); the
+    // in-memory history stays the fail-closed fallback. The DB history reads
+    // the CURRENT model's preserve-reasoning profile at every snapshot, so a
+    // saved settings change takes effect on the next request.
+    const history: History =
+      options.database !== undefined
+        ? createDbHistory(options.database, chatId, {
+            agentId,
+            preserveReasoning: () => preserveReasoningFor(options.modelProfiles, config.model),
+          })
+        : createInMemoryHistory();
     const created: ChatState = {
-      history: createInMemoryHistory(),
+      history,
       controller: null,
       sink: sinks.sinkFor(chatId),
       turns: 0,
@@ -790,17 +826,26 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
 
     const controller = new AbortController();
     chat.controller = controller;
+    chat.turns += 1;
+    // Stage 3a item 2: one turn id per turn, stamped on every message row the
+    // turn writes (the user message, the assistant reply, the tool phase).
+    // Generated here — the one place that knows a turn started — so the DB
+    // history's rows are queryable as a unit. A retry replays the user
+    // message that is ALREADY stored, so it gets no second append; the turn
+    // id still identifies the new attempt's rows.
+    const turnId = `turn-${chatId}-${chat.turns}`;
     if (!isRetry) {
-      chat.history.append({ role: 'user', content: replayedText });
+      const userMeta: HistoryAppendMeta = { turnId };
+      chat.history.append({ role: 'user', content: replayedText }, userMeta);
     }
 
-    chat.turns += 1;
     const messageId = `msg-${chat.turns}`;
     emitFor(chatId, { type: 'status', status: 'connecting' });
 
     const result = await runTurn({
       client: clientFor(config),
       history: chat.history,
+      turnId,
       model: config.model,
       ...(config.temperature !== undefined ? { temperature: config.temperature } : {}),
       // Stage 2g item 3: the global system prompt. Sent as the first message of

@@ -48,6 +48,12 @@ export interface ToolResultPart {
   kind: 'tool_result';
   callId: string;
   status: ToolResultStatus;
+  /**
+   * The tool name, when the wire message carried one (the loop always sets
+   * `name` on a tool result). Optional so the part parses rows written by
+   * older builds; round-trips exactly when present.
+   */
+  name?: string;
   /** The output text the model sees (already enveloped/stripped upstream). */
   output: string;
   /** The user's note, when they left one with the decision. */
@@ -171,7 +177,7 @@ function asToolCallPart(record: Record<string, unknown>): ToolCallPart | undefin
   return { kind: 'tool_call', callId, name, arguments: args };
 }
 
-/** A `tool_result` part: callId, status, output, optional note. */
+/** A `tool_result` part: callId, status, output, optional name and note. */
 function asToolResultPart(record: Record<string, unknown>): ToolResultPart | undefined {
   const callId = record['callId'];
   const status = record['status'];
@@ -179,10 +185,12 @@ function asToolResultPart(record: Record<string, unknown>): ToolResultPart | und
   if (typeof callId !== 'string' || typeof output !== 'string' || !isToolResultStatus(status)) {
     return undefined;
   }
+  const name = record['name'];
   const note = record['note'];
-  return typeof note === 'string'
-    ? { kind: 'tool_result', callId, status, output, note }
-    : { kind: 'tool_result', callId, status, output };
+  const part: ToolResultPart = { kind: 'tool_result', callId, status, output };
+  if (typeof name === 'string') part.name = name;
+  if (typeof note === 'string') part.note = note;
+  return part;
 }
 
 /** An `approval_note` part: decision, text, optional callId. */

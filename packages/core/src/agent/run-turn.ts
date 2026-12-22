@@ -2,7 +2,7 @@ import type { ChatMessage, ErrorCode } from '@kleio/protocol';
 
 import type { ModelClient, StreamChunk, StreamUsage, ToolSpec } from '../model/client.js';
 import { isAbortError, ModelError } from '../model/client.js';
-import type { History } from '../history/in-memory-history.js';
+import type { History, HistoryAppendMeta } from '../history/in-memory-history.js';
 import type { EventSeqSink } from './event-seq.js';
 import type { Guidance } from './guidance.js';
 import type { ToolCall, ToolCallResult, ToolRegistry } from '../tools/tools.js';
@@ -34,6 +34,13 @@ export const DEFAULT_MAX_STEPS = 50;
 export interface RunTurnOptions {
   client: ModelClient;
   history: History;
+  /**
+   * The chat's stored identity (stage 3a item 2): the DB history stamps it
+   * on every message row's `turn_id`, and the service passes it so one
+   * turn's rows are queryable as a unit. Optional — an in-memory history
+   * ignores it — so every existing caller is unaffected.
+   */
+  turnId?: string;
   model: string;
   temperature?: number;
   /** System instructions prepended to the history for this request only. */
@@ -371,6 +378,7 @@ function recordReply(
   result: TurnResult,
   toolPhaseRan: boolean,
   step: number,
+  turnId: string | undefined,
 ): void {
   // Stage 2e item 3: the brake is a NORMAL stop-with-notice, so its step's
   // text is kept like any stopped turn's partial — but the phase already
@@ -383,7 +391,29 @@ function recordReply(
     return;
   }
   if (!toolPhaseRan) {
-    history.append({ role: 'assistant', content: output.text });
+    // Stage 3a item 2: the append carries the metadata the wire message
+    // does not — the turn id, the step, the reasoning (ALWAYS stored; the
+    // per-model profile decides only whether it is SENT back) and the
+    // usage the server reported. A stopped turn's partial is real content
+    // but was cut short: recorded `incomplete` so a recovery layer (item 3)
+    // can tell it apart from a finished reply.
+    history.append(
+      { role: 'assistant', content: output.text },
+      {
+        ...(turnId !== undefined ? { turnId } : {}),
+        step,
+        status: result === 'stopped' ? 'incomplete' : 'complete',
+        ...(output.reasoning.length > 0 ? { reasoning: output.reasoning } : {}),
+        ...(output.usage !== undefined
+          ? {
+              usage: {
+                inputTokens: output.usage.inputTokens,
+                outputTokens: output.usage.outputTokens,
+              },
+            }
+          : {}),
+      },
+    );
   }
   events.messageCompleted({
     id: messageId,
@@ -601,6 +631,14 @@ async function runToolPhase(
   // The messages are buffered in `messages` and appended at the two points
   // below, never before, so an early return drops them cleanly.
   let phaseError = false;
+  // Stage 3a item 2: the append metadata for this phase's rows. The turn id
+  // and step ride every message; a phase that ends in a stop records its
+  // rows `incomplete` (the calls after the stop never ran).
+  const phaseMeta = (status: 'complete' | 'incomplete'): HistoryAppendMeta => ({
+    ...(options.turnId !== undefined ? { turnId: options.turnId } : {}),
+    step,
+    status,
+  });
   // The call index the loop is on: either the call that is about to run, or
   // — after a stop — the first call that was NEVER reached. The stop path
   // uses it to append a "not run" result for every skipped call, so no id in
@@ -646,7 +684,7 @@ async function runToolPhase(
           messages.push(buildSkippedToolMessage(index, call, step));
         }
         recordSkippedToolCalls(messages, output, step, index + 1);
-        recordPhaseMessages(history, messages);
+        recordPhaseMessages(history, messages, phaseMeta('incomplete'));
         return { messages, result: 'stopped', ran: true };
       }
       // Stage 2b fix 3: a THROW out of the tool phase (no abort) ends the
@@ -675,7 +713,7 @@ async function runToolPhase(
         if (skippedCall === undefined) continue;
         messages.push(buildSkippedToolMessage(skipped, skippedCall, step, BRAKE_SKIPPED_TEXT));
       }
-      recordPhaseMessages(history, messages);
+      recordPhaseMessages(history, messages, phaseMeta('complete'));
       return { messages, result: 'invalid-arguments-brake', ran: true };
     }
 
@@ -705,7 +743,7 @@ async function runToolPhase(
       // `tools.run` and got the registry's own stop text, so it is not
       // skipped and gets no duplicate here.
       recordSkippedToolCalls(messages, output, step, index + 1);
-      recordPhaseMessages(history, messages);
+      recordPhaseMessages(history, messages, phaseMeta('incomplete'));
       return { messages, result: 'stopped', ran: true };
     }
   }
@@ -716,7 +754,7 @@ async function runToolPhase(
   // in the phase (`phaseError`) records nothing: the error path drops the
   // partial, and the buffered messages are discarded with it.
   if (!phaseError) {
-    recordPhaseMessages(history, messages);
+    recordPhaseMessages(history, messages, phaseMeta('complete'));
   }
 
   // Stage 2b fix 3: a throw out of the tool phase (no abort) ends the turn
@@ -756,9 +794,13 @@ function recordSkippedToolCalls(
  * helper so the two recording points (the stop path and the completed path)
  * cannot drift apart.
  */
-function recordPhaseMessages(history: History, messages: ChatMessage[]): void {
+function recordPhaseMessages(
+  history: History,
+  messages: ChatMessage[],
+  meta: HistoryAppendMeta,
+): void {
   for (const message of messages) {
-    history.append(message);
+    history.append(message, meta);
   }
 }
 
@@ -826,11 +868,17 @@ export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
     // Guidance (STAGE-2.md item 2): whatever the user queued arrives as a
     // user-role message before this step's model call. Drained exactly once
     // and stored in the history like any user message — the next turn sees it.
+    // Stage 3a item 2: the append carries the turn id and the step it was
+    // drained at, so the DB history stamps the row like every other message.
     const guidance = options.takeGuidance?.() ?? [];
     if (guidance.length > 0) {
       messages = [...messages, ...guidance];
+      const guidanceMeta: HistoryAppendMeta = {
+        ...(options.turnId !== undefined ? { turnId: options.turnId } : {}),
+        step,
+      };
       for (const message of guidance) {
-        history.append(message);
+        history.append(message, guidanceMeta);
       }
     }
 
@@ -880,7 +928,7 @@ export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
     result = 'stopped';
   }
 
-  recordReply(history, output, events, messageId, result, toolPhaseRan, lastStep);
+  recordReply(history, output, events, messageId, result, toolPhaseRan, lastStep, options.turnId);
   closeTurn(result, output, events, brakeNotice);
   return result;
 }

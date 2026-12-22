@@ -364,6 +364,13 @@ export function ChatView({
         {state.transcript.map((entry, index) =>
           entry.kind === 'message' ? (
             <MessageBubble key={entry.message.id} message={entry.message} onRetry={onRetry} />
+          ) : entry.kind === 'note' ? (
+            // Stage 3a item 2: an approval note restored from the stored
+            // history. Rendered as a note, never as a user bubble — the same
+            // styling the live tool line's note gets.
+            <div key={entry.id} className="approval-note-restored" data-testid="restored-note">
+              {entry.note}
+            </div>
           ) : (
             // Stage 2b item 5: one collapsed line per tool call (name, summary,
             // status), expandable on click. The key is the line's position in

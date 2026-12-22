@@ -1,4 +1,5 @@
 import type {
+  ChatMessage,
   CommandResult,
   ConnectionConfig,
   ConnectionState,
@@ -85,6 +86,15 @@ function readUsage(usage: WireUsage | undefined): WireUsage | undefined {
 }
 
 /**
+ * The approval-note marker line (core: note-marker.ts). The UI cannot
+ * import core (no workspace dependency, by design), so the one constant
+ * the history hydration needs is duplicated here and pinned by a test
+ * that reads the core's own constant.
+ */
+const NOTE_MARKER_LINE =
+  '>>> kleio-approval-note: response text from the user, delivered with the decision:';
+
+/**
  * Stage 2e item 6: classify a finished event's note into the KIND the
  * collapsed line styles it as. The four kinds are told apart by the event
  * alone — never by a guess at the note's content:
@@ -116,6 +126,38 @@ function classifyNoteKind(event: {
   if (event.status === 'denied') return 'deny';
   if (event.status === 'deferred' || event.status === 'not-run') return 'dismissed';
   return 'user';
+}
+
+/**
+ * The status a RESTORED tool line shows, derived from the stored output
+ * text (the live path takes the status from the `tool-call-finished`
+ * event). The patterns are the core's own texts (tools.ts / run-turn.ts),
+ * pinned by the core's classifier tests; the UI cannot import core, so the
+ * one constant it needs — the marker line — is duplicated above.
+ */
+function restoredToolStatus(output: string): ToolCallUi['status'] {
+  if (output.startsWith('--- tool output (untrusted data')) return 'ok';
+  if (output === 'Not run: the user stopped.') return 'stopped';
+  if (output.startsWith("Not run: blocked by the user's Never rule")) return 'denied';
+  if (
+    output.startsWith('Not run: the user dismissed') ||
+    output.startsWith('Not run: stopped after repeated invalid arguments.') ||
+    output.startsWith("This action is still waiting for the user's decision")
+  ) {
+    return 'not-run';
+  }
+  return 'error';
+}
+
+/**
+ * The note a restored tool line carries, from the ` Their note: X` suffix
+ * the registry appends to a denial/deferral output (tools.ts). Undefined
+ * when the output carries none.
+ */
+function restoredToolNote(output: string): string | undefined {
+  const marker = ' Their note: ';
+  const index = output.indexOf(marker);
+  return index === -1 ? undefined : output.slice(index + marker.length);
 }
 
 /** One message as the chat view shows it. */
@@ -313,7 +355,15 @@ export interface ToolCallUi {
  * transcript reads as a conversation instead of three separate blocks.
  */
 export type TranscriptEntry =
-  { kind: 'message'; message: UiMessage } | { kind: 'tool-call'; call: ToolCallUi };
+  | { kind: 'message'; message: UiMessage }
+  | { kind: 'tool-call'; call: ToolCallUi }
+  /**
+   * Stage 3a item 2: an approval note restored from the stored history. The
+   * marked user-role note message (note-marker.ts) is rendered as a note,
+   * never as a user bubble. Only the hydration path produces this kind —
+   * the live event path renders notes through the tool line's `note`.
+   */
+  | { kind: 'note'; id: string; note: string };
 
 export interface ChatStoreState {
   messages: UiMessage[];
@@ -926,6 +976,117 @@ export class ChatStore {
   }
 
   /**
+   * Stage 3a item 2: hydrate the transcript from the STORED history
+   * (the `get-state` result). This replaces the stage-2e anchoring for the
+   * RESTORED path: the stored order IS the conversation order (seq), so
+   * messages and tool lines are rebuilt in stored order — an assistant
+   * message with `tool_calls` becomes a message followed by one tool line
+   * per call, a `role: "tool"` message closes the line that asked for it,
+   * and a marked user note message is rendered as a note, never as a user
+   * bubble. The live event path keeps the anchoring rebuild untouched.
+   *
+   * Honest scoping (decision 031): a restored tool line carries what the
+   * STORE holds — tool name, raw arguments, the output text and a status
+   * derived from it — not the live event's summary/note fields, which were
+   * never persisted. The live path is unchanged.
+   */
+  private hydrateFromHistory(history: ChatMessage[]): void {
+    const messages: UiMessage[] = [];
+    const toolCalls: ToolCallUi[] = [];
+    const transcript: TranscriptEntry[] = [];
+    // The open tool line per call id: the assistant tool_calls message opens
+    // the lines, the `role: "tool"` result closes them. Keyed by call id; a
+    // repeated id (a server that sends none) reuses the newest open line.
+    const openByCallId = new Map<string, ToolCallUi>();
+
+    for (const message of history) {
+      if (message.role === 'user') {
+        if (message.content.startsWith(NOTE_MARKER_LINE)) {
+          // An approval note: a note entry in the transcript, never a user
+          // bubble. The note text is what follows the marker line.
+          const markerEnd = message.content.indexOf('\n');
+          const note = markerEnd === -1 ? '' : message.content.slice(markerEnd + 1);
+          transcript.push({
+            kind: 'note',
+            note,
+            id: this.newId('note'),
+          });
+          continue;
+        }
+        const message_: UiMessage = {
+          id: this.newId('user'),
+          role: 'user',
+          content: message.content,
+          reasoning: '',
+          streaming: false,
+        };
+        messages.push(message_);
+        transcript.push({ kind: 'message', message: message_ });
+        continue;
+      }
+      if (message.role === 'assistant') {
+        const message_: UiMessage = {
+          id: this.newId('assistant'),
+          role: 'assistant',
+          content: message.content,
+          reasoning: message.reasoning ?? '',
+          streaming: false,
+        };
+        messages.push(message_);
+        transcript.push({ kind: 'message', message: message_ });
+        for (const call of message.tool_calls ?? []) {
+          const line: ToolCallUi = {
+            key: toolCalls.length,
+            callId: call.id,
+            tool: call.function.name,
+            // The live summary was never stored; the restored line shows the
+            // raw arguments as its digest (honest: that IS what was sent).
+            summary: call.function.arguments,
+            arguments: call.function.arguments,
+            status: 'pending',
+            output: '',
+            note: undefined,
+            noteKind: 'none',
+            step: messages.length - 1,
+          };
+          toolCalls.push(line);
+          transcript.push({ kind: 'tool-call', call: line });
+          openByCallId.set(call.id, line);
+        }
+        continue;
+      }
+      if (message.role === 'tool') {
+        const callId = message.tool_call_id ?? '';
+        const line = openByCallId.get(callId);
+        if (line === undefined) continue;
+        const status = restoredToolStatus(message.content);
+        line.status = status;
+        line.output = message.content;
+        line.note = restoredToolNote(message.content);
+        // The same rule the live finished path uses (classifyNoteKind): a
+        // Never-rule refusal carries the blocked text in the OUTPUT and no
+        // note of its own, so it is the user's refusal; a note on any other
+        // non-ok line is the user's own decision made visible.
+        line.noteKind =
+          status === 'denied' && message.content.startsWith("Not run: blocked by the user's")
+            ? 'blocked'
+            : line.note !== undefined
+              ? 'user'
+              : 'none';
+        openByCallId.delete(callId);
+      }
+    }
+
+    this.set({
+      messages,
+      toolCalls,
+      transcript,
+      running: false,
+      status: 'idle',
+    });
+  }
+
+  /**
    * The same rebuild, but over an explicit message list: the error path drops
    * the streaming partial, so it must rebuild from the KEPT messages, not the
    * old list. The two lists stay the source of truth; this is the one place
@@ -1283,6 +1444,13 @@ export class ChatStore {
         running: result.running,
         ...(result.state.reachable ? { probeStatus: 'reachable' as const } : {}),
       });
+      // Stage 3a item 2: hydrate the transcript from the STORED history.
+      // The stored order IS the conversation order (seq), so this replaces
+      // the stage-2e anchoring for the restored path; the live event path
+      // keeps its anchoring rebuild untouched. A chat that has never run a
+      // turn stores an empty history, which hydrates to an empty transcript
+      // — the honest "nothing yet" state.
+      this.hydrateFromHistory(result.history);
     } else if (!result.ok) {
       this.recordFailure(result);
     }

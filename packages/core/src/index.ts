@@ -35,7 +35,22 @@ export {
   type SettingsLoadProblem,
   type SettingsLoadResult,
 } from './settings/settings-store.js';
-export { createInMemoryHistory, type History } from './history/in-memory-history.js';
+export {
+  createInMemoryHistory,
+  type History,
+  type HistoryAppendMeta,
+} from './history/in-memory-history.js';
+export {
+  classifyToolOutput,
+  createDbHistory,
+  type DbHistoryOptions,
+  type ToolOutputClassification,
+} from './store/chat-history.js';
+export {
+  preserveReasoningFor,
+  type ModelProfile,
+  type ModelProfiles,
+} from './store/model-profiles.js';
 export {
   isAbortError,
   ModelError,
