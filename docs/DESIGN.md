@@ -366,6 +366,10 @@ Paste at the bottom of docs/DESIGN.md. It overrides earlier text where they diff
 - Search is FTS5 over titles and message text; tool output and reasoning are excluded by default with a toggle.
 - Titles: utility model, after the first finished turn, `NONE` means retry, three tries, never overwrite a typed title.
 
+## Loop detection (stage 3d)
+
+The core detects short-string repeats, repeated blocks and repeated tool calls (also A-B-A-B), in the reply, in reasoning (looser limits) and across steps. A text loop aborts the stream, keeps the partial reply as incomplete with a notice, ends the turn and is trimmed from what is sent back next time; a tool loop never runs the repeated calls and is never retried automatically. Sampler penalties (repeat penalty, DRY) are optional per-model settings, unset by default and never set by Kleio, since they hurt reasoning and tool use.
+
 ## Rendering (stage 3b)
 
 GitHub-flavoured markdown for assistant messages, Shiki highlighting with copy and collapse, math only as `$$…$$`, `\(…\)` and `\[…\]`, Mermaid stays a code block. User messages plain except code; per-message raw/markdown toggle. No raw HTML, remote images blocked until clicked, links external only (`http`, `https`, `mailto`) with the real URL shown, local paths inert. Streaming renders finished blocks once and keeps scroll stable. Edit, delete and regenerate act on whole tool-call groups; swipes only on the latest reply; branching copies into a new chat; rewinding never undoes actions on the computer and says so.
