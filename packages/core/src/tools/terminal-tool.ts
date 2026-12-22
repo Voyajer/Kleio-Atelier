@@ -548,7 +548,20 @@ export function createTerminalTool(options: TerminalToolOptions): ToolDefinition
     ],
     // Stage default trust (DESIGN.md addendum "Default trust"): everything
     // asks at first. Explicit, because the registry default is 'always'.
+    // Stage 2g item 9 narrows it PER ACTION: `list` and `read` are pure
+    // observations — they change nothing on disk or in the shell — so they
+    // run WITHOUT asking (approvalFor below). Everything else still asks.
     approval: 'always',
+    // Stage 2g item 9 (per-action approval table): the actions that ask are
+    // open, run, send_input, interrupt and close — every action that changes
+    // state or writes to a shell. The actions that do NOT ask are list and
+    // read: they observe the chat's terminals and return text; nothing runs,
+    // nothing is written, nothing is killed. An observation that needs no
+    // permission cannot be approved into doing harm — there is no action to
+    // approve beyond the read itself.
+    approvalFor(input: TerminalInput): boolean {
+      return input.action !== 'list' && input.action !== 'read';
+    },
     approvalText(input: TerminalInput) {
       return approvalTextFor(input);
     },

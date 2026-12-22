@@ -23,7 +23,7 @@ Two boundaries had to be chosen before code: where the fs operations live
 (core has no Node lib, decision 008), and where the per-chat "last read"
 fingerprint lives (the file tools share state).
 
-## Decision (a): file_read asks for approval in 2d — reads can pull secrets into context (REVERSED from 2c)
+## Decision (a): file_read asks for approval in 2d — reads can pull secrets into context (REVERSED from 2c; REVERSED AGAIN in stage 2g item 9)
 
 **Reversed in stage 2d item 1** (commit f4c5dc6). The original 2c reasoning was:
 
@@ -37,13 +37,39 @@ the model's context**. A secret in a file becomes part of the conversation and
 can be sent to a remote model or logged. The addendum's "Reads can become auto
 later" anticipated this — reads are not safe to auto-approve by default.
 
-So `file_read` is now `approval: 'always'`, same as `file_edit` and terminal.
+So `file_read` became `approval: 'always'`, same as `file_edit` and terminal.
 The file path is the `exactAction` (shown in the approval box). The flag stays
 explicit so the choice is visible in the definition a reviewer reads.
 
 The addendum's "Everything asks at first: every command and every file edit"
 is read as a MINIMUM, not a maximum: commands and edits are the things that
 must ask; reads may also ask when they carry risk (secrets, credentials).
+
+**Reversed AGAIN in stage 2g item 9** (per-action approval table). The 2d
+reversal over-corrected: gating EVERY read made the approval box noise —
+routine observations (the terminal's `list` and `read`, a file read the agent
+needs to answer the user) each cost the user a click, and a user clicking
+Approve on every read trains approval fatigue, which is the real risk. The
+stage-2g trust table is now PER ACTION:
+
+- **Asks (state changes):** terminal `open` / `run` / `send_input` /
+  `interrupt` / `close`; `file_edit` (the diff is shown, decision 012(b)).
+- **Does NOT ask (pure observations):** terminal `list` and `read`;
+  `file_read`.
+
+The exfiltration path from the 2d reasoning is real but it is NOT an
+approval-gate problem: a read that pulls a secret into context does the same
+damage with or without a banner the user has learned to auto-approve. What
+actually bounds it is the read's own envelope (contents are marked as not
+necessarily from the user, DESIGN.md §12), the size cap, and the audit trail
+(the read is in the history like every tool result). An observation that
+needs no permission cannot be approved into doing harm — there is no action
+to approve beyond the read itself.
+
+`file_read` is now `approval: 'never'` again, and the terminal tool expresses
+the same table per action through the registry's new `approvalFor` seam
+(`approval` stays tool-level; `approvalFor` answers per action, and absent
+means the tool-level field decides — every existing tool is unchanged).
 
 ## Decision (b): the fingerprint registry lives in the file-tools factory, keyed per chat
 

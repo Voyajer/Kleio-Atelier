@@ -305,14 +305,12 @@ describe('terminal tool actions (stage 2c item 2)', () => {
     expect(inner(timedOut.output)).toContain('still running');
 
     // The agent reads more: the shell produced output after the timeout.
+    // Stage 2g item 9: `read` does NOT ask — it runs straight through.
     ptys[0]?.emit('more output here');
-    const read = registry.run(
+    const readResult = await registry.run(
       call({ action: 'read', terminalId, cursor: parsed.cursor }, 'read-1'),
       new AbortController().signal,
     );
-    await waitUntil(() => approvals.pending().length > 0);
-    answerOldest(approvals, 'approve');
-    const readResult = await read;
     expect(readResult.status).toBe('ok');
     expect(inner(readResult.output)).toContain('more output here');
 
@@ -392,14 +390,12 @@ describe('terminal tool actions (stage 2c item 2)', () => {
   });
 
   it("list shows the chat's terminals with their state", async () => {
-    const { registry, approvals, manager } = setup();
+    const { registry, manager } = setup();
     manager.create('chat-1', '/work');
     manager.create('chat-2', '/elsewhere');
 
-    const listing = registry.run(call({ action: 'list' }), new AbortController().signal);
-    await waitUntil(() => approvals.pending().length > 0);
-    answerOldest(approvals, 'approve');
-    const result = await listing;
+    // Stage 2g item 9: `list` does NOT ask — it runs straight through.
+    const result = await registry.run(call({ action: 'list' }), new AbortController().signal);
     expect(result.status).toBe('ok');
     const parsed: { terminals: Array<{ id: string; cwd: string; running: boolean }> } = JSON.parse(
       inner(result.output),
@@ -683,19 +679,19 @@ describe('sudo password-prompt handling (stage 2c item 3)', () => {
   });
 
   it('read while a password prompt waits returns "waiting for the user to enter the password"', async () => {
-    const { registry, approvals, ptys, manager } = setup();
+    const { registry, ptys, manager } = setup();
     const created = manager.create('chat-1', '/work');
     expect(created.ok).toBe(true);
     const terminalId = created.ok ? created.value.id : '';
     ptys[0]?.emit('[sudo] password for jon: ');
 
-    const reading = registry.run(
+    // Stage 2g item 9: `read` does NOT ask — it runs straight through, even
+    // while the prompt waits (the lock is the read's own guard, not an
+    // approval gate).
+    const result = await registry.run(
       call({ action: 'read', terminalId }, 'read-locked'),
       new AbortController().signal,
     );
-    await waitUntil(() => approvals.pending().length > 0);
-    answerOldest(approvals, 'approve');
-    const result = await reading;
     expect(result.status).toBe('ok');
     expect(result.output).toContain('waiting for the user to enter the password');
   });
@@ -1873,10 +1869,11 @@ describe('optional terminalId (stage 2g item 7)', () => {
     expect(created.ok).toBe(true);
     const terminalId = created.ok ? created.value.id : '';
 
-    const reading = registry.run(call({ action: 'read' }, 'r-1'), new AbortController().signal);
-    await waitUntil(() => approvals.pending().length > 0);
-    answerOldest(approvals, 'approve');
-    const readResult = await reading;
+    // Stage 2g item 9: `read` does NOT ask — it runs straight through.
+    const readResult = await registry.run(
+      call({ action: 'read' }, 'r-1'),
+      new AbortController().signal,
+    );
     expect(readResult.status).toBe('ok');
     expect(JSON.parse(inner(readResult.output)).terminalId).toBe(terminalId);
 
@@ -1909,25 +1906,31 @@ describe('optional terminalId (stage 2g item 7)', () => {
     expect(manager.info(terminalId)).toBeUndefined();
   });
 
-  it('ambiguous (2 terminals) refuses honestly for every non-run action', async () => {
+  it('ambiguous (2 terminals) refuses honestly for every non-run action that asks', async () => {
     const { registry, approvals, manager } = setup();
     const first = manager.create('chat-1', '/work');
     const second = manager.create('chat-1', '/work');
     expect(first.ok).toBe(true);
     expect(second.ok).toBe(true);
 
-    for (const [action, extra] of [
-      ['read', {}],
-      ['send_input', { text: 'x\n' }],
-      ['interrupt', {}],
-      ['close', {}],
+    // Stage 2g item 9: `read` does NOT ask (it is an observation), so the
+    // ambiguity refusal arrives as its RESULT without any approval; the
+    // actions that DO ask (send_input, interrupt, close) go through the
+    // approval first, then refuse honestly.
+    for (const [action, extra, asks] of [
+      ['read', {}, false],
+      ['send_input', { text: 'x\n' }, true],
+      ['interrupt', {}, true],
+      ['close', {}, true],
     ] as const) {
       const running = registry.run(
         call({ action, ...extra }, `${action}-2`),
         new AbortController().signal,
       );
-      await waitUntil(() => approvals.pending().length > 0);
-      answerOldest(approvals, 'approve');
+      if (asks) {
+        await waitUntil(() => approvals.pending().length > 0);
+        answerOldest(approvals, 'approve');
+      }
       const result = await running;
       expect(result.status).toBe('ok');
       expect(inner(result.output)).toContain('ambiguous');
@@ -2079,44 +2082,92 @@ describe('the agent reason (stage 2g item 8)', () => {
     expect(ptys[0]?.writes).toEqual([]);
   });
 
-  it('every action accepts an optional justification without breaking its own fields', async () => {
+  it('every action that ASKS accepts an optional justification without breaking its own fields', async () => {
     const { registry, approvals, manager } = setup();
     expect(manager.create('chat-1', '/work').ok).toBe(true);
 
-    const cases: Array<{ args: Record<string, unknown>; id: string; reason: string }> = [
+    // Stage 2g item 9: `read` and `list` do NOT ask, so there is no request
+    // to carry their justification — they still ACCEPT the field (the schema
+    // is unchanged) and run straight through. The asking actions carry it.
+    const cases: Array<{
+      args: Record<string, unknown>;
+      id: string;
+      reason: string;
+      asks: boolean;
+    }> = [
       {
         args: { action: 'read', justification: 'checking output' },
         id: 'ja-1',
         reason: 'checking output',
+        asks: false,
       },
       {
         args: { action: 'send_input', text: 'y\n', justification: 'answering a prompt' },
         id: 'ja-2',
         reason: 'answering a prompt',
+        asks: true,
       },
       {
         args: { action: 'interrupt', justification: 'stopping a runaway job' },
         id: 'ja-3',
         reason: 'stopping a runaway job',
+        asks: true,
       },
       {
         args: { action: 'close', justification: 'done with it' },
         id: 'ja-4',
         reason: 'done with it',
+        asks: true,
       },
       {
         args: { action: 'list', justification: 'surveying the chat' },
         id: 'ja-5',
         reason: 'surveying the chat',
+        asks: false,
       },
     ];
-    for (const { args, id, reason } of cases) {
+    for (const { args, id, reason, asks } of cases) {
       const running = registry.run(call(args, id), new AbortController().signal);
-      await waitUntil(() => approvals.pending().length > 0);
-      const request = approvals.pending()[0];
-      expect(request?.justification).toBe(reason);
-      answerOldest(approvals, 'approve');
-      await running;
+      if (asks) {
+        await waitUntil(() => approvals.pending().length > 0);
+        const request = approvals.pending()[0];
+        expect(request?.justification).toBe(reason);
+        answerOldest(approvals, 'approve');
+      }
+      const result = await running;
+      expect(result.status).toBe('ok');
     }
+  });
+
+  it('stage 2g item 9: list and read do NOT ask — they run with NO approval request', async () => {
+    const { registry, approvals, manager } = setup();
+    expect(manager.create('chat-1', '/work').ok).toBe(true);
+
+    // `list`: straight through, nothing pending, result is the listing.
+    const listResult = await registry.run(
+      call({ action: 'list' }, 'na-1'),
+      new AbortController().signal,
+    );
+    expect(listResult.status).toBe('ok');
+    expect(approvals.pending()).toHaveLength(0);
+    expect(inner(listResult.output)).toContain('/work');
+
+    // `read`: straight through, nothing pending, result is the output.
+    const readResult = await registry.run(
+      call({ action: 'read' }, 'na-2'),
+      new AbortController().signal,
+    );
+    expect(readResult.status).toBe('ok');
+    expect(approvals.pending()).toHaveLength(0);
+
+    // And an action that DOES ask still asks (the table is per action).
+    const running = registry.run(
+      call({ action: 'interrupt' }, 'na-3'),
+      new AbortController().signal,
+    );
+    await waitUntil(() => approvals.pending().length > 0);
+    answerOldest(approvals, 'approve');
+    const interruptResult = await running;
+    expect(interruptResult.status).toBe('ok');
   });
 });

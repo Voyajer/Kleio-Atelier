@@ -249,6 +249,17 @@ export interface ToolDefinition<I = z.ZodType> {
     | { outcome: 'ask' }
     | undefined;
   /**
+   * Optional (stage 2g item 9): the per-ACTION approval policy for a
+   * multi-action tool. `approval` is TOOL-level; this answers the question
+   * "does THIS action need a user approval at all?" — e.g. the terminal
+   * tool's `list` and `read` are observations that change nothing, so they
+   * run WITHOUT asking (DESIGN.md §7's per-action trust). Pure: it reads the
+   * validated input and returns a boolean; `undefined` (or absent) falls
+   * back to the tool-level `approval` field, so every existing tool keeps
+   * its current behaviour exactly.
+   */
+  approvalFor?(input: z.infer<I>): boolean;
+  /**
    * Run the tool. Receives the VALIDATED input (zod's inferred type) and
    * the context. May throw; `tools.run` turns any throw into a readable
    * error result (DESIGN.md §6: tool errors are returned as text).
@@ -583,7 +594,14 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
         return blocked;
       }
       const coveredByRule = covered?.outcome === 'always';
-      if ((tool.approval ?? 'always') === 'always' && !coveredByRule) {
+      // Stage 2g item 9: the per-action approval policy. `approvalFor` (when
+      // the tool has one) answers whether THIS action asks; without it the
+      // tool-level `approval` field decides, exactly as before.
+      const asksForThisCall =
+        tool.approvalFor !== undefined
+          ? tool.approvalFor(validated.data)
+          : (tool.approval ?? 'always') === 'always';
+      if (asksForThisCall && !coveredByRule) {
         // Decision 012's seam: the tool composes the box's text when it has
         // `approvalText` (the terminal tool's `run` shows EXACTLY the
         // command text); otherwise the original expressions apply unchanged.
