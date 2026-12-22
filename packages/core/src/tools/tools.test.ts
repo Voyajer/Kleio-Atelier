@@ -743,6 +743,58 @@ describe('the approvalText seam (decision 012)', () => {
     approvals.answer(request?.requestId ?? 'missing', 'user', 'approve');
     await running;
   });
+
+  it('stage 2g item 8: the registry NEVER fabricates a justification — absent stays absent', async () => {
+    // The old placeholder ("The agent asked to run ...") is gone: a plain tool
+    // whose approvalText carries no justification sends NO justification on
+    // the request. The UI shows nothing where there is no reason.
+    const tool = defineTool({
+      name: 'plain',
+      description: 'A plain tool with no approvalText',
+      input: z.object({ text: z.string().min(1) }),
+      async run(input: { text: string }) {
+        return input.text;
+      },
+    });
+    const { registry, approvals } = setup([tool]);
+    const running = registry.run(call('plain', '{"text":"hi"}'), new AbortController().signal);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const request = approvals.pending()[0];
+    expect(request).toBeDefined();
+    expect(request?.justification).toBeUndefined();
+    approvals.answer(request?.requestId ?? 'missing', 'user', 'approve');
+    await running;
+  });
+
+  it('stage 2g item 8: a tool approvalText justification rides on the request VERBATIM', async () => {
+    // The model-supplied reason flows: schema -> validated input ->
+    // approvalText -> the request. Verbatim, and the rules never read it.
+    const tool = defineTool({
+      name: 'reasoned',
+      description: 'A tool that passes the agent reason through',
+      input: z.object({ command: z.string().min(1), justification: z.string().min(1).optional() }),
+      approvalText(input: { command: string; justification?: string }) {
+        return {
+          summary: 'reasoned: run a command',
+          exactAction: input.command,
+          ...(input.justification !== undefined ? { justification: input.justification } : {}),
+        };
+      },
+      async run(input: { command: string }) {
+        return input.command;
+      },
+    });
+    const { registry, approvals } = setup([tool]);
+    const running = registry.run(
+      call('reasoned', '{"command":"ls","justification":"I need to see the folder"}'),
+      new AbortController().signal,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const request = approvals.pending()[0];
+    expect(request?.justification).toBe('I need to see the folder');
+    approvals.answer(request?.requestId ?? 'missing', 'user', 'approve');
+    await running;
+  });
 });
 
 describe('constants are documented', () => {

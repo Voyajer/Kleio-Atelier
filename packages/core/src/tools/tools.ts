@@ -90,6 +90,14 @@ export interface ApprovalText {
   summary: string;
   /** The literal text that will run, shown first and prominently. */
   exactAction: string;
+  /**
+   * The agent's reason for this call (stage 2g item 8). OPTIONAL: the model
+   * sends it as a `justification` argument the tool's schema accepts; the UI
+   * shows it labelled "Agent's reason" and NEVER reads it for permissions.
+   * The registry no longer invents one (the old placeholder — "The agent
+   * asked to run ..." — is gone: a fabricated reason is worse than none).
+   */
+  justification?: string;
 }
 
 /**
@@ -598,7 +606,13 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
           tool: tool.name,
           summary: approval.summary,
           exactAction: approval.exactAction,
-          justification: `The agent asked to run "${tool.name}"`,
+          // Stage 2g item 8: the agent's reason rides ONLY when the tool's
+          // approvalText carried one (the model supplied it). The registry
+          // never fabricates a justification: absent stays absent, and the
+          // UI shows nothing where there is no reason.
+          ...(approval.justification !== undefined
+            ? { justification: approval.justification }
+            : {}),
           // Stage 2g item 3: the call's id rides on the request so the UI can
           // anchor the approval card to THIS call's tool line inline. The loop
           // emitted `tool-call-started` (same id) before running the call, so

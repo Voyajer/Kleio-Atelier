@@ -103,6 +103,13 @@ export const terminalAdvertisedSchema = z.object({
     .string()
     .optional()
     .describe('The text to write to the terminal. REQUIRED for send_input.'),
+  justification: z
+    .string()
+    .optional()
+    .describe(
+      'Optional: why the agent is making this call. Shown to the user as "Agent\'s reason" ' +
+        'on the approval box; never read by permission rules.',
+    ),
 });
 
 /** The input schema: one `action` field plus the fields that action needs. */
@@ -129,6 +136,11 @@ export const terminalInputSchema = z.discriminatedUnion('action', [
     command: z.string().min(1, 'Nothing to run'),
     /** Optional per-call wait bound; clamped to [RUN_TIMEOUT_MIN_MS, RUN_TIMEOUT_MAX_MS]. */
     timeoutMs: z.number().int().positive().optional(),
+    /**
+     * The agent's reason (stage 2g item 8). Optional, shown as "Agent's
+     * reason" on the approval box; never read by rules, never gates anything.
+     */
+    justification: z.string().min(1).max(2000).optional(),
   }),
   z.object({
     action: z.literal('read'),
@@ -136,6 +148,8 @@ export const terminalInputSchema = z.discriminatedUnion('action', [
     terminalId: z.string().min(1, 'terminalId must not be empty').optional(),
     /** Return output produced after this cursor (0 = everything still held). */
     cursor: z.number().int().min(0).optional(),
+    /** The agent's reason (stage 2g item 8). Optional, display only. */
+    justification: z.string().min(1).max(2000).optional(),
   }),
   z.object({
     action: z.literal('send_input'),
@@ -143,19 +157,27 @@ export const terminalInputSchema = z.discriminatedUnion('action', [
     terminalId: z.string().min(1, 'terminalId must not be empty').optional(),
     /** The text to write to the terminal (a command, or input to a prompt). */
     text: z.string().min(1, 'Nothing to send'),
+    /** The agent's reason (stage 2g item 8). Optional, display only. */
+    justification: z.string().min(1).max(2000).optional(),
   }),
   z.object({
     action: z.literal('interrupt'),
     /** OPTIONAL (stage 2g item 7): the chat's single open terminal when omitted. */
     terminalId: z.string().min(1, 'terminalId must not be empty').optional(),
+    /** The agent's reason (stage 2g item 8). Optional, display only. */
+    justification: z.string().min(1).max(2000).optional(),
   }),
   z.object({
     action: z.literal('close'),
     /** OPTIONAL (stage 2g item 7): the chat's single open terminal when omitted. */
     terminalId: z.string().min(1, 'terminalId must not be empty').optional(),
+    /** The agent's reason (stage 2g item 8). Optional, display only. */
+    justification: z.string().min(1).max(2000).optional(),
   }),
   z.object({
     action: z.literal('list'),
+    /** The agent's reason (stage 2g item 8). Optional, display only. */
+    justification: z.string().min(1).max(2000).optional(),
   }),
 ]);
 
@@ -220,18 +242,28 @@ function describeAction(input: TerminalInput): string {
 }
 
 /** Compose the approval box's text for one call (decision 012's seam). */
-function approvalTextFor(input: TerminalInput): { summary: string; exactAction: string } {
+function approvalTextFor(input: TerminalInput): {
+  summary: string;
+  exactAction: string;
+  justification?: string;
+} {
+  // Stage 2g item 8: the agent's reason rides on the request ONLY when the
+  // model sent one. The registry no longer fabricates a placeholder; absent
+  // stays absent and the UI shows nothing where there is no reason.
+  const justification = 'justification' in input ? input.justification : undefined;
   if (input.action === 'run') {
     // Decision 012(a): the exactAction is EXACTLY the command text — the
     // literal bytes that will be written to the shell, byte for byte.
     return {
       summary: 'terminal run: run a command in a terminal',
       exactAction: input.command,
+      ...(justification !== undefined ? { justification } : {}),
     };
   }
   return {
     summary: `terminal ${input.action}: ${describeAction(input)}`,
     exactAction: describeAction(input),
+    ...(justification !== undefined ? { justification } : {}),
   };
 }
 

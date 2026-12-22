@@ -267,7 +267,7 @@ export function ApprovalBanner({
 
       {approval.justification && (
         <div className="approval-justification">
-          <strong>Agent's claim:</strong> {approval.justification}
+          <strong>Agent's reason:</strong> {approval.justification}
         </div>
       )}
 

@@ -472,6 +472,88 @@ describe('ChatView approval banner (stage 2a gap fix)', () => {
     expect(document.querySelectorAll('.approval-banner')).toHaveLength(0);
     unsubscribe();
   });
+
+  it('stage 2g item 8: shows the agent reason labelled "Agent\'s reason", and NOTHING when there is none', async () => {
+    // A request WITH a justification: the reason shows under its own label.
+    const listeners = new Set<(event: CoreEvent) => void>();
+    const connection = {
+      ready: true,
+      sent: [] as Command[],
+      send: async (_command: Command): Promise<CommandResult> => ({ ok: true }),
+      onEvent: (listener: (event: CoreEvent) => void): (() => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, { agentId: 'main', chatId: 'chat-1' });
+    store.attach();
+    for (const listener of listeners)
+      listener({
+        type: 'approval-requested',
+        agentId: 'main',
+        chatId: 'chat-1',
+        seq: 0,
+        requestId: 'approval-1',
+        tool: 'terminal',
+        summary: 'terminal run: run a command in a terminal',
+        exactAction: 'ls',
+        justification: 'I need to see the folder contents',
+        expiresAt: 1_500_000,
+        timerPaused: false,
+        deferred: false,
+      });
+    const { unsubscribe } = renderChat(store);
+    await waitFor(() => {
+      expect(screen.getByText("Agent's reason:")).toBeTruthy();
+    });
+    expect(screen.getByText('I need to see the folder contents')).toBeTruthy();
+    // The OLD label is gone for good.
+    expect(screen.queryByText("Agent's claim:")).toBeNull();
+    unsubscribe();
+    cleanup();
+
+    // A request WITHOUT one (the common case since the placeholder was
+    // removed): no justification block at all — no placeholder text either.
+    const listeners2 = new Set<(event: CoreEvent) => void>();
+    const connection2 = {
+      ready: true,
+      sent: [] as Command[],
+      send: async (_command: Command): Promise<CommandResult> => ({ ok: true }),
+      onEvent: (listener: (event: CoreEvent) => void): (() => void) => {
+        listeners2.add(listener);
+        return () => listeners2.delete(listener);
+      },
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store2 = new ChatStore(connection2, { agentId: 'main', chatId: 'chat-1' });
+    store2.attach();
+    for (const listener of listeners2)
+      listener({
+        type: 'approval-requested',
+        agentId: 'main',
+        chatId: 'chat-1',
+        seq: 0,
+        requestId: 'approval-2',
+        tool: 'terminal',
+        summary: 'terminal run: run a command in a terminal',
+        exactAction: 'ls',
+        expiresAt: 1_500_000,
+        timerPaused: false,
+        deferred: false,
+      });
+    renderChat(store2);
+    await waitFor(() => {
+      expect(screen.getByText('ls')).toBeTruthy();
+    });
+    // No justification block for this banner: no label, no placeholder text.
+    expect(screen.queryByText("Agent's reason:")).toBeNull();
+    expect(screen.queryByText("Agent's claim:")).toBeNull();
+    expect(screen.queryByText(/The agent asked to run/)).toBeNull();
+    cleanup();
+  });
 });
 
 /**
