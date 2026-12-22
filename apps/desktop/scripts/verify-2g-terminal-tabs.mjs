@@ -1019,21 +1019,33 @@ Description=Test Scheme
 
 /**
  * Check 4 — approvals render inline with the pill.
- * Open a terminal, and verify the approval banner renders inline (not in the
- * separate banners area) and the pill shows the correct count.
+ * Open a terminal and run a command, and verify the approval banner renders
+ * inline (not in the separate banners area) and the pill shows the correct count.
  */
 async function checkApprovalsInline(ctx) {
   const { send, baseUrl } = ctx;
   await configureFakeServer(send, baseUrl);
   await openTerminalView(send);
-  const atApproval = await sendAndWait(send, 'open a terminal', {
+  // The term-open-run scenario: open (no approval) -> run (approval).
+  const atOpen = await sendAndWait(send, 'open a terminal and run echo', {
     stopWhen: (s) => s.approvals.length > 0,
   });
+  if (atOpen.approvals.length === 0) {
+    record('approvals-inline', 'FAIL', { reason: 'the approval never appeared' });
+    return;
+  }
+  // Approve the open, then wait for the run approval.
+  await rawClick(send, '.approval-approve', null);
+  const atRunApproval = await waitFor(
+    send,
+    (s) => s.approvals.length > 0 && s.approvals[0].requestId !== atOpen.approvals[0].requestId,
+    20000,
+  );
   const shotInline = await screenshot(send, '05-approvals-inline');
 
-  const inlineCount = atApproval.inlineApprovalCount;
-  const unanchoredCount = atApproval.unanchoredBannerCount;
-  const pill = atApproval.pill;
+  const inlineCount = atRunApproval.inlineApprovalCount;
+  const unanchoredCount = atRunApproval.unanchoredBannerCount;
+  const pill = atRunApproval.pill;
   const pillShowsCount = pill?.includes('1 approval waiting') ?? false;
 
   const passed = inlineCount > 0 && unanchoredCount === 0 && pillShowsCount;
@@ -1093,7 +1105,8 @@ async function checkDeny(ctx) {
 
 /**
  * Check 6 — dismiss path.
- * Open a terminal, defer the approval, dismiss it, and verify the not-run line.
+ * Open a terminal, defer the approval, dismiss it with a note, and verify the
+ * not-run line shows the dismissal note.
  */
 async function checkDismiss(ctx) {
   const { send, baseUrl } = ctx;
@@ -1107,7 +1120,9 @@ async function checkDismiss(ctx) {
     return;
   }
 
-  // Defer then dismiss.
+  // Type a note, then defer then dismiss.
+  await typeInto(send, '.approval-note-field textarea', null, 'testing dismiss');
+  await sleep(200);
   await rawClick(send, '.approval-defer', null);
   await sleep(300);
   await rawClick(send, '.approval-dismiss', null);
@@ -1117,7 +1132,8 @@ async function checkDismiss(ctx) {
   const shotDismiss = await screenshot(send, '07-dismiss');
   const current = await state(send);
   const lastLine = current.toolCalls[current.toolCalls.length - 1];
-  const dismissedShown = (lastLine?.note ?? '').toLowerCase().includes('dismiss');
+  // The dismissal note should be visible on the tool line.
+  const dismissedShown = (lastLine?.note ?? '').includes('testing dismiss');
 
   const passed = dismissedShown;
 
@@ -1126,10 +1142,11 @@ async function checkDismiss(ctx) {
     lastLineNote: lastLine?.note,
     dismissedShown,
     screenshot: shotDismiss,
-    note: 'PASS requires: after deferring and dismissing, the tool line shows the dismissed note.',
+    note:
+      'PASS requires: after deferring and dismissing with a note, the tool line shows the ' +
+      'dismissal note.',
   });
 }
-
 /**
  * Check 7 — Always rule path.
  * Open a terminal, save an Always rule, deny, then send a second message
@@ -1281,8 +1298,16 @@ const CHECKS = {
   'approvals-inline': { scenario: 'term-open-run', drive: checkApprovalsInline },
   deny: { scenario: 'deny-terminal', drive: checkDeny },
   dismiss: { scenario: 'dismiss-terminal', drive: checkDismiss },
-  always: { scenario: 'always-run', drive: checkAlways },
-  never: { scenario: 'never-block', drive: checkNever },
+  always: {
+    scenario: 'always-run',
+    serverArgs: ['--command', 'echo always-test'],
+    drive: checkAlways,
+  },
+  never: {
+    scenario: 'never-block',
+    serverArgs: ['--command', 'echo never-test'],
+    drive: checkNever,
+  },
 };
 
 async function main() {
