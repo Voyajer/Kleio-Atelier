@@ -1572,6 +1572,7 @@ describe('the stage 2d scenarios (rules)', () => {
       'deny',
       'stop',
       'term-open-run',
+      'term-two-open',
       'term-timeout',
       'term-interrupt',
       'sudo-prompt',
