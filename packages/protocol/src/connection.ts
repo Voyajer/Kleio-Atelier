@@ -151,6 +151,14 @@ export const connectionConfigSchema = z.object({
    * Omitted means the default theme (app's own colors and monospace font).
    */
   terminalTheme: terminalThemeSchema.optional(),
+  /**
+   * Stage 2g item 3: the global system prompt. This is sent as the first
+   * message of every model request, before anything else, so request-prefix
+   * caching works. Character cards add their own system prompt ON TOP of this
+   * (global first, then the character's), never replacing it. Subagents
+   * inherit it. Omitted means no global system prompt is sent.
+   */
+  systemPrompt: z.string().optional(),
 });
 
 /**
@@ -187,6 +195,8 @@ export const persistedConfigSchema = z.object({
     .optional(),
   /** See `terminalTheme` on the live config. Persisted as typed. */
   terminalTheme: terminalThemeSchema.optional(),
+  /** See `systemPrompt` on the live config. Persisted as typed. */
+  systemPrompt: z.string().optional(),
 });
 
 /**

@@ -14,6 +14,13 @@ import {
 
 import type { RuleUi } from '../../state/chat-store.js';
 
+/**
+ * Stage 2g item 3: the default global system prompt.
+ * This is the text that appears when the user clicks "Reset to default".
+ */
+const DEFAULT_SYSTEM_PROMPT =
+  'You are a helpful AI assistant. Be concise, accurate, and helpful.';
+
 export interface SettingsFormProps {
   config: ConnectionConfig | undefined;
   models: string[];
@@ -150,6 +157,11 @@ export interface Draft {
       brightWhite: string;
     };
   };
+  /**
+   * Stage 2g item 3: the global system prompt. Sent as the first message of
+   * every model request. Undefined means no global system prompt is sent.
+   */
+  systemPrompt?: string;
 }
 
 const EMPTY_DRAFT: Draft = {
@@ -1063,6 +1075,44 @@ export function SettingsForm({
               <p className="settings-hint">
                 Read your Konsole profile and color scheme, and apply them to the terminal.
               </p>
+            </div>
+          </div>
+
+          {/* Stage 2g item 3: Global system prompt. */}
+          <div className="settings-section">
+            <h3>System Prompt</h3>
+            <p className="settings-hint">
+              The global system prompt sent as the first message of every model request. Character
+              cards add their own system prompt on top of this. Subagents inherit it.
+            </p>
+            <div className="settings-field">
+              <textarea
+                id="system-prompt"
+                data-testid="system-prompt"
+                value={draft.systemPrompt ?? ''}
+                onChange={(event) => {
+                  setDraft({
+                    ...draft,
+                    systemPrompt: event.target.value,
+                  });
+                }}
+                rows={6}
+                placeholder="Enter the global system prompt..."
+              />
+            </div>
+            <div className="settings-field">
+              <button
+                type="button"
+                data-testid="reset-system-prompt"
+                onClick={() => {
+                  setDraft({
+                    ...draft,
+                    systemPrompt: DEFAULT_SYSTEM_PROMPT,
+                  });
+                }}
+              >
+                Reset to default
+              </button>
             </div>
           </div>
         </div>
