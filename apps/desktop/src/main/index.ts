@@ -1,6 +1,12 @@
 import { app, BrowserWindow, ipcMain, shell } from 'electron';
 import { join } from 'node:path';
 
+import {
+  findKonsoleProfiles,
+  readKonsoleColorScheme,
+  konsoleSchemeToTheme,
+  parseKonsoleProfile,
+} from '@kleio/core';
 import type { Rule } from '@kleio/core';
 import type { Command, ConnectionConfig } from '@kleio/protocol';
 
@@ -305,6 +311,46 @@ function registerIpc(): void {
    */
   ipcMain.handle(IPC.doctorRun, async () => {
     return runAllChecks();
+  });
+
+  /**
+   * Stage 2g item 2: import a Konsole color scheme.
+   * Reads the user's Konsole profile and colorscheme files, parses them,
+   * and returns the theme in xterm format. Read-only, never writes to Konsole's files.
+   */
+  ipcMain.handle(IPC.konsoleImport, async () => {
+    const profiles = findKonsoleProfiles();
+    if (profiles.length === 0) {
+      return { ok: false, message: 'No Konsole profiles found in ~/.local/share/konsole/' };
+    }
+
+    // For now, import the first profile found. In a full implementation, the UI
+    // would let the user pick which profile to import.
+    const profilePath = profiles[0];
+    if (!profilePath) {
+      return { ok: false, message: 'Could not read Konsole profile' };
+    }
+
+    try {
+      const profileContent = await import('node:fs').then((fs) =>
+        fs.readFileSync(profilePath, 'utf-8')
+      );
+      const profile = parseKonsoleProfile(profileContent);
+      if (!profile.colorScheme) {
+        return { ok: false, message: 'Profile has no ColorScheme setting' };
+      }
+
+      const schemePath = profile.colorScheme;
+      const scheme = readKonsoleColorScheme(schemePath);
+      if (!scheme) {
+        return { ok: false, message: `Could not read colorscheme: ${schemePath}` };
+      }
+
+      const theme = konsoleSchemeToTheme(scheme);
+      return { ok: true, theme };
+    } catch (error) {
+      return { ok: false, message: error instanceof Error ? error.message : String(error) };
+    }
   });
 }
 

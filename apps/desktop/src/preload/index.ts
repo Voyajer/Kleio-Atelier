@@ -43,6 +43,12 @@ export interface KleioApi {
    * Returns an array of check results. Read-only, never installs anything.
    */
   doctorRun(): Promise<DoctorCheck[]>;
+  /**
+   * Import a Konsole color scheme (stage 2g item 2).
+   * Reads the user's Konsole profile and colorscheme files, parses them,
+   * and returns the theme in xterm format. Read-only, never writes to Konsole's files.
+   */
+  konsoleImport(): Promise<unknown>;
 }
 
 let nextId = 0;
@@ -101,6 +107,10 @@ const api: KleioApi = {
 
   async doctorRun(): Promise<DoctorCheck[]> {
     return ipcRenderer.invoke(IPC.doctorRun) as Promise<DoctorCheck[]>;
+  },
+
+  async konsoleImport(): Promise<unknown> {
+    return ipcRenderer.invoke(IPC.konsoleImport);
   },
 };
 

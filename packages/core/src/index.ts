@@ -178,5 +178,16 @@ export {
   rcfilePath,
   type RcfileOptions,
 } from './terminal/rcfile.js';
+export {
+  findKonsoleProfiles,
+  findKonsoleColorScheme,
+  readKonsoleColorScheme,
+  konsoleSchemeToTheme,
+  parseKonsoleProfile,
+  parseKonsoleColorScheme,
+  konsoleColorToHex,
+  type KonsoleProfile,
+  type KonsoleColorScheme,
+} from './terminal/konsole-importer.js';
 export { stripForModel } from './terminal/strip.js';
 export { detectSudoPrompt, noteSudoPrompt } from './terminal/sudo.js';

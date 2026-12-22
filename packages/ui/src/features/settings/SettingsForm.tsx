@@ -103,6 +103,12 @@ export interface SettingsFormProps {
    * and CLI share one implementation.
    */
   onRunDoctor?: () => Promise<Array<{ name: string; ok: boolean; detail: string; fix?: string }>>;
+  /**
+   * Stage 2g item 2: import a Konsole color scheme.
+   * Reads the user's Konsole profile and colorscheme files, parses them,
+   * and returns the theme in xterm format. Read-only, never writes to Konsole's files.
+   */
+  onImportKonsoleTheme?: () => Promise<{ ok: boolean; theme?: Draft['terminalTheme']; message?: string }>;
   onClose: () => void;
 }
 
@@ -463,6 +469,7 @@ export function SettingsForm({
   onEditRule,
   onDeleteRule,
   onRunDoctor,
+  onImportKonsoleTheme,
   onClose,
 }: SettingsFormProps): React.ReactNode {
   const [keyDraft, setKeyDraft] = useState('');
@@ -1077,9 +1084,21 @@ export function SettingsForm({
               <button
                 type="button"
                 data-testid="import-konsole-theme"
-                onClick={() => {
-                  // TODO: Implement Konsole import via IPC
-                  alert('Konsole import will be implemented in a future update');
+                onClick={async () => {
+                  if (!onImportKonsoleTheme) {
+                    setMessage('Konsole import is not available.');
+                    return;
+                  }
+                  const result = await onImportKonsoleTheme();
+                  if (result.ok && result.theme) {
+                    setDraft({
+                      ...draft,
+                      terminalTheme: result.theme,
+                    });
+                    setMessage('Imported Konsole theme.');
+                  } else {
+                    setMessage(result.message ?? 'Could not import Konsole theme.');
+                  }
                 }}
               >
                 Import from Konsole

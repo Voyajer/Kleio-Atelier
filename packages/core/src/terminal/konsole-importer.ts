@@ -11,7 +11,7 @@
  * a clear message when Konsole files are not found.
  */
 
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync, existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 
@@ -164,10 +164,15 @@ export function findKonsoleProfiles(): string[] {
     return [];
   }
 
-  // This is a simplified version - in a real implementation, we'd read the
-  // directory and filter for .profile files. For now, we'll return an empty
-  // array and the caller will handle the "not found" case.
-  return [];
+  try {
+    const entries = readdirSync(konsoleDir);
+    return entries
+      .filter((name) => name.endsWith('.profile'))
+      .map((name) => join(konsoleDir, name));
+  } catch {
+    // If we cannot read the directory, return an empty array.
+    return [];
+  }
 }
 
 /**

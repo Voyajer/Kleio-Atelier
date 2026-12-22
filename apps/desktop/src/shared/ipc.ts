@@ -34,4 +34,10 @@ export const IPC = {
    * Returns an array of check results. Read-only, never installs anything.
    */
   doctorRun: 'kleio:doctor-run',
+  /**
+   * Renderer -> main: import a Konsole color scheme (stage 2g item 2).
+   * Reads the user's Konsole profile and colorscheme files, parses them,
+   * and returns the theme in xterm format. Read-only, never writes to Konsole's files.
+   */
+  konsoleImport: 'kleio:konsole-import',
 } as const;
