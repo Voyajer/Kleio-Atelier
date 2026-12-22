@@ -22,7 +22,7 @@
     "rebuild:native": "electron-rebuild -v 45.8.1 -o node-pty -f",
     "preview": "electron-vite preview apps/desktop",
     "start": "electron-vite preview apps/desktop",
-    "kleio": "node --experimental-strip-types apps/desktop/src/main/cli.ts"
+    "kleio": "node scripts/run-cli.mjs"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.11",

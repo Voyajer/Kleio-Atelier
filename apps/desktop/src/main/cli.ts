@@ -1,6 +1,9 @@
-#!/usr/bin/env node
 /**
- * Kleio CLI entry point (stage 2a item 2, stage 2d item 3).
+ * Kleio CLI entry point (stage 2a item 2, stage 2d fix pass).
+ *
+ * This source is bundled to out/main/cli.cjs. The root `kleio` script runs
+ * that bundle with Electron's Node runtime, so node-pty uses the same ABI as
+ * the app instead of the developer shell's plain Node ABI.
  *
  * Currently supports:
  *   kleio --stop    Send the emergency stop command to the running instance.
@@ -12,6 +15,7 @@
  */
 
 import { connect } from 'node:net';
+import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { runAllChecks } from './doctor.js';
 
@@ -25,10 +29,36 @@ function printUsage(): void {
 Usage:
   kleio --stop       Send emergency stop to the running instance
   kleio doctor       Run read-only system checks
+  kleio --version    Print the CLI runtime and native module versions
 
 Environment:
   XDG_RUNTIME_DIR    Must be set (used to locate the control socket)
 `);
+}
+
+/**
+ * Runtime evidence for the built CLI. The version command exists so the
+ * end-to-end test can prove the spawned process is running under Electron's
+ * Node runtime and can resolve node-pty from that runtime.
+ */
+function printVersion(): void {
+  const require = createRequire(import.meta.url);
+  let nodePtyVersion = 'unavailable';
+  try {
+    const nodePty = require('node-pty/package.json') as { version?: unknown };
+    if (typeof nodePty.version === 'string') nodePtyVersion = nodePty.version;
+  } catch {
+    // The doctor check reports the real load failure; this line stays honest.
+  }
+
+  console.log(
+    JSON.stringify({
+      runtime: process.versions.electron ? `electron:${process.versions.electron}` : 'node',
+      node: process.versions.node,
+      nodePty: nodePtyVersion,
+      electronRunAsNode: process.env.ELECTRON_RUN_AS_NODE === '1',
+    }),
+  );
 }
 
 /**
@@ -131,6 +161,11 @@ async function main(): Promise<number> {
     return await runDoctor();
   }
 
+  if (command === '--version') {
+    printVersion();
+    return 0;
+  }
+
   if (command !== '--stop') {
     console.error(`Unknown command: ${command}`);
     printUsage();
@@ -147,4 +182,6 @@ async function main(): Promise<number> {
   return ok ? 0 : 1;
 }
 
-process.exitCode = await main();
+void main().then((code) => {
+  process.exitCode = code;
+});

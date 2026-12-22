@@ -55,11 +55,16 @@ export default defineConfig({
     build: {
       outDir: resolve(desktop, 'out/main'),
       rolldownOptions: {
-        input: { index: resolve(desktop, 'src/main/index.ts') },
+        input: {
+          index: resolve(desktop, 'src/main/index.ts'),
+          cli: resolve(desktop, 'src/main/cli.ts'),
+        },
         output: {
           // The root package.json is ESM, so the default output format is es.
           // Electron loads the main entry as CommonJS; the .cjs extension keeps
           // that true regardless of the nearest package.json "type" field.
+          // The CLI has the same format so `ELECTRON_RUN_AS_NODE=1 electron
+          // out/main/cli.cjs` runs the same Node-side module system as the app.
           entryFileNames: '[name].cjs',
           format: 'cjs',
         },

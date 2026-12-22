@@ -1,10 +1,11 @@
 # Progress log
 
-Stages 1, 1.5, 1.6, 2a, 2b, 2c and 2d are complete (2d finished its fix pass: commits `40d49ef` → `2ab3af6`;
-the only remaining 2d item is the real-Studio e2e, pending: user runs it by hand). The 2d stage report is
-`docs/STAGE-2D-REPORT.md` (updated in place for the fix pass). Keep this file updated after every
-working step so work can resume after a context condense. Rule reminder: read `AGENTS.md`, `docs/DESIGN.md`,
-the current `docs/STAGE-2.md` part and this file before continuing.
+Stages 1, 1.5, 1.6, 2a, 2b, 2c and 2d are complete (2d finished its fix pass: commits `40d49ef` → `2ab3af6`,
+plus the doctor CLI follow-up of 2026-12-22; the only remaining 2d item is the real-Studio e2e, pending:
+user runs it by hand). The 2d stage report is `docs/STAGE-2D-REPORT.md` (updated in place for the fix pass
+and the follow-up). Keep this file updated after every working step so work can resume after a context
+condense. Rule reminder: read `AGENTS.md`, `docs/DESIGN.md`, the current `docs/STAGE-2.md` part and this
+file before continuing.
 
 ## Remote
 
@@ -1993,6 +1994,32 @@ for one error path, which is now fixed.
   - Full detail, including what remains only unit-tested, is in
     `docs/STAGE-2A-REPORT.md` under "Verification after a real window".
 
+- Doctor CLI follow-up (2026-12-22): the 2d fix pass claimed `pnpm kleio -- doctor`
+  ran and passed. That claim was FALSE and is corrected in `docs/STAGE-2D-REPORT.md`.
+  Three defects were found and fixed, with decision 025 recording the runtime choice:
+  1. **The CLI could not run.** `cli.ts` imported `./doctor.js` but the source is
+     `doctor.ts`, and `node --experimental-strip-types` does not map `.js` to `.ts`
+     (`ERR_MODULE_NOT_FOUND` before any check). Fix: the CLI is built as a second CJS
+     entry (`out/main/cli.cjs`) by `electron.vite.config.ts`; the root `kleio` script
+     runs `scripts/run-cli.mjs`, which spawns the bundle with the installed Electron
+     binary and `ELECTRON_RUN_AS_NODE=1`. `kleio --stop` keeps its exact protocol.
+  2. **The node-pty check tested the wrong runtime.** The doctor imported `node-pty`
+     at module scope, so under plain Node it could probe a different ABI than the app
+     (decision 011). Fix: lazy CommonJS require inside the check with an injectable
+     loader; the CLI runs under Electron's Node, so the check answers for the app's
+     runtime. Proven by the spawned CLI (`electron:45.8.1`, node-pty 1.1.0 loaded) and
+     by a real missing-native-module probe that reports `ok: false`.
+  3. **The model-server check could never read the app's settings.** The CLI passed no
+     `settingsPath`, and `checkModelServer` ignored the file when a `fetchImpl` was
+     injected. Fix: `defaultSettingsPath()` resolves `XDG_CONFIG_HOME/kleio/settings.json`
+     (or `~/.config/kleio/settings.json`), the same file the app writes (decision 023);
+     the injected fetch is now used against the settings file. On this machine the
+     check now fails honestly: the saved base URL is `http://127.0.0.1:8798/v1`, which
+     is not listening (the real Studio is on `:8888`).
+  - Tests: new `apps/desktop/src/main/doctor.test.ts` (6 tests) + lock-guarded
+    `build-cli.ts` builder. `pnpm check` green: 1113 tests in 48 files, 5 pre-existing
+    warnings. `pnpm build` produces the CLI bundle; README documents `pnpm install &&
+    pnpm build` before `pnpm kleio -- doctor`. Nothing pushed.
 - Step 2a-report (2026-12-19): `docs/STAGE-2A-REPORT.md` REWRITTEN from scratch.
   The previous draft of that file was wrong in ways that mattered, and this entry
   records the correction rather than appending to it.

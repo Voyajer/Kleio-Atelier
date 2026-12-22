@@ -10,9 +10,10 @@
  */
 
 import { execSync } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { existsSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
-import * as nodePty from 'node-pty';
 
 /** The shape of one check result. */
 export interface DoctorCheck {
@@ -34,8 +35,12 @@ export interface DoctorOptions {
   nodeVersion?: string;
   /** Mock execSync for testing. */
   execSyncImpl?: (cmd: string, opts?: { stdio?: 'pipe' | 'inherit' }) => Buffer | string;
-  /** Mock node-pty load for testing. */
-  loadNodePty?: () => void;
+  /**
+   * Load node-pty for the node-pty check. Tests inject a fake; production uses
+   * a lazy CommonJS require so merely importing doctor.ts never loads the
+   * Electron-ABI native addon under plain Node.
+   */
+  loadNodePty?: () => unknown;
   /** Mock settings file path for testing. */
   settingsPath?: string;
   /** Mock fetch for model server check. */
@@ -135,32 +140,18 @@ export function checkBash(options?: DoctorOptions): DoctorCheck {
 }
 
 /**
- * Check 4: node-pty actually loads.
- * We genuinely import node-pty and report success/failure with the load error if any.
+ * Check 4: node-pty actually loads in this runtime.
+ *
+ * The CLI is built as a CJS bundle and launched with Electron's Node runtime,
+ * so this uses the same module resolution and native ABI as the app. The
+ * require is lazy: loading doctor.ts itself must never turn an ABI mismatch
+ * into a module-load failure before the check can report it.
  */
 export function checkNodePty(options?: DoctorOptions): DoctorCheck {
-  // Use mock loader if provided
-  if (options?.loadNodePty !== undefined) {
-    try {
-      options.loadNodePty();
-      return {
-        name: 'node-pty',
-        ok: true,
-        detail: 'node-pty loaded successfully',
-      };
-    } catch (err) {
-      return {
-        name: 'node-pty',
-        ok: false,
-        detail: `Load failed: ${(err as Error).message}`,
-        fix: 'pnpm install',
-      };
-    }
-  }
+  const loadNodePty = options?.loadNodePty ?? loadNodePtyModule;
 
-  // Actually import node-pty
   try {
-    void nodePty; // Touching the import ensures it's loaded
+    loadNodePty();
     return {
       name: 'node-pty',
       ok: true,
@@ -171,9 +162,14 @@ export function checkNodePty(options?: DoctorOptions): DoctorCheck {
       name: 'node-pty',
       ok: false,
       detail: `Load failed: ${(err as Error).message}`,
-      fix: 'pnpm install',
+      fix: 'pnpm run rebuild:native',
     };
   }
+}
+
+function loadNodePtyModule(): unknown {
+  const require = createRequire(import.meta.url);
+  return require('node-pty');
 }
 
 /**
@@ -297,44 +293,28 @@ export function checkSocat(options?: DoctorOptions): DoctorCheck {
  * Read the saved config (read-only), fetch <baseUrl>/models, require non-empty data array.
  * NEVER print the API key or any secret.
  */
-export async function checkModelServer(options?: DoctorOptions): Promise<DoctorCheck> {
-  // Use mock fetch if provided
-  if (options?.fetchImpl !== undefined) {
-    try {
-      // Default to localhost:8888/v1 for testing
-      const baseUrl = 'http://localhost:8888/v1';
-      const response = await options.fetchImpl(`${baseUrl}/models`);
-      const models = response.models ?? [];
-      if (models.length === 0) {
-        return {
-          name: 'Model server',
-          ok: false,
-          detail: 'Server reachable but no models listed',
-          fix: 'Ensure at least one model is loaded on the server',
-        };
-      }
-      return {
-        name: 'Model server',
-        ok: true,
-        detail: `Server reachable, ${String(models.length)} model(s) detected, first: ${models[0]?.id ?? 'unknown'}`,
-      };
-    } catch (err) {
-      return {
-        name: 'Model server',
-        ok: false,
-        detail: `Unreachable: ${(err as Error).message}`,
-        fix: 'Start Unsloth Studio or fix the base URL in Settings',
-      };
-    }
-  }
+/**
+ * Where the app saves its connection settings (decision 023's rules file
+ * lives beside it). The CLI reads this SAME file read-only, so the doctor
+ * reports the same answer the Settings page would show.
+ */
+export function defaultSettingsPath(): string {
+  const configHome = process.env.XDG_CONFIG_HOME?.trim();
+  const base = configHome && configHome.length > 0 ? configHome : join(homedir(), '.config');
+  return join(base, 'kleio', 'settings.json');
+}
 
-  // Try to read saved settings file
-  const settingsPath = options?.settingsPath;
-  if (!settingsPath || !existsSync(settingsPath)) {
+export async function checkModelServer(options?: DoctorOptions): Promise<DoctorCheck> {
+  // Read the saved settings file (the app's file by default), then fetch the
+  // models endpoint with the injected fetch when one is provided. The
+  // settingsPath and fetchImpl seams are independent: a test can inject a
+  // fake fetch against a real or missing settings file.
+  const settingsPath = options?.settingsPath ?? defaultSettingsPath();
+  if (!existsSync(settingsPath)) {
     return {
       name: 'Model server',
       ok: false,
-      detail: 'No saved settings found (check Settings page)',
+      detail: `No saved settings found at ${settingsPath} (check Settings page)`,
       fix: 'Configure your model server in Settings',
     };
   }

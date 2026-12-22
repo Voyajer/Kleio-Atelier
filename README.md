@@ -154,9 +154,19 @@ environment without installing or changing anything.
 
 ### CLI
 
+Build the app first; the CLI is a built Electron Node entry, not a TypeScript
+source file run directly:
+
 ```sh
+pnpm install
+pnpm build
 pnpm kleio -- doctor
 ```
+
+The CLI runs through the installed Electron binary with
+`ELECTRON_RUN_AS_NODE=1`, so native modules such as node-pty are checked with
+the same runtime ABI the desktop app uses. `pnpm kleio -- --stop` continues to
+use the same built CLI and control-socket protocol as before.
 
 Checks:
 
@@ -164,7 +174,9 @@ Checks:
 - Keyring backend (DBus session for secret service)
 - Bash shell presence
 - node-pty availability
-- Model server reachability (checked in Setup page)
+- Control socket availability
+- socat availability
+- Model server reachability and model list
 
 Each failure shows the exact fix command.
 
