@@ -3120,3 +3120,46 @@ None. Stage 2e fix pass is complete.
 3. The real-Studio end-to-end is user-run by hand.
 
 **Full reports:** `docs/STAGE-2G-REPORT.md` (the 16-item record), `docs/STAGE-2F-REPORT.md` (the items 6–14 fix pass)
+
+## Stage 2h: file_read approval, cwd handling, per-step assistant messages (2026-12-22)
+
+**Status:** COMPLETE. All 4 items implemented, tested, committed and verified. `pnpm check`: typecheck clean, lint 0 errors (13 warnings, 5 infos — all pre-existing), **1276 tests in 50 files pass**.
+
+**Commits:** `ccc8ba5` → HEAD (the item-4 documentation commit)
+
+### The 4 items
+
+1. **Restore file_read approval 'always'** (`ccc8ba5`): the stage 2g item-9 reversal is undone — the user never asked for it, and the 2d exfiltration path (a read pulls file contents into the model's context; a secret in a file becomes part of the conversation) stands. `file_read` is back to `approval: 'always'`; the approval box names the RESOLVED path (a relative path is resolved against the chat's working folder); the file is NOT read until the user approves. Decision 017 amended with the full 2c→2d→2g→2h arc. The terminal tool's per-action `approvalFor` table (terminal list/read do not ask) is untouched. Proof: 34 file-tools tests, decision 017 amended.
+
+2. **Expand and validate cwd in the terminal tool** (`471a085`): a new `resolveCwd()` expands a leading `~`/`$HOME`, resolves relative paths against the working folder, and checks the path exists and is a directory before any spawn — for `open` and the run-with-no-terminal branch alike. A bad cwd refuses honestly naming the path ("Path does not exist or is not accessible: …"); nothing spawns. Proof: 66 terminal-tool tests (+20 over the 2g baseline).
+
+3. **One assistant message per step — history + UI store tests, window check** (`6978145`): run-turn-tools pins an 8-step fake-model turn (5 pure-tool + 2 text+tool + 1 final text) producing exactly 8 assistant messages, one per step, in order, with every tool call paired with a result and the final event carrying `step: 7`; chat-store pins the multi-step transcript interleaving and the per-message `step` field; the real-window `one-message-per-step` check now requires the final assistant message to come AFTER every tool line. Proof: 50 run-turn-tools tests, 90 chat-store tests, window check passes.
+
+4. **Documentation** (this commit): `docs/STAGE-2H-REPORT.md` and this PROGRESS.md entry.
+
+### What was verified
+
+- **Unit tests**: 1276 tests in 50 files pass. Item proof: file-tools 34/34, terminal-tool 66/66, run-turn-tools 50/50, chat-store 90/90.
+- **Typecheck**: clean. **Lint**: 0 errors, 13 warnings, 5 infos (pre-existing style/complexity notes; no new errors).
+- **Real window**: the tightened `one-message-per-step` check PASSES (final assistant message after every tool line).
+
+### What could NOT be verified
+
+1. The full 16-check window suite was not re-run in this pass — item 3's change is test-only in core/ui plus a tightened assertion in the `one-message-per-step` check; the other 15 checks are unchanged from 2g.
+2. The real Studio end-to-end (stage 2d item 3): still pending, user-run by hand.
+
+### Choices made
+
+1. The read gate is RESTORED, not redesigned — decision 017(a) as of 2d, unchanged; the terminal tool's per-action table is untouched.
+2. The approval box shows the RESOLVED path, so the user approves the file the read will actually touch.
+3. cwd validation lives in the terminal tool (honest refusal naming the path); the manager keeps its existing spawn-throw contract.
+4. One assistant message per step is proven in three places — run-turn history, chat-store, real window — because the guarantee spans the persistence boundary.
+5. The window check asserts the honest shape of its scenario (3 steps → 1 assistant message after all tool lines), not a fixed count.
+
+### Open problems
+
+1. The restored read gate will re-ask for reads the user may have grown used to not being asked — the intended trade; Always rules can be set per path through the real registry.
+2. cwd validation checks existence at spawn time only; a directory deleted between validation and spawn still surfaces through the manager's failed-start path (2g item 6).
+3. The real-Studio end-to-end is user-run by hand.
+
+**Full report:** `docs/STAGE-2H-REPORT.md`
