@@ -134,6 +134,14 @@ export interface UiMessage {
    * copy — so the model's view still contains it exactly once.
    */
   failed?: MessageFailure;
+  /**
+   * Stage 2g item 11: the model step this ASSISTANT message belongs to, from
+   * the core's `message-completed` event (one assistant message per step).
+   * Absent on a user message and on an event from an older core that sent no
+   * step. Display-only: the transcript groups on message position, this field
+   * carries the step for grouping and future per-step rendering.
+   */
+  step?: number;
 }
 
 /**
@@ -1002,6 +1010,9 @@ export class ChatStore {
             content: event.message.content,
             reasoning: event.message.reasoning ?? message.reasoning,
             streaming: false,
+            // Stage 2g item 11: the step this message belongs to rides the
+            // completion. Absent stays absent (an older core sends no step).
+            ...(event.message.step !== undefined ? { step: event.message.step } : {}),
           }
         : message,
     );

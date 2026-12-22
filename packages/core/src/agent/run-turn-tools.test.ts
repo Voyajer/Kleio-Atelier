@@ -504,6 +504,62 @@ describe('recordReply does not double-record the tool phase step text (stage 2b 
     expect(completed?.type).toBe('message-completed');
   });
 
+  /**
+   * Stage 2g item 11: ONE assistant message per model step. A tool turn that
+   * runs two model steps records exactly TWO assistant messages — one per
+   * step, each carrying its own text (or empty content for a pure-tool step)
+   * — and no extra bare assistant message. The completion event carries the
+   * step it belongs to.
+   */
+  it('stage 2g item 11: one assistant message per model step, each carrying its step', async () => {
+    const { registry, approvals } = registryFor([echoTool()]);
+    const client = createFakeModel({
+      steps: [
+        {
+          textChunks: ['Step one text.'],
+          toolCalls: [{ id: 'c1', name: 'echo', arguments: '{"text":"hi"}' }],
+        },
+        { textChunks: ['Step two text.'] },
+      ],
+    });
+    const history = createInMemoryHistory([{ role: 'user', content: 'go' }]);
+    const { events, sink } = collector();
+
+    const running = runTurn({
+      client,
+      history,
+      model: 'fake-model',
+      tools: registry,
+      ...base,
+      sink,
+      signal: new AbortController().signal,
+    });
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const pending = approvals.pending();
+      if (pending.length === 0 && attempt > 0) break;
+      for (const request of pending) {
+        approvals.answer(request.requestId, 'user', 'approve');
+      }
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    const result = await running;
+    expect(result).toBe('done');
+
+    // TWO assistant messages: step 0's (text + tool_calls) and step 1's (the
+    // final text). No third, no empty duplicate.
+    const assistantMessages = history.snapshot().filter((message) => message.role === 'assistant');
+    expect(assistantMessages).toHaveLength(2);
+    expect(assistantMessages[0]?.content).toBe('Step one text.');
+    expect(assistantMessages[0]?.tool_calls).toBeDefined();
+    expect(assistantMessages[1]?.content).toBe('Step two text.');
+    expect(assistantMessages[1]?.tool_calls).toBeUndefined();
+
+    // The completion event carries the step it belongs to (display-only).
+    const completed = events.filter((event) => event.type === 'message-completed');
+    expect(completed).toHaveLength(1);
+    expect(completed[0]?.type === 'message-completed' ? completed[0]?.message.step : null).toBe(1);
+  });
+
   it('the step limit: the step text appears EXACTLY ONCE per recorded step', async () => {
     const { registry, approvals } = registryFor([
       defineTool({

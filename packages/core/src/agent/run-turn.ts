@@ -73,6 +73,13 @@ interface CompletedMessage {
   content: string;
   /** Only present when the model actually reasoned; absent stays absent. */
   reasoning?: string;
+  /**
+   * Stage 2g item 11: the model step this message belongs to (0-based). One
+   * assistant message per model step is the design's shape (DESIGN.md storage
+   * addendum); the field lets the UI group a step's own reasoning, text and
+   * tool lines. Display-only: it never changes what is stored or sent.
+   */
+  step?: number;
 }
 
 /** What the model produced during one step, plus what the server said about it. */
@@ -363,6 +370,7 @@ function recordReply(
   messageId: string,
   result: TurnResult,
   toolPhaseRan: boolean,
+  step: number,
 ): void {
   // Stage 2e item 3: the brake is a NORMAL stop-with-notice, so its step's
   // text is kept like any stopped turn's partial — but the phase already
@@ -382,6 +390,9 @@ function recordReply(
     role: 'assistant',
     content: output.text,
     ...(output.reasoning.length > 0 ? { reasoning: output.reasoning } : {}),
+    // Stage 2g item 11: one assistant message per model step — the completion
+    // carries the step it belongs to, so the UI groups a step's own lines.
+    step,
   });
 }
 
@@ -776,6 +787,10 @@ export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
   let messages = initialMessages(history, options.instructions);
   const output: TurnOutput = { text: '', reasoning: '', toolCalls: [], usage: undefined };
   let result: TurnResult = 'done';
+  // Stage 2g item 11: the step index the turn ENDED on, for the completion
+  // event. 0 before the loop (a turn that never made a model call stores
+  // nothing anyway), and the loop variable is out of scope after it.
+  let lastStep = 0;
   // Stage 2b fix 2: whether the LAST step that produced tool calls had its
   // tool phase actually run. When it did, the step's text already rides on
   // on the recorded assistant tool_calls message, so `recordReply` must not
@@ -786,6 +801,7 @@ export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
   let toolPhaseRan = false;
 
   for (let step = 0; step < maxSteps; step += 1) {
+    lastStep = step;
     // Stage 2b fix pass 3: the flag describes the LAST step only. Without this
     // reset, a turn that ran tools in step 1 and answered with plain text in
     // step 2 still had `toolPhaseRan === true` at the end, so `recordReply`
@@ -864,7 +880,7 @@ export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
     result = 'stopped';
   }
 
-  recordReply(history, output, events, messageId, result, toolPhaseRan);
+  recordReply(history, output, events, messageId, result, toolPhaseRan, lastStep);
   closeTurn(result, output, events, brakeNotice);
   return result;
 }

@@ -90,7 +90,14 @@ export const statusEventSchema = eventBaseSchema.extend({
   detail: z.string().optional(),
 });
 
-/** A completed assistant message, appended to history. */
+/**
+ * A completed assistant message, appended to history.
+ *
+ * Stage 2g item 11: `step` is the model step this message belongs to (0-based,
+ * one assistant message per step). It is a DISPLAY field — the UI uses it to
+ * group a step's reasoning/text/tool lines together — and it never changes what
+ * is stored or sent back to the model. Absent on events from older cores.
+ */
 export const messageCompletedEventSchema = eventBaseSchema.extend({
   type: z.literal('message-completed'),
   message: z.object({
@@ -98,6 +105,7 @@ export const messageCompletedEventSchema = eventBaseSchema.extend({
     role: roleSchema,
     content: z.string(),
     reasoning: z.string().optional(),
+    step: z.number().int().min(0).optional(),
   }),
 });
 

@@ -1503,6 +1503,59 @@ describe('ChatStore transcript ordering (stage 2e item 4)', () => {
     expect(assistant[1]?.message.content).toBe('step two text');
   });
 
+  /**
+   * Stage 2g item 11: the store keeps the core's per-step marker. The
+   * `message-completed` event carries the model step the message belongs to,
+   * and the store carries it onto the UI message so the view can group a
+   * step's own reasoning, text and tool lines. An event with NO step (an
+   * older core) keeps the field absent — nothing is invented.
+   */
+  it('stage 2g item 11: the store carries the model step from message-completed', () => {
+    const { store, emit } = storeWithEventSink();
+
+    emit(textDelta('m1', 'step one'));
+    emit({
+      type: 'message-completed',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 0,
+      message: { id: 'm1', role: 'assistant', content: 'step one', step: 0 },
+    });
+    emit(textDelta('m2', 'step two'));
+    emit({
+      type: 'message-completed',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 1,
+      message: { id: 'm2', role: 'assistant', content: 'step two', step: 1 },
+    });
+
+    const assistant = store
+      .getState()
+      .transcript.filter(
+        (entry): entry is Extract<TranscriptEntry, { kind: 'message' }> =>
+          entry.kind === 'message' && entry.message.role === 'assistant',
+      );
+    expect(assistant).toHaveLength(2);
+    expect(assistant[0]?.message.step).toBe(0);
+    expect(assistant[1]?.message.step).toBe(1);
+  });
+
+  it('an event with no step leaves the field absent (nothing invented)', () => {
+    const { store, emit } = storeWithEventSink();
+
+    emit(textDelta('m1', 'no step'));
+    emit(completed('m1', 'no step'));
+
+    const message = store
+      .getState()
+      .transcript.find(
+        (entry): entry is Extract<TranscriptEntry, { kind: 'message' }> =>
+          entry.kind === 'message' && entry.message.id === 'm1',
+      );
+    expect(message?.message.step).toBeUndefined();
+  });
+
   it('a tool call before any assistant message lands after the message that arrives later', () => {
     const { store, emit } = storeWithEventSink();
 

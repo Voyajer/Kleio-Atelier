@@ -521,7 +521,31 @@ describe('runTurn event sequence (characterisation)', () => {
       role: 'assistant',
       content: 'ok',
       reasoning: 'think ',
+      step: 0,
     });
+  });
+
+  /**
+   * Stage 2g item 11: ONE assistant message per model step. The completion
+   * event carries the step the message belongs to, so the UI can group a
+   * step's reasoning, text and tool lines together. A plain (no-tool) turn is
+   * step 0; the field is display-only and never changes the stored history.
+   */
+  it('stage 2g item 11: the completed message carries its model step', async () => {
+    const client = createFakeModel({ textChunks: ['ok'] });
+    const { events, sink } = collector();
+
+    await runTurn({
+      client,
+      history: createInMemoryHistory(),
+      model: 'fake-model',
+      ...base,
+      sink,
+      signal: new AbortController().signal,
+    });
+
+    const completed = events.find((event) => event.type === 'message-completed');
+    expect(completed?.type === 'message-completed' ? completed.message.step : null).toBe(0);
   });
 
   it('the completed message has no reasoning key when nothing was reasoned', async () => {
