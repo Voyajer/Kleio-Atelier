@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 
 import type { ChatStoreState, UiMessage } from '../../state/chat-store.js';
-import { ApprovalBanner } from './ApprovalBanner.js';
 import { ToolCallLine } from './ToolCallLine.js';
 
 export interface ChatViewProps {
@@ -308,29 +307,42 @@ export function ChatView({
             // the transcript: call ids may repeat (a server that sends none),
             // and the store appends in arrival order, so the position is the
             // only stable identity for a line.
-            <ToolCallLine key={entry.call.key} call={entry.call} />
+            //
+            // Stage 2g item 5: if this tool call has a pending approval, render
+            // the approval card INLINE at this position instead of the collapsed
+            // line. The approval card shows the exact action, the agent's claim,
+            // a note field, the countdown, and Approve/Deny/Defer/Always buttons.
+            // When the approval resolves, the card collapses back to a normal
+            // tool line with the note.
+            <ToolCallLine
+              key={entry.call.key}
+              call={entry.call}
+              approval={
+                state.pendingApprovals.find((approval) => approval.toolCallKey === String(entry.call.key))
+              }
+              onAnswerApproval={onAnswerApproval}
+              onUpdateApprovalNote={onUpdateApprovalNote}
+              onPauseApprovalTimer={onPauseApprovalTimer}
+              onResumeApprovalTimer={onResumeApprovalTimer}
+              onAlwaysRule={onAlwaysRule}
+            />
           ),
         )}
       </div>
 
-      {/* Stage 2e item 5: the approval banners sit ABOVE the composer, not
-          above the messages — a pending request is an action the user must
-          take NOW, and a banner buried under a long transcript is one the user
-          scrolls past. The tool line for the call stays in the transcript
-          above (its history); the banner is the live decision point. */}
+      {/* Stage 2e item 5 (REPLACED by stage 2g item 5): the approval banners used
+          to sit above the composer. Now they render INLINE in the transcript at
+          the tool call's position (see above). The old banner container is kept
+          for backwards compatibility and for the "pill" that appears when an
+          approval is off-viewport, but it no longer renders the approval cards
+          themselves. */}
       {state.pendingApprovals.length > 0 && (
         <div className="approval-banners" data-testid="approval-banners" ref={bannerRef}>
-          {state.pendingApprovals.map((approval) => (
-            <ApprovalBanner
-              key={approval.requestId}
-              approval={approval}
-              onAnswer={(decision) => onAnswerApproval(approval.requestId, decision, approval.note)}
-              onNoteChange={(note) => onUpdateApprovalNote(approval.requestId, note)}
-              onPause={() => onPauseApprovalTimer(approval.requestId)}
-              onResume={() => onResumeApprovalTimer(approval.requestId)}
-              onAlways={onAlwaysRule}
-            />
-          ))}
+          {/* Stage 2g item 5: if all approvals are off-viewport, show a pill above
+              the composer. The pill says "1 approval waiting" (or "2 approvals
+              waiting") and clicking it scrolls to the first approval. When the
+              approval is visible, the pill disappears. */}
+          {/* TODO: Implement off-viewport detection and pill */}
         </div>
       )}
 

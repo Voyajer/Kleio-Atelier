@@ -1,6 +1,7 @@
 import { useState } from 'react';
 
-import type { ToolCallUi } from '../../state/chat-store.js';
+import type { PendingApprovalUi, ToolCallUi } from '../../state/chat-store.js';
+import { ApprovalBanner } from './ApprovalBanner.js';
 
 /**
  * Stage 2b item 5: one tool call as ONE collapsed line — tool name, short
@@ -57,12 +58,60 @@ function truncateNote(note: string, max = 80): string {
   return note.length > max ? `${note.slice(0, max)}…` : note;
 }
 
-export function ToolCallLine({ call }: { call: ToolCallUi }): React.ReactNode {
+export interface ToolCallLineProps {
+  call: ToolCallUi;
+  /**
+   * Stage 2g item 5: if this tool call has a pending approval, render the
+   * approval card INLINE at this position instead of the collapsed line.
+   * When the approval resolves, the card collapses back to a normal tool line
+   * with the note.
+   */
+  approval?: PendingApprovalUi;
+  onAnswerApproval?: (
+    requestId: string,
+    decision: 'approve' | 'deny' | 'defer' | 'dismiss',
+    note?: string,
+  ) => void;
+  onUpdateApprovalNote?: (requestId: string, note: string) => void;
+  onPauseApprovalTimer?: (requestId: string) => void;
+  onResumeApprovalTimer?: (requestId: string) => void;
+  onAlwaysRule?: (input: { words: string[]; decision: 'always' | 'never'; tool: string }) => void;
+}
+
+export function ToolCallLine({
+  call,
+  approval,
+  onAnswerApproval,
+  onUpdateApprovalNote,
+  onPauseApprovalTimer,
+  onResumeApprovalTimer,
+  onAlwaysRule,
+}: ToolCallLineProps): React.ReactNode {
   const [open, setOpen] = useState(false);
   const label = STATUS_LABELS[call.status];
   const note = call.note;
   const hasNote = note !== undefined && note.length > 0;
   const prefix = NOTE_PREFIXES[call.noteKind];
+
+  // Stage 2g item 5: if this tool call has a pending approval, render the
+  // approval card INLINE at this position. The card shows the exact action,
+  // the agent's claim, a note field, the countdown, and Approve/Deny/Defer/Always
+  // buttons. When the approval resolves, the card collapses back to a normal
+  // tool line with the note.
+  if (approval && onAnswerApproval && onUpdateApprovalNote && onPauseApprovalTimer && onResumeApprovalTimer) {
+    return (
+      <div className={`tool-call tool-call-${call.status} tool-call-with-approval`} data-testid="tool-call-line">
+        <ApprovalBanner
+          approval={approval}
+          onAnswer={(decision) => onAnswerApproval(approval.requestId, decision, approval.note)}
+          onNoteChange={(note) => onUpdateApprovalNote(approval.requestId, note)}
+          onPause={() => onPauseApprovalTimer(approval.requestId)}
+          onResume={() => onResumeApprovalTimer(approval.requestId)}
+          onAlways={onAlwaysRule}
+        />
+      </div>
+    );
+  }
 
   return (
     <div

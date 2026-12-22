@@ -153,6 +153,12 @@ export interface PendingApprovalUi {
   summary: string;
   exactAction: string;
   justification?: string;
+  /**
+   * Stage 2g item 5: the key of the tool call this approval is for.
+   * Used to render the approval INLINE in the transcript at the tool call's
+   * position, instead of in a separate banner above the composer.
+   */
+  toolCallKey?: string;
   /** Epoch milliseconds, or null for "no expiry". Owned by the core. */
   expiresAt: number | null;
   /** Whether the countdown is paused. Owned by the core. */
