@@ -701,6 +701,42 @@ describe('events', () => {
         }),
       ).toThrow();
     });
+
+    it('carries the optional note on tool-call-finished (stage 2d fix item 4)', () => {
+      // The note makes a rule-covered run's "ran under rule X" line (and the
+      // user's approval note) observable in the chat. Absent stays absent;
+      // present survives the parse verbatim.
+      const withNote = coreEventSchema.parse({
+        ...base,
+        seq: 33,
+        type: 'tool-call-finished',
+        callId: 'call-1',
+        tool: 'terminal',
+        status: 'ok',
+        arguments: '{"action":"run","command":"echo hi"}',
+        output: 'the output',
+        note: 'ran under Always rule "echo hi" (id rule-1) — no approval needed',
+      });
+      expect(withNote.type).toBe('tool-call-finished');
+      if (withNote.type !== 'tool-call-finished') throw new Error('unreachable');
+      expect(withNote.note).toBe(
+        'ran under Always rule "echo hi" (id rule-1) — no approval needed',
+      );
+
+      const withoutNote = coreEventSchema.parse({
+        ...base,
+        seq: 34,
+        type: 'tool-call-finished',
+        callId: 'call-1',
+        tool: 'echo',
+        status: 'ok',
+        arguments: '',
+        output: '',
+      });
+      expect(withoutNote.type).toBe('tool-call-finished');
+      if (withoutNote.type !== 'tool-call-finished') throw new Error('unreachable');
+      expect(withoutNote.note).toBeUndefined();
+    });
   });
 });
 

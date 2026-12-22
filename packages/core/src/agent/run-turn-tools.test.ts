@@ -1876,6 +1876,100 @@ describe('the rule note lands in history (stage 2d item 2)', () => {
     expect(snapshot[noteIndex]?.content).toContain('rule-1');
   });
 
+  it('the finished EVENT carries the rule note so the chat can show it (stage 2d fix item 4)', async () => {
+    // Stage 2d scenario c needs the "ran under rule" line VISIBLE in the chat:
+    // the note rides the tool-call-finished event (the history message alone
+    // never reaches the UI), and the status is still `ok` — the rule check
+    // short-circuited the approval, the run still happened. The registry only
+    // carries the note when the tool was covered by a rule AND the call ran
+    // (the `coveredByRule` branch), so the test asserts the event, not the
+    // history message alone.
+    const { registry, approvals } = registryFor([ruleCoveredTool()]);
+    const client = createFakeModel({
+      steps: [
+        { toolCalls: [{ id: 'c1', name: 'covered', arguments: '{"text":"hi"}' }] },
+        { textChunks: ['Noted.'] },
+      ],
+    });
+    const { events, sink } = collector();
+
+    const running = runTurn({
+      client,
+      history: createInMemoryHistory([{ role: 'user', content: 'go' }]),
+      model: 'fake-model',
+      tools: registry,
+      ...base,
+      sink,
+      signal: new AbortController().signal,
+    });
+    await running;
+    expect(approvals.pending()).toHaveLength(0);
+
+    // No approval-requested event: the rule covered the call.
+    expect(events.filter((event) => event.type === 'approval-requested')).toHaveLength(0);
+    const finished = events.find((event) => event.type === 'tool-call-finished');
+    if (finished?.type !== 'tool-call-finished') throw new Error('unreachable');
+    expect(finished.status).toBe('ok');
+    // The note is on the event: this is what the chat renders as the visible
+    // "ran under rule" line (stage 2d scenario c). The registry carries the
+    // note through the `note` field only when the call was covered AND ran,
+    // which is exactly this scenario.
+    expect(finished.note).toBeDefined();
+    expect(String(finished.note)).toContain('ran under Always rule "echo hi"');
+  });
+
+  it('an uncovered approved run carries the user note on the finished event too', async () => {
+    // The note channel is not only for rules: an approve note must ride the
+    // event as well, so the chat shows what the user typed. Same delivery
+    // guarantee as the rule note, one scenario up. The decider id must NOT
+    // be the requesting agent ('main'): the registry refuses an agent
+    // answering its own request, and the test answers as a USER ('user').
+    const { registry, approvals } = registryFor([echoTool()]);
+    const client = createFakeModel({
+      steps: [
+        { toolCalls: [{ id: 'c1', name: 'echo', arguments: '{"text":"hi"}' }] },
+        { textChunks: ['Noted.'] },
+      ],
+    });
+    const { events, sink } = collector();
+
+    const running = runTurn({
+      client,
+      history: createInMemoryHistory([{ role: 'user', content: 'go' }]),
+      model: 'fake-model',
+      tools: registry,
+      ...base,
+      sink,
+      signal: new AbortController().signal,
+    });
+    // Answer the pending request as the USER, with a note. The loop polls
+    // for the pending request because the approval wait is async.
+    let answered = false;
+    for (let attempt = 0; attempt < 100 && !answered; attempt += 1) {
+      const pending = approvals.pending();
+      if (pending.length > 0) {
+        for (const request of pending) {
+          const outcome = approvals.answer(
+            request.requestId,
+            'user',
+            'approve',
+            'please use a different file',
+          );
+          if (outcome.ok) answered = true;
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    expect(answered).toBe(true);
+    await running;
+
+    const finished = events.find((event) => event.type === 'tool-call-finished');
+    if (finished?.type !== 'tool-call-finished') throw new Error('unreachable');
+    // The user's own note rides the event, verbatim.
+    expect(finished.note).toBeDefined();
+    expect(String(finished.note)).toBe('please use a different file');
+  });
+
   /** A tool whose rule check reports a blocked call (a Never rule matched). */
   function ruleBlockedTool(): ToolDefinition {
     return defineTool({

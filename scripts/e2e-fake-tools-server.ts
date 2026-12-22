@@ -118,6 +118,41 @@
  *                    driver then proves the shells STAYED OPEN by typing into
  *                    the tab and reading the xterm DOM.
  *
+ * The STAGE 2D scenarios drive the Always/Never rule path. Same stateless
+ * rule as 2c (every ask is decided from the REQUEST's own history), with one
+ * new signal: whether the history already carries the user's refusal of THIS
+ * step's ask. That is what lets a scenario re-ask the SAME command on a
+ * second user turn — the shape scenarios (c) and (d) need — without the
+ * server keeping any state.
+ *
+ *   sudo-approval    Turn 1 `terminal open`; turn 2 `terminal run` of the
+ *                    BROAD command (`--command`, e.g. `sudo -u root true`).
+ *                    The run is ASKED (the banner's Always button is the
+ *                    scenario's subject — the server only scripts the ask);
+ *                    the driver saves an Always rule through the dialog and
+ *                    DENIES the request, so nothing privileged ever runs.
+ *
+ *   always-run       Turn 1 `terminal open`; turn 2 `terminal run` (asked;
+ *                    the driver saves an Always rule and DENIES — the rule is
+ *                    the state that matters, not this turn); turn 3 the
+ *                    driver sends a SECOND user message and the model asks
+ *                    for the SAME command AGAIN — this time the app's own
+ *                    Always rule covers it, so it runs with NO banner and the
+ *                    "ran under rule" line is the check's subject.
+ *
+ *   never-block      Turn 1 `terminal open`; turn 2 `terminal run` (asked;
+ *                    the driver saves a NEVER rule and DENIES); turn 3 the
+ *                    driver sends a SECOND user message and the model asks
+ *                    for the SAME command AGAIN — the app's Never rule
+ *                    BLOCKS it: no banner, a denied line, and the command
+ *                    must never run.
+ *
+ *   rules-manage     One `terminal run` ask (the driver denies it), so the
+ *                    scenario has a turn to complete while the driver works
+ *                    the Rules section in Settings: the stored rules show in
+ *                    the list, one is edited, one is deleted. No second ask:
+ *                    the check is the Settings UI, not the model.
+ *
  * Flags (or the KLEIO_E2E_TOOLS_* env var of the same name):
  *
  *   --port <n>            listen port.                       KLEIO_E2E_TOOLS_PORT (default 8792)
@@ -153,7 +188,11 @@ export type Scenario =
   | 'file-diff'
   | 'deny-terminal'
   | 'dismiss-terminal'
-  | 'emergency-stop';
+  | 'emergency-stop'
+  | 'sudo-approval'
+  | 'always-run'
+  | 'never-block'
+  | 'rules-manage';
 
 /** The knobs, all settable from the command line or the environment. */
 interface Options {
@@ -273,6 +312,10 @@ const SCENARIOS: Scenario[] = [
   'deny-terminal',
   'dismiss-terminal',
   'emergency-stop',
+  'sudo-approval',
+  'always-run',
+  'never-block',
+  'rules-manage',
 ];
 const ROUTE_MODES: RouteMode[] = ['both', 'v1', 'root'];
 
@@ -583,6 +626,17 @@ interface HistoryScan {
    * the `"terminalId": "term-N"` substring.
    */
   lastTerminalId: string | undefined;
+  /**
+   * Whether the LAST tool result in the request is a REFUSAL of the scenario's
+   * run ask (stage 2d scenarios). The re-request scenarios (`always-run`,
+   * `never-block`) must tell two histories that carry the SAME refusal
+   * result apart: the loop came back MID-PHASE with the refusal (answer with
+   * the follow-up text), versus the user sent a SECOND message after the
+   * refusal (ask for the SAME command again). Only the last message's role
+   * separates them, so the scan records it structurally: a refusal result
+   * with nothing after it but the turn's own closing text.
+   */
+  refusalIsLastToolResult: boolean;
 }
 
 /** The terminal id a tool result carries, if any (`"terminalId": "term-N"`). */
@@ -685,6 +739,8 @@ function inspectHistory(raw: string): {
   freshTurn: boolean;
   /** The last `term-N` id a tool result carried (stage 2c scenarios). */
   lastTerminalId: string | undefined;
+  /** Whether the LAST tool result is a refusal (stage 2d scenarios). */
+  refusalIsLastToolResult: boolean;
 } {
   let body: { messages?: WireMessage[] };
   try {
@@ -697,6 +753,7 @@ function inspectHistory(raw: string): {
       rejection: undefined,
       freshTurn: true,
       lastTerminalId: undefined,
+      refusalIsLastToolResult: false,
     };
   }
   const scan: HistoryScan = {
@@ -708,6 +765,7 @@ function inspectHistory(raw: string): {
     knownCallIds: new Set<string>(),
     answeredCallIds: new Set<string>(),
     lastTerminalId: undefined,
+    refusalIsLastToolResult: false,
   };
   for (const message of body.messages ?? []) {
     scanMessage(message, scan);
@@ -745,6 +803,21 @@ function inspectHistory(raw: string): {
   const lastIsUser = last?.role === 'user';
   const lastIsNote = lastIsUser && (last?.content ?? '').startsWith(NOTE_MARKER_PREFIX);
   const freshTurn = messages.length === 0 || (lastIsUser && !lastIsNote);
+  // Stage 2d: the refusal signal for the re-request scenarios. The LAST tool
+  // result of the request is the refusal when no later message answers or
+  // supersedes it: a second user message after the refusal changes the last
+  // message's role, so the scan records whether the refusal result is the
+  // LAST tool result AND nothing after it is a new user message.
+  let lastToolIndex = -1;
+  for (let index = 0; index < messages.length; index += 1) {
+    if ((messages[index]?.role ?? '') === 'tool') lastToolIndex = index;
+  }
+  const refusalIsLastToolResult =
+    scan.sawRefusal &&
+    lastToolIndex !== -1 &&
+    (messages.slice(lastToolIndex + 1).every((message) => message.role === 'assistant') ||
+      messages.slice(lastToolIndex + 1).length === 0);
+
   return {
     hasToolResult: scan.hasToolResult,
     sawRefusal: scan.sawRefusal,
@@ -752,6 +825,7 @@ function inspectHistory(raw: string): {
     rejection: scan.rejection,
     freshTurn,
     lastTerminalId: scan.lastTerminalId,
+    refusalIsLastToolResult,
   };
 }
 
@@ -890,6 +964,21 @@ const TERMINAL_SCENARIOS: Scenario[] = [
 ];
 const FILE_SCENARIOS: Scenario[] = ['file-diff'];
 const TERMINAL_SINGLE_SCENARIOS: Scenario[] = ['deny-terminal', 'dismiss-terminal'];
+
+/**
+ * The stage 2d scenarios (the Always/Never rule path). `sudo-approval` opens
+ * a terminal and asks for the BROAD command (the driver saves the rule and
+ * DENIES — nothing privileged ever runs). `always-run` and `never-block`
+ * open, ask once (the driver saves the rule and DENIES), then — on the
+ * driver's SECOND user message — ask for the SAME command again: the app's
+ * own rule decides what happens next, which is exactly what the check
+ * observes. `rules-manage` asks once (the driver denies) so the turn can
+ * complete while the driver works the Rules section in Settings.
+ */
+const RULE_SCENARIOS: Scenario[] = ['sudo-approval', 'always-run', 'never-block', 'rules-manage'];
+
+/** The scenarios whose SECOND user turn re-asks the SAME run command. */
+const RULE_REREQUEST_SCENARIOS: Scenario[] = ['always-run', 'never-block'];
 
 /** One scripted ask: the tool call frames to stream, or the follow-up text. */
 interface StepAsk {
@@ -1114,6 +1203,118 @@ function step2cAsk(
   return { frames: undefined, followUpLead: 'Done. ', label: 'follow-up' };
 }
 
+/**
+ * The stage 2d scenarios, decided from the request's OWN history (stateless,
+ * like every other scenario): the fresh-turn rule picks the first ask, the
+ * tool-result count picks the step, and the call-id list tells the
+ * re-request scenarios whether the model's last ask was already answered —
+ * the signal that separates "the loop came back mid-phase" from "the user
+ * sent a SECOND message after the ask was refused".
+ *
+ * The re-ask scenarios (`always-run`, `never-block`) ask for the SAME
+ * command twice: once on the first turn (the driver saves the rule and
+ * denies), and again on the driver's second user message (the app's own rule
+ * then decides — that is the check's subject, not the server's).
+ */
+function step2dAsk(
+  scenario: Scenario,
+  options: Options,
+  freshTurn: boolean,
+  toolResultCount: number,
+  lastTerminalId: string | undefined,
+  /**
+   * Whether the request's LAST tool result is the refusal of the scenario's
+   * run ask (the loop came back mid-phase after the user denied or dismissed
+   * it). The re-request scenarios need this to tell "the loop came back
+   * mid-phase with the refusal" (answer with the follow-up text) from "the
+   * user sent a SECOND message after the refusal" (ask for the SAME command
+   * again) — both histories carry the same refusal result, and only the last
+   * message's role separates them.
+   */
+  refusalIsLastToolResult: boolean,
+): StepAsk {
+  const terminalId = lastTerminalId ?? 'term-1';
+  // The command the scenario runs: `--command` for the re-request scenarios
+  // (the rule must cover the SAME text both times), the broad sudo text for
+  // `sudo-approval` (also `--command`, so the driver can pin it).
+  const command = options.command;
+
+  if (scenario === 'rules-manage') {
+    // ONE run ask, then the follow-up: the check is the Settings UI, not the
+    // model. The driver denies the ask so the turn completes.
+    if (freshTurn) {
+      return {
+        frames: buildToolCallFramesFor(
+          'call-e2e-rule-run',
+          'terminal',
+          JSON.stringify({ action: 'run', terminalId: 'term-1', command }),
+        ),
+        followUpLead: undefined,
+        label: 'rules-manage run ask',
+      };
+    }
+    return {
+      frames: undefined,
+      followUpLead: 'The rules check is done. ',
+      label: 'follow-up',
+    };
+  }
+
+  // sudo-approval / always-run / never-block all open a terminal first —
+  // EXCEPT on a re-request turn: the driver's second user message arrives
+  // with the terminal already open (the history still carries the open
+  // result), so the model asks for the run directly instead of re-opening.
+  const reRequestTurn = RULE_REREQUEST_SCENARIOS.includes(scenario) && toolResultCount >= 2;
+  if (freshTurn && !reRequestTurn) {
+    return {
+      frames: buildToolCallFramesFor(
+        'call-e2e-term-open',
+        'terminal',
+        JSON.stringify({ action: 'open' }),
+      ),
+      followUpLead: undefined,
+      label: 'terminal open ask',
+    };
+  }
+
+  if (toolResultCount === 1) {
+    // The open result is in: ask for the run (the first ask of the session).
+    return {
+      frames: buildToolCallFramesFor(
+        'call-e2e-rule-run',
+        'terminal',
+        JSON.stringify({ action: 'run', terminalId, command }),
+      ),
+      followUpLead: undefined,
+      label: 'terminal run ask (first)',
+    };
+  }
+
+  if (reRequestTurn && !refusalIsLastToolResult) {
+    // The driver sent a SECOND user message after refusing the first run ask:
+    // the model asks for the SAME command again. The app's own rule decides
+    // what happens next (Always runs it, Never blocks it) — the scenario's
+    // whole subject. A fresh id, so the loop treats it as a new call.
+    return {
+      frames: buildToolCallFramesFor(
+        'call-e2e-rule-run-2',
+        'terminal',
+        JSON.stringify({ action: 'run', terminalId, command }),
+      ),
+      followUpLead: undefined,
+      label: 'terminal run ask (second turn, same command)',
+    };
+  }
+
+  // The run was refused or denied on this turn (the loop came back with the
+  // refusal), or the re-ask already happened: the follow-up text.
+  return {
+    frames: undefined,
+    followUpLead: `The terminal command was ${scenario === 'always-run' ? 'refused (the rule save path)' : 'refused'}. `,
+    label: 'follow-up',
+  };
+}
+
 /** Stream one scripted step: the tool-call frames, or the follow-up text. */
 async function stream2cStep(
   response: ServerResponse,
@@ -1177,8 +1378,14 @@ export function createFakeToolsServer(options: Options) {
       void readBody(request)
         .then(async (raw) => {
           chatRequests += 1;
-          const { sawRefusal, toolResultCount, rejection, freshTurn, lastTerminalId } =
-            inspectHistory(raw);
+          const {
+            sawRefusal,
+            toolResultCount,
+            rejection,
+            freshTurn,
+            lastTerminalId,
+            refusalIsLastToolResult,
+          } = inspectHistory(raw);
           // Stage 2b fix pass 3: log the request's MESSAGE HISTORY — one line
           // per message, role + content (+ tool_call ids) — so a real-window
           // run can PROVE what the conversation carried: e.g. that the second
@@ -1238,6 +1445,23 @@ export function createFakeToolsServer(options: Options) {
               freshTurn,
               toolResultCount,
               lastTerminalId,
+            );
+            await stream2cStep(response, options, ask, sawRefusal, log);
+            return;
+          }
+
+          // The STAGE 2D scenarios: same stateless rule, plus the refusal
+          // signal so the re-request scenarios can tell "the loop came back
+          // with the refusal" from "the user sent a SECOND message" and
+          // re-ask the SAME command only on the second user turn.
+          if (RULE_SCENARIOS.includes(options.scenario)) {
+            const ask = step2dAsk(
+              options.scenario,
+              options,
+              freshTurn,
+              toolResultCount,
+              lastTerminalId,
+              refusalIsLastToolResult,
             );
             await stream2cStep(response, options, ask, sawRefusal, log);
             return;

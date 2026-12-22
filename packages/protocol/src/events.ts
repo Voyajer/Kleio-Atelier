@@ -290,6 +290,15 @@ export const toolCallFinishedEventSchema = eventBaseSchema.extend({
   arguments: z.string(),
   /** The text that went back to the model (full output, for the detail). */
   output: z.string(),
+  /**
+   * Stage 2d fix item 4: the result's NOTE when it carries one — the user's
+   * approval note, or a rule-covered run's visible "ran under rule X" line.
+   * The note is what makes the "ran under rule" claim observable in the chat
+   * (stage 2d scenario c): before this field the note only reached the
+   * HISTORY (the marked user-role message), never the UI, so the chat showed
+   * nothing for a covered run. Plain text, rendered like everything else.
+   */
+  note: z.string().optional(),
 });
 
 /**

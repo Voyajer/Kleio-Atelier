@@ -198,6 +198,13 @@ export interface ToolCallUi {
     | 'stopped';
   /** The text that went back to the model, once finished. Untrusted data. */
   output: string;
+  /**
+   * Stage 2d fix item 4: the note the result carried, once finished — a
+   * rule-covered run's visible "ran under rule X" line, or the user's own
+   * approval note. Undefined when the result carried none. Plain text,
+   * rendered like every other core-reported string.
+   */
+  note: string | undefined;
 }
 
 export interface ChatStoreState {
@@ -595,6 +602,7 @@ export class ChatStore {
           arguments: event.arguments,
           status: 'pending',
           output: '',
+          note: undefined,
         };
         this.set({ toolCalls: [...this.state.toolCalls, call] });
         break;
@@ -615,6 +623,9 @@ export class ChatStore {
             status: event.status,
             arguments: event.arguments,
             output: event.output,
+            // Stage 2d fix item 4: the note rides the finished event; absent
+            // stays absent (never an empty string pretending to be one).
+            note: event.note,
           };
         });
         this.set({ toolCalls: updated.reverse() });

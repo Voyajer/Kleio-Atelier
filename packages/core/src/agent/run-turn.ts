@@ -168,6 +168,12 @@ function createTurnEvents(options: RunTurnOptions): TurnEvents {
         // in because the registry's result carries no arguments text.
         arguments: call.arguments,
         output: result.output,
+        // Stage 2d fix item 4: the note rides the finished event so the chat
+        // can SHOW what the result carried — a rule-covered run's visible
+        // "ran under rule X" line (stage 2d scenario c) or the user's own
+        // approval note. Without it the note only ever reached the history
+        // (the marked user-role message), never the window.
+        ...(result.note !== undefined ? { note: result.note } : {}),
       });
     },
   };

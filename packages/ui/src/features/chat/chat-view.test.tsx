@@ -974,6 +974,54 @@ describe('ChatView tool-call lines (stage 2b item 5)', () => {
     expect(screen.getByText('invalid arguments')).toBeTruthy();
     unsubscribe();
   });
+
+  it('a finished call with a note shows the "ran under rule" line (stage 2d fix item 4)', () => {
+    // Stage 2d scenario c: a rule-covered run's note rides the finished event
+    // and the chat SHOWS it — on the collapsed line, without expanding.
+    const { store, emit } = storeWithToolEvents();
+    const { unsubscribe } = renderChat(store);
+
+    emit(
+      started({
+        callId: 'c1',
+        tool: 'terminal',
+        summary: 'run "echo hi"',
+        arguments: '{"action":"run","terminalId":"term-1","command":"echo hi"}',
+      }),
+    );
+    emit(
+      finished({
+        callId: 'c1',
+        tool: 'terminal',
+        status: 'ok',
+        arguments: '{"action":"run","terminalId":"term-1","command":"echo hi"}',
+        output: 'hi\n',
+        note: 'ran under Always rule "echo hi" (id rule-1) — no approval needed',
+      }),
+    );
+
+    // The note is visible on the collapsed line, verbatim.
+    const note = screen.getByTestId('tool-call-note');
+    expect(note.textContent).toBe(
+      'ran under Always rule "echo hi" (id rule-1) — no approval needed',
+    );
+    // And the line itself shows the ok status.
+    const line = screen.getByTestId('tool-call-line');
+    expect(line.getAttribute('data-status')).toBe('ok');
+    unsubscribe();
+  });
+
+  it('a finished call WITHOUT a note shows no note element', () => {
+    // The absence stays honest: no empty note box for an uncovered run.
+    const { store, emit } = storeWithToolEvents();
+    const { unsubscribe } = renderChat(store);
+
+    emit(started());
+    emit(finished());
+
+    expect(screen.queryByTestId('tool-call-note')).toBeNull();
+    unsubscribe();
+  });
 });
 
 /**

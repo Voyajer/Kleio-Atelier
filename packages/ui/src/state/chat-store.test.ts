@@ -1226,6 +1226,7 @@ describe('ChatStore tool calls (stage 2b item 5)', () => {
         arguments: '{"text":"hi"}',
         status: 'pending',
         output: '',
+        note: undefined,
       },
     ]);
 
@@ -1239,8 +1240,27 @@ describe('ChatStore tool calls (stage 2b item 5)', () => {
         arguments: '{"text":"hi"}',
         status: 'ok',
         output: 'the text that went back',
+        note: undefined,
       },
     ]);
+  });
+
+  it('a finished event carrying a note records it on the line (stage 2d fix item 4)', () => {
+    // The rule note — a rule-covered run's visible "ran under rule X" line —
+    // rides the finished event, and the store keeps it for the UI to show.
+    const { store, emit } = storeWithEventSink();
+
+    emit(started({ tool: 'terminal', summary: 'run "echo hi"' }));
+    emit(
+      finished({
+        tool: 'terminal',
+        note: 'ran under Always rule "echo hi" (id rule-1) — no approval needed',
+      }),
+    );
+
+    const call = store.getState().toolCalls[0];
+    expect(call?.status).toBe('ok');
+    expect(call?.note).toBe('ran under Always rule "echo hi" (id rule-1) — no approval needed');
   });
 
   it('keeps every finished status the core reports, verbatim', () => {

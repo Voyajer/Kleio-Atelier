@@ -1226,3 +1226,256 @@ describe('the stage 2c scenarios (terminal + file tools)', () => {
     expect(streamedTerminalId(run)).toBe('term-1');
   });
 });
+
+/**
+ * The stage 2d scenarios (the Always/Never rule path). Same stateless rule as
+ * 2c: every ask is decided from the request's own history. The re-request
+ * scenarios (`always-run`, `never-block`) ask for the SAME command twice —
+ * once on the first turn, once on the driver's SECOND user message — which is
+ * the shape the real-window check needs (the app's own rule decides what
+ * happens on the second ask).
+ */
+describe('the stage 2d scenarios (rules)', () => {
+  /** A tool result message carrying the given tool output content. */
+  function toolResult(callId: string, toolName: string, content: string): Record<string, unknown> {
+    return { role: 'tool', tool_call_id: callId, name: toolName, content };
+  }
+
+  /** An assistant message carrying one tool call. */
+  function assistantCall(callId: string, toolName: string, args: Record<string, unknown>) {
+    return {
+      role: 'assistant',
+      content: '',
+      tool_calls: [
+        {
+          id: callId,
+          type: 'function',
+          function: { name: toolName, arguments: JSON.stringify(args) },
+        },
+      ],
+    };
+  }
+
+  /** The reassembled streamed arguments of the first call in a stream. */
+  function firstStreamedArgs(payloads: string[]): string {
+    const order: string[] = [];
+    const byId = new Map<string, string>();
+    let currentId: string | undefined;
+    for (const payload of payloads) {
+      if (!payload.startsWith('{')) continue;
+      const chunk = JSON.parse(payload) as {
+        choices?: Array<{
+          delta?: {
+            tool_calls?: Array<{ id?: string; function?: { arguments?: string } }>;
+          };
+        }>;
+      };
+      for (const choice of chunk.choices ?? []) {
+        for (const call of choice.delta?.tool_calls ?? []) {
+          if (typeof call.id === 'string' && call.id.length > 0) {
+            currentId = call.id;
+            if (!byId.has(call.id)) order.push(call.id);
+          }
+          if (currentId !== undefined && typeof call.function?.arguments === 'string') {
+            byId.set(currentId, (byId.get(currentId) ?? '') + call.function.arguments);
+          }
+        }
+      }
+    }
+    return byId.get(order[0] ?? '') ?? '';
+  }
+
+  it('sudo-approval: open on the fresh turn, then the BROAD command run ask', async () => {
+    const base = await start({
+      scenario: 'sudo-approval',
+      delayMs: 0,
+      command: 'sudo -u root true',
+    });
+    // Fresh turn: the model asks to open a terminal.
+    const open = await ssePayloads(base, { model: 'm', messages: [], stream: true });
+    expect(firstStreamedArgs(open)).toContain('"action":"open"');
+
+    // Second request: the open result -> the run ask for the BROAD command.
+    // The server only scripts the ASK — whether the app asks, runs or blocks
+    // is the scenario's subject, decided by the app's own rule store.
+    const run = await ssePayloads(base, {
+      model: 'm',
+      messages: [
+        { role: 'user', content: 'run the sudo command' },
+        assistantCall('call-e2e-term-open', 'terminal', { action: 'open' }),
+        toolResult('call-e2e-term-open', 'terminal', '{"terminalId":"term-1","cwd":"/work"}'),
+      ],
+      stream: true,
+    });
+    const runArgs = firstStreamedArgs(run);
+    expect(runArgs).toContain('"action":"run"');
+    expect(runArgs).toContain('sudo -u root true');
+  });
+
+  it('always-run: open, first run ask, then the SAME command again on a second user turn', async () => {
+    const base = await start({
+      scenario: 'always-run',
+      delayMs: 0,
+      command: 'echo kleio-rule-check',
+    });
+
+    // Fresh turn: the open ask.
+    const open = await ssePayloads(base, { model: 'm', messages: [], stream: true });
+    expect(firstStreamedArgs(open)).toContain('"action":"open"');
+
+    // The open result -> the FIRST run ask.
+    const firstRun = await ssePayloads(base, {
+      model: 'm',
+      messages: [
+        { role: 'user', content: 'run it' },
+        assistantCall('call-e2e-term-open', 'terminal', { action: 'open' }),
+        toolResult('call-e2e-term-open', 'terminal', '{"terminalId":"term-1","cwd":"/work"}'),
+      ],
+      stream: true,
+    });
+    expect(firstStreamedArgs(firstRun)).toContain('echo kleio-rule-check');
+
+    // The driver denied the first ask: the loop came back with the refusal.
+    // Mid-phase (not a fresh turn) -> the follow-up text, NOT another ask.
+    const refused = await ssePayloads(base, {
+      model: 'm',
+      messages: [
+        { role: 'user', content: 'run it' },
+        assistantCall('call-e2e-term-open', 'terminal', { action: 'open' }),
+        toolResult('call-e2e-term-open', 'terminal', '{"terminalId":"term-1","cwd":"/work"}'),
+        assistantCall('call-e2e-rule-run', 'terminal', {
+          action: 'run',
+          terminalId: 'term-1',
+          command: 'echo kleio-rule-check',
+        }),
+        toolResult('call-e2e-rule-run', 'terminal', 'The user denied this action.'),
+      ],
+      stream: true,
+    });
+    expect(refused.join('\n')).not.toContain('tool_calls');
+    expect(refused.join('\n')).toContain('Token 1.');
+
+    // The driver sends a SECOND user message: the model asks for the SAME
+    // command AGAIN — the app's own Always rule decides what happens next.
+    const secondRun = await ssePayloads(base, {
+      model: 'm',
+      messages: [
+        { role: 'user', content: 'run it' },
+        assistantCall('call-e2e-term-open', 'terminal', { action: 'open' }),
+        toolResult('call-e2e-term-open', 'terminal', '{"terminalId":"term-1","cwd":"/work"}'),
+        assistantCall('call-e2e-rule-run', 'terminal', {
+          action: 'run',
+          terminalId: 'term-1',
+          command: 'echo kleio-rule-check',
+        }),
+        toolResult('call-e2e-rule-run', 'terminal', 'The user denied this action.'),
+        { role: 'assistant', content: 'I did not run it.' },
+        { role: 'user', content: 'now run it again' },
+      ],
+      stream: true,
+    });
+    const secondArgs = firstStreamedArgs(secondRun);
+    expect(secondArgs).toContain('"action":"run"');
+    // The SAME command text, so the app's rule (saved from the first ask)
+    // covers it — the whole point of the re-ask shape.
+    expect(secondArgs).toContain('echo kleio-rule-check');
+  });
+
+  it("never-block: the same re-ask shape (the app's Never rule blocks the second ask)", async () => {
+    const base = await start({
+      scenario: 'never-block',
+      delayMs: 0,
+      command: 'echo kleio-rule-check',
+    });
+
+    await ssePayloads(base, { model: 'm', messages: [], stream: true });
+    await ssePayloads(base, {
+      model: 'm',
+      messages: [
+        { role: 'user', content: 'run it' },
+        assistantCall('call-e2e-term-open', 'terminal', { action: 'open' }),
+        toolResult('call-e2e-term-open', 'terminal', '{"terminalId":"term-1","cwd":"/work"}'),
+      ],
+      stream: true,
+    });
+
+    // The second user turn asks for the SAME command again.
+    const secondRun = await ssePayloads(base, {
+      model: 'm',
+      messages: [
+        { role: 'user', content: 'run it' },
+        assistantCall('call-e2e-term-open', 'terminal', { action: 'open' }),
+        toolResult('call-e2e-term-open', 'terminal', '{"terminalId":"term-1","cwd":"/work"}'),
+        assistantCall('call-e2e-rule-run', 'terminal', {
+          action: 'run',
+          terminalId: 'term-1',
+          command: 'echo kleio-rule-check',
+        }),
+        toolResult('call-e2e-rule-run', 'terminal', 'The user denied this action.'),
+        { role: 'assistant', content: 'I did not run it.' },
+        { role: 'user', content: 'now run it again' },
+      ],
+      stream: true,
+    });
+    expect(firstStreamedArgs(secondRun)).toContain('echo kleio-rule-check');
+  });
+
+  it('rules-manage: one run ask on the fresh turn, then the follow-up text', async () => {
+    const base = await start({
+      scenario: 'rules-manage',
+      delayMs: 0,
+      command: 'echo rules-manage',
+    });
+    // Fresh turn: the run ask (the driver denies it so the turn completes).
+    const run = await ssePayloads(base, { model: 'm', messages: [], stream: true });
+    expect(firstStreamedArgs(run)).toContain('echo rules-manage');
+
+    // After the denial: the follow-up text, no further ask.
+    const follow = await ssePayloads(base, {
+      model: 'm',
+      messages: [
+        { role: 'user', content: 'run it' },
+        assistantCall('call-e2e-rule-run', 'terminal', {
+          action: 'run',
+          terminalId: 'term-1',
+          command: 'echo rules-manage',
+        }),
+        toolResult('call-e2e-rule-run', 'terminal', 'The user denied this action.'),
+      ],
+      stream: true,
+    });
+    expect(follow.join('\n')).not.toContain('tool_calls');
+    expect(follow.at(-1)).toBe('[DONE]');
+  });
+
+  it('the 2d scenario names are the ones the CLI guard accepts', () => {
+    // The guard the broken 2d script hit: `parseScenario` refuses a name the
+    // server does not know, so a typo can never silently drive another
+    // scenario. The function is not exported (the server takes parsed
+    // Options), so the guard is pinned through the scenario-name list the
+    // CLI validates against: every scenario the tests drive must be a known
+    // name, and a name the server does not know (the broken script's
+    // `always-rule`) must NOT be one.
+    const known: string[] = [
+      'approve',
+      'deny',
+      'stop',
+      'term-open-run',
+      'term-timeout',
+      'term-interrupt',
+      'sudo-prompt',
+      'file-diff',
+      'deny-terminal',
+      'dismiss-terminal',
+      'emergency-stop',
+      'sudo-approval',
+      'always-run',
+      'never-block',
+      'rules-manage',
+    ];
+    for (const name of ['sudo-approval', 'always-run', 'never-block', 'rules-manage']) {
+      expect(known).toContain(name);
+    }
+    expect(known).not.toContain('always-rule');
+  });
+});

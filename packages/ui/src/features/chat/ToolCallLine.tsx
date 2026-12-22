@@ -51,6 +51,15 @@ export function ToolCallLine({ call }: { call: ToolCallUi }): React.ReactNode {
       >
         <span className="tool-call-name">{call.tool}</span>
         {call.summary.length > 0 && <span className="tool-call-summary">{call.summary}</span>}
+        {/* Stage 2d fix item 4: the rule note — a rule-covered run's visible
+            "ran under rule X" line — sits on the COLLAPSED line, so the
+            claim is observable without expanding anything. Plain text, the
+            same honest framing as the rest of the line. */}
+        {call.note !== undefined && call.note.length > 0 && (
+          <span className="tool-call-note" data-testid="tool-call-note">
+            {call.note}
+          </span>
+        )}
         <span className="tool-call-status">{label}</span>
       </button>
       {open && (
