@@ -105,6 +105,18 @@ export function TerminalPane({
   const terminalRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const hasReplayedRef = useRef<boolean>(false);
+  // Stage 2g item 4: the CURRENT theme, kept in a ref so the construction
+  // effect can read it WITHOUT depending on it. The construction effect must
+  // not re-run on a theme change (that would dispose and recreate the
+  // Terminal, losing the scrollback and the live pty link); the theme is
+  // applied to the live instance by the effect below instead. The ref is
+  // updated on every render, so the construction effect always sees the
+  // latest theme at mount time.
+  const themeRef = useRef<TerminalPaneProps['theme']>(undefined);
+  themeRef.current = theme;
+  // The theme the terminal was CONSTRUCTED with. The live-update effect
+  // diffs against this so an unchanged theme is never re-applied.
+  const appliedThemeRef = useRef<TerminalPaneProps['theme']>(undefined);
 
   // Set the ref callback to the container ref
   useEffect(() => {
@@ -113,48 +125,64 @@ export function TerminalPane({
     }
   }, [ref]);
 
+  // One Terminal per pane. The DOM renderer is the default; no addon
+  // changes the renderer, so the CSP needs nothing new (decision 016).
+  // Stage 2g item 4: this effect depends ONLY on the pane's identity
+  // (store + terminalId) — NOT on the theme. A theme change is applied
+  // live by the effect below, never by recreating the Terminal (which would
+  // lose the scrollback and re-attach the pty).
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
 
-    // One Terminal per pane. The DOM renderer is the default; no addon
-    // changes the renderer, so the CSP needs nothing new (decision 016).
+    // Read the theme from the ref, NOT from the closure: the construction
+    // effect's dependency list is [store, terminalId] only (a theme change
+    // must not recreate the Terminal — see the live-update effect below), so
+    // `theme` is not a dependency and the ref is the honest way to see it.
+    const atMount = themeRef.current;
     const terminal = new Terminal({
       // The pane is a display of the shell; the shell's own colours are
       // kept (DESIGN.md addendum: "Keep colors in the tab").
       cursorBlink: true,
       scrollback: 5000,
-      fontFamily: theme?.fontFamily ?? 'ui-monospace, "Cascadia Mono", "Segoe UI Mono", monospace',
-      fontSize: theme?.fontSize ?? 13,
+      fontFamily:
+        atMount?.fontFamily ?? 'ui-monospace, "Cascadia Mono", "Segoe UI Mono", monospace',
+      fontSize: atMount?.fontSize ?? 13,
       // The terminal is the user's input surface: stdin is enabled so
       // keystrokes reach xterm's onData, which sends them to the core.
       disableStdin: false,
       // Stage 2g item 2: apply the theme colors if provided.
-      ...(theme && {
+      ...(atMount !== undefined && {
         theme: {
-          background: theme.colors.background,
-          foreground: theme.colors.foreground,
-          cursor: theme.colors.cursor,
-          black: theme.colors.black,
-          red: theme.colors.red,
-          green: theme.colors.green,
-          yellow: theme.colors.yellow,
-          blue: theme.colors.blue,
-          magenta: theme.colors.magenta,
-          cyan: theme.colors.cyan,
-          white: theme.colors.white,
-          brightBlack: theme.colors.brightBlack,
-          brightRed: theme.colors.brightRed,
-          brightGreen: theme.colors.brightGreen,
-          brightYellow: theme.colors.brightYellow,
-          brightBlue: theme.colors.brightBlue,
-          brightMagenta: theme.colors.brightMagenta,
-          brightCyan: theme.colors.brightCyan,
-          brightWhite: theme.colors.brightWhite,
+          background: atMount.colors.background,
+          foreground: atMount.colors.foreground,
+          cursor: atMount.colors.cursor,
+          // xterm's ITheme has no `selection` field; the settings schema's
+          // selection colour maps to xterm's selectionBackground.
+          selectionBackground: atMount.colors.selection,
+          black: atMount.colors.black,
+          red: atMount.colors.red,
+          green: atMount.colors.green,
+          yellow: atMount.colors.yellow,
+          blue: atMount.colors.blue,
+          magenta: atMount.colors.magenta,
+          cyan: atMount.colors.cyan,
+          white: atMount.colors.white,
+          brightBlack: atMount.colors.brightBlack,
+          brightRed: atMount.colors.brightRed,
+          brightGreen: atMount.colors.brightGreen,
+          brightYellow: atMount.colors.brightYellow,
+          brightBlue: atMount.colors.brightBlue,
+          brightMagenta: atMount.colors.brightMagenta,
+          brightCyan: atMount.colors.brightCyan,
+          brightWhite: atMount.colors.brightWhite,
         },
       }),
     });
     terminal.open(container);
+    // Record what was applied at construction so the live-update effect does
+    // not re-apply the same theme object on its first run.
+    appliedThemeRef.current = atMount;
 
     const fit = new FitAddon();
     fit.activate(terminal);
@@ -202,7 +230,53 @@ export function TerminalPane({
       terminalRef.current = null;
       fitRef.current = null;
     };
-  }, [store, terminalId, theme]);
+  }, [store, terminalId]);
+
+  // Stage 2g item 4: apply the theme to an ALREADY-OPEN terminal live. The
+  // user changes the font or the colour scheme in Settings while terminals
+  // are open; the change must reach them WITHOUT losing the scrollback,
+  // the pty link or the cursor position. `setOption` is xterm's documented
+  // live-update path (it re-renders the viewport with the new options);
+  // `refresh(0, rows)` forces a full redraw so a DOM renderer picks the
+  // new colours up immediately, not only on the next write.
+  useEffect(() => {
+    const terminal = terminalRef.current;
+    if (terminal === null || theme === undefined) return;
+    if (appliedThemeRef.current === theme) return;
+    appliedThemeRef.current = theme;
+    terminal.options.fontFamily = theme.fontFamily;
+    terminal.options.fontSize = theme.fontSize;
+    terminal.options.theme = {
+      background: theme.colors.background,
+      foreground: theme.colors.foreground,
+      cursor: theme.colors.cursor,
+      // xterm's ITheme has no `selection` field; the settings schema's
+      // selection colour maps to xterm's selectionBackground.
+      selectionBackground: theme.colors.selection,
+      black: theme.colors.black,
+      red: theme.colors.red,
+      green: theme.colors.green,
+      yellow: theme.colors.yellow,
+      blue: theme.colors.blue,
+      magenta: theme.colors.magenta,
+      cyan: theme.colors.cyan,
+      white: theme.colors.white,
+      brightBlack: theme.colors.brightBlack,
+      brightRed: theme.colors.brightRed,
+      brightGreen: theme.colors.brightGreen,
+      brightYellow: theme.colors.brightYellow,
+      brightBlue: theme.colors.brightBlue,
+      brightMagenta: theme.colors.brightMagenta,
+      brightCyan: theme.colors.brightCyan,
+      brightWhite: theme.colors.brightWhite,
+    };
+    // A full redraw: the DOM renderer caches per-cell colours, so the new
+    // palette only becomes visible after every cell is repainted.
+    terminal.refresh(0, terminal.rows);
+    // Re-fit: a font-size change alters the cell metrics, so the proposed
+    // columns/rows change and the pty follows through onResize.
+    fitRef.current?.fit();
+  }, [theme]);
 
   // Re-fit when the window (or the tab strip) changes size: the pty follows
   // through the resize command on the next onResize.

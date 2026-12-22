@@ -27,9 +27,22 @@ const writeCalls: string[] = [];
 const clearCalls: number[] = [];
 const dataListeners: ((data: string) => void)[] = [];
 const resizeListeners: ((size: { cols: number; rows: number }) => void)[] = [];
+// Stage 2g item 4: how many Terminal instances were constructed, and the
+// options each was constructed with. A theme change must NOT construct a new
+// Terminal (that would lose the scrollback and the pty link); it must update
+// the existing instance's options live.
+const constructCount: number[] = [];
+const constructOptions: Array<Record<string, unknown>> = [];
 
 vi.mock('@xterm/xterm', () => {
   class TerminalStub {
+    options: Record<string, unknown> = {};
+    rows = 24;
+    constructor(options?: Record<string, unknown>) {
+      this.options = options ?? {};
+      constructCount.push(1);
+      constructOptions.push(this.options);
+    }
     open(): void {}
     write(data: string): void {
       writeCalls.push(data);
@@ -37,6 +50,7 @@ vi.mock('@xterm/xterm', () => {
     clear(): void {
       clearCalls.push(1);
     }
+    refresh(): void {}
     focus(): void {}
     dispose(): void {}
     onData(listener: (data: string) => void): { dispose(): void } {
@@ -103,10 +117,10 @@ function setupEmitting() {
 }
 
 /** Render TerminalView wired to a store, re-rendering on every state change. */
-function renderView(store: ChatStore) {
-  const view = render(<TerminalView store={store} state={store.getState()} />);
+function renderView(store: ChatStore, theme?: React.ComponentProps<typeof TerminalView>['theme']) {
+  const view = render(<TerminalView store={store} state={store.getState()} theme={theme} />);
   const unsubscribe = store.subscribe((state) =>
-    view.rerender(<TerminalView store={store} state={state} />),
+    view.rerender(<TerminalView store={store} state={state} theme={theme} />),
   );
   return { view, unsubscribe: () => unsubscribe() };
 }
@@ -293,6 +307,8 @@ describe('TerminalView pane wiring (stage 2c item 4, xterm stubbed)', () => {
     clearCalls.length = 0;
     dataListeners.length = 0;
     resizeListeners.length = 0;
+    constructCount.length = 0;
+    constructOptions.length = 0;
   });
 
   it('the pane renders its container for the active terminal and asks for the catch-up', async () => {
@@ -392,6 +408,93 @@ describe('TerminalView pane wiring (stage 2c item 4, xterm stubbed)', () => {
         command.type === 'terminal-resize',
     );
     expect(resize).toMatchObject({ terminalId: 'term-1', cols: 120, rows: 30 });
+    unsubscribe();
+  });
+});
+
+describe('TerminalView live theme (stage 2g item 4)', () => {
+  afterEach(() => {
+    cleanup();
+    writeCalls.length = 0;
+    clearCalls.length = 0;
+    dataListeners.length = 0;
+    resizeListeners.length = 0;
+    constructCount.length = 0;
+    constructOptions.length = 0;
+  });
+
+  /** A theme the test can change: font size + background colour, rest fixed. */
+  const themeWith = (fontSize: number, background: string) => ({
+    fontFamily: 'ui-monospace, monospace',
+    fontSize,
+    colors: {
+      background,
+      foreground: '#cccccc',
+      cursor: '#ffffff',
+      selection: '#334455',
+      black: '#000000',
+      red: '#cc0000',
+      green: '#00cc00',
+      yellow: '#cccc00',
+      blue: '#0000cc',
+      magenta: '#cc00cc',
+      cyan: '#00cccc',
+      white: '#cccccc',
+      brightBlack: '#555555',
+      brightRed: '#ff5555',
+      brightGreen: '#55ff55',
+      brightYellow: '#ffff55',
+      brightBlue: '#5555ff',
+      brightMagenta: '#ff55ff',
+      brightCyan: '#55ffff',
+      brightWhite: '#ffffff',
+    },
+  });
+
+  it('constructs ONE terminal with the theme applied at mount', () => {
+    const { store, emit } = setupEmitting();
+    emit(created());
+    const { unsubscribe } = renderView(store, themeWith(13, '#101010'));
+
+    expect(constructCount).toHaveLength(1);
+    const options = constructOptions[0];
+    expect(options?.fontSize).toBe(13);
+    const theme = options?.theme as { background?: string } | undefined;
+    expect(theme?.background).toBe('#101010');
+    unsubscribe();
+  });
+
+  it('a theme change updates the LIVE terminal WITHOUT recreating it', () => {
+    const { store, emit } = setupEmitting();
+    emit(created());
+    const { view, unsubscribe } = renderView(store, themeWith(13, '#101010'));
+
+    // Change the theme: the pane must update the SAME instance's options
+    // live, not construct a new Terminal (which would lose the scrollback
+    // and re-attach the pty).
+    view.rerender(
+      <TerminalView store={store} state={store.getState()} theme={themeWith(16, '#202020')} />,
+    );
+
+    expect(constructCount).toHaveLength(1);
+    // The live instance now carries the new options.
+    const options = constructOptions[0];
+    expect(options?.fontSize).toBe(16);
+    const theme = options?.theme as { background?: string } | undefined;
+    expect(theme?.background).toBe('#202020');
+    unsubscribe();
+  });
+
+  it('an unchanged theme does not touch the terminal', () => {
+    const { store, emit } = setupEmitting();
+    emit(created());
+    const theme = themeWith(13, '#101010');
+    const { view, unsubscribe } = renderView(store, theme);
+
+    // A re-render with the SAME theme object: no new construction, and the
+    // options are not rewritten (the identity check in the pane skips it).
+    view.rerender(<TerminalView store={store} state={store.getState()} theme={theme} />);
+    expect(constructCount).toHaveLength(1);
     unsubscribe();
   });
 });
