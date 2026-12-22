@@ -134,21 +134,22 @@ The automated `verify-2d-window.mjs` drives the app through CDP against the fake
 
 Everything below was RUN and OBSERVED, not expected.
 
-1. **`pnpm check` at the final tree**: typecheck green, lint green with 5 known warnings (pasted in full below), **1115 tests in 48 files pass** (the follow-up added one test file with 8 tests; the previous count was 1109 in 47).
+1. **`pnpm check` at the final tree**: typecheck green, lint green with 5 known warnings (pasted in full below), **1116 tests in 48 files pass** (the follow-up added one test file with 7 tests; the previous count was 1109 in 47).
 2. **Real-window verification (`b5be2ea`)**: all 7 scenarios of `verify-2d-window.mjs` pass against the BUILT app with the fake model server on X11 `:1`; 19 screenshots in `/tmp/kleio-2d-shots/`; the Always flow, blocked flow, rules CRUD, restart persistence and doctor rendering were observed in the real DOM.
-3. **Doctor CLI (follow-up, 2026-12-22)**: `pnpm kleio -- doctor` now runs after `pnpm install && pnpm build` and prints all seven checks. On this machine it reports: Node v24.24.0 pass, keyring pass (dbus-send answered), bash pass, **node-pty pass under Electron 45.8.1 / Node 24.24.0** (`kleio -- --version` prints `{"runtime":"electron:45.8.1","node":"24.24.0","nodePty":"1.1.0","electronRunAsNode":true}`), control socket pass, socat pass, and the model-server check FAILS honestly because the saved settings point at `http://127.0.0.1:8798/v1`, which is not listening (the real Studio is on `:8888`). The previous "all pass" claim is retracted; see the correction at the top.
+3. **Doctor CLI (follow-up, 2026-12-22)**: `pnpm kleio -- doctor` now runs after `pnpm install && pnpm build` and prints all seven checks. On this machine it reports: Node v24.24.0 pass, keyring pass (dbus-send answered), bash pass, **node-pty pass under Electron 45.8.1 / Node 24.24.0** (`kleio -- --version` prints `{"runtime":"electron:45.8.1","node":"24.24.0","nodePty":"1.1.0","electronRunAsNode":true}`), control socket pass, socat pass, and the model-server check passes too — `http://127.0.0.1:8888/v1` is reachable and lists 5 models (first: Qwen4-35B-A3B). **All seven checks pass** on this machine; the earlier run that failed on the control socket was honest machine state (Kleio not running then), and the failed model-server run exposed a real defect (defect 4 below). The previous "all pass" claim is retracted; see the correction at the top.
 4. **Studio reachability**: `http://localhost:8888/v1/models` returns 200 with the model list.
 5. **Typecheck**: passes, including the rewritten `verify-2d-window.mjs` (`tsconfig.tools.json`) and the new CLI/build/test files.
 
 ## Doctor CLI follow-up (2026-12-22)
 
-The fix pass's doctor claim was false, and fixing it exposed three defects. All are fixed, tested and committed; the runtime choice is recorded in [`docs/decisions/025-doctor-cli-runtime.md`](../decisions/025-doctor-cli-runtime.md).
+The fix pass's doctor claim was false, and fixing it exposed four defects. All are fixed, tested and committed; the runtime choice is recorded in [`docs/decisions/025-doctor-cli-runtime.md`](../decisions/025-doctor-cli-runtime.md).
 
 1. **The CLI could not run** (`ERR_MODULE_NOT_FOUND`). `cli.ts` imported `./doctor.js`; the source is `doctor.ts`; `node --experimental-strip-types` does not remap `.js` to `.ts`. Fix: the CLI is now built as a second CJS entry (`out/main/cli.cjs`) by [`electron.vite.config.ts`](../apps/desktop/electron.vite.config.ts), and the root `kleio` script runs [`scripts/run-cli.mjs`](../scripts/run-cli.mjs), which spawns the built bundle with the installed Electron binary and `ELECTRON_RUN_AS_NODE=1`. `kleio --stop` keeps its exact protocol (connect, write `stop\n`, wait for one line) because it is the same built bundle.
 2. **The node-pty check tested the wrong runtime.** The doctor imported `node-pty` at module scope, so loading it under plain Node could load a different ABI than the app (decision 011: the addon is rebuilt for Electron's ABI). Fix: the import is lazy (a CommonJS `require` inside the check, with an injectable loader for tests), and the CLI runs under Electron's Node, so the check answers for the runtime the app uses. Proven two ways: the spawned CLI reports node-pty 1.1.0 loaded under `electron:45.8.1`, and a probe that copies the built doctor chunk into a temporary directory with no `node_modules` nearby reports `ok: false` with `Load failed:` and the fix `pnpm run rebuild:native`.
-3. **The model-server check could never read the app's settings.** The CLI passed no `settingsPath`, and `checkModelServer` ignored the file when a `fetchImpl` was injected. Fix: `defaultSettingsPath()` resolves `XDG_CONFIG_HOME/kleio/settings.json` (or `~/.config/kleio/settings.json`), the same file the app writes (decision 023), and the injected fetch is now used against the settings file instead of a hardcoded URL. The check now reports the machine's real state: this machine's saved base URL is `http://127.0.0.1:8798/v1`, which is not listening, so the check fails with the exact fix command.
+3. **The model-server check could never read the app's settings.** The CLI passed no `settingsPath`, and `checkModelServer` ignored the file when a `fetchImpl` was injected. Fix: `defaultSettingsPath()` resolves `XDG_CONFIG_HOME/kleio/settings.json` (or `~/.config/kleio/settings.json`), the same file the app writes (decision 023), and the injected fetch is now used against the settings file instead of a hardcoded URL.
+4. **The model-server check could not read a healthy server's model list.** With the settings file read fixed, the check failed on a healthy server: the saved base URL points at `http://127.0.0.1:8888/v1` (the real Studio), which answers `{object:"list", data:[...]}` (the OpenAI-compatible shape), but the check only read a `models` field and reported "no models listed". Fix: the response is read as `data ?? models ?? []`, so both the real OpenAI shape and the `{models}` shape an injected fake uses work. Pinned by a new test (`doctor.test.ts`) that writes a temp settings file and a `fetchImpl` answering the `data` shape; the check on this machine now reports `Server at http://127.0.0.1:8888/v1 reachable, 5 model(s) detected, first: Qwen4-35B-A3B`.
 
-Tests: [`doctor.test.ts`](../apps/desktop/src/main/doctor.test.ts) (new; 6 tests) — the injected-loader failure path, all seven checks with injected seams, the default settings path, a missing settings file, the spawned CLI under Electron (version + seven checks + real node-pty), and the real missing-native-module probe. [`build-cli.ts`](../apps/desktop/src/main/build-cli.ts) is the lock-guarded bundle builder the test uses, mirroring `build-core-host.ts`.
+Tests: [`doctor.test.ts`](../apps/desktop/src/main/doctor.test.ts) (new; 7 tests) — the injected-loader failure path, all seven checks with injected seams, the default settings path, a missing settings file, the OpenAI `data` response shape, the spawned CLI under Electron (version + seven checks + real node-pty), and the real missing-native-module probe. [`build-cli.ts`](../apps/desktop/src/main/build-cli.ts) is the lock-guarded bundle builder the test uses, mirroring `build-core-host.ts`.
 
 ## What could NOT be verified (honest caveats)
 
@@ -177,11 +178,11 @@ Tests: [`doctor.test.ts`](../apps/desktop/src/main/doctor.test.ts) (new; 6 tests
 2. **Harness complexity warnings**: the two new warnings in `e2e-fake-tools-server.ts` (and the pre-existing `tools.run` one) remain visible per AGENTS.md. If a future stage splits the fake server into per-scenario modules, they should fall away naturally; silencing them is not an option.
 3. **Kwallet-on-live-KDE and Wayland**: noted under "could NOT be verified"; both are environment limits of this machine, not code gaps.
 
-## pnpm check output (doctor CLI follow-up tree, pasted as run)
+## pnpm check output (final follow-up tree, pasted as run)
 
 The output below is from the final tree after the follow-up commits; the doctor
-suite grew by two settings-path tests after the first paste, so the counts here
-are the ones from the last full run.
+suite grew by one more test (the OpenAI `data`-shape test) after the first
+paste, so the counts here are the ones from the last full run.
 
 ```
 $ pnpm run typecheck && pnpm run lint && pnpm run test
@@ -261,26 +262,25 @@ $ vitest run
 
  RUN  v5.1.2 /home/jon/Documents/Code/Kleio-Atelier
 
- ✓ apps/desktop/src/main/doctor.test.ts (8 tests) 307ms
+ ✓ apps/desktop/src/main/doctor.test.ts (7 tests) 738ms
    ✓ built Kleio CLI (spawned) (2)
-     ✓ runs under Electron Node and reports the real node-pty availability 127ms
-     ✓ reports a real missing native module as a failed node-pty check 41ms
- ✓ apps/desktop/src/core-host/node-pty-host.test.ts (6 tests) 534ms
- ✓ apps/desktop/src/core-host/core-host.test.ts (10 tests) 1616ms
+     ✓ runs under Electron Node and reports the real node-pty availability 682ms
+ ✓ apps/desktop/src/core-host/node-pty-host.test.ts (6 tests) 532ms
+ ✓ apps/desktop/src/core-host/core-host.test.ts (10 tests) 1599ms
    ✓ dev approvals scenario (built host) (3)
-     ✓ listens on nothing when KLEIO_DEV_TOOLS_PORT is unset — no way in 328ms
-     ✓ refuses and emits nothing when the port is set but the gate is not 311ms
-     ✓ emits approval-requested through the real registry when both locks are open 610ms
- ✓ packages/core/src/tools/terminal-tool.test.ts (35 tests) 2339ms
+     ✓ listens on nothing when KLEIO_DEV_TOOLS_PORT is unset — no way in 325ms
+     ✓ refuses and emits nothing when the port is set but the gate is not 312ms
+     ✓ emits approval-requested through the real registry when both locks are open 609ms
+ ✓ packages/core/src/tools/terminal-tool.test.ts (35 tests) 2337ms
    ✓ terminal tool actions (stage 2c item 2) (7)
-     ✓ run TIMEOUT: "still running" with the terminal id, then read returns more, then interrupt works 1005ms
+     ✓ run TIMEOUT: "still running" with the terminal id, then read returns more, then interrupt works 1002ms
    ✓ history persistence (item 8's rule, applied now) (6)
      ✓ history records the terminal run TIMEOUT result ("still running" + the terminal id), paired (stage 2c item 7) 1004ms
 
  Test Files  48 passed (48)
-      Tests  1115 passed (1115)
-   Start at  21:33:28
-   Duration  2.85s (tests 44%, import 25%, environment 16%, transform 14%, worker 1%)
+      Tests  1116 passed (1116)
+   Start at  21:53:02
+   Duration  2.86s (tests 44%, import 25%, environment 16%, transform 14%, worker 1%)
 ```
 
 (The five warnings are the same pre-existing complexity warnings as the fix pass; none were introduced or silenced by the follow-up. `pnpm exec biome check --write` was run on the touched files only; no code semantics changed.)
@@ -329,4 +329,4 @@ fe7269d docs(stage-2d): add terminal behaviour and doctor sections to README (it
 
 Per STAGE-2.md: the stage report must say what was run and seen (not expected), what could not be verified, choices made, and open problems, with pasted `pnpm check` output.
 
-**Status:** Fix items 1–5 are implemented, tested, committed and verified as stated above (1115 tests green; all 7 real-window scenarios pass). The doctor CLI follow-up (2026-12-22) fixes the three defects above, is covered by eight new tests including a spawned end-to-end run under Electron, and is recorded in decision 025; `pnpm kleio -- doctor` runs from a clean checkout after `pnpm install && pnpm build` and prints the seven checks with correct pass/fail on this machine. Original item 6 — the end-to-end run against the real Studio at `http://localhost:8888/v1` — is **pending: user runs it by hand**. Nothing is pushed except the user-requested pushes recorded in PROGRESS.md's Remote section. This report is the follow-up update, written in place over the fix pass.
+**Status:** Fix items 1–5 are implemented, tested, committed and verified as stated above (1116 tests green; all 7 real-window scenarios pass). The doctor CLI follow-up (2026-12-22) fixes the four defects above, is covered by seven new tests including a spawned end-to-end run under Electron, and is recorded in decision 025; `pnpm kleio -- doctor` runs from a clean checkout after `pnpm install && pnpm build` and prints the seven checks with correct pass/fail on this machine — all seven pass here, including the model server (5 models listed) and the control socket. Original item 6 — the end-to-end run against the real Studio at `http://localhost:8888/v1` — is **pending: user runs it by hand**. Nothing is pushed except the user-requested pushes recorded in PROGRESS.md's Remote section. This report is the follow-up update, written in place over the fix pass.

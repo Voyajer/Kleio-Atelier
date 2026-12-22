@@ -1996,7 +1996,7 @@ for one error path, which is now fixed.
 
 - Doctor CLI follow-up (2026-12-22): the 2d fix pass claimed `pnpm kleio -- doctor`
   ran and passed. That claim was FALSE and is corrected in `docs/STAGE-2D-REPORT.md`.
-  Three defects were found and fixed, with decision 025 recording the runtime choice:
+  Four defects were found and fixed, with decision 025 recording the runtime choice:
   1. **The CLI could not run.** `cli.ts` imported `./doctor.js` but the source is
      `doctor.ts`, and `node --experimental-strip-types` does not map `.js` to `.ts`
      (`ERR_MODULE_NOT_FOUND` before any check). Fix: the CLI is built as a second CJS
@@ -2013,11 +2013,16 @@ for one error path, which is now fixed.
      `settingsPath`, and `checkModelServer` ignored the file when a `fetchImpl` was
      injected. Fix: `defaultSettingsPath()` resolves `XDG_CONFIG_HOME/kleio/settings.json`
      (or `~/.config/kleio/settings.json`), the same file the app writes (decision 023);
-     the injected fetch is now used against the settings file. On this machine the
-     check now fails honestly: the saved base URL is `http://127.0.0.1:8798/v1`, which
-     is not listening (the real Studio is on `:8888`).
-  - Tests: new `apps/desktop/src/main/doctor.test.ts` (6 tests) + lock-guarded
-    `build-cli.ts` builder. `pnpm check` green: 1113 tests in 48 files, 5 pre-existing
+     the injected fetch is now used against the settings file.
+  4. **The model-server check could not read a healthy server's model list.** With
+     the settings file read fixed, the check failed on a healthy server: the real
+     Studio answers `{object:"list", data:[...]}` (OpenAI shape) but the check only
+     read a `models` field. Fix: the response is read as `data ?? models ?? []`, so
+     both the real shape and an injected fake's `{models}` shape work; pinned by a new
+     test. On this machine the check now passes: `http://127.0.0.1:8888/v1` is
+     reachable, 5 models listed.
+  - Tests: new `apps/desktop/src/main/doctor.test.ts` (7 tests) + lock-guarded
+    `build-cli.ts` builder. `pnpm check` green: 1116 tests in 48 files, 5 pre-existing
     warnings. `pnpm build` produces the CLI bundle; README documents `pnpm install &&
     pnpm build` before `pnpm kleio -- doctor`. Nothing pushed.
 - Step 2a-report (2026-12-19): `docs/STAGE-2A-REPORT.md` REWRITTEN from scratch.

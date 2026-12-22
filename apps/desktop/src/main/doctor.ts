@@ -43,8 +43,14 @@ export interface DoctorOptions {
   loadNodePty?: () => unknown;
   /** Mock settings file path for testing. */
   settingsPath?: string;
-  /** Mock fetch for model server check. */
-  fetchImpl?: (url: string) => Promise<{ models?: Array<{ id: string }> }>;
+  /**
+   * Mock fetch for the model server check. The real server answers the
+   * OpenAI-compatible `{object, data}` shape; `{models}` is accepted too so
+   * an injected fake or a renaming proxy still works.
+   */
+  fetchImpl?: (
+    url: string,
+  ) => Promise<{ data?: Array<{ id: string }>; models?: Array<{ id: string }> }>;
   /** Mock secret backend name for testing. */
   secretBackendName?: string;
   /** Check if control socket answers (mock for testing). */
@@ -333,10 +339,13 @@ export async function checkModelServer(options?: DoctorOptions): Promise<DoctorC
       };
     }
 
-    // Fetch models endpoint
+    // Fetch models endpoint. The OpenAI-compatible shape is {data: [...]};
+    // accept {models: [...]} too so an injected fake or a proxy that
+    // renames the field still works.
     const fetchFn = options?.fetchImpl ?? ((url: string) => fetch(url).then((r) => r.json()));
     const response = await fetchFn(`${baseUrl}/models`);
-    const models = (response as { models?: Array<{ id: string }> }).models ?? [];
+    const body = response as { data?: Array<{ id: string }>; models?: Array<{ id: string }> };
+    const models = body.data ?? body.models ?? [];
 
     if (models.length === 0) {
       return {

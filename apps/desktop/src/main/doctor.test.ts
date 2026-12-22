@@ -155,6 +155,24 @@ describe('doctor module', () => {
     expect(check.detail).toContain('No saved settings found');
     expect(check.detail).toContain('does-not-exist.json');
   });
+
+  it('reads the OpenAI-compatible data shape from the models response', async () => {
+    // The real server answers {"object":"list","data":[...]}; the check must
+    // not report "no models listed" for a healthy server (the bug the
+    // follow-up found on this machine).
+    const settingsPath = join(repoRoot, 'kleio-doctor-settings-test.json');
+    writeFileSync(settingsPath, JSON.stringify({ provider: { baseUrl: 'http://fake:1/v1' } }));
+    try {
+      const check = await checkModelServer({
+        settingsPath,
+        fetchImpl: async () => ({ object: 'list', data: [{ id: 'Qwen4-35B-A3B' }] }),
+      });
+      expect(check.ok).toBe(true);
+      expect(check.detail).toContain('Qwen4-35B-A3B');
+    } finally {
+      rmSync(settingsPath, { force: true });
+    }
+  });
 });
 
 describe('built Kleio CLI (spawned)', () => {
