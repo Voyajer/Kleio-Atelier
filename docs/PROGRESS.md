@@ -3050,59 +3050,73 @@ None. Stage 2e fix pass is complete.
 
 **Full report:** `docs/STAGE-2E-REPORT.md`
 
-## Stage 2g: Terminal, System Prompt, Approvals, Rules (2026-12-22)
+## Stage 2g: Terminal, Approvals, Rules — the 16-item pass (2026-12-22)
 
-**Status:** In progress. Items 1, 2, 3 complete (with some limitations documented). Items 4, 5 partially complete (core + protocol done, UI pending). Real-window verification pending.
+**Status:** COMPLETE. All 16 items implemented, tested, committed and verified. The full 16-check real-window suite passes end to end (exit 0). `pnpm check`: typecheck clean, lint 0 errors, **1253 tests in 50 files pass**.
 
-**Commits:** `a2ee242` → `1d67910` (ongoing)
+**Commits:** `a2ee242` → `ab0a76c` (+ the docs commits)
 
-### What was built
+### The 16 items
 
-1. **Item 1: Persistent terminal tabs** (`a2ee242`): Terminal panes now stay alive when switching tabs. Previously, the UI rendered only the active terminal's pane; switching tabs destroyed the old pane and created a new one, losing the terminal's scrollback and focus. Now `TerminalView` renders ALL panes, each with `isActive` prop. `TerminalPane` fits and focuses the terminal when activated. Decision 016(f) updated.
+1. **Per-segment Always/Never rule dialog** (`cc85195`, `b01b855`, `a5d9409`, `c2771b1`): the terminal tool's `segments` seam splits a run command with the real parser and rides the split on the approval request; the UI shows one row per segment with Skip/Always/Never, clickable word chips, broad warnings, and the live "This whole command will run without asking next time: yes/no" line — the predicate is the shared `isCommandFullyCovered()` in @kleio/protocol. Saving writes one rule per selected row; covering every segment makes the next run not ask; a Never rule on any segment blocks the whole line.
 
-2. **Item 2: Terminal theme settings** (`579b4a3`, `b086e9d`, `3f54432`, `475303f`, `42fd56b`): The terminal theme can now be configured in Settings, including font family, font size, and color scheme. The theme can be imported from Konsole profiles. Added `terminalThemeSchema` to protocol, Konsole importer module with 10 tests, IPC wiring for Konsole import, theme applied at Terminal construction.
+2. **Terminal theme settings + Konsole import** (`579b4a3`, `b086e9d`, `3f54432`, `475303f`, `42fd56b`): theme (font family/size, 20 colours) configurable in Settings, importable from Konsole profiles; `terminalThemeSchema` in protocol, importer with 10 tests, `konsoleImport` IPC, settings round trip.
 
-3. **Item 3: Global system prompt** (`7561723`): A global system prompt can now be set in Settings. It is sent as the FIRST message of every model request, before anything else, so request-prefix caching works. Character cards (later) will add their own system prompt ON TOP of this; subagents will inherit it. Decision 028 documents the layering semantics.
+3. **Global system prompt** (`cdfc4e1`, `7561723`): set in Settings, sent as the FIRST message of every request so prefix caching works; decision 028 records the layering (global first, characters on top, subagents inherit).
 
-4. **Item 4: Per-segment Always/Never rule dialog** (`3def72b`): The core now splits approved commands into segments with the real parser, and sends the segments with the approval request. Added `splitCommandForApproval()` to command-parser, `segments` field to approvalRequestedEventSchema. Dialog UI pending.
+4. **Inline approvals + off-viewport pill** (`234c004`, `a55c97b`, `a990463`): approvals render INLINE at the tool call's position and collapse back to a tool line with the note; "N approvals waiting" pill scrolls to the first anchored card; auto-scroll ONLY from the bottom; no mount-time focus stealing; approval `callId` anchors the card (`toolCallKey`). Decision 029.
 
-5. **Item 5: Inline approvals in transcript** (`a55c97b`, `a990463`): Pending approvals now render INLINE in the transcript at the tool call's position, instead of in a separate banner above the composer. When the approval resolves, the card collapses back to a normal tool line with the note. Added `toolCallKey` to PendingApprovalUi, ToolCallLine accepts approval prop, ChatView passes approval to ToolCallLine. Off-viewport pill and auto-scroll logic pending.
+5. **Live terminal theme/font change** (`72f99e0`): a theme change applies to the LIVE terminal via `terminal.options` + refresh + re-fit, WITHOUT recreating it (the scrollback survives); unchanged themes are never re-applied.
+
+6. **Failed-start terminals are honest** (`7ead758`): a spawn throw (bad cwd, missing shell) drops the entry silently — no zombie tab, no cap burn, the refusal carries the host's reason; a pty exit drops the terminal like `kill()` (flush first, `terminal-closed` at the same instant); no double-announce. 4 unit tests + real-window `failed-start` check.
+
+7. **Optional terminalId** (`d919474`): `terminalId` is optional for run/read/send_input/interrupt/close — an explicit id wins; absent resolves to the chat's single terminal; `run` with zero terminals opens one in the working folder; ambiguity refuses honestly. 8 unit tests + real-window `implicit-run` check.
+
+8. **Optional agent justification** (`08f92eb`): the registry's fabricated placeholder is REMOVED; a reason exists only when the model sent one; shown as "Agent's reason"; a forged reason still asks (display-only, decision 012 invariant). 7 unit tests + real-window `justification` check.
+
+9. **Per-action approval table** (`baf634c`): new `approvalFor?(input)` registry seam; terminal list/read do NOT ask (pure observations); `file_read` is `'never'` again (decision 017 reversed, reasoning recorded); `file_edit` still asks. 94 unit tests + real-window `read-no-ask` check.
+
+10. **Approval timeout default is one hour** (`5b1788b`): 5 min → 60 min default, 30 s floor and indefinite option unchanged; DESIGN.md §7 amended. 3 unit tests + real-window `timer-one-hour` check.
+
+11. **The completion event carries its model step** (`8515f1f`): `messageCompletedEventSchema.message.step` (0-based, display-only); `run-turn` stamps it; `chat-store` carries it. Display-only; history/wire unchanged. 4 unit tests + real-window `one-message-per-step` check.
+
+12. **Hide KLEIO-PROMPT markers** (`422ad60`): new protocol `terminal-markers.ts` (one source); `TerminalPane` strips the markers from every chunk before writing to xterm — colours and escapes survive. 2 unit tests + real-window `no-prompt-markers` check.
+
+13. **Terminal tool results are plain readable text** (`0ee8f79`): run/read/list results are labelled prose lines carrying every field the old JSON had; the note-marker line is stripped first (a forged marker cannot survive); the untrusted envelope is unchanged. 191 tests + real-window `prose-results` check.
+
+14. **Fake-server scenarios + the eight new window checks** (`24e450e`, `ab0a76c`): four scenarios (`term-failed-start`, `term-implicit-run`, `term-justification`, `term-read-no-ask`) and eight checks (`failed-start`, `implicit-run`, `justification`, `read-no-ask`, `timer-one-hour`, `one-message-per-step`, `no-prompt-markers`, `prose-results`). Fixes while driving: the failed-start bad-cwd branch is gated on the FIRST ask of a turn only (a retry opens in the default folder — unit-tested with the full-history turn-2 shape); the read-no-ask scenario's second turn now streams a run ask; the justification travels via the CHECKS entry's `serverArgs` (per-server flags in `configureFakeServer` are ignored); the one-message-per-step assertion is the honest shape (`>= 1` assistant message + `>= 2` tool lines + interleaved). 44 fake-server tests.
+
+15. **Documentation** (`489fc9d`): this entry, the rewritten `docs/STAGE-2G-REPORT.md` and the new `docs/STAGE-2F-REPORT.md`.
+
+16. **Full verification** (this entry): full `pnpm check` pasted in the reports; the 16-check real-window suite observed PASS, exit 0, screenshots in `/tmp/kleio-2f-shots/`.
 
 ### What was verified
 
-- **Unit tests**: 10 terminal tests, 10 Konsole importer tests, 25 settings-store tests, 54 chat-view tests pass
-- **Typecheck**: clean
-- **Build**: succeeds
-- **Real-window**: verify-2g script fixed to use X11 (commit `1d67910`), screenshots generated but cannot test tab switching without fake model
+- **Unit tests**: 1253 tests in 50 files pass (fake tools server suite: 44/44).
+- **Typecheck**: clean. **Lint**: 0 errors (11 warnings, 4 infos — pre-existing style/complexity notes).
+- **Real window**: all 16 checks PASS end to end, exit 0 — `two-tabs`, `theme-live`, `konsole-import`, `approvals-inline`, `deny`, `dismiss`, `always`, `never`, `failed-start`, `implicit-run`, `justification`, `read-no-ask`, `timer-one-hour`, `one-message-per-step`, `no-prompt-markers`, `prose-results`. Screenshots `/tmp/kleio-2f-shots/kleio-2g-01-…` through `kleio-2g-17-prose-results.png`.
 
 ### What could NOT be verified
 
-1. **Item 1 (terminal tabs)**: The real-window verification script cannot open terminals without a fake model server. The unit tests prove the implementation is correct, but the real-window check with two terminals and tab switching was not done.
-
-2. **Item 2 (terminal theme)**: The Konsole import IPC wiring is complete, but the "Import from Konsole" button has not been tested in a real window with actual Konsole files. Live theme apply (changing the theme while terminals are open) is not implemented.
-
-3. **Item 4 (per-segment rules)**: The dialog UI has not been built yet. Only the core splitting function and protocol schema are complete.
-
-4. **Item 5 (inline approvals)**: The off-viewport pill, auto-scroll logic, and real-window checks have not been implemented or done yet.
+1. **Sync spawn-throw refusal (item 6)**: node-pty 1.1.0 does not throw synchronously for a bad cwd — unit-tested only; the real-window check exercises the end-to-end refusal flow.
+2. **Konsole import with the user's real profiles**: the check drives the real IPC handler with a synthetic profile directory (temp HOME), not the user's actual `~/.local/share/konsole/`.
+3. **The real Studio end-to-end (stage 2d item 3)**: still pending, user-run by hand.
 
 ### Choices made
 
-1. **Terminal theme live apply**: The theme is applied at Terminal construction, but changing the theme in Settings does not update existing terminals. This is because xterm's API does not expose a way to update the theme after construction.
-
-2. **Konsole import**: The import reads the first profile found in `~/.local/share/konsole/`. In a full implementation, the UI would let the user pick which profile to import.
-
-3. **Global system prompt**: The global prompt is sent as the `instructions` parameter to `runTurn`, which unshifts it onto the history. This is the same mechanism character cards will use (when implemented), but the global prompt is unshifted BEFORE the character prompt.
-
-4. **Per-segment rules**: The core splitting function uses the real parser, so the segments the UI shows are exactly the segments the rules will be checked against.
-
-5. **Inline approvals**: Approvals without a `toolCallKey` still render in the banner above the composer, for backwards compatibility with older events or tools that don't have a transcript line.
+1. **Per-segment splitting lives in the tool, not the registry** — the segments the UI shows are exactly the segments rules are checked against.
+2. **The yes/no predicate lives in @kleio/protocol** (DESIGN.md §3 forbids the UI importing core); UI and core use the same function — test-enforced, not a convention.
+3. **Live theme via `terminal.options` + refresh + re-fit**, not recreation (recreation loses the scrollback).
+4. **Failed-start refusal is silent to the tab strip** — the refusal is a tool result, the honest channel; it does not burn the cap.
+5. **Optional terminalId resolves to the chat's single terminal; run with zero terminals opens one in the working folder**; ambiguity refuses honestly.
+6. **Justification is display-only** — no fabricated placeholder; a forged reason still asks; rules never read it.
+7. **list/read/file_read do NOT ask** — pure observations change nothing on disk; bounded by the envelope, size cap and history trail.
+8. **Prose results, not JSON** — a model reads prose more reliably; the untrusted envelope is unchanged.
 
 ### Open problems
 
-1. **Item 4 (per-segment rules)**: The dialog UI needs to be built. This includes the per-segment selectors, word chips, warnings, and the live line.
+1. The sync spawn-throw refusal cannot be exercised in a real window with node-pty 1.1.0 (unit-tested).
+2. Konsole import picks the first profile found; a profile picker is a later-stage improvement.
+3. The real-Studio end-to-end is user-run by hand.
 
-2. **Item 5 (inline approvals)**: The off-viewport pill and auto-scroll logic need to be implemented. The real-window checks need to be done.
-
-3. **Real-window verification**: Items 1, 2, and 5 need real-window verification with screenshots.
-
-**Full report:** `docs/STAGE-2G-REPORT.md`
+**Full reports:** `docs/STAGE-2G-REPORT.md` (the 16-item record), `docs/STAGE-2F-REPORT.md` (the items 6–14 fix pass)
