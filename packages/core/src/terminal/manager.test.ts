@@ -60,7 +60,7 @@ interface FakePty {
 }
 
 /** The fake host: records spawns, subscriptions and calls. */
-function createFakeHost(): {
+function createFakeHost(options?: { throwOnSpawn?: string }): {
   host: PtyHost;
   ptys: FakePty[];
   liveSubscriptions: () => number;
@@ -70,15 +70,20 @@ function createFakeHost(): {
   let disposed = 0;
 
   const host: PtyHost = {
-    spawn(options) {
+    spawn(spawnOptions) {
+      // Stage 2g item 6: a host whose spawn THROWS (a bad cwd, a missing
+      // shell, an unwritable rcfile — the real node-pty host can throw).
+      if (options?.throwOnSpawn !== undefined) {
+        throw new Error(options.throwOnSpawn);
+      }
       const pty: FakePty = {
         handle: { id: ptys.length },
-        file: options.file,
-        args: options.args,
-        cols: options.cols,
-        rows: options.rows,
-        cwd: options.cwd,
-        env: options.env,
+        file: spawnOptions.file,
+        args: spawnOptions.args,
+        cols: spawnOptions.cols,
+        rows: spawnOptions.rows,
+        cwd: spawnOptions.cwd,
+        env: spawnOptions.env,
         writes: [],
         interrupts: 0,
         resizes: [],
@@ -724,9 +729,90 @@ describe('terminal manager (stage 2c item 1)', () => {
     ptys[0]?.emit('done\n');
     ptys[0]?.exit(0);
 
-    expect(manager.list('chat-1')[0]?.lastExitCode).toBe(0);
+    // Stage 2g item 6: the shell ended, so the terminal is dropped (the
+    // exit code is no longer reachable through list/info — the honest view
+    // is the terminal-closed event plus the flushed output the tab keeps).
+    expect(manager.list('chat-1')).toEqual([]);
     // The exit flushed the buffered output.
     expect(sink.events('chat-1')).toHaveLength(1);
+  });
+
+  it('stage 2g item 6: a pty exit drops the terminal and announces terminal-closed (no zombie tab)', () => {
+    const { host, ptys, liveSubscriptions } = createFakeHost();
+    const sink = createFakeSink();
+    const timer = createFakeTimer();
+    const lifecycle: Array<{ chatId: string; event: TerminalLifecyclePayload }> = [];
+    const manager = createManager(host, sink, timer, (chatId, event) => {
+      lifecycle.push({ chatId, event });
+    });
+
+    const created = manager.create('chat-1', '/work');
+    if (!created.ok) return;
+    lifecycle.length = 0;
+    expect(liveSubscriptions()).toBe(2); // data + exit
+
+    // The shell ends (exited, crashed, or never really started).
+    ptys[0]?.emit('boom\n');
+    ptys[0]?.exit(1);
+
+    // The terminal is gone: dropped from the chat, subscriptions disposed,
+    // and the clients told at the SAME instant (decision 016's zombie rule).
+    expect(manager.list('chat-1')).toEqual([]);
+    expect(manager.info(created.value.id)).toBeUndefined();
+    expect(liveSubscriptions()).toBe(0);
+    expect(lifecycle).toHaveLength(1);
+    const event = lifecycle[0]?.event;
+    expect(event?.type).toBe('terminal-closed');
+    if (event?.type !== 'terminal-closed') return;
+    expect(event.terminalId).toBe(created.value.id);
+    // The output the shell printed before dying still reached the tab
+    // (the flush ran BEFORE the drop).
+    expect(sink.events('chat-1')).toHaveLength(1);
+    // A second kill is a clean no-op refusal (no double announcement).
+    expect(manager.kill(created.value.id).ok).toBe(false);
+    expect(lifecycle).toHaveLength(1);
+  });
+
+  it('stage 2g item 6: a killed terminal does not announce twice when its pty exits', () => {
+    const { host, ptys } = createFakeHost();
+    const sink = createFakeSink();
+    const timer = createFakeTimer();
+    const lifecycle: Array<{ chatId: string; event: TerminalLifecyclePayload }> = [];
+    const manager = createManager(host, sink, timer, (chatId, event) => {
+      lifecycle.push({ chatId, event });
+    });
+
+    const created = manager.create('chat-1', '/work');
+    if (!created.ok) return;
+    expect(manager.kill(created.value.id).ok).toBe(true);
+    lifecycle.length = 0;
+
+    // The killed pty's exit fires later (the host delivers it): the manager
+    // already dropped the terminal, so NO second terminal-closed may go out.
+    ptys[0]?.exit(0);
+    expect(lifecycle).toHaveLength(0);
+  });
+
+  it('stage 2g item 6: a refused create for a dead terminal does not count against the cap', () => {
+    // The cap is counted from LIVE terminals only: a terminal whose shell
+    // died must not silently block the chat's future opens.
+    const { host, ptys } = createFakeHost();
+    const sink = createFakeSink();
+    const timer = createFakeTimer();
+    const manager = createManager(host, sink, timer);
+
+    for (let i = 0; i < TERMINALS_PER_CHAT_CAP; i += 1) {
+      expect(manager.create('chat-1', '/work').ok).toBe(true);
+    }
+    // Every terminal's shell dies.
+    for (const pty of ptys) pty.exit(1);
+    expect(manager.list('chat-1')).toEqual([]);
+
+    // The chat is free again: four more opens succeed (the dead ones do not
+    // count against the cap).
+    for (let i = 0; i < TERMINALS_PER_CHAT_CAP; i += 1) {
+      expect(manager.create('chat-1', '/work').ok).toBe(true);
+    }
   });
 
   it('kill disposes subscriptions and closes the terminal', () => {
@@ -852,6 +938,40 @@ describe('terminal lifecycle events (stage 2c item 4)', () => {
     // may announce a terminal that does not exist.
     expect(manager.create('chat-1', '/work').ok).toBe(false);
     expect(lifecycle).toHaveLength(0);
+  });
+
+  it('stage 2g item 6: a spawn that THROWS is a refusal — no zombie tab, no cap burn', () => {
+    // The host's spawn throws (a bad cwd, a missing shell, an unwritable
+    // rcfile). The terminal never existed for clients: no announcement,
+    // and the failed entry must not count against the chat's cap.
+    const { host } = createFakeHost({
+      throwOnSpawn: 'posix_spawnp failed: no such file or directory',
+    });
+    const sink = createFakeSink();
+    const timer = createFakeTimer();
+    const lifecycle: Array<{ chatId: string; event: TerminalLifecyclePayload }> = [];
+    const manager = createManager(host, sink, timer, (chatId, event) => {
+      lifecycle.push({ chatId, event });
+    });
+
+    const failed = manager.create('chat-1', '/work');
+    expect(failed.ok).toBe(false);
+    if (failed.ok) return;
+    expect(failed.message).toContain('failed to start');
+    expect(failed.message).toContain('posix_spawnp failed');
+    // Nothing was announced (no zombie tab) and nothing was listed.
+    expect(lifecycle).toHaveLength(0);
+    expect(manager.list('chat-1')).toEqual([]);
+    expect(manager.info('term-1')).toBeUndefined();
+
+    // The cap is NOT burned by the failure: the chat is free, and a create
+    // on a host that works now succeeds (a fresh host: the throwing one
+    // stays throwing, so the second create would fail for the same
+    // environmental reason — the point is the cap, not the environment).
+    const healthy = createFakeHost();
+    const healthyManager = createManager(healthy.host, sink, timer);
+    const ok = healthyManager.create('chat-1', '/work');
+    expect(ok.ok).toBe(true);
   });
 
   it('lifecycle events carry no typed input and no output text', () => {

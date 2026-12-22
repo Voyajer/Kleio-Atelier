@@ -89,7 +89,11 @@ export interface Terminal {
    * sudo behaviour) is the first caller; the shape exists so the seam holds.
    */
   inputLocked: boolean;
-  /** True once the terminal was killed. */
+  /**
+   * True once the terminal is gone: killed, or its shell exited (stage 2g
+   * item 6 — an exited terminal is dropped with the same construction as a
+   * killed one, so a tab can never outlive its terminal).
+   */
   killed: boolean;
   /** The pty's onData subscription, for disposal on kill. */
   dataSubscription: PtySubscription | null;
@@ -174,6 +178,15 @@ export interface TerminalClosedPayload {
   type: 'terminal-closed';
   terminalId: string;
 }
+
+/**
+ * Stage 2g item 6: `terminal-closed` now travels on TWO paths — `kill()`
+ * (the user or the agent closed it) and the pty's exit (the shell ended:
+ * it exited, crashed, or never really started). Both drop the terminal at
+ * the same instant the event fires, so a tab can never outlive its
+ * terminal (decision 016's zombie rule) and a dead terminal never lingers
+ * as one.
+ */
 
 /**
  * Stage 2c item 9 (bug D fix): the sudo password-prompt state changed. The
@@ -488,6 +501,23 @@ export function createTerminalManager(options: TerminalManagerOptions): Terminal
       terminal.lastExitCode = exitCode;
       // The shell ended: flush whatever is buffered so the tab sees the end.
       flushTerminal(terminal);
+      // Stage 2g item 6: a pty exit means the SHELL is gone — it exited,
+      // crashed, or never really started. The terminal is over, so it is
+      // dropped with the same construction as `kill()`: `terminal-closed`
+      // goes out at the same instant the core drops it, so a tab can never
+      // outlive its terminal (decision 016's zombie rule) and a dead
+      // terminal never lingers as a zombie. The flush above ran FIRST, so
+      // whatever the shell printed before dying (its error, e.g.) has
+      // already reached the tab. `kill()` sets `killed` BEFORE killing the
+      // pty, so a killed terminal never announces twice.
+      if (terminal.killed) return;
+      disposeSubscriptions(terminal);
+      terminal.handle = null;
+      terminal.killed = true;
+      options.onLifecycle?.(terminal.chatId, {
+        type: 'terminal-closed',
+        terminalId: terminal.id,
+      });
     });
   };
 
@@ -550,7 +580,22 @@ export function createTerminalManager(options: TerminalManagerOptions): Terminal
         exitSubscription: null,
       };
       terminals.set(id, terminal);
-      spawn(terminal);
+      // Stage 2g item 6: a failed start is a REFUSAL, not a zombie. The
+      // host's spawn can throw (a bad cwd, a missing shell, an unwritable
+      // rcfile); when it does, the terminal never existed for clients:
+      // drop the entry (it must not count against the cap — a dead entry
+      // silently blocking future opens is exactly the dishonesty this
+      // item removes), announce NOTHING, and refuse with the host's reason.
+      try {
+        spawn(terminal);
+      } catch (error) {
+        terminals.delete(id);
+        disposeSubscriptions(terminal);
+        terminal.handle = null;
+        terminal.coalescer.reset();
+        const reason = error instanceof Error ? error.message : String(error);
+        return refuse(`terminal failed to start: ${reason}`);
+      }
       // Stage 2c item 4 (decision 016): announce the new terminal through
       // the chat's sink so tab strips discover it live. The cursor is the
       // ring's byte count at creation (0 for a fresh terminal).
