@@ -3052,7 +3052,7 @@ None. Stage 2e fix pass is complete.
 
 ## Stage 2g: Terminal, Approvals, Rules — the 16-item pass (2026-12-22)
 
-**Status:** COMPLETE. All 16 items implemented, tested, committed and verified. The full 16-check real-window suite passes end to end (exit 0). `pnpm check`: typecheck clean, lint 0 errors, **1253 tests in 50 files pass**.
+**Status:** COMPLETE. All 16 items implemented, tested, committed and verified. The full 16-check real-window suite passes end to end (exit 0). `pnpm check`: typecheck clean, lint 0 errors, **1266 tests in 50 files pass**.
 
 **Commits:** `a2ee242` → `ab0a76c` (+ the docs commits)
 
@@ -3092,7 +3092,7 @@ None. Stage 2e fix pass is complete.
 
 ### What was verified
 
-- **Unit tests**: 1253 tests in 50 files pass (fake tools server suite: 44/44).
+- **Unit tests**: 1266 tests in 50 files pass (fake tools server suite: 44/44).
 - **Typecheck**: clean. **Lint**: 0 errors (11 warnings, 4 infos — pre-existing style/complexity notes).
 - **Real window**: all 16 checks PASS end to end, exit 0 — `two-tabs`, `theme-live`, `konsole-import`, `approvals-inline`, `deny`, `dismiss`, `always`, `never`, `failed-start`, `implicit-run`, `justification`, `read-no-ask`, `timer-one-hour`, `one-message-per-step`, `no-prompt-markers`, `prose-results`. Screenshots `/tmp/kleio-2f-shots/kleio-2g-01-…` through `kleio-2g-17-prose-results.png`.
 

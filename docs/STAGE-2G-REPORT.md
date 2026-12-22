@@ -124,7 +124,7 @@ Full `pnpm check` pasted below; PROGRESS.md updated.
 
 ## What was verified
 
-- **Unit tests:** 1253 tests in 50 files pass (baseline before this pass was 1144/48; the +109 covers the rule dialog, pill/scroll, live theme, failed-start, optional id, justification, per-action table, timeout, step, markers, prose results and the fake-server scenarios). The fake tools server suite alone: 44/44.
+- **Unit tests:** 1266 tests in 50 files pass (baseline before this pass was 1144/48; the +122 covers the rule dialog, pill/scroll, live theme, failed-start, optional id, justification, per-action table, timeout, step, markers, prose results and the fake-server scenarios). The fake tools server suite alone: 44/44.
 - **Typecheck:** clean. **Lint:** 0 errors (11 warnings, 4 infos — pre-existing complexity/literal-keys style notes on `konsole-importer.ts`, harness complexity and one CSS specificity note; no new errors).
 - **Real window (all 16 checks, observed, exit 0):** `two-tabs`, `theme-live`, `konsole-import`, `approvals-inline`, `deny`, `dismiss`, `always`, `never`, `failed-start`, `implicit-run`, `justification`, `read-no-ask`, `timer-one-hour`, `one-message-per-step`, `no-prompt-markers`, `prose-results` — all PASS. Screenshots `/tmp/kleio-2f-shots/kleio-2g-01-…` through `kleio-2g-17-prose-results.png`.
 

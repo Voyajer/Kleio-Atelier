@@ -73,7 +73,7 @@ Three fixes landed while driving the checks (`ab0a76c`):
 
 ## What was verified
 
-- **Unit tests:** 1253 tests in 50 files pass. The fake tools server suite alone: 44/44.
+- **Unit tests:** 1266 tests in 50 files pass. The fake tools server suite alone: 44/44.
 - **Typecheck:** clean. **Lint:** 0 errors (11 warnings, 4 infos — pre-existing complexity/literal-keys style notes; no new errors).
 - **Real window:** all 16 checks PASS (`two-tabs`, `theme-live`, `konsole-import`, `approvals-inline`, `deny`, `dismiss`, `always`, `never`, `failed-start`, `implicit-run`, `justification`, `read-no-ask`, `timer-one-hour`, `one-message-per-step`, `no-prompt-markers`, `prose-results`), exit 0. Screenshots `/tmp/kleio-2f-shots/kleio-2g-01-…` through `kleio-2g-17-prose-results.png`.
 
@@ -98,4 +98,4 @@ Three fixes landed while driving the checks (`ab0a76c`):
 
 ## `pnpm check` output
 
-The final full run is pasted in the final task message and in `docs/STAGE-2G-REPORT.md`. Summary: typecheck clean, lint 0 errors, **1253 tests in 50 files pass**, exit 0.
+The final full run is pasted in the final task message and in `docs/STAGE-2G-REPORT.md`. Summary: typecheck clean, lint 0 errors, **1266 tests in 50 files pass**, exit 0.
