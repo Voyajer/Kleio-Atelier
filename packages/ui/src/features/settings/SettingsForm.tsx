@@ -132,9 +132,10 @@ export interface Draft {
   idleTimeoutSeconds: string;
   /**
    * How long an approval request waits before it DEFERS, in seconds
-   * (stage 2a gap 4). Blank means the five-minute DESIGN.md default. The floor
-   * is enforced by the core's registry, so a short value here cannot produce a
-   * deadline nobody can read.
+   * (stage 2a gap 4). Blank means the core's own default — one hour since
+   * stage 2g item 10 (DESIGN.md said five minutes). The floor is enforced by
+   * the core's registry, so a short value here cannot produce a deadline
+   * nobody can read.
    */
   approvalTimeoutSeconds: string;
   /**
@@ -415,9 +416,10 @@ export function draftToConfig(draft: Draft): ConnectionConfig {
     config.idleTimeoutSeconds = idleTimeoutSeconds;
   }
 
-  // Approval deadline (stage 2a gap 4): the same rule. Blank means the
-  // five-minute default; a value outside the protocol's bounds is dropped rather
-  // than sent, so a typo cannot install a deadline the core would refuse.
+  // Approval deadline (stage 2a gap 4): the same rule. Blank means the core's
+  // one-hour default (stage 2g item 10); a value outside the protocol's bounds
+  // is dropped rather than sent, so a typo cannot install a deadline the core
+  // would refuse.
   const approvalTimeoutSeconds = Number(draft.approvalTimeoutSeconds);
   if (
     draft.approvalTimeoutSeconds.trim().length > 0 &&
@@ -881,9 +883,10 @@ export function SettingsForm({
 
           <label>
             Approval deadline (seconds)
-            {/* Stage 2a gap 4: DESIGN.md section 7 makes the five-minute default
-              adjustable. Expiry still DEFERS and never denies, and nothing here
-              can approve anything — this only changes how long the user gets. */}
+            {/* Stage 2a gap 4 / stage 2g item 10: the default is adjustable and
+              is now the core's one hour. Expiry still DEFERS and never denies,
+              and nothing here can approve anything — this only changes how long
+              the user gets. */}
             <input
               value={draft.approvalTimeoutSeconds}
               onChange={(event) => set('approvalTimeoutSeconds', event.target.value)}

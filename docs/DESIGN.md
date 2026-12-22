@@ -168,7 +168,7 @@ optional **response text** from whoever decides, delivered with the decision.
 
 **Timer:**
 
-- Default 5 minutes, adjustable. The requesting agent can set longer, shorter or indefinite. Suggested floor: 30 s.
+- Default 1 hour (REVERSED from 5 minutes in stage 2g item 10), adjustable via the core-owned `approvalTimeoutSeconds` setting. The requesting agent can set longer, shorter or indefinite. Floor: 30 s.
 - Expiry **defers**, never denies. The agent is told it's pending and continues with unrelated work.
 - Pauses while the user types a response or moves the mouse over the banner (phone: taps or expands it).
 - Late approval wakes the agent; an identical reissued call runs without asking again. It should check the situation first.

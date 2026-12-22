@@ -30,13 +30,16 @@ export const IDLE_TIMEOUT_DEFAULT_SECONDS = 300;
 export const PROBE_TIMEOUT_SECONDS = 10;
 
 /**
- * Bounds for the approval deadline, in seconds (stage 2a gap 4).
+ * Bounds for the approval deadline, in seconds (stage 2a gap 4; default
+ * REVERSED to one hour in stage 2g item 10).
  *
- * DESIGN.md section 7: "Default 5 minutes, adjustable. The requesting agent can
- * set longer, shorter or indefinite. Suggested floor: 30 s." The floor is the
- * safety-relevant half of that: a request that expires in two seconds is
- * indistinguishable from one that was never going to be read, so a finite
- * duration below it is raised to it rather than honoured.
+ * DESIGN.md section 7 said "Default 5 minutes, adjustable. The requesting agent
+ * can set longer, shorter or indefinite. Suggested floor: 30 s." Stage 2g item
+ * 10 reverses the DEFAULT to one hour — a five-minute default expired a
+ * legitimate approval into a silent deferral while the user was still deciding.
+ * The FLOOR is the safety-relevant half and does not move: a request that
+ * expires in two seconds is indistinguishable from one that was never going to
+ * be read, so a finite duration below it is raised to it rather than honoured.
  *
  * These are the SAME numbers the core's approval registry uses
  * (`DEFAULT_TIMEOUT_MS` / `DEFAULT_MIN_TIMEOUT_MS` in
@@ -46,8 +49,12 @@ export const PROBE_TIMEOUT_SECONDS = 10;
  */
 export const APPROVAL_TIMEOUT_MIN_SECONDS = 30;
 export const APPROVAL_TIMEOUT_MAX_SECONDS = 86_400;
-/** Default approval deadline, in seconds: five minutes (DESIGN.md section 7). */
-export const APPROVAL_TIMEOUT_DEFAULT_SECONDS = 300;
+/**
+ * Default approval deadline, in seconds: ONE HOUR (stage 2g item 10;
+ * DESIGN.md section 7 said five minutes, reversed here). The core owns the
+ * value; a settings file without `approvalTimeoutSeconds` falls back to it.
+ */
+export const APPROVAL_TIMEOUT_DEFAULT_SECONDS = 3600;
 
 /**
  * A context window in tokens, as a user-typed override.
@@ -129,12 +136,12 @@ export const connectionConfigSchema = z.object({
     .optional(),
   /**
    * How long an approval request waits before it DEFERS (stage 2a gap 4), in
-   * seconds. DESIGN.md section 7 makes the five-minute default adjustable, and
-   * the adjustable part had no path from the settings file to the core's
-   * approval registry: `createAgentService` built the registry with the
-   * hard-coded default, so the only way to change it was to edit code.
+   * seconds. The core owns the default — one hour since stage 2g item 10
+   * (DESIGN.md section 7 said five minutes) — and the adjustable part has no
+   * other path than this field from the settings file to the core's approval
+   * registry.
    *
-   * Omitted means the five-minute default. Expiry still DEFERS and never
+   * Omitted means the core's one-hour default. Expiry still DEFERS and never
    * denies, and this field adds no way to approve anything automatically — it
    * only changes how long the user gets to decide.
    */

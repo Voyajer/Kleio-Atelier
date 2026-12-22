@@ -215,8 +215,9 @@ describe('connection config', () => {
 
   /**
    * Stage 2a gap 4: the approval deadline is a user preference (DESIGN.md §7:
-   * "Default 5 minutes, adjustable"). It is optional, so an absent value means
-   * the core's five-minute default and nothing is invented for it.
+   * "adjustable"; the default was five minutes until stage 2g item 10 reversed
+   * it to one hour). It is optional, so an absent value means the core's own
+   * default and nothing is invented for it.
    */
   it('carries an approval deadline when set and none when it is not', () => {
     const provider = {
@@ -234,8 +235,9 @@ describe('connection config', () => {
 
     const without = connectionConfigSchema.parse({ provider, model: 'qwen3' });
     expect(without.approvalTimeoutSeconds).toBeUndefined();
-    // The default is the DESIGN.md one, and the floor is the safety-relevant end.
-    expect(APPROVAL_TIMEOUT_DEFAULT_SECONDS).toBe(300);
+    // Stage 2g item 10: the default is ONE HOUR (DESIGN.md said five minutes),
+    // and the floor is the safety-relevant end and did not move.
+    expect(APPROVAL_TIMEOUT_DEFAULT_SECONDS).toBe(3600);
     expect(APPROVAL_TIMEOUT_MIN_SECONDS).toBe(30);
   });
 

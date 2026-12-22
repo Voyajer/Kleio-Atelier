@@ -209,7 +209,8 @@ describe('toPersistedConfig', () => {
     expect(persisted.temperature).toBeUndefined();
     expect(persisted.contextSizeOverride).toBeUndefined();
     expect(persisted.idleTimeoutSeconds).toBeUndefined();
-    // Absent means "use the core's five-minute default", so nothing is written.
+    // Absent means "use the core's own default" (one hour, stage 2g item 10),
+    // so nothing is written.
     expect(persisted.approvalTimeoutSeconds).toBeUndefined();
   });
 

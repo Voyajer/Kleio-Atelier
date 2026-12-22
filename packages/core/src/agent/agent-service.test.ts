@@ -1372,11 +1372,14 @@ describe('the approval deadline comes from settings (stage 2a gap 4)', () => {
     };
   }
 
-  it('defaults to five minutes when the setting is absent', async () => {
+  it('defaults to one hour when the setting is absent (stage 2g item 10)', async () => {
     const { service } = gated();
     const before = Date.now();
     const expiresAt = await deadlineOf(service);
-    // Five minutes from now, not sooner: the default is the DESIGN.md one.
+    // One hour from now, not sooner: the core-owned default (stage 2g item 10
+    // reversed DESIGN.md's five minutes). The constant is the pin, so a change
+    // to the default fails here instead of silently passing.
+    expect(APPROVAL_TIMEOUT_DEFAULT_SECONDS).toBe(3600);
     expect(expiresAt - before).toBeGreaterThanOrEqual(APPROVAL_TIMEOUT_DEFAULT_SECONDS * 1000);
   });
 
@@ -1398,7 +1401,7 @@ describe('the approval deadline comes from settings (stage 2a gap 4)', () => {
 
     const before = Date.now();
     const expiresAt = await deadlineOf(service);
-    // 90 s, not the five-minute default: the setting reached the registry.
+    // 90 s, not the one-hour default: the setting reached the registry.
     expect(expiresAt - before).toBeLessThanOrEqual(90 * 1000 + 1000);
     expect(expiresAt - before).toBeGreaterThanOrEqual(89 * 1000);
   });

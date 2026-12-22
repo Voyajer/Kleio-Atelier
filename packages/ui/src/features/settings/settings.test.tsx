@@ -683,9 +683,10 @@ describe('SettingsForm', () => {
   });
 
   /**
-   * Stage 2a gap 4: DESIGN.md section 7 makes the five-minute approval default
-   * adjustable, so the form has to carry the value through Save. The hint states
-   * the bounds AND the safety property — expiry defers, it never approves.
+   * Stage 2a gap 4: DESIGN.md section 7 makes the approval default adjustable
+   * (one hour since stage 2g item 10), so the form has to carry the value
+   * through Save. The hint states the bounds AND the safety property — expiry
+   * defers, it never approves.
    */
   it('edits the approval deadline and shows its bounds', () => {
     const onSave = vi.fn();

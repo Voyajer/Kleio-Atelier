@@ -406,7 +406,7 @@ describe('approvals registry', () => {
     expect(events.filter((event) => event.type === 'approval-cancelled')).toEqual([]);
   });
 
-  it('stamps the default expiry five minutes out and honours an override', () => {
+  it('stamps the default expiry one hour out and honours an override', () => {
     const { approvals, now } = setup();
     const fixedNow = now();
 
@@ -435,7 +435,7 @@ describe('approvals registry', () => {
     void indefiniteSettled.catch(() => undefined);
 
     const [def, cust, ind] = approvals.pending();
-    expect(def?.expiresAt).toBe(fixedNow + 5 * 60 * 1000);
+    expect(def?.expiresAt).toBe(fixedNow + 60 * 60 * 1000);
     expect(cust?.expiresAt).toBe(fixedNow + 90_000);
     expect(ind?.expiresAt).toBe(null);
   });
@@ -459,7 +459,7 @@ describe('approvals registry', () => {
 });
 
 describe('core-owned deadline (stage 2a gap fix)', () => {
-  it('defaults the deadline to five minutes from registration', async () => {
+  it('defaults the deadline to one hour from registration (stage 2g item 10)', async () => {
     const { approvals, now, advance } = setup();
     const settled = approvals.request({
       chatId: 'chat-1',
@@ -470,10 +470,10 @@ describe('core-owned deadline (stage 2a gap fix)', () => {
     void settled.catch(() => undefined);
 
     const [request] = approvals.pending();
-    expect(request?.expiresAt).toBe(now() + 5 * 60 * 1000);
+    expect(request?.expiresAt).toBe(now() + 60 * 60 * 1000);
 
     // Just before the deadline: still pending, not expired.
-    advance(5 * 60 * 1000 - 1_000);
+    advance(60 * 60 * 1000 - 1_000);
     expect(approvals.isPending('approval-1')).toBe(true);
 
     // At the deadline: the core defers it itself.
@@ -491,19 +491,19 @@ describe('core-owned deadline (stage 2a gap fix)', () => {
       tool: 'echo',
       summary: 'Longer',
       exactAction: 'echo longer',
-      expiresAt: now() + 10 * 60 * 1000,
+      expiresAt: now() + 2 * 60 * 60 * 1000,
     });
     void settled.catch(() => undefined);
 
     const [request] = approvals.pending();
-    expect(request?.expiresAt).toBe(now() + 10 * 60 * 1000);
+    expect(request?.expiresAt).toBe(now() + 2 * 60 * 60 * 1000);
 
-    // Past the default 5 minutes but before the custom 10: still pending.
-    advance(6 * 60 * 1000);
+    // Past the default 1 hour but before the custom 2: still pending.
+    advance(60 * 60 * 1000 + 60_000);
     expect(approvals.isPending('approval-1')).toBe(true);
 
     // Past the custom deadline: deferred by the core.
-    advance(4 * 60 * 1000);
+    advance(60 * 60 * 1000 - 60_000);
     const decision = await settled;
     expect(decision.decision).toBe('defer');
   });

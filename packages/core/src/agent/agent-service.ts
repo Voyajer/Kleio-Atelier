@@ -308,18 +308,19 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
   // the core's own schedule and never depends on a renderer being alive.
   //
   // Stage 2a gap 4: the deadline is a user preference (DESIGN.md section 7:
-  // "Default 5 minutes, adjustable"), so it is read from the current config at
-  // REGISTRATION time rather than frozen when the service was built. The
-  // settings file is the only path that can change it, and a request registered
-  // before a save uses the old value — which is the honest behaviour: the
-  // deadline a request was given is the one it keeps.
+  // "adjustable"; the default was five minutes until stage 2g item 10 reversed
+  // it to one hour), so it is read from the current config at REGISTRATION time
+  // rather than frozen when the service was built. The settings file is the only
+  // path that can change it, and a request registered before a save uses the old
+  // value — which is the honest behaviour: the deadline a request was given is
+  // the one it keeps.
   /**
    * The deadline the NEXT request gets, in milliseconds.
    *
    * Reads the live config, so a saved `approvalTimeoutSeconds` takes effect on
-   * the next request without restarting the app. Absent means the five-minute
-   * default. The floor is applied by the registry itself, so this only has to
-   * keep the units straight.
+   * the next request without restarting the app. Absent means the core's own
+   * default — one hour since stage 2g item 10. The floor is applied by the
+   * registry itself, so this only has to keep the units straight.
    */
   const approvalDeadlineMs = (): number =>
     (config.approvalTimeoutSeconds ?? APPROVAL_TIMEOUT_DEFAULT_SECONDS) * 1000;

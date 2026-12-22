@@ -177,9 +177,10 @@ export interface ApprovalsOptions {
   agentId: string;
   /**
    * Suggested expiry in milliseconds when the caller does not set one. The
-   * DESIGN.md default is 5 minutes. Values below the floor are raised to it;
-   * `null` means the request never expires (the requesting agent may set
-   * indefinite; the floor still applies to a finite duration).
+   * core-owned default is ONE HOUR (stage 2g item 10; DESIGN.md section 7 said
+   * 5 minutes, reversed here). Values below the floor are raised to it; `null`
+   * means the request never expires (the requesting agent may set indefinite;
+   * the floor still applies to a finite duration).
    */
   defaultTimeoutMs?: number;
   /** Floor for a finite timeout (DESIGN.md section 7: suggested 30 s). */
@@ -188,8 +189,8 @@ export interface ApprovalsOptions {
    * The deadline a request gets when the CALLER sets none, in milliseconds
    * (stage 2a gap 4). Read at REGISTRATION time, so a setting changed after
    * the registry was built takes effect on the next request without rebuilding
-   * anything. Omitted means `defaultTimeoutMs`, which is the five-minute
-   * DESIGN.md default.
+   * anything. Omitted means `defaultTimeoutMs`, the core's own one-hour
+   * default (stage 2g item 10).
    *
    * This is the only way a preference reaches the deadline. It never answers a
    * request: expiry still defers, and nothing here can approve anything.
@@ -304,8 +305,19 @@ export interface Approvals {
 export type TimerOutcome =
   { ok: true } | { ok: false; reason: 'unknown' | 'already-resolved'; message: string };
 
-/** Default 5 minutes (DESIGN.md section 7); suggested floor 30 s. */
-const DEFAULT_TIMEOUT_MS = 5 * 60 * 1000;
+/**
+ * Stage 2g item 10: the default deadline is ONE HOUR, and the floor stays at
+ * 30 s. A five-minute default meant a legitimate approval (a slow user on a
+ * phone, a long command review) expired into a silent deferral while the user
+ * was still deciding; an hour is long enough to be deliberate without being
+ * a stuck banner. The FLOOR is the safety-relevant half and does not move: a
+ * finite timeout shorter than it is raised, never honoured as given.
+ *
+ * DESIGN.md section 7 said "Default 5 minutes"; that default is REVERSED here
+ * (recorded in the stage 2g report). The value stays core-owned: it is the
+ * fallback when the settings file carries no `approvalTimeoutSeconds`.
+ */
+const DEFAULT_TIMEOUT_MS = 60 * 60 * 1000;
 const DEFAULT_MIN_TIMEOUT_MS = 30 * 1000;
 
 /** Per-request bookkeeping the registry keeps alongside the visible request. */

@@ -100,7 +100,8 @@ export function toConnectionConfig(raw: unknown): SettingsLoadResult {
         : {}),
       // Stage 2a gap 4: the approval deadline is a user preference, so it is
       // carried through like every other one. Omitted means the core's own
-      // five-minute default; the field never turns expiry into approval.
+      // one-hour default (stage 2g item 10); the field never turns expiry into
+      // approval.
       ...(persisted.approvalTimeoutSeconds !== undefined
         ? { approvalTimeoutSeconds: persisted.approvalTimeoutSeconds }
         : {}),
