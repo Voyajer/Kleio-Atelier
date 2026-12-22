@@ -337,7 +337,8 @@ export function ChatView({
           and for approvals that are NOT linked to a tool call (e.g. approvals from
           older events or from tools that don't have a transcript line), we still
           render the banners above the composer. */}
-      {state.pendingApprovals.filter((approval) => approval.toolCallKey === undefined).length > 0 && (
+      {state.pendingApprovals.filter((approval) => approval.toolCallKey === undefined).length >
+        0 && (
         <div className="approval-banners" data-testid="approval-banners" ref={bannerRef}>
           {state.pendingApprovals
             .filter((approval) => approval.toolCallKey === undefined)
@@ -345,7 +346,9 @@ export function ChatView({
               <ApprovalBanner
                 key={approval.requestId}
                 approval={approval}
-                onAnswer={(decision) => onAnswerApproval(approval.requestId, decision, approval.note)}
+                onAnswer={(decision) =>
+                  onAnswerApproval(approval.requestId, decision, approval.note)
+                }
                 onNoteChange={(note) => onUpdateApprovalNote(approval.requestId, note)}
                 onPause={() => onPauseApprovalTimer(approval.requestId)}
                 onResume={() => onResumeApprovalTimer(approval.requestId)}

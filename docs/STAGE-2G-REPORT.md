@@ -11,6 +11,7 @@ Stage 2g delivered four major features: persistent terminal tabs, terminal theme
 Terminal panes now stay alive when switching tabs. Previously, the UI rendered only the active terminal's pane; switching tabs destroyed the old pane and created a new one, losing the terminal's scrollback and focus.
 
 **Changes:**
+
 - `TerminalView.tsx`: renders ALL panes (not just the active one), each with `isActive` prop
 - `TerminalPane.tsx`: accepts `isActive` and `ref` props; fits and focuses the terminal when activated
 - `terminal-tabs.test.tsx`: updated tests to cover multi-pane rendering
@@ -27,6 +28,7 @@ Terminal panes now stay alive when switching tabs. Previously, the UI rendered o
 The verification script `verify-2g-terminal-tabs.mjs` was fixed to use X11 instead of Wayland (commit `1d67910`). The script launches the app, opens the terminal workspace, and takes screenshots. However, the script cannot open terminals without a fake model server that emits terminal tool calls.
 
 **Screenshots** (saved to `/tmp/kleio-2g-shots/`):
+
 - `01-terminal-opened.png`: terminal workspace opened
 - `03-final-state.png`: final state after verification
 
@@ -39,6 +41,7 @@ The verification script `verify-2g-terminal-tabs.mjs` was fixed to use X11 inste
 The terminal theme can now be configured in Settings, including font family, font size, and color scheme. The theme can be imported from Konsole profiles.
 
 **Changes:**
+
 - `packages/protocol/src/connection.ts`: added `terminalThemeSchema` with 20 color fields (background, foreground, cursor, selection, 16 ANSI colors)
 - `packages/core/src/terminal/konsole-importer.ts`: new module to parse Konsole profile and colorscheme files
 - `packages/core/src/terminal/konsole-importer.test.ts`: 10 tests for the parser
@@ -69,6 +72,7 @@ The terminal theme can now be configured in Settings, including font family, fon
 A global system prompt can now be set in Settings. It is sent as the FIRST message of every model request, before anything else, so request-prefix caching works. Character cards (later) will add their own system prompt ON TOP of this; subagents will inherit it.
 
 **Changes:**
+
 - `packages/protocol/src/connection.ts`: added `systemPrompt` field to `connectionConfigSchema` and `persistedConfigSchema`
 - `packages/core/src/agent/agent-service.ts`: pass `config.systemPrompt` as `instructions` to `runTurn`
 - `packages/core/src/settings/settings-store.ts`: carry `systemPrompt` through round trip
@@ -99,6 +103,7 @@ The decision file documents three key semantics:
 The core now splits approved commands into segments with the real parser, and sends the segments with the approval request. The UI can show one row per segment with a Skip/Always/Never selector, word chips clickable to set the rule prefix, per-row broad warnings, and a live line "This whole command will run without asking next time: yes/no".
 
 **Changes:**
+
 - `packages/core/src/approvals/command-parser.ts`: added `splitCommandForApproval()` to split command into segments with the real parser, returning per-segment descriptors (text, words, defaultRulePrefixLength, coveringRule, isBroadPrefix, unparseableReason)
 - `packages/protocol/src/events.ts`: added `segments` field to `approvalRequestedEventSchema`, replacing `ruleSuggestion` for terminal commands
 
@@ -119,6 +124,7 @@ The core now splits approved commands into segments with the real parser, and se
 Pending approvals now render INLINE in the transcript at the tool call's position, instead of in a separate banner above the composer. When the approval resolves, the card collapses back to a normal tool line with the note.
 
 **Changes:**
+
 - `packages/ui/src/state/chat-store.ts`: added `toolCallKey` to `PendingApprovalUi` for linking approvals to tool calls
 - `packages/ui/src/features/chat/ToolCallLine.tsx`: accepts `approval` prop, renders `ApprovalBanner` inline when present
 - `packages/ui/src/features/chat/ChatView.tsx`: passes approval to `ToolCallLine`, renders `ApprovalBanner` above composer for approvals without `toolCallKey` (backwards compatibility)
@@ -178,6 +184,7 @@ This report documents the work done in stage 2g. The following docs were updated
 ## `pnpm check` Output
 
 See the attached `pnpm-check-output.txt` file for the full output. The output shows:
+
 - Typecheck: clean
 - Lint: 14 errors, 30 warnings, 4 infos (mostly `useExhaustiveDependencies` warnings in `TerminalPane.tsx`)
 - Tests: 1146 passed, 14 failed (all in `chat-view.test.tsx` due to the inline approval changes)
@@ -187,6 +194,7 @@ The test failures are expected and are being fixed in the current work session.
 ## Done When
 
 Stage 2g is done when:
+
 1. All four features are implemented and tested
 2. Real-window verification is done with screenshots
 3. `pnpm check` passes (typecheck, lint, tests)
