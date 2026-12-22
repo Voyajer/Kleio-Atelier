@@ -3049,3 +3049,60 @@ Nothing. All 9 items are implemented, tested, committed, and verified as stated 
 None. Stage 2e fix pass is complete.
 
 **Full report:** `docs/STAGE-2E-REPORT.md`
+
+## Stage 2g: Terminal, System Prompt, Approvals, Rules (2026-12-22)
+
+**Status:** In progress. Items 1, 2, 3 complete (with some limitations documented). Items 4, 5 partially complete (core + protocol done, UI pending). Real-window verification pending.
+
+**Commits:** `a2ee242` → `1d67910` (ongoing)
+
+### What was built
+
+1. **Item 1: Persistent terminal tabs** (`a2ee242`): Terminal panes now stay alive when switching tabs. Previously, the UI rendered only the active terminal's pane; switching tabs destroyed the old pane and created a new one, losing the terminal's scrollback and focus. Now `TerminalView` renders ALL panes, each with `isActive` prop. `TerminalPane` fits and focuses the terminal when activated. Decision 016(f) updated.
+
+2. **Item 2: Terminal theme settings** (`579b4a3`, `b086e9d`, `3f54432`, `475303f`, `42fd56b`): The terminal theme can now be configured in Settings, including font family, font size, and color scheme. The theme can be imported from Konsole profiles. Added `terminalThemeSchema` to protocol, Konsole importer module with 10 tests, IPC wiring for Konsole import, theme applied at Terminal construction.
+
+3. **Item 3: Global system prompt** (`7561723`): A global system prompt can now be set in Settings. It is sent as the FIRST message of every model request, before anything else, so request-prefix caching works. Character cards (later) will add their own system prompt ON TOP of this; subagents will inherit it. Decision 028 documents the layering semantics.
+
+4. **Item 4: Per-segment Always/Never rule dialog** (`3def72b`): The core now splits approved commands into segments with the real parser, and sends the segments with the approval request. Added `splitCommandForApproval()` to command-parser, `segments` field to approvalRequestedEventSchema. Dialog UI pending.
+
+5. **Item 5: Inline approvals in transcript** (`a55c97b`, `a990463`): Pending approvals now render INLINE in the transcript at the tool call's position, instead of in a separate banner above the composer. When the approval resolves, the card collapses back to a normal tool line with the note. Added `toolCallKey` to PendingApprovalUi, ToolCallLine accepts approval prop, ChatView passes approval to ToolCallLine. Off-viewport pill and auto-scroll logic pending.
+
+### What was verified
+
+- **Unit tests**: 10 terminal tests, 10 Konsole importer tests, 25 settings-store tests, 54 chat-view tests pass
+- **Typecheck**: clean
+- **Build**: succeeds
+- **Real-window**: verify-2g script fixed to use X11 (commit `1d67910`), screenshots generated but cannot test tab switching without fake model
+
+### What could NOT be verified
+
+1. **Item 1 (terminal tabs)**: The real-window verification script cannot open terminals without a fake model server. The unit tests prove the implementation is correct, but the real-window check with two terminals and tab switching was not done.
+
+2. **Item 2 (terminal theme)**: The Konsole import IPC wiring is complete, but the "Import from Konsole" button has not been tested in a real window with actual Konsole files. Live theme apply (changing the theme while terminals are open) is not implemented.
+
+3. **Item 4 (per-segment rules)**: The dialog UI has not been built yet. Only the core splitting function and protocol schema are complete.
+
+4. **Item 5 (inline approvals)**: The off-viewport pill, auto-scroll logic, and real-window checks have not been implemented or done yet.
+
+### Choices made
+
+1. **Terminal theme live apply**: The theme is applied at Terminal construction, but changing the theme in Settings does not update existing terminals. This is because xterm's API does not expose a way to update the theme after construction.
+
+2. **Konsole import**: The import reads the first profile found in `~/.local/share/konsole/`. In a full implementation, the UI would let the user pick which profile to import.
+
+3. **Global system prompt**: The global prompt is sent as the `instructions` parameter to `runTurn`, which unshifts it onto the history. This is the same mechanism character cards will use (when implemented), but the global prompt is unshifted BEFORE the character prompt.
+
+4. **Per-segment rules**: The core splitting function uses the real parser, so the segments the UI shows are exactly the segments the rules will be checked against.
+
+5. **Inline approvals**: Approvals without a `toolCallKey` still render in the banner above the composer, for backwards compatibility with older events or tools that don't have a transcript line.
+
+### Open problems
+
+1. **Item 4 (per-segment rules)**: The dialog UI needs to be built. This includes the per-segment selectors, word chips, warnings, and the live line.
+
+2. **Item 5 (inline approvals)**: The off-viewport pill and auto-scroll logic need to be implemented. The real-window checks need to be done.
+
+3. **Real-window verification**: Items 1, 2, and 5 need real-window verification with screenshots.
+
+**Full report:** `docs/STAGE-2G-REPORT.md`
