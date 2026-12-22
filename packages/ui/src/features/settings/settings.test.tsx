@@ -9,6 +9,7 @@ import {
   type ConnectionConfig,
 } from '@kleio/protocol';
 
+import type { RuleUi } from '../../state/chat-store.js';
 import {
   contextSizePresentation,
   draftToConfig,
@@ -232,6 +233,8 @@ describe('SettingsForm', () => {
     onRefreshModels: vi.fn(),
     onSetApiKey: vi.fn(),
     onClearApiKey: vi.fn(),
+    // Stage 2d fix item 2: the rules list the store holds (empty = no rules yet).
+    rules: [] as RuleUi[],
     onClose: vi.fn(),
   };
 
@@ -877,6 +880,8 @@ describe('base URL resolution presentation (item 3)', () => {
     onRefreshModels: vi.fn(),
     onSetApiKey: vi.fn(),
     onClearApiKey: vi.fn(),
+    // Stage 2d fix item 2: the rules list the store holds (empty = no rules yet).
+    rules: [] as RuleUi[],
     onClose: vi.fn(),
   };
 
@@ -1034,5 +1039,173 @@ describe('base URL resolution presentation (item 3)', () => {
     const saved = onSave.mock.calls[0]?.[0];
     expect(saved.contextSizeOverride).toBeUndefined();
     expect(saved.provider.baseUrl).toBe('http://localhost:8888');
+  });
+});
+
+/**
+ * Stage 2d fix item 2: the Rules management section in Settings.
+ *
+ * The section lists every stored rule with its tool, words and Always/Never,
+ * warns about broad prefixes, and edits/deletes through props that App wires to
+ * the store's `editRule`/`deleteRule` (which send the edit-rule/delete-rule
+ * commands — the persistence path). Empty means "no rules yet": the honest
+ * empty state, never an error.
+ */
+describe('Rules section (stage 2d fix item 2)', () => {
+  afterEach(cleanup);
+
+  const baseProps = {
+    config: undefined,
+    models: ['qwen3', 'llama'],
+    detectedContextSize: undefined,
+    connectionState: undefined,
+    contextSizeDetectionFailed: undefined,
+    probeStatus: 'unchecked' as const,
+    hasApiKey: false,
+    warning: undefined,
+    onSave: vi.fn(),
+    onTest: vi.fn(),
+    onRefreshModels: vi.fn(),
+    onSetApiKey: vi.fn(),
+    onClearApiKey: vi.fn(),
+    rules: [] as RuleUi[],
+    onClose: vi.fn(),
+  };
+
+  /** A stored rule as the core's `list-rules` would answer. */
+  function rule(overrides: Partial<RuleUi> = {}): RuleUi {
+    return {
+      id: 'rule-1',
+      words: ['pacman', '-Syu'],
+      decision: 'always',
+      tool: 'terminal',
+      createdAt: 1700000000000,
+      ...overrides,
+    };
+  }
+
+  it('shows the honest empty state when there are no rules', () => {
+    render(<SettingsForm {...baseProps} />);
+    expect(screen.getByTestId('rules-section')).toBeTruthy();
+    expect(screen.getByTestId('rules-empty').textContent).toContain('No rules yet');
+    // No list, no edit buttons, no warning: nothing to show.
+    expect(screen.queryByTestId('rules-list')).toBeNull();
+    expect(screen.queryByText(/broad command/i)).toBeNull();
+  });
+
+  it('lists every rule with its tool, words and decision', () => {
+    render(
+      <SettingsForm
+        {...baseProps}
+        rules={[
+          rule({ id: 'rule-1', words: ['pacman', '-Syu'], decision: 'always' }),
+          rule({ id: 'rule-2', words: ['rm', '-rf'], decision: 'never', tool: 'terminal' }),
+        ]}
+      />,
+    );
+
+    const list = screen.getByTestId('rules-list');
+    expect(screen.queryByTestId('rules-empty')).toBeNull();
+    const rows = Array.from(list.querySelectorAll('.rule-row'));
+    expect(rows).toHaveLength(2);
+
+    // Row 1: tool, space-joined words, Always badge.
+    expect(rows[0]?.textContent).toContain('terminal');
+    expect(rows[0]?.textContent).toContain('pacman -Syu');
+    expect(rows[0]?.querySelector('.rule-always, .rule-decision')?.textContent).toBe('Always');
+
+    // Row 2: the Never badge.
+    expect(rows[1]?.textContent).toContain('rm -rf');
+    expect(rows[1]?.querySelector('.rule-never, .rule-decision')?.textContent).toBe('Never');
+  });
+
+  it('warns about a broad-prefix rule but not an ordinary one', () => {
+    render(
+      <SettingsForm
+        {...baseProps}
+        rules={[
+          rule({ id: 'rule-1', words: ['sudo', 'pacman', '-Syu'] }),
+          rule({ id: 'rule-2', words: ['pacman', '-Syu'] }),
+        ]}
+      />,
+    );
+
+    // The broad rule (first word `sudo`) carries the visible warning.
+    expect(screen.getByTestId('rule-warning-rule-1').textContent).toContain('Broad prefix');
+    // The ordinary rule carries none.
+    expect(screen.queryByTestId('rule-warning-rule-2')).toBeNull();
+  });
+
+  it('asks for the rules when the section mounts', () => {
+    const onLoadRules = vi.fn();
+    render(<SettingsForm {...baseProps} onLoadRules={onLoadRules} />);
+    expect(onLoadRules).toHaveBeenCalledTimes(1);
+  });
+
+  it('edit sends the edited words and decision through the prop', () => {
+    const onEditRule = vi.fn();
+    render(
+      <SettingsForm
+        {...baseProps}
+        rules={[rule({ id: 'rule-1', words: ['pacman', '-Syu'], decision: 'always' })]}
+        onEditRule={onEditRule}
+      />,
+    );
+
+    // Open the editor: the row's CURRENT words and decision are pre-filled.
+    fireEvent.click(screen.getByTestId('rule-edit-rule-1'));
+    const wordsField = screen.getByLabelText(/Words/i) as HTMLInputElement;
+    expect(wordsField.value).toBe('pacman -Syu');
+    const decisionRadios = screen.getAllByRole('radio', { name: /Always|Never/ });
+    expect((decisionRadios[0] as HTMLInputElement).checked).toBe(true); // always
+
+    // Edit the words and flip the decision to Never, then save.
+    fireEvent.change(wordsField, { target: { value: 'npm test' } });
+    fireEvent.click(screen.getByRole('radio', { name: /Never/ }));
+    fireEvent.click(screen.getByTestId('rule-save-rule-1'));
+
+    expect(onEditRule).toHaveBeenCalledOnce();
+    expect(onEditRule).toHaveBeenCalledWith('rule-1', {
+      words: ['npm', 'test'],
+      decision: 'never',
+    });
+  });
+
+  it('refuses to save an edit with empty words (nothing is sent)', () => {
+    const onEditRule = vi.fn();
+    render(
+      <SettingsForm {...baseProps} rules={[rule({ id: 'rule-1' })]} onEditRule={onEditRule} />,
+    );
+
+    fireEvent.click(screen.getByTestId('rule-edit-rule-1'));
+    fireEvent.change(screen.getByLabelText(/Words/i), { target: { value: '   ' } });
+    fireEvent.click(screen.getByTestId('rule-save-rule-1'));
+
+    // An empty rule would match everything: the form refuses it locally, the
+    // same rule the store and schema enforce. Nothing is sent.
+    expect(onEditRule).not.toHaveBeenCalled();
+  });
+
+  it('the editor warns about a broad prefix as the user types it', () => {
+    render(<SettingsForm {...baseProps} rules={[rule({ id: 'rule-1' })]} onEditRule={vi.fn()} />);
+
+    fireEvent.click(screen.getByTestId('rule-edit-rule-1'));
+    // The pre-filled words are ordinary: no warning yet.
+    expect(screen.queryByTestId('rule-editor-warning')).toBeNull();
+
+    // Type a broad first word: the warning appears before saving.
+    fireEvent.change(screen.getByLabelText(/Words/i), { target: { value: 'sudo rm' } });
+    expect(screen.getByTestId('rule-editor-warning').textContent).toContain('broad command');
+  });
+
+  it('delete calls the delete prop with the rule id', () => {
+    const onDeleteRule = vi.fn();
+    render(
+      <SettingsForm {...baseProps} rules={[rule({ id: 'rule-7' })]} onDeleteRule={onDeleteRule} />,
+    );
+
+    fireEvent.click(screen.getByTestId('rule-delete-rule-7'));
+    expect(onDeleteRule).toHaveBeenCalledOnce();
+    expect(onDeleteRule).toHaveBeenCalledWith('rule-7');
   });
 });

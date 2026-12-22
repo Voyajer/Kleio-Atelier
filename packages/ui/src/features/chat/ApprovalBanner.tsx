@@ -1,42 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 
+import { isBroadPrefixRule } from '@kleio/protocol';
+
 import type { PendingApprovalUi } from '../../state/chat-store.js';
-
-/**
- * Stage 2d item 2 (DESIGN.md §7): the commands broad enough to warn about
- * before saving a rule — one that would hand the agent a shell or an
- * interpreter, i.e. arbitrary code. Lives in the UI (the protocol package
- * carries no logic, and the core's parser list is not importable from here —
- * the UI depends only on @kleio/protocol). Kept in sync with the parser's
- * BROAD_PREFIXES list by the shared test table in command-parser.test.ts.
- */
-const BROAD_PREFIXES = new Set([
-  'sudo',
-  'doas',
-  'bash',
-  'sh',
-  'zsh',
-  'fish',
-  'dash',
-  'python',
-  'python2',
-  'python3',
-  'perl',
-  'ruby',
-  'node',
-  'env',
-  'nice',
-  'ionice',
-  'xargs',
-  'nohup',
-  'time',
-]);
-
-/** Whether a rule's first word is broad enough to warn about. */
-function isBroadPrefix(rule: string[]): boolean {
-  const first = rule[0];
-  return first !== undefined && BROAD_PREFIXES.has(first);
-}
 
 export interface ApprovalBannerProps {
   approval: PendingApprovalUi;
@@ -360,7 +326,7 @@ export function ApprovalBanner({
               Never (block this command)
             </label>
           </div>
-          {isBroadPrefix(textToWords(ruleWords)) && (
+          {isBroadPrefixRule(textToWords(ruleWords)) && (
             <p className="approval-rule-warning" data-testid="approval-rule-warning">
               This rule covers a broad command (sudo, bash, sh, python, env and friends) — it will
               allow many commands. Make sure you mean it.

@@ -105,6 +105,12 @@ export function App({ store }: AppProps): React.ReactNode {
           onRefreshModels={() => void store.listModels()}
           onSetApiKey={setApiKey}
           onClearApiKey={clearApiKey}
+          // Stage 2d fix item 2: the rules management UI. The store holds the
+          // list and sends the commands; the form renders and edits.
+          rules={state.rules}
+          onLoadRules={() => void store.loadRules()}
+          onEditRule={(id, input) => void store.editRule(id, input)}
+          onDeleteRule={(id) => void store.deleteRule(id)}
           onClose={() => setSettingsOpen(false)}
         />
       )}

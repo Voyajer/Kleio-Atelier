@@ -21,6 +21,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, render, screen } from '@testing-library/react';
 
+import type { RuleUi } from '../../state/chat-store.js';
 import { SettingsForm } from './SettingsForm.js';
 
 const baseProps = {
@@ -38,6 +39,8 @@ const baseProps = {
   onRefreshModels: vi.fn(),
   onSetApiKey: vi.fn(),
   onClearApiKey: vi.fn(),
+  // Stage 2d fix item 2: the rules list the store holds (empty = no rules yet).
+  rules: [] as RuleUi[],
   onClose: vi.fn(),
 };
 

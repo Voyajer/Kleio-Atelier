@@ -7,8 +7,10 @@ import {
   APPROVAL_TIMEOUT_DEFAULT_SECONDS,
   APPROVAL_TIMEOUT_MAX_SECONDS,
   APPROVAL_TIMEOUT_MIN_SECONDS,
+  BROAD_PREFIXES,
   commandResultSchema,
   commandSchema,
+  isBroadPrefixRule,
   connectionConfigSchema,
   connectionStateSchema,
   coreEventSchema,
@@ -1504,5 +1506,33 @@ describe('rules protocol (stage 2d item 2)', () => {
     // okResult would strip the `rules` key.
     const result = commandResultSchema.parse({ ok: true, rules: [RULE] });
     expect(result).toEqual({ ok: true, rules: [RULE] });
+  });
+
+  it('exports the broad-prefix list as a plain readonly tuple (the one source)', () => {
+    // Stage 2d fix item 2: the list lives in the protocol so the UI can warn
+    // from ONE source (DESIGN.md §3 — ui imports protocol only). Pin the shape:
+    // a plain tuple of strings, no Sets or logic. The core's parser test asserts
+    // its own list equals this one, which is the sync guarantee.
+    expect(Array.isArray(BROAD_PREFIXES)).toBe(true);
+    expect(BROAD_PREFIXES).toContain('sudo');
+    expect(BROAD_PREFIXES).toContain('bash');
+    expect(BROAD_PREFIXES).toContain('python');
+    expect(BROAD_PREFIXES).not.toContain('ls');
+    // Every entry is a non-empty plain string (no empties that would warn on
+    // an empty first word).
+    for (const word of BROAD_PREFIXES) {
+      expect(typeof word).toBe('string');
+      expect(word.length).toBeGreaterThan(0);
+    }
+  });
+
+  it('isBroadPrefixRule warns on the first word only, and only for the list', () => {
+    expect(isBroadPrefixRule(['sudo', 'rm', 'x'])).toBe(true);
+    expect(isBroadPrefixRule(['python3'])).toBe(true);
+    // The first word decides; a broad word further right does not.
+    expect(isBroadPrefixRule(['pacman', 'sudo'])).toBe(false);
+    expect(isBroadPrefixRule(['ls'])).toBe(false);
+    // An empty rule is not broad (it is refused elsewhere).
+    expect(isBroadPrefixRule([])).toBe(false);
   });
 });

@@ -369,6 +369,53 @@ export const setWorkingFolderCommandSchema = commandBaseSchema.extend({
 });
 
 /**
+ * Stage 2d fix item 2: the words that, as the FIRST word of a rule, would hand
+ * the agent a shell or an interpreter — i.e. arbitrary code (DESIGN.md §7:
+ * "Warn on broad prefixes (`sudo`, `bash`, `python`)").
+ *
+ * ONE source, exported from the protocol: `ui` may import only `@kleio/protocol`
+ * (DESIGN.md §3), so before this the list was duplicated in ApprovalBanner and
+ * the new Rules section would have duplicated it again. The core's parser keeps
+ * its own copy (core imports protocol, never the reverse), and the parser's
+ * test asserts the two lists are EQUAL — that assertion is the sync guarantee,
+ * not a convention.
+ *
+ * A plain `as const` tuple, not a Set: the protocol carries shapes and data,
+ * not behaviour, and a tuple is what a test can compare element-wise. Callers
+ * that want membership build their own Set (the parser and the banner do).
+ */
+export const BROAD_PREFIXES = [
+  'sudo',
+  'doas',
+  'bash',
+  'sh',
+  'zsh',
+  'fish',
+  'dash',
+  'python',
+  'python2',
+  'python3',
+  'perl',
+  'ruby',
+  'node',
+  'env',
+  'nice',
+  'ionice',
+  'xargs',
+  'nohup',
+  'time',
+] as const;
+
+/**
+ * Whether a rule's FIRST word is broad enough to warn about. Pure and tiny, so
+ * the protocol stays a data module: the check is one comparison, not a policy.
+ */
+export function isBroadPrefixRule(words: readonly string[]): boolean {
+  const first = words[0];
+  return first !== undefined && (BROAD_PREFIXES as readonly string[]).includes(first);
+}
+
+/**
  * Stage 2d item 2: the rule the UI offers when the user clicks "Always" on a
  * terminal approval. The rule is a WORD LIST (compared word-wise, never a
  * string prefix — DESIGN.md §7) plus the decision it carries.

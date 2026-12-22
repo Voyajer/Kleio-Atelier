@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { BROAD_PREFIXES as PROTOCOL_BROAD_PREFIXES } from '@kleio/protocol';
 
 import {
   type ParsedCommand,
@@ -349,6 +350,13 @@ describe('broad prefixes: warn before saving (DESIGN.md §7)', () => {
   it('the broad list is exported so the UI warns from one source', () => {
     expect(BROAD_PREFIXES.has('sudo')).toBe(true);
     expect(BROAD_PREFIXES.has('ls')).toBe(false);
+  });
+
+  it('the parser list equals the protocol list (the sync guarantee)', () => {
+    // The UI may import only @kleio/protocol (DESIGN.md §3), so the list lives
+    // there and the parser re-exports it as a Set. This test IS the sync
+    // guarantee: if either side drifts, this fails.
+    expect([...BROAD_PREFIXES]).toEqual([...PROTOCOL_BROAD_PREFIXES]);
   });
 
   it('a rule covering the command INSIDE a wrapper still warns about the wrapper', () => {

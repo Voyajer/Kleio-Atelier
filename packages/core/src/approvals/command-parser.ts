@@ -50,6 +50,8 @@
  * reported as unparseable rather than expanded.
  */
 
+import { BROAD_PREFIXES as PROTOCOL_BROAD_PREFIXES, isBroadPrefixRule } from '@kleio/protocol';
+
 /**
  * Words that, on their own, do not run anything meaningful but are harmless
  * around a command: `!` (negation) and `time` are the common ones. Anything
@@ -253,35 +255,19 @@ export function suggestedRuleWords(parsed: ParseResult): string[] | undefined {
  * interpreter, i.e. arbitrary code? DESIGN.md §7: "Warn on broad prefixes
  * (`sudo`, `bash`, `python`)".
  *
+ * The list itself lives in the protocol (one source for the UI's warnings,
+ * DESIGN.md §3 — `ui` imports `@kleio/protocol` only). The core re-exports it
+ * as a Set for its own membership checks; `command-parser.test.ts` asserts the
+ * two lists are EQUAL, which is the sync guarantee.
+ *
  * A broad rule is not refused (the user may genuinely want `sudo pacman -Syu`),
  * but the UI must warn before saving it, and the warning names the risk.
  */
-export const BROAD_PREFIXES = new Set([
-  'sudo',
-  'doas',
-  'bash',
-  'sh',
-  'zsh',
-  'fish',
-  'dash',
-  'python',
-  'python2',
-  'python3',
-  'perl',
-  'ruby',
-  'node',
-  'env',
-  'nice',
-  'ionice',
-  'xargs',
-  'nohup',
-  'time',
-]);
+export const BROAD_PREFIXES = new Set<string>(PROTOCOL_BROAD_PREFIXES);
 
 /** Whether a rule's first word is broad enough to warn about. */
 export function isBroadPrefix(rule: string[]): boolean {
-  const first = rule[0];
-  return first !== undefined && BROAD_PREFIXES.has(first);
+  return isBroadPrefixRule(rule);
 }
 
 /**

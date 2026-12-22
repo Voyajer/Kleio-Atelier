@@ -7,9 +7,12 @@ import {
   IDLE_TIMEOUT_MAX_SECONDS,
   IDLE_TIMEOUT_MIN_SECONDS,
   effectiveContextSize,
+  isBroadPrefixRule,
   type ConnectionConfig,
   type ConnectionState,
 } from '@kleio/protocol';
+
+import type { RuleUi } from '../../state/chat-store.js';
 
 export interface SettingsFormProps {
   config: ConnectionConfig | undefined;
@@ -65,6 +68,28 @@ export interface SettingsFormProps {
   onSetApiKey: (value: string) => void;
   /** Called to clear the key from the keyring. */
   onClearApiKey: () => void;
+  /**
+   * Stage 2d fix item 2: the stored Always/Never rules, oldest first — the same
+   * list `list-rules` answers with (the store's `state.rules`). Empty means
+   * "no rules yet", which is the honest empty state, never an error.
+   */
+  rules: RuleUi[];
+  /**
+   * Stage 2d fix item 2: load the rules when the section mounts. The store
+   * already sets `state.rules` from the `list-rules` result; this only asks it
+   * to. Absent on a connection that cannot list rules (tests, headless host) —
+   * the section then shows whatever `rules` it was given.
+   */
+  onLoadRules?: () => void;
+  /**
+   * Stage 2d fix item 2: edit a rule's words and/or decision. The user edits
+   * BEFORE this is sent (DESIGN.md §7: "Show and allow editing the rule before
+   * saving"). The store refuses empty words and surfaces the refusal through
+   * its error path; the form renders that error.
+   */
+  onEditRule?: (id: string, input: { words?: string[]; decision?: 'always' | 'never' }) => void;
+  /** Stage 2d fix item 2: delete a rule. */
+  onDeleteRule?: (id: string) => void;
   onClose: () => void;
 }
 
@@ -317,6 +342,18 @@ export function draftToConfig(draft: Draft): ConnectionConfig {
   return config;
 }
 
+/**
+ * Stage 2d fix item 2: split the edited rule words back into a word list.
+ * Whitespace-separated, trimmed; an empty result means "nothing typed" and the
+ * caller refuses the save (the store/schema refuses empty words too).
+ */
+function ruleWordsFromText(text: string): string[] {
+  return text
+    .trim()
+    .split(/\s+/)
+    .filter((word) => word.length > 0);
+}
+
 export function SettingsForm({
   config,
   models,
@@ -332,6 +369,10 @@ export function SettingsForm({
   onRefreshModels,
   onSetApiKey,
   onClearApiKey,
+  rules,
+  onLoadRules,
+  onEditRule,
+  onDeleteRule,
   onClose,
 }: SettingsFormProps): React.ReactNode {
   const [keyDraft, setKeyDraft] = useState('');
@@ -414,6 +455,58 @@ export function SettingsForm({
     });
 
     setDoctorResults(checks);
+  };
+
+  /**
+   * Stage 2d fix item 2: load the rules when the section mounts, exactly like
+   * the probe on open — held in a ref so the effect fires once and never
+   * re-fires when the caller passes a new callback identity, while still
+   * calling the LATEST callback. The store sets `state.rules` from the
+   * `list-rules` result; this only asks it to. An empty result is the honest
+   * "no rules yet" state, not an error.
+   */
+  const loadRulesRef = useRef(onLoadRules);
+  loadRulesRef.current = onLoadRules;
+  useEffect(() => {
+    loadRulesRef.current?.();
+  }, []);
+
+  /**
+   * Stage 2d fix item 2: the rule being edited, or undefined when no row is
+   * open. Editing is per rule: the row's own words and decision are shown in
+   * the row's editor, so one draft at a time keeps the surface small.
+   */
+  const [editingRuleId, setEditingRuleId] = useState<string | undefined>(undefined);
+  const [editWords, setEditWords] = useState('');
+  const [editDecision, setEditDecision] = useState<'always' | 'never'>('always');
+
+  /** Open a rule's editor with its CURRENT words and decision pre-filled. */
+  const startEditRule = (rule: RuleUi): void => {
+    setEditingRuleId(rule.id);
+    setEditWords(rule.words.join(' '));
+    setEditDecision(rule.decision);
+  };
+
+  /** Close the editor without saving. */
+  const cancelEditRule = (): void => {
+    setEditingRuleId(undefined);
+  };
+
+  /**
+   * Save the edited rule. Empty words are refused HERE, not sent: an empty
+   * rule would match everything, and the store/schema refuses them anyway —
+   * refusing locally just means the user sees why without a round trip.
+   * Anything else the core refuses (an unknown id, a duplicate) arrives as a
+   * failed command result, which the store records in `state.error` and the
+   * chat's error banner shows — the store's existing error path, rendered
+   * honestly.
+   */
+  const saveEditRule = (): void => {
+    if (editingRuleId === undefined || onEditRule === undefined) return;
+    const words = ruleWordsFromText(editWords);
+    if (words.length === 0) return;
+    onEditRule(editingRuleId, { words, decision: editDecision });
+    setEditingRuleId(undefined);
   };
 
   // No effect fills the context-size field from the probe. That was the bug:
@@ -740,6 +833,111 @@ export function SettingsForm({
           </p>
 
           {message && <p className="settings-message">{message}</p>}
+
+          {/* Stage 2d fix item 2: the Rules section — every stored Always/Never
+              rule with its tool, words and decision, editable and deletable.
+              USER-ONLY: every mutation is a create-rule/edit-rule/delete-rule
+              command through the store; no tool or agent path can reach these
+              (the protocol shapes are commands, and no tool definition carries
+              a rule field). */}
+          <div className="settings-section" data-testid="rules-section">
+            <h3>Rules</h3>
+            <p className="settings-hint">
+              Commands the agent may run without asking (Always) or that are always blocked (Never).
+              Rules are compared word-wise; a broad prefix (sudo, bash, python…) is warned about.
+            </p>
+            {rules.length === 0 ? (
+              <p className="settings-hint" data-testid="rules-empty">
+                No rules yet.
+              </p>
+            ) : (
+              <ul className="rules-list" data-testid="rules-list">
+                {rules.map((rule) => (
+                  <li key={rule.id} className="rule-row" data-testid={`rule-row-${rule.id}`}>
+                    <span className="rule-tool">{rule.tool}</span>
+                    <span className="rule-words">{rule.words.join(' ')}</span>
+                    <span className={`rule-decision rule-${rule.decision}`}>
+                      {rule.decision === 'always' ? 'Always' : 'Never'}
+                    </span>
+                    {isBroadPrefixRule(rule.words) && (
+                      <span className="rule-broad-warning" data-testid={`rule-warning-${rule.id}`}>
+                        Broad prefix: this rule covers a broad command (sudo, bash, sh, python, env
+                        and friends) — it will allow many commands.
+                      </span>
+                    )}
+                    {editingRuleId === rule.id ? (
+                      <div className="rule-editor" data-testid={`rule-editor-${rule.id}`}>
+                        <label htmlFor={`rule-words-${rule.id}`}>Words:</label>
+                        <input
+                          id={`rule-words-${rule.id}`}
+                          value={editWords}
+                          onChange={(event) => setEditWords(event.target.value)}
+                          placeholder="e.g. pacman -Syu"
+                        />
+                        <div className="rule-editor-decision">
+                          <label>
+                            <input
+                              type="radio"
+                              name={`rule-decision-${rule.id}`}
+                              checked={editDecision === 'always'}
+                              onChange={() => setEditDecision('always')}
+                            />
+                            Always (run without asking)
+                          </label>
+                          <label>
+                            <input
+                              type="radio"
+                              name={`rule-decision-${rule.id}`}
+                              checked={editDecision === 'never'}
+                              onChange={() => setEditDecision('never')}
+                            />
+                            Never (block this command)
+                          </label>
+                        </div>
+                        {isBroadPrefixRule(ruleWordsFromText(editWords)) && (
+                          <p className="rule-editor-warning" data-testid="rule-editor-warning">
+                            This rule covers a broad command (sudo, bash, sh, python, env and
+                            friends) — it will allow many commands. Make sure you mean it.
+                          </p>
+                        )}
+                        <div className="rule-editor-buttons">
+                          <button
+                            type="button"
+                            data-testid={`rule-save-${rule.id}`}
+                            onClick={saveEditRule}
+                          >
+                            Save rule
+                          </button>
+                          <button type="button" onClick={cancelEditRule}>
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="rule-row-buttons">
+                        <button
+                          type="button"
+                          data-testid={`rule-edit-${rule.id}`}
+                          onClick={() => startEditRule(rule)}
+                        >
+                          Edit
+                        </button>
+                        {onDeleteRule && (
+                          <button
+                            type="button"
+                            data-testid={`rule-delete-${rule.id}`}
+                            onClick={() => onDeleteRule(rule.id)}
+                          >
+                            Remove
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
 
           {/* Stage 2d item 3: System checks (doctor) — read-only, never installs. */}
           <div className="settings-section">
