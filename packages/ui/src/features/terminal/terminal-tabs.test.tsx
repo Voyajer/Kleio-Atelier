@@ -393,6 +393,50 @@ describe('TerminalView pane wiring (stage 2c item 4, xterm stubbed)', () => {
     unsubscribe();
   });
 
+  // Stage 2g item 12: the raw pty stream carries the rcfile's prompt markers.
+  // They are plumbing for the model-view stripper; the tab must never show
+  // them, and marker removal must not touch anything else — every ANSI
+  // escape (the shell's colours) survives verbatim.
+  it('the prompt markers never reach the pane, and the escapes survive (item 12)', async () => {
+    const { store, emit } = setupEmitting();
+    emit(created());
+    const { unsubscribe } = renderView(store);
+    // Let the mount-time catch-up replay land BEFORE the marker batch, so
+    // writeCalls holds only what this test emits.
+    await Promise.resolve();
+    writeCalls.length = 0;
+
+    // One chunk carrying both markers, plus colour escapes around them.
+    emit({
+      type: 'terminal-output',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 1,
+      terminalId: 'term-1',
+      cursor: 10,
+      chunk: '\x1b[32mpsd:\x1b[K\x1b[0mKLEIO-PROMPT-START\x1b[0m~ $ KLEIO-PROMPT-END',
+      truncated: false,
+    });
+    // The markers are gone; the surrounding escapes survive verbatim.
+    expect(writeCalls).toEqual(['\x1b[32mpsd:\x1b[K\x1b[0m\x1b[0m~ $ ']);
+    // The colour escapes are intact — item 12 removes markers only.
+    expect(writeCalls[0]).toContain('\x1b[32m');
+    expect(writeCalls.join('')).not.toContain('KLEIO-PROMPT');
+    unsubscribe();
+  });
+
+  it('the catch-up replay (terminal-read) is stripped through the same feed', async () => {
+    const { store, emit } = setupEmitting();
+    emit(created());
+    const { unsubscribe } = renderView(store);
+    // The scripted ring in setupEmitting replays 'first\r\nsecond\r\n'; a
+    // marker inside a replayed chunk must be stripped on the way to the pane.
+    await Promise.resolve();
+    expect(writeCalls).toEqual(['first\r\nsecond\r\n']);
+    expect(writeCalls.join('')).not.toContain('KLEIO-PROMPT');
+    unsubscribe();
+  });
+
   it('a resize notification reaches the core as the resize command', async () => {
     const { store, emit, sent } = setupEmitting();
     emit(created());

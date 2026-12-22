@@ -36,9 +36,15 @@
  * can unit-test the exact content (the tests assert on the generated text).
  */
 
-/** The prompt markers the model-view stripper removes (strip.ts). */
-export const PROMPT_START_MARKER = 'KLEIO-PROMPT-START';
-export const PROMPT_END_MARKER = 'KLEIO-PROMPT-END';
+// Stage 2g item 12: the prompt markers now live in the protocol so the UI's
+// terminal display can hide them too (the UI may not import core, DESIGN.md
+// section 3). Re-exported here so the generator, the stripper and the tests
+// keep reading the same strings from one module.
+// The re-export keeps the public surface; the local binding below is what
+// generateRcfile actually interpolates (a re-export alone is not a binding).
+import { PROMPT_END_MARKER, PROMPT_START_MARKER } from '@kleio/protocol';
+
+export { PROMPT_END_MARKER, PROMPT_START_MARKER };
 
 /** The separate history file, relative to the kleio data dir. */
 export const HISTORY_FILE = 'terminal/history';

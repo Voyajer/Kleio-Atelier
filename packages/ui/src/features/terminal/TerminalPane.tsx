@@ -1,5 +1,7 @@
 import { useEffect, useRef } from 'react';
 
+import { PROMPT_END_MARKER, PROMPT_START_MARKER } from '@kleio/protocol';
+
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 
@@ -197,8 +199,12 @@ export function TerminalPane({
       void store.sendTerminalInput(terminalId, data);
     });
 
-    // Output feed: the store pushes coalesced batches here (decision 013:
-    // best-effort, decoupled from the chat event flow).
+    // Stage 2g item 12: the raw pty stream carries the rcfile's prompt
+    // markers (plumbing the model-view stripper needs, content the user must
+    // not see). They live in the protocol so this file — which may not import
+    // the core (DESIGN.md section 3) — shares one definition with the core's
+    // generator and stripper. Marker-only removal: everything else, including
+    // every ANSI escape, is written verbatim (the shell's colours stay).
     const outputDisposable = store.onTerminalOutput((batch) => {
       if (batch.terminalId !== terminalId) return;
       if (batch.truncated) {
@@ -208,7 +214,7 @@ export function TerminalPane({
         terminal.clear();
       }
       for (const chunk of batch.chunks) {
-        terminal.write(chunk);
+        terminal.write(chunk.replaceAll(PROMPT_START_MARKER, '').replaceAll(PROMPT_END_MARKER, ''));
       }
     });
 
