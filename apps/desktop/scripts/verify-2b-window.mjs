@@ -1018,9 +1018,18 @@ async function checkStop(send, baseUrl) {
 // Entry point
 // ---------------------------------------------------------------------------
 
-const [, , command, ...rest] = process.argv;
-const arg = rest.join(' ');
-const fields = arg.split('\t');
+// The arguments arrive as ONE tab-separated field (the historical shape the
+// driver was invoked with: `check<TAB>name<TAB>baseUrl`), but a plain
+// space-separated invocation (`check name baseUrl`) is accepted too — a tab
+// can be eaten by a shell or a copy/paste, and the old single-field-only
+// parse silently printed the usage text instead of running the check.
+const [, , ...args] = process.argv;
+const tabFields = args
+  .join(' ')
+  .split('\t')
+  .filter((field) => field.length > 0);
+const command = (tabFields.length >= 2 ? tabFields : args)[0];
+const fields = tabFields.length >= 2 ? tabFields.slice(1) : args.slice(1);
 const connection = await connect();
 const { send, logs, close } = connection;
 

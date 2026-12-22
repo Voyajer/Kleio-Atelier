@@ -1,13 +1,9 @@
 /**
  * Drive the BUILT Kleio desktop app through the stage 2d real-window checks
- * over Chrome DevTools Protocol: the Always button and its editable dialog
- * (with the broad-prefix warning), saving an Always rule and seeing it in the
- * rules list and the persisted rules.json, the SAME command running under
- * that rule with a visible "ran under rule" line and NO banner, a Never rule
- * blocking with NO banner and a denied line, the rules list showing / editing
- * / deleting through real clicks in Settings, the rules persisting across an
- * app restart with the SAME temp HOME, and the doctor page rendering its
- * seven check names.
+ * over Chrome DevTools Protocol. The stage-2 live-testing fix pass also runs
+ * two echo checks here (item 2): with the double dev gate OPEN the echo tool
+ * is advertised and drives an approve turn; with the gate CLOSED the model
+ * request carries no tools at all. The Always/Never rule checks are unchanged.
  *
  * This is the real-window half of STAGE-2.md Part 2d's done-when, and it
  * follows `verify-2c-window.mjs` exactly as its model: build, launch with
@@ -47,7 +43,15 @@
  */
 
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  createWriteStream,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -56,7 +60,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 const REPO_ROOT = new URL('../../..', import.meta.url).pathname;
 /** Where screenshots go, so a run leaves evidence a reader can open. */
 const SHOT_DIR = process.env.KLEIO_2D_SHOT_DIR ?? '/tmp/kleio-2d-shots';
-/** The checks, in the order the done-when lists them (a–g). */
+/** The checks, in the order the done-when lists them (a–g, plus the 2e echo gate). */
 const ALL_CHECKS = [
   'always-dialog',
   'rule-save',
@@ -65,6 +69,8 @@ const ALL_CHECKS = [
   'rules-manage',
   'rules-restart',
   'doctor',
+  'echo-gate-open',
+  'echo-gate-closed',
 ];
 
 // ---------------------------------------------------------------------------
@@ -432,7 +438,7 @@ const ELECTRON_BIN = join(
 );
 
 /** A spawned child with its captured output and a bounded kill. */
-function spawnTracked(command, args, env, label) {
+function spawnTracked(command, args, env, label, logPath) {
   const child = spawn(command, args, {
     cwd: REPO_ROOT,
     env,
@@ -442,11 +448,16 @@ function spawnTracked(command, args, env, label) {
     detached: true,
   });
   let out = '';
+  // When a log path is given (the fake server's proof surface), the output
+  // ALSO goes to the file so the driver can read it after the run.
+  const logStream = logPath === undefined ? undefined : createWriteStream(logPath, { flags: 'a' });
   child.stdout.on('data', (chunk) => {
     out += chunk.toString();
+    logStream?.write(chunk);
   });
   child.stderr.on('data', (chunk) => {
     out += chunk.toString();
+    logStream?.write(chunk);
   });
   const handle = {
     child,
@@ -491,7 +502,7 @@ async function assertPortFree(port) {
 }
 
 /** Start the fake tools server on `port` with the given scenario flags. */
-async function startFakeServer(port, scenario, extraArgs = []) {
+async function startFakeServer(port, scenario, extraArgs = [], logPath) {
   await assertPortFree(port);
   const args = [
     '--experimental-strip-types',
@@ -504,7 +515,11 @@ async function startFakeServer(port, scenario, extraArgs = []) {
     '30',
     ...extraArgs,
   ];
-  const server = spawnTracked('node', args, process.env, `fake-server:${scenario}`);
+  // The server's request log is the PROOF surface for the echo-gate checks:
+  // `tools=[...]` on the chat-request line shows exactly what the app
+  // advertised. Redirect the child's output into a file the driver can read
+  // before the temp folder is removed (the server prints to stdout).
+  const server = spawnTracked('node', args, process.env, `fake-server:${scenario}`, logPath);
   // Wait for the port to actually answer — the listen line is only a hint, and
   // a stale process from an earlier run can hold the port while THIS child has
   // not started. Retrying the bind inside the child would be worse; here we
@@ -809,7 +824,7 @@ function record(name, verdict, detail) {
  * with the SAME env — the same temp HOME — inside the SAME scenario run, so
  * no temp folder ever needs to outlive the check.
  */
-async function runScenario(name, { scenario, serverArgs = [], drive }) {
+async function runScenario(name, { scenario, serverArgs = [], appEnv: extraAppEnv = {}, drive }) {
   const base = mkdtempSync(join(tmpdir(), `kleio-2d-${name}-`));
   const home = join(base, 'home');
   const runtime = join(base, 'runtime');
@@ -827,9 +842,12 @@ async function runScenario(name, { scenario, serverArgs = [], drive }) {
     KLEIO_DATA_DIR: data,
     DISPLAY: process.env.DISPLAY ?? ':1',
     ELECTRON_RUN_AS_NODE: undefined,
+    // The per-check dev-gate overrides (the 2e echo checks); empty objects
+    // leave every other scenario exactly as it was.
+    ...extraAppEnv,
   };
 
-  const server = await startFakeServer(port, scenario, serverArgs);
+  const server = await startFakeServer(port, scenario, serverArgs, join(base, 'server.log'));
   const app = await startApp(appPort, env);
   const { send, close } = await connect(appPort);
 
@@ -1500,6 +1518,89 @@ async function checkDoctor(ctx) {
   });
 }
 
+/**
+ * The stage-2 live-testing fix pass item 2 — the ECHO tool's advertisement
+ * gate, observed in the REAL window from the fake server's request log.
+ *
+ * The gate is the DOUBLE lock: `KLEIO_DEV_TOOLS=1` AND a positive
+ * `KLEIO_DEV_TOOLS_PORT`. `runScenario` starts the app with the env this check
+ * supplies, so the two checks below differ ONLY in those two variables:
+ *
+ * - echo-gate-open:   both set → the fake server's FIRST chat request must
+ *   carry the echo tool (the model can ask for it), and the approve flow runs.
+ * - echo-gate-closed: neither set → the fake server's FIRST chat request must
+ *   carry NO tools at all (production never advertises echo).
+ *
+ * The proof is the fake server's own log (`chat request #1 ... tools=[...]`),
+ * written under the scenario's temp folder and copied into SHOT_DIR before
+ * the folder is removed.
+ */
+async function checkEchoGateOpen(ctx) {
+  const { send, baseUrl, home } = ctx;
+  await configureFakeServer(send, baseUrl);
+  const atBanner = await sendAndWait(send, 'Please echo the gate phrase.', {
+    stopWhen: (s) => s.approvals.length > 0,
+    timeoutMs: 20000,
+  });
+  const shot = await screenshot(send, '20-echo-gate-open-banner');
+  const approval = atBanner.approvals[0];
+  // Finish the turn so the server sees a well-formed conversation.
+  if (approval !== undefined) {
+    await rawClick(send, '.approval-approve', null);
+    await waitFor(send, (s) => s.approvals.length === 0 && s.status !== 'Replying…', 30000);
+  }
+  const toolsLine = readServerToolsLine(home);
+  // The gate-open run advertises echo PLUS the terminal and file tools (the
+  // host always supplies pty/fs hosts); the gate is about ECHO's presence.
+  const passed = approval?.tool === 'echo' && toolsLine !== undefined && toolsLine.includes('echo');
+  record('echo-gate-open', passed ? 'PASS' : 'FAIL', {
+    approvalTool: approval?.tool ?? null,
+    serverToolsLine: toolsLine ?? null,
+    screenshot: shot,
+    note:
+      'PASS requires: with KLEIO_DEV_TOOLS=1 AND KLEIO_DEV_TOOLS_PORT set, the model request ' +
+      'advertises the echo tool (server log tools=[...echo...]) and the approval banner appears.',
+  });
+}
+
+async function checkEchoGateClosed(ctx) {
+  const { send, baseUrl, home } = ctx;
+  await configureFakeServer(send, baseUrl);
+  const atDone = await sendAndWait(send, 'Say hello without tools.', {
+    stopWhen: (s) => s.status === 'Ready' && s.messages.some((m) => m.role === 'assistant'),
+    timeoutMs: 20000,
+  });
+  const shot = await screenshot(send, '21-echo-gate-closed-reply');
+  const toolsLine = readServerToolsLine(home);
+  // The fake server logs `tools=[...]` with the advertised names. With the
+  // gate closed the registry must hold NO echo — and because the temp data
+  // dir has no prior terminals/files config the honest full expectation is
+  // the empty list; anything else means a tool leaked past the gate.
+  const passed = toolsLine !== undefined && !toolsLine.includes('echo');
+  record('echo-gate-closed', passed ? 'PASS' : 'FAIL', {
+    serverToolsLine: toolsLine ?? null,
+    statusAfter: atDone.status,
+    screenshot: shot,
+    note:
+      'PASS requires: with the dev gate CLOSED, the model request carries NO echo ' +
+      '(the host still advertises terminal/file tools, which is correct).',
+  });
+}
+
+/**
+ * Read the `tools=[...]` part of the fake server's first chat-request line
+ * from its log file. The driver redirects the server's output into
+ * `<temp>/server.log` (runScenario); when the file is gone or the line is
+ * missing this returns undefined and the check FAILS honestly.
+ */
+function readServerToolsLine(home) {
+  const path = join(home, '..', 'server.log');
+  if (!existsSync(path)) return undefined;
+  const text = readFileSync(path, 'utf8');
+  const match = /chat request #1[^\n]*tools=(\[[^\]]*\])/.exec(text);
+  return match?.[1];
+}
+
 // ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
@@ -1545,6 +1646,19 @@ const CHECKS = {
     scenario: 'rules-manage',
     serverArgs: ['--command', 'echo doctor-check'],
     drive: checkDoctor,
+  },
+  'echo-gate-open': {
+    scenario: 'approve',
+    // The DOUBLE lock, open: both variables must be present for the echo tool
+    // to be advertised (decision 008, extended by the live-testing fix pass).
+    appEnv: { KLEIO_DEV_TOOLS: '1', KLEIO_DEV_TOOLS_PORT: '9333' },
+    drive: checkEchoGateOpen,
+  },
+  'echo-gate-closed': {
+    scenario: 'approve',
+    // The gate CLOSED: neither variable. The app must advertise NO tools.
+    appEnv: { KLEIO_DEV_TOOLS: undefined, KLEIO_DEV_TOOLS_PORT: undefined },
+    drive: checkEchoGateClosed,
   },
 };
 

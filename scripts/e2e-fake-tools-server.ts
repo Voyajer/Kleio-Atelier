@@ -731,6 +731,23 @@ function describeHistory(raw: string): string[] {
   });
 }
 
+/**
+ * Stage 2e item 2: the tool NAMES this request advertises, read from the
+ * request body's `tools` array (the OpenAI-compatible `{type, function:{name}}`
+ * shape). An unparseable body or a missing `tools` field yields the empty
+ * list — the same honest "nothing was advertised" reading the echo-gate-closed
+ * check asserts on.
+ */
+function describeAdvertisedTools(raw: string): string[] {
+  let body: { tools?: Array<{ function?: { name?: string } }> };
+  try {
+    body = JSON.parse(raw) as { tools?: Array<{ function?: { name?: string } }> };
+  } catch {
+    return [];
+  }
+  return (body.tools ?? []).map((tool) => tool.function?.name ?? '?');
+}
+
 function inspectHistory(raw: string): {
   hasToolResult: boolean;
   sawRefusal: boolean;
@@ -1423,10 +1440,15 @@ export function createFakeToolsServer(options: Options) {
           // the approval note) streams the follow-up text. Decided from the
           // request, never from server state, so a second run of the app
           // against the same server is answered correctly.
+          // Stage 2e item 2: log the ADVERTISED TOOLS of this request (names
+          // only) so a real-window run can prove the echo gate: `tools=[echo]`
+          // with the double lock open, `tools=[]` with it closed. The list is
+          // read from the request body the app actually sent.
+          const advertisedTools = describeAdvertisedTools(raw);
           log(
             `chat request #${chatRequests}: scenario=${options.scenario} ` +
               `freshTurn=${String(freshTurn)} toolResults=${String(toolResultCount)} ` +
-              `sawRefusal=${String(sawRefusal)}`,
+              `sawRefusal=${String(sawRefusal)} tools=[${advertisedTools.join(',')}]`,
           );
 
           // The STAGE 2C scenarios: decided from the request's own history
