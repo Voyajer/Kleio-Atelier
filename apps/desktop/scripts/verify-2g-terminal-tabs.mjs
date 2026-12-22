@@ -181,15 +181,42 @@ const STATE_EXPRESSION = `JSON.stringify({
     var pill = document.querySelector('.approvals-pill');
     return pill ? pill.textContent : null;
   })(),
+  // Diagnostic: the transcript's tool lines with the classes ToolCallLine
+  // actually renders (tool-call tool-call-STATUS; tool-call-with-approval
+  // when the line carries the inline approval card). The banner-area count
+  // alone cannot tell whether the started line existed at all.
+  toolLines: Array.prototype.map.call(document.querySelectorAll('.tool-call'), function (t) {
+    var note = t.querySelector('.tool-call-note');
+    return {
+      classes: t.className,
+      status: t.getAttribute('data-status'),
+      tool: (t.querySelector('.tool-call-name') || {}).textContent || null,
+      note: note ? note.textContent : null,
+    };
+  }),
   inlineApprovalCount: document.querySelectorAll('.tool-call-with-approval').length,
   unanchoredBannerCount: document.querySelectorAll('.approval-banners .approval-banner').length,
+  // Both rule dialogs: the per-segment one (rule-dialog, stage 2g item 1)
+  // and the older single-rule one (approval-rule-dialog). Which one opens
+  // tells us whether the approval event carried segments at all.
   ruleDialog: (function () {
     var dialog = document.querySelector('.rule-dialog');
-    if (!dialog) return null;
-    return {
-      segmentCount: dialog.querySelectorAll('.rule-dialog-segment').length,
-      saveDisabled: (dialog.querySelector('.rule-dialog-save') || {}).disabled ?? null,
-    };
+    if (dialog) {
+      return {
+        kind: 'segment',
+        segmentCount: dialog.querySelectorAll('.rule-dialog-segment').length,
+        saveDisabled: (dialog.querySelector('.rule-dialog-save') || {}).disabled ?? null,
+      };
+    }
+    var old = document.querySelector('.approval-rule-dialog');
+    if (old) {
+      return {
+        kind: 'single-rule',
+        words: (old.querySelector('input') || {}).value ?? null,
+        saveDisabled: (old.querySelector('.approval-rule-save') || {}).disabled ?? null,
+      };
+    }
+    return null;
   })(),
   settingsMessage: (document.querySelector('.settings-message') || {}).textContent || null,
   hasStop: !!document.querySelector('button.stop'),
@@ -1055,6 +1082,7 @@ async function checkApprovalsInline(ctx) {
     unanchoredCount,
     pill,
     pillShowsCount,
+    toolLines: atRunApproval.toolLines,
     screenshot: shotInline,
     note:
       'PASS requires: the approval banner renders inline (inside a tool-call-with-approval), ' +
@@ -1170,14 +1198,54 @@ async function checkAlways(ctx) {
     20000,
   );
   const runApproval = atRun.approvals[0];
-  if (runApproval === undefined || !runApproval.hasAlwaysButton) {
-    record('always', 'FAIL', { reason: 'the run ask never arrived with an Always button' });
+  if (runApproval === undefined) {
+    record('always', 'FAIL', { reason: 'the run approval never arrived' });
+    return;
+  }
+  if (!runApproval.hasAlwaysButton) {
+    record('always', 'FAIL', {
+      reason: 'the run ask never arrived with an Always button',
+      buttons: runApproval.buttons,
+      exactAction: runApproval.exactAction,
+    });
     return;
   }
 
   // Click Always, save the rule, then deny.
   await rawClick(send, '.approval-always', null);
-  await waitFor(send, (s) => s.ruleDialog !== null, 5000);
+  const atDialog = await waitFor(send, (s) => s.ruleDialog !== null, 10000);
+  if (atDialog.ruleDialog === null) {
+    // No dialog at all: the event most likely carried no `segments`, so the
+    // single-rule dialog (if any) would not be this. Record which dialog DID
+    // open, if any, and whether the run ask carried the button.
+    record('always', 'FAIL', {
+      reason: 'no rule dialog appeared after clicking Always',
+      dialog: atDialog.ruleDialog,
+      approvals: atDialog.approvals.map((a) => ({
+        requestId: a.requestId,
+        exactAction: a.exactAction,
+        hasAlwaysButton: a.hasAlwaysButton,
+        buttons: a.buttons,
+      })),
+      toolLines: atDialog.toolLines,
+    });
+    return;
+  }
+  // The OLD single-rule dialog opening here means the approval event carried
+  // NO segments (the stage 2g item 1 path was not taken) — an honest finding,
+  // recorded, not silently "passed" as a segment dialog.
+  if (atDialog.ruleDialog.kind !== 'segment') {
+    record('always', 'FAIL', {
+      reason: 'the OLD single-rule dialog opened: the approval event carried no segments',
+      dialog: atDialog.ruleDialog,
+      approvals: atDialog.approvals.map((a) => ({
+        requestId: a.requestId,
+        exactAction: a.exactAction,
+        hasAlwaysButton: a.hasAlwaysButton,
+      })),
+    });
+    return;
+  }
   // Select the first segment's "Always" radio.
   await rawClick(send, '[data-testid="rule-dialog-selector-0"] label:nth-of-type(2) input', null);
   await sleep(200);
@@ -1247,7 +1315,28 @@ async function checkNever(ctx) {
 
   // Click Always, select "Never" for the segment, save the rule, then deny.
   await rawClick(send, '.approval-always', null);
-  await waitFor(send, (s) => s.ruleDialog !== null, 5000);
+  const atDialog = await waitFor(send, (s) => s.ruleDialog !== null, 10000);
+  if (atDialog.ruleDialog === null) {
+    record('never', 'FAIL', {
+      reason: 'no rule dialog appeared after clicking Always',
+      dialog: atDialog.ruleDialog,
+      approvals: atDialog.approvals.map((a) => ({
+        requestId: a.requestId,
+        exactAction: a.exactAction,
+        hasAlwaysButton: a.hasAlwaysButton,
+        buttons: a.buttons,
+      })),
+      toolLines: atDialog.toolLines,
+    });
+    return;
+  }
+  if (atDialog.ruleDialog.kind !== 'segment') {
+    record('never', 'FAIL', {
+      reason: 'the OLD single-rule dialog opened: the approval event carried no segments',
+      dialog: atDialog.ruleDialog,
+    });
+    return;
+  }
   await rawClick(send, '[data-testid="rule-dialog-selector-0"] label:nth-of-type(3) input', null);
   await sleep(200);
   await rawClick(send, '.rule-dialog-save', null);
