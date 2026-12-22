@@ -1812,6 +1812,14 @@ async function checkTranscriptOrder(ctx) {
     banners.bottom <= composer.top + 2;
   const bannerInViewport = banners?.inViewport === true;
 
+  // Item 4: the transcript must INTERLEAVE — tool lines appear after the
+  // assistant message that asked for them, not all stacked at the end.
+  // Check that not all tool lines are at the very end (i.e., there's at least
+  // one message after the first tool line).
+  const firstToolIndex = order.findIndex((entry) => entry.startsWith('tool:'));
+  const lastMessageIndex = order.findLastIndex((entry) => entry.startsWith('msg:'));
+  const interleaved = firstToolIndex !== -1 && lastMessageIndex > firstToolIndex;
+
   const passed =
     approveNote?.kind === 'user' &&
     (approveNote?.text ?? '').startsWith('You: ') &&
@@ -1823,10 +1831,12 @@ async function checkTranscriptOrder(ctx) {
     (blockedNote?.text ?? '').startsWith('Blocked: ') &&
     bannerAboveComposer &&
     bannerInViewport &&
-    noToolCallBlock === 0;
+    noToolCallBlock === 0 &&
+    interleaved;
 
   record('transcript-order', passed ? 'PASS' : 'FAIL', {
     transcriptOrder: order,
+    interleaved,
     approveNote: approveNote ?? null,
     denyNote: denyNote ?? null,
     dismissNote: dismissNote ?? null,

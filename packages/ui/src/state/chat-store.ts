@@ -679,13 +679,11 @@ export class ChatStore {
           output: '',
           note: undefined,
           noteKind: 'none',
-          // Stage 2e item 4: the step the call belongs to. The store owns no
-          // turn graph, so the step is the index of the LAST assistant
-          // message seen when the call started — the message that asked for
-          // it (the call always arrives after its step's message). A call
-          // that started before any assistant message gets step -1 and
-          // lands at the front of the transcript as the oldest activity.
-          step: this.state.messages.filter((message) => message.role === 'assistant').length - 1,
+          // Stage 2e item 4: the message count when the call started. This
+          // anchors the call to the conversation state at that moment, so
+          // it lands after the messages that were present when the call
+          // started, even as new messages arrive in later turns.
+          step: this.state.messages.length,
         };
         this.set({
           toolCalls: [...this.state.toolCalls, call],
@@ -862,9 +860,14 @@ export class ChatStore {
    * the streaming partial, so it must rebuild from the KEPT messages, not the
    * old list. The two lists stay the source of truth; this is the one place
    * the ordering rule is applied to a given message list.
+   *
+   * Stage 2e item 4: tool calls are anchored to the message count at the time
+   * they started. A call with step N lands after the Nth message (0-indexed),
+   * so it appears in the conversation where it actually happened, even as new
+   * messages arrive in later turns.
    */
   private rebuildTranscriptFrom(toolCalls: ToolCallUi[], messages: UiMessage[]): TranscriptEntry[] {
-    // The calls of each step, in arrival order (key order).
+    // Group calls by their anchor step (message count when they started).
     const callsByStep = new Map<number, ToolCallUi[]>();
     for (const call of [...toolCalls].sort((a, b) => a.key - b.key)) {
       const bucket = callsByStep.get(call.step);
@@ -873,26 +876,27 @@ export class ChatStore {
     }
 
     const transcript: TranscriptEntry[] = [];
-    let step = 0;
-    for (const message of messages) {
-      transcript.push({ kind: 'message', message });
-      if (message.role === 'assistant') {
-        // The step's calls follow the assistant message that asked for them.
-        const bucket = callsByStep.get(step);
-        if (bucket) {
-          for (const call of bucket) transcript.push({ kind: 'tool-call', call });
-          callsByStep.delete(step);
-        }
-        step += 1;
+    // Walk the messages, inserting tool calls after each message based on
+    // their anchor step. A call with step N is inserted after message N-1
+    // (i.e., it appears in the transcript after N messages have been seen).
+    for (let i = 0; i < messages.length; i += 1) {
+      const message = messages[i];
+      if (message !== undefined) {
+        transcript.push({ kind: 'message', message });
+      }
+      // After processing message i, check for tool calls anchored at step i+1.
+      const bucket = callsByStep.get(i + 1);
+      if (bucket) {
+        for (const call of bucket) transcript.push({ kind: 'tool-call', call });
+        callsByStep.delete(i + 1);
       }
     }
-    // Calls whose step never got an anchor (started before the first assistant
-    // message arrived, or beyond the messages seen) land at the end, in step
-    // order — a call that started before the first assistant message is the
-    // OLDEST activity, so it lands first among the leftovers, not last.
-    for (const bucket of [...callsByStep.values()].sort(
+    // Any remaining calls (anchored beyond the current message count) land
+    // at the end, in step order.
+    const sortedBuckets = [...callsByStep.values()].sort(
       (a, b) => (a[0]?.step ?? 0) - (b[0]?.step ?? 0),
-    )) {
+    );
+    for (const bucket of sortedBuckets) {
       for (const call of bucket) transcript.push({ kind: 'tool-call', call });
     }
     return transcript;

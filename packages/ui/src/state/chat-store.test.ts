@@ -1228,9 +1228,9 @@ describe('ChatStore tool calls (stage 2b item 5)', () => {
         output: '',
         note: undefined,
         noteKind: 'none',
-        // No assistant message has arrived: the call started before any
-        // step anchor, so its step is -1 (the oldest activity).
-        step: -1,
+        // No messages have arrived: the call started before any message,
+        // so its step is 0 (anchored to the empty conversation state).
+        step: 0,
       },
     ]);
 
@@ -1246,7 +1246,7 @@ describe('ChatStore tool calls (stage 2b item 5)', () => {
         output: 'the text that went back',
         note: undefined,
         noteKind: 'none',
-        step: -1,
+        step: 0,
       },
     ]);
   });
