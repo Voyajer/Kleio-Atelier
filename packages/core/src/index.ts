@@ -191,3 +191,35 @@ export {
 } from './terminal/konsole-importer.js';
 export { stripForModel } from './terminal/strip.js';
 export { detectSudoPrompt, noteSudoPrompt } from './terminal/sudo.js';
+export type {
+  Database,
+  SqlRow,
+  SqlRunResult,
+  SqlStatement,
+  SqlValue,
+} from './store/database.js';
+export {
+  MIGRATIONS,
+  SCHEMA_VERSION,
+  migrate,
+  readUserVersion,
+  type Migration,
+  type MigrationFailure,
+  type MigrationResult,
+  type MigrateOptions,
+} from './store/migrations.js';
+export { isUuidv7, newUuidv7, type Uuidv7Options } from './store/ids.js';
+export {
+  MESSAGE_PART_KINDS,
+  isMessagePartKind,
+  parseParts,
+  serialiseParts,
+  type ApprovalNotePart,
+  type AttachmentRefPart,
+  type MessagePart,
+  type ReasoningPart,
+  type TextPart,
+  type ToolCallPart,
+  type ToolResultPart,
+  type ToolResultStatus,
+} from './store/parts.js';
