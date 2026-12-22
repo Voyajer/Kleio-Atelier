@@ -183,13 +183,30 @@ This report documents the work done in stage 2g. The following docs were updated
 
 ## `pnpm check` Output
 
-See the attached `pnpm-check-output.txt` file for the full output. The output shows:
+The final `pnpm check` run (commit `ecb186c`) PASSES with exit code 0:
 
-- Typecheck: clean
-- Lint: 14 errors, 30 warnings, 4 infos (mostly `useExhaustiveDependencies` warnings in `TerminalPane.tsx`)
-- Tests: 1146 passed, 14 failed (all in `chat-view.test.tsx` due to the inline approval changes)
+- **Typecheck** (`tsc -b && tsc -p tsconfig.tools.json`): clean.
+- **Lint** (`biome check .`): 0 errors, 8 warnings, 4 infos. The warnings are pre-existing complexity/literal-keys style infos on `konsole-importer.ts` (string-literal key style) and harness complexity warnings carried from earlier stages; no new errors.
+- **Tests** (`vitest run`): **1160 tests in 49 files, all passing** (baseline before 2g was 1144 tests in 48 files; +16 tests: 10 Konsole importer + 6 new settings-store round-trip tests).
 
-The test failures are expected and are being fixed in the current work session.
+Full tail of the run:
+
+```
+$ pnpm run typecheck && pnpm run lint && pnpm run test
+$ tsc -b && tsc -p tsconfig.tools.json
+$ biome check .
+Checked 200 files in 67ms. No fixes applied.
+Found 8 warnings.
+Found 4 infos.
+$ vitest run
+ ✓ ... (49 test files)
+ Test Files  49 passed (49)
+      Tests  1160 passed (1160)
+   Start at  03:37:40
+   Duration  2.65s
+```
+
+Exit code: 0.
 
 ## Done When
 
