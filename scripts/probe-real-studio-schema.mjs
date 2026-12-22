@@ -37,19 +37,23 @@ const terminalParameters = {
     },
     terminalId: {
       type: 'string',
-      description: 'Terminal id. REQUIRED for run, read, send_input, interrupt, close. Not used by open or list.',
+      description:
+        'Terminal id. REQUIRED for run, read, send_input, interrupt, close. Not used by open or list.',
     },
     command: {
       type: 'string',
-      description: 'The command text to run. REQUIRED for run. Exactly the bytes written to the shell.',
+      description:
+        'The command text to run. REQUIRED for run. Exactly the bytes written to the shell.',
     },
     timeoutMs: {
       type: 'number',
-      description: 'How long run waits in milliseconds (clamped 1000-600000, default 30000). Optional, run only.',
+      description:
+        'How long run waits in milliseconds (clamped 1000-600000, default 30000). Optional, run only.',
     },
     cursor: {
       type: 'number',
-      description: 'Read output produced after this cursor; 0 or omitted means everything held. Optional, read only.',
+      description:
+        'Read output produced after this cursor; 0 or omitted means everything held. Optional, read only.',
     },
     text: {
       type: 'string',

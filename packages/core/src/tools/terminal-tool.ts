@@ -77,7 +77,9 @@ export const terminalAdvertisedSchema = z.object({
   terminalId: z
     .string()
     .optional()
-    .describe('Terminal id. REQUIRED for run, read, send_input, interrupt, close. Not used by open or list.'),
+    .describe(
+      'Terminal id. REQUIRED for run, read, send_input, interrupt, close. Not used by open or list.',
+    ),
   command: z
     .string()
     .optional()
@@ -91,7 +93,9 @@ export const terminalAdvertisedSchema = z.object({
   cursor: z
     .number()
     .optional()
-    .describe('Read output produced after this cursor; 0 or omitted means everything held. Optional, read only.'),
+    .describe(
+      'Read output produced after this cursor; 0 or omitted means everything held. Optional, read only.',
+    ),
   text: z
     .string()
     .optional()

@@ -172,7 +172,8 @@ const DEV_SCENARIO_PORT = Number(process.env.KLEIO_DEV_TOOLS_PORT ?? 0);
 function startDevScenarioEndpoint(): void {
   // Fail closed: no port, no listener. The gate in the service is the second
   // lock — both must be open before a single event can be emitted.
-  if (!Number.isInteger(DEV_SCENARIO_PORT) || DEV_SCENARIO_PORT <= 0 || DEV_SCENARIO_PORT > 65535) return;
+  if (!Number.isInteger(DEV_SCENARIO_PORT) || DEV_SCENARIO_PORT <= 0 || DEV_SCENARIO_PORT > 65535)
+    return;
   void import('node:http').then(({ createServer }) => {
     const server = createServer((request, response) => {
       if (request.method !== 'POST' || request.url !== '/dev-approval-scenario') {

@@ -5,6 +5,7 @@ import { z } from 'zod';
 // zod's jitless config, and it is how the desktop app consumes the package.
 import {
   APPROVAL_TIMEOUT_DEFAULT_SECONDS,
+  turnFinishedEventSchema,
   APPROVAL_TIMEOUT_MAX_SECONDS,
   APPROVAL_TIMEOUT_MIN_SECONDS,
   BROAD_PREFIXES,
@@ -483,6 +484,18 @@ describe('events', () => {
         reason: 'done',
       }).type,
     ).toBe('turn-finished');
+    // Stage 2e item 3: the brake's turn-finished carries its reason and the
+    // visible notice (the event is a normal stop-with-notice, not an error).
+    const brakeFinish = turnFinishedEventSchema.parse({
+      ...base,
+      seq: 5,
+      type: 'turn-finished',
+      messageId: 'm',
+      reason: 'invalid-arguments-brake',
+      notice: 'Stopped after 3 consecutive invalid tool arguments.',
+    });
+    expect(brakeFinish.reason).toBe('invalid-arguments-brake');
+    expect(brakeFinish.notice).toBe('Stopped after 3 consecutive invalid tool arguments.');
     expect(
       coreEventSchema.parse({
         ...base,

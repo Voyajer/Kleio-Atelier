@@ -56,7 +56,9 @@ describe('the dev tools gate', () => {
   it('is off for every KLEIO_DEV_TOOLS value other than the exact "1"', () => {
     // No inference: "true", "yes", "on", "0", "2", "" and whitespace are all off.
     for (const value of ['true', 'TRUE', 'yes', 'on', '0', '2', '', ' 1', '1 ']) {
-      expect(isDevToolsEnabled({ KLEIO_DEV_TOOLS: value, KLEIO_DEV_TOOLS_PORT: '9333' })).toBe(false);
+      expect(isDevToolsEnabled({ KLEIO_DEV_TOOLS: value, KLEIO_DEV_TOOLS_PORT: '9333' })).toBe(
+        false,
+      );
     }
   });
 
@@ -153,11 +155,7 @@ describe('the service gate', () => {
   }
 
   it('refuses and emits nothing when either variable is unset', async () => {
-    const cases = [
-      {},
-      { KLEIO_DEV_TOOLS: '1' },
-      { KLEIO_DEV_TOOLS_PORT: '9333' },
-    ];
+    const cases = [{}, { KLEIO_DEV_TOOLS: '1' }, { KLEIO_DEV_TOOLS_PORT: '9333' }];
 
     for (const env of cases) {
       const { service, events } = serviceWith(env);
@@ -171,7 +169,10 @@ describe('the service gate', () => {
   });
 
   it('refuses for a value that is not exactly "1" or a valid port', async () => {
-    const { service, events } = serviceWith({ KLEIO_DEV_TOOLS: 'true', KLEIO_DEV_TOOLS_PORT: '9333' });
+    const { service, events } = serviceWith({
+      KLEIO_DEV_TOOLS: 'true',
+      KLEIO_DEV_TOOLS_PORT: '9333',
+    });
     const result = await service.runDevApprovalScenario('chat-1');
     expect(result.ok).toBe(false);
     expect(events).toEqual([]);

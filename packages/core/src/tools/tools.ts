@@ -329,11 +329,7 @@ function advertisedParameters(tool: ToolDefinition): Record<string, unknown> {
  *  - a single-object tool keeps zod's own issue messages, which already name
  *    the fields that failed.
  */
-function invalidArgumentsText(
-  tool: ToolDefinition,
-  value: unknown,
-  issues: string,
-): string {
+function invalidArgumentsText(tool: ToolDefinition, value: unknown, issues: string): string {
   const head = `Invalid arguments for "${tool.name}"`;
   // The empty-object case, whatever the tool: the model sent nothing.
   const isEmptyObject =
@@ -489,7 +485,7 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
           output: `Invalid arguments for "${call.name}": the arguments text is not valid JSON. Raw text: ${parsedArgs.raw}`,
         };
       }
-      
+
       const validated = tool.input.safeParse(parsedArgs.value);
       if (!validated.success) {
         const issues = validated.error.issues.map((issue) => issue.message).join('; ');

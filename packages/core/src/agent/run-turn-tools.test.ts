@@ -16,7 +16,7 @@ import {
 } from '../tools/tools.js';
 import { NOTE_MARKER_LINE } from '../tools/note-marker.js';
 import { isUntrustedEnvelope } from '../tools/envelope.js';
-import { runTurn } from './run-turn.js';
+import { BRAKE_SKIPPED_TEXT, INVALID_ARGS_BRAKE_NOTICE, runTurn } from './run-turn.js';
 import type { StreamUsage } from '../model/client.js';
 
 /**
@@ -171,7 +171,7 @@ describe('tool calls are part of the conversation (stage 2b fix 1)', () => {
     registry: ReturnType<typeof createToolRegistry>;
     history?: History;
     signal?: AbortSignal;
-  }): Promise<'done' | 'stopped' | 'error' | 'step-limit'> {
+  }): Promise<'done' | 'stopped' | 'error' | 'step-limit' | 'invalid-arguments-brake'> {
     return runTurn({
       client: options.client,
       history: options.history ?? createInMemoryHistory([{ role: 'user', content: 'go' }]),
@@ -1666,9 +1666,10 @@ describe('tool-call events (stage 2b item 5)', () => {
    * exactly as they do in production (the agent-service connects them the
    * same way). `decision` is what the test answers a pending request with.
    */
-  async function turnWithApproval(
-    decision: 'approve' | 'deny',
-  ): Promise<{ events: CoreEvent[]; result: 'done' | 'stopped' | 'error' | 'step-limit' }> {
+  async function turnWithApproval(decision: 'approve' | 'deny'): Promise<{
+    events: CoreEvent[];
+    result: 'done' | 'stopped' | 'error' | 'step-limit' | 'invalid-arguments-brake';
+  }> {
     const { events, sink } = collector();
     const approvals = createApprovals({
       // The registry's payloads are exactly what the sink emits (identity and
@@ -1814,6 +1815,187 @@ describe('tool-call events (stage 2b item 5)', () => {
     const finished = events.find((event) => event.type === 'tool-call-finished');
     if (finished?.type !== 'tool-call-finished') throw new Error('unreachable');
     expect(finished.status).toBe('invalid-arguments');
+  });
+});
+
+/**
+ * Stage 2e item 3: the repeated-invalid-arguments brake. A model that keeps
+ * sending invalid arguments for the SAME tool across steps is stuck; after
+ * THREE consecutive invalid-arguments results for one tool in one turn the
+ * turn ends as a normal stop-with-notice — never an error event, never a
+ * bad-request code. The count lives across steps (one brake per turn) and a
+ * success resets it. Every call in the assistant tool_calls message gets a
+ * result (the brake's own text for the unreached ones), and the phase is
+ * recorded so no tool_call id is orphaned in the history.
+ */
+describe('the repeated-invalid-arguments brake (stage 2e item 3)', () => {
+  /** Three model steps, each asking for ONE malformed-arguments echo call. */
+  function threeInvalidSteps(): ReturnType<typeof createFakeModel> {
+    return createFakeModel({
+      steps: [
+        {
+          toolCalls: [{ id: 'c1', name: 'echo', arguments: '{not json', malformedArguments: true }],
+        },
+        {
+          toolCalls: [
+            { id: 'c2', name: 'echo', arguments: '{also not json', malformedArguments: true },
+          ],
+        },
+        {
+          toolCalls: [
+            { id: 'c3', name: 'echo', arguments: '{still not json', malformedArguments: true },
+          ],
+        },
+        { textChunks: ['Never reached.'] },
+      ],
+    });
+  }
+
+  it('three consecutive invalid-arguments calls across steps end the turn with the brake notice', async () => {
+    const { registry, approvals } = registryFor([echoTool()]);
+    const client = threeInvalidSteps();
+    const history = createInMemoryHistory([{ role: 'user', content: 'go' }]);
+    const { events, sink } = collector();
+    const result = await runTurn({
+      client,
+      history,
+      model: 'fake-model',
+      tools: registry,
+      ...base,
+      sink,
+      signal: new AbortController().signal,
+    });
+
+    // The turn ended as the brake, NOT as an error.
+    expect(result).toBe('invalid-arguments-brake');
+    // No error event at all: a stuck model is a notice, not a failure.
+    expect(events.filter((event) => event.type === 'error')).toHaveLength(0);
+    // No approval was ever asked (validation failed before the approval wait).
+    expect(approvals.pending()).toHaveLength(0);
+
+    // turn-finished carries the brake reason AND the visible notice.
+    const finished = events.find((event) => event.type === 'turn-finished');
+    if (finished?.type !== 'turn-finished') throw new Error('unreachable');
+    expect(finished.reason).toBe('invalid-arguments-brake');
+    expect(finished.notice).toBe(INVALID_ARGS_BRAKE_NOTICE);
+
+    // The fourth model call never happens: the script ran out exactly at the
+    // brake (3 tool-call steps + 1 text step that was never reached).
+    expect(client.requests).toHaveLength(3);
+  });
+
+  it('a success in between resets the count: invalid, ok, invalid, invalid ends done', async () => {
+    // Step 2 answers VALID arguments, so its success resets the count: the
+    // turn keeps going and finishes normally instead of tripping the brake.
+    const client = createFakeModel({
+      steps: [
+        {
+          toolCalls: [{ id: 'c1', name: 'echo', arguments: '{not json', malformedArguments: true }],
+        },
+        { toolCalls: [{ id: 'c2', name: 'echo', arguments: '{"text":"ok"}' }] },
+        {
+          toolCalls: [{ id: 'c3', name: 'echo', arguments: '{not json', malformedArguments: true }],
+        },
+        {
+          toolCalls: [{ id: 'c4', name: 'echo', arguments: '{not json', malformedArguments: true }],
+        },
+        { textChunks: ['Done.'] },
+      ],
+    });
+    const { events, sink } = collector();
+    // The valid call asks for approval (stage-2 default trust), so this uses
+    // the auto-approving registry — the same wiring `turnWithApproval` uses —
+    // and answers every pending request as it appears.
+    const approvals = createApprovals({
+      emit: () => undefined,
+      agentId: 'main',
+      scheduleTimer: () => undefined,
+      cancelTimer: () => undefined,
+      minTimeoutMs: 1,
+    });
+    const registry = createToolRegistry({
+      tools: [echoTool()],
+      approvals,
+      chatId: 'chat-1',
+      agentId: 'main',
+      timeoutMs: 2000,
+    });
+    const running = runTurn({
+      client,
+      history: createInMemoryHistory([{ role: 'user', content: 'go' }]),
+      model: 'fake-model',
+      tools: registry,
+      ...base,
+      sink,
+      signal: new AbortController().signal,
+    });
+    // Answer every pending approval (the one valid call) as it appears.
+    for (let i = 0; i < 10; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      for (const request of approvals.pending()) {
+        approvals.answer(request.requestId, 'user', 'approve');
+      }
+    }
+    const result = await running;
+
+    expect(result).toBe('done');
+    const finished = events.find((event) => event.type === 'turn-finished');
+    if (finished?.type !== 'turn-finished') throw new Error('unreachable');
+    expect(finished.reason).toBe('done');
+    // A normal ending carries NO notice — the brake stayed quiet.
+    expect(finished.notice).toBeUndefined();
+    expect(events.filter((event) => event.type === 'error')).toHaveLength(0);
+  });
+
+  it('no orphaned tool_call ids: every call in the assistant message has exactly one result', async () => {
+    const { registry } = registryFor([echoTool()]);
+    const client = threeInvalidSteps();
+    const history = createInMemoryHistory([{ role: 'user', content: 'go' }]);
+    const { sink } = collector();
+    const result = await runTurn({
+      client,
+      history,
+      model: 'fake-model',
+      tools: registry,
+      ...base,
+      sink,
+      signal: new AbortController().signal,
+    });
+    expect(result).toBe('invalid-arguments-brake');
+
+    const messages = history.snapshot();
+    // The three assistant tool_calls messages (one per step, empty content —
+    // the recorded phase is the wire's truth) plus no trailing reply: the
+    // brake's turn ends like a stop, and the step text rides the tool_calls
+    // message (toolPhaseRan), so nothing extra is appended.
+    const toolCallMessages = messages.filter(
+      (message) => message.role === 'assistant' && message.tool_calls !== undefined,
+    );
+    expect(toolCallMessages).toHaveLength(3);
+    const toolMessages = messages.filter((message) => message.role === 'tool');
+
+    // Every id the assistant messages asked for has exactly ONE role:"tool"
+    // message, and every tool message's id was asked for (nothing invented).
+    const askedIds = toolCallMessages.flatMap((message) =>
+      (message.tool_calls ?? []).map((call) => call.id),
+    );
+    const resultIds = toolMessages.map((message) => message.tool_call_id);
+    expect(resultIds.sort()).toEqual([...askedIds].sort());
+    expect(new Set(resultIds).size).toBe(resultIds.length);
+
+    // The brake's skipped text is what the never-reached calls carry (the
+    // third call's OWN invalid-arguments result is its registry text).
+    const brakeTexts = toolMessages.filter((message) => message.content === BRAKE_SKIPPED_TEXT);
+    expect(brakeTexts).toHaveLength(0);
+    // The third step's call got its invalid-arguments result, recorded.
+    const invalidTexts = toolMessages.filter((message) =>
+      message.content.includes('not valid JSON'),
+    );
+    expect(invalidTexts).toHaveLength(3);
+
+    // The phase is RECORDED in the history (the next turn sees it), and no
+    // trailing assistant reply was appended after the brake.
+    expect(messages[messages.length - 1]?.role).toBe('tool');
   });
 });
 

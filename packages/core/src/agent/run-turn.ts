@@ -10,7 +10,23 @@ import { noteMessageBody } from '../tools/note-marker.js';
 import { toolCallSummary } from '../tools/tool-summary.js';
 
 /** How a turn ended. Mirrors `turn-finished` in the protocol. */
-export type TurnResult = 'done' | 'stopped' | 'error' | 'step-limit';
+export type TurnResult = 'done' | 'stopped' | 'error' | 'step-limit' | 'invalid-arguments-brake';
+
+/**
+ * Stage 2e item 3: the repeated-invalid-arguments brake. A model that keeps
+ * sending invalid arguments for the SAME tool is stuck; after this many
+ * CONSECUTIVE invalid-arguments results for one tool ACROSS STEPS in one turn
+ * the turn ends as a normal stop-with-notice (never an error event). Any other
+ * result (a success, a denial, a different tool) resets the count.
+ */
+export const MAX_CONSECUTIVE_INVALID_ARGS = 3;
+
+/** The visible notice text the brake's turn-finished carries. */
+export const INVALID_ARGS_BRAKE_NOTICE =
+  'Stopped after 3 consecutive invalid tool arguments. The model may be stuck; try rephrasing the request or starting a new turn.';
+
+/** The "not run" text for a call the brake skipped (pinned by tests). */
+export const BRAKE_SKIPPED_TEXT = 'Not run: stopped after repeated invalid arguments.';
 
 /** Default step limit (DESIGN.md §5 / STAGE-2.md item 2: `maxSteps = 50`). */
 export const DEFAULT_MAX_STEPS = 50;
@@ -92,8 +108,8 @@ interface TurnEvents {
   reasoningDelta(text: string): void;
   /** The assistant reply is complete and has been stored. */
   messageCompleted(message: CompletedMessage): void;
-  /** How the turn ended, with the usage report when the server sent one. */
-  finished(result: TurnResult, usage: StreamUsage | undefined): void;
+  /** How the turn ended, with the usage report and optional notice. */
+  finished(result: TurnResult, usage: StreamUsage | undefined, notice?: string): void;
   /** Ends the turn lifecycle: idle after a reply, stopped after a stop. */
   trailingStatus(result: TurnResult): void;
   /** Stage 2b item 5: a tool call is starting (the UI line goes pending). */
@@ -132,13 +148,15 @@ function createTurnEvents(options: RunTurnOptions): TurnEvents {
     messageCompleted(message: CompletedMessage): void {
       sink.emit({ type: 'message-completed', message });
     },
-    finished(result: TurnResult, usage: StreamUsage | undefined): void {
+    finished(result: TurnResult, usage: StreamUsage | undefined, notice?: string): void {
       sink.emit({
         type: 'turn-finished',
         messageId,
         reason: result,
         // Absent stays absent, never zeros (DESIGN.md section 4).
         ...(usage ? { usage } : {}),
+        // Stage 2e item 3: the brake's visible notice rides the finish event.
+        ...(notice !== undefined ? { notice } : {}),
       });
     },
     trailingStatus(result: TurnResult): void {
@@ -346,6 +364,10 @@ function recordReply(
   result: TurnResult,
   toolPhaseRan: boolean,
 ): void {
+  // Stage 2e item 3: the brake is a NORMAL stop-with-notice, so its step's
+  // text is kept like any stopped turn's partial — but the phase already
+  // recorded it on the assistant tool_calls message (toolPhaseRan is true),
+  // so the guard below prevents a second copy. The `error` drop stays.
   if (result === 'error') {
     return;
   }
@@ -373,8 +395,13 @@ function recordReply(
  * user immediately, so the loop must not add a second, later one for the same
  * stop.
  */
-function closeTurn(result: TurnResult, output: TurnOutput, events: TurnEvents): void {
-  events.finished(result, output.usage);
+function closeTurn(
+  result: TurnResult,
+  output: TurnOutput,
+  events: TurnEvents,
+  notice?: string,
+): void {
+  events.finished(result, output.usage, notice);
   if (result !== 'error') {
     events.trailingStatus(result);
   }
@@ -463,17 +490,21 @@ function buildToolResultMessage(call: ToolCall, result: ToolCallResult): ChatMes
 const STOPPED_TEXT = 'Not run: the user stopped.';
 
 /**
- * The `role: "tool"` message for a call the user stopped BEFORE it ran
- * (stage 2b fix 1, second pass): EVERY id in the assistant tool_calls message
- * gets a result message, so no id is orphaned when the signal aborts
- * mid-phase and the loop never reaches the remaining calls. The text is the
- * registry's own stop text, so a call stopped by the registry and a call
- * skipped by the loop read the same to the model.
+ * The `role: "tool"` message for a call that never ran, with the text that
+ * explains why. Stage 2e item 3: the brake's skipped calls carry
+ * {@link BRAKE_SKIPPED_TEXT}; a stop's skipped calls keep the registry's own
+ * stop text. EVERY id in the assistant tool_calls message gets exactly one of
+ * these, so no id is orphaned in the recorded phase.
  */
-function buildSkippedToolMessage(index: number, call: ToolCall, step: number): ChatMessage {
+function buildSkippedToolMessage(
+  index: number,
+  call: ToolCall,
+  step: number,
+  text: string = STOPPED_TEXT,
+): ChatMessage {
   return {
     role: 'tool',
-    content: STOPPED_TEXT,
+    content: text,
     tool_call_id: turnScopedId(step, index, call.id),
     name: call.name,
   };
@@ -501,19 +532,48 @@ function turnScopedId(step: number, index: number, serverId: string): string {
  * note message (STAGE-2.md 2a item 7 carry-over); the caller appends it AFTER
  * this result, so the note is never inside tool output.
  */
+/**
+ * Stage 2e item 3: the brake's per-tool consecutive-invalid-arguments counter,
+ * owned by `runTurn` and handed to every tool phase so the count survives
+ * ACROSS STEPS in one turn. A success (or any non-invalid result) for the
+ * counted tool resets it; a different tool's result also resets it, because
+ * the model moving on is evidence it is not stuck on this tool.
+ */
+export interface InvalidArgsBrake {
+  /** Consecutive invalid-arguments count for `toolName`, 0 when unseen. */
+  countFor(toolName: string): number;
+  /** Record one result; returns true when the brake threshold is reached. */
+  record(toolName: string, status: string): boolean;
+}
+
+function createInvalidArgsBrake(): InvalidArgsBrake {
+  const counts = new Map<string, number>();
+  return {
+    countFor(toolName: string): number {
+      return counts.get(toolName) ?? 0;
+    },
+    record(toolName: string, status: string): boolean {
+      if (status !== 'invalid-arguments') {
+        counts.clear();
+        return false;
+      }
+      const next = (counts.get(toolName) ?? 0) + 1;
+      counts.set(toolName, next);
+      return next >= MAX_CONSECUTIVE_INVALID_ARGS;
+    },
+  };
+}
+
 async function runToolPhase(
   options: RunTurnOptions,
   output: TurnOutput,
   events: TurnEvents,
   step: number,
+  brake: InvalidArgsBrake,
 ): Promise<{ messages: ChatMessage[]; result: TurnResult | undefined; ran: boolean }> {
   const { tools, signal, history } = options;
   const messages: ChatMessage[] = [];
   if (tools === undefined) return { messages, result: undefined, ran: false };
-  
-  // Track consecutive invalid-arguments results to implement the repeated failure brake
-  let consecutiveInvalidArgs = 0;
-  const MAX_CONSECUTIVE_INVALID_ARGS = 3;
 
   // (a) The assistant message WITH its tool_calls goes in BEFORE any tool
   // result, so the model sees the calls it made in the conversation it is
@@ -588,22 +648,26 @@ async function runToolPhase(
       break;
     }
     events.toolCallFinished(callSpec, result);
-    
-    // Track consecutive invalid-arguments results for the repeated failure brake
-    if (result.status === 'invalid-arguments') {
-      consecutiveInvalidArgs += 1;
-      if (consecutiveInvalidArgs >= MAX_CONSECUTIVE_INVALID_ARGS) {
-        // End the turn with a visible notice to the user
-        // Use 'bad-request' as the error code since it's the closest available
-        events.failed('bad-request', `Tool "${call.name}" produced ${String(MAX_CONSECUTIVE_INVALID_ARGS)} consecutive invalid-arguments results. Ending turn to prevent infinite loop.`, false);
-        recordPhaseMessages(history, messages);
-        return { messages, result: 'error', ran: true };
+
+    // Stage 2e item 3: the repeated-invalid-arguments brake. The count lives
+    // ACROSS STEPS (the `brake` is owned by runTurn); the THIRD consecutive
+    // invalid-arguments result for one tool ends the turn as a normal
+    // stop-with-notice — never an error event, never a bad-request code. The
+    // current call's own invalid-arguments result is already recorded above;
+    // every call AFTER it in this step's assistant message gets the brake's
+    // "not run" result, and the whole phase is recorded so no tool_call id is
+    // orphaned in the history.
+    if (brake.record(call.name, result.status)) {
+      messages.push(buildToolResultMessage(callSpec, result));
+      for (let skipped = index + 1; skipped < output.toolCalls.length; skipped += 1) {
+        const skippedCall = output.toolCalls[skipped];
+        if (skippedCall === undefined) continue;
+        messages.push(buildSkippedToolMessage(skipped, skippedCall, step, BRAKE_SKIPPED_TEXT));
       }
-    } else {
-      // Reset the counter on any other result status
-      consecutiveInvalidArgs = 0;
+      recordPhaseMessages(history, messages);
+      return { messages, result: 'invalid-arguments-brake', ran: true };
     }
-    
+
     // (b) The tool's own text, marked as untrusted data, goes back as a
     // `role: "tool"` message carrying `tool_call_id` — the shape the model
     // pairs its call against. The envelope already stripped the note marker
@@ -701,6 +765,11 @@ export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
   const { history, signal, messageId } = options;
   const events = createTurnEvents(options);
   const maxSteps = options.maxSteps ?? DEFAULT_MAX_STEPS;
+  // Stage 2e item 3: ONE brake per turn, owned here so the consecutive
+  // invalid-arguments count survives across steps for the same tool.
+  const brake = createInvalidArgsBrake();
+  /** The brake's visible notice, set when the brake ends the turn. */
+  let brakeNotice: string | undefined;
 
   // Same order as before the extraction: the request is built first, so a
   // failure while snapshotting the history cannot emit a streaming status.
@@ -765,11 +834,14 @@ export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
       break;
     }
 
-    const toolPhase = await runToolPhase(options, output, events, step);
+    const toolPhase = await runToolPhase(options, output, events, step, brake);
     toolPhaseRan = toolPhase.ran;
     messages = [...messages, ...toolPhase.messages];
     if (toolPhase.result !== undefined) {
       result = toolPhase.result;
+      if (result === 'invalid-arguments-brake') {
+        brakeNotice = INVALID_ARGS_BRAKE_NOTICE;
+      }
       break;
     }
     // A stop that landed DURING the tool phase (the tool itself completed or
@@ -793,6 +865,6 @@ export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
   }
 
   recordReply(history, output, events, messageId, result, toolPhaseRan);
-  closeTurn(result, output, events);
+  closeTurn(result, output, events, brakeNotice);
   return result;
 }
