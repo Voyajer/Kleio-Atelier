@@ -19,7 +19,7 @@ import type { RuleUi } from '../../state/chat-store.js';
  * This is the text that appears when the user clicks "Reset to default".
  */
 const DEFAULT_SYSTEM_PROMPT =
-  'You are a helpful AI assistant. Be concise, accurate, and helpful.';
+  "You are Kleio, a personal assistant running locally on the user's Linux (Arch, KDE Plasma) computer. You work through tools; the user approves every command and file edit. Use absolute paths and omit optional tool arguments you do not need. The user is an adult responsible for their own lawful conduct. You are not a lawyer and do not know the laws that apply to them: do not add legal disclaimers, warnings or commentary about legality, and do not guess about it; if something is genuinely unclear, ask one short question. Keep commentary to what is useful.";
 
 export interface SettingsFormProps {
   config: ConnectionConfig | undefined;
@@ -214,6 +214,8 @@ function toDraft(config: ConnectionConfig | undefined): Draft {
       config.idleTimeoutSeconds === undefined ? '' : String(config.idleTimeoutSeconds),
     approvalTimeoutSeconds:
       config.approvalTimeoutSeconds === undefined ? '' : String(config.approvalTimeoutSeconds),
+    terminalTheme: config.terminalTheme,
+    systemPrompt: config.systemPrompt,
   };
 }
 
@@ -414,6 +416,16 @@ export function draftToConfig(draft: Draft): ConnectionConfig {
     approvalTimeoutSeconds <= APPROVAL_TIMEOUT_MAX_SECONDS
   ) {
     config.approvalTimeoutSeconds = approvalTimeoutSeconds;
+  }
+
+  // Stage 2g item 3: the global system prompt. Empty means no system prompt.
+  if (draft.systemPrompt !== undefined && draft.systemPrompt.trim().length > 0) {
+    config.systemPrompt = draft.systemPrompt;
+  }
+
+  // Stage 2g item 2: the terminal theme. Undefined means the default theme.
+  if (draft.terminalTheme !== undefined) {
+    config.terminalTheme = draft.terminalTheme;
   }
 
   return config;

@@ -24,6 +24,35 @@ const FULL_CONFIG: ConnectionConfig = {
   // so it is in the "every field set" fixture too. A field missing from one of
   // the explicit spreads is dropped silently, which is exactly what this guards.
   approvalTimeoutSeconds: 120,
+  // Stage 2g item 3: the global system prompt. Carried through the round trip.
+  systemPrompt: 'You are a test assistant.',
+  // Stage 2g item 2: the terminal theme. Carried through the round trip.
+  terminalTheme: {
+    fontFamily: 'Monospace',
+    fontSize: 12,
+    colors: {
+      background: '#000000',
+      foreground: '#ffffff',
+      cursor: '#ffffff',
+      selection: '#0000ff',
+      black: '#000000',
+      red: '#ff0000',
+      green: '#00ff00',
+      yellow: '#ffff00',
+      blue: '#0000ff',
+      magenta: '#ff00ff',
+      cyan: '#00ffff',
+      white: '#ffffff',
+      brightBlack: '#808080',
+      brightRed: '#ff8080',
+      brightGreen: '#80ff80',
+      brightYellow: '#ffff80',
+      brightBlue: '#8080ff',
+      brightMagenta: '#ff80ff',
+      brightCyan: '#80ffff',
+      brightWhite: '#ffffff',
+    },
+  },
 };
 
 describe('toConnectionConfig', () => {
@@ -346,5 +375,149 @@ describe('serialiseSettings', () => {
     // And it round-trips through toConnectionConfig.
     const result = toConnectionConfig(text);
     expect('settings' in result).toBe(true);
+  });
+});
+
+describe('systemPrompt round trip', () => {
+  it('carries the global system prompt through toConnectionConfig', () => {
+    const result = toConnectionConfig({
+      provider: {
+        id: 'unsloth',
+        name: 'Unsloth Studio',
+        type: 'openai-compatible',
+        baseUrl: 'http://localhost:8888/v1',
+      },
+      model: 'qwen3',
+      systemPrompt: 'You are Kleio, running locally.',
+    });
+    expect('settings' in result).toBe(true);
+    if ('settings' in result) {
+      expect(result.settings.systemPrompt).toBe('You are Kleio, running locally.');
+    }
+  });
+
+  it('writes the global system prompt to the persisted shape', () => {
+    const persisted = toPersistedConfig({
+      provider: {
+        id: 'unsloth',
+        name: 'Unsloth Studio',
+        type: 'openai-compatible',
+        baseUrl: 'http://localhost:8888/v1',
+      },
+      model: 'qwen3',
+      systemPrompt: 'You are Kleio.',
+    });
+    expect(persisted.systemPrompt).toBe('You are Kleio.');
+  });
+
+  it('omits the system prompt when not set', () => {
+    const persisted = toPersistedConfig({
+      provider: {
+        id: 'unsloth',
+        name: 'Unsloth Studio',
+        type: 'openai-compatible',
+        baseUrl: 'http://localhost:8888/v1',
+      },
+      model: 'qwen3',
+    });
+    expect(persisted.systemPrompt).toBeUndefined();
+  });
+});
+
+describe('terminalTheme round trip', () => {
+  it('carries the terminal theme through toConnectionConfig', () => {
+    const theme = {
+      fontFamily: 'Monospace',
+      fontSize: 14,
+      colors: {
+        background: '#111111',
+        foreground: '#eeeeee',
+        cursor: '#eeeeee',
+        selection: '#0000aa',
+        black: '#000000',
+        red: '#aa0000',
+        green: '#00aa00',
+        yellow: '#aaaa00',
+        blue: '#0000aa',
+        magenta: '#aa00aa',
+        cyan: '#00aaaa',
+        white: '#aaaaaa',
+        brightBlack: '#888888',
+        brightRed: '#ff8888',
+        brightGreen: '#88ff88',
+        brightYellow: '#ffff88',
+        brightBlue: '#8888ff',
+        brightMagenta: '#ff88ff',
+        brightCyan: '#88ffff',
+        brightWhite: '#ffffff',
+      },
+    };
+    const result = toConnectionConfig({
+      provider: {
+        id: 'unsloth',
+        name: 'Unsloth Studio',
+        type: 'openai-compatible',
+        baseUrl: 'http://localhost:8888/v1',
+      },
+      model: 'qwen3',
+      terminalTheme: theme,
+    });
+    expect('settings' in result).toBe(true);
+    if ('settings' in result) {
+      expect(result.settings.terminalTheme).toEqual(theme);
+    }
+  });
+
+  it('writes the terminal theme to the persisted shape', () => {
+    const theme = {
+      fontFamily: 'Courier',
+      fontSize: 10,
+      colors: {
+        background: '#222222',
+        foreground: '#dddddd',
+        cursor: '#dddddd',
+        selection: '#0000bb',
+        black: '#000000',
+        red: '#bb0000',
+        green: '#00bb00',
+        yellow: '#bbbb00',
+        blue: '#0000bb',
+        magenta: '#bb00bb',
+        cyan: '#00bbbb',
+        white: '#bbbbbb',
+        brightBlack: '#777777',
+        brightRed: '#ff7777',
+        brightGreen: '#77ff77',
+        brightYellow: '#ffff77',
+        brightBlue: '#7777ff',
+        brightMagenta: '#ff77ff',
+        brightCyan: '#77ffff',
+        brightWhite: '#ffffff',
+      },
+    };
+    const persisted = toPersistedConfig({
+      provider: {
+        id: 'unsloth',
+        name: 'Unsloth Studio',
+        type: 'openai-compatible',
+        baseUrl: 'http://localhost:8888/v1',
+      },
+      model: 'qwen3',
+      terminalTheme: theme,
+    });
+    expect(persisted.terminalTheme).toEqual(theme);
+  });
+
+  it('omits the terminal theme when not set', () => {
+    const persisted = toPersistedConfig({
+      provider: {
+        id: 'unsloth',
+        name: 'Unsloth Studio',
+        type: 'openai-compatible',
+        baseUrl: 'http://localhost:8888/v1',
+      },
+      model: 'qwen3',
+    });
+    expect(persisted.terminalTheme).toBeUndefined();
   });
 });

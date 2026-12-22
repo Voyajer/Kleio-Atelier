@@ -79,6 +79,10 @@ export function loadSettings(filePath: string): SettingsFileResult {
     ...(persisted.approvalTimeoutSeconds !== undefined
       ? { approvalTimeoutSeconds: persisted.approvalTimeoutSeconds }
       : {}),
+    // Stage 2g item 3: the global system prompt. Survives the round trip.
+    ...(persisted.systemPrompt !== undefined ? { systemPrompt: persisted.systemPrompt } : {}),
+    // Stage 2g item 2: the terminal theme. Survives the round trip.
+    ...(persisted.terminalTheme !== undefined ? { terminalTheme: persisted.terminalTheme } : {}),
   };
   return { kind: 'loaded', config };
 }

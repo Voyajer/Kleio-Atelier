@@ -104,6 +104,12 @@ export function toConnectionConfig(raw: unknown): SettingsLoadResult {
       ...(persisted.approvalTimeoutSeconds !== undefined
         ? { approvalTimeoutSeconds: persisted.approvalTimeoutSeconds }
         : {}),
+      // Stage 2g item 3: the global system prompt. Carried through the round trip
+      // so a saved prompt survives startup. Omitted means no system message.
+      ...(persisted.systemPrompt !== undefined ? { systemPrompt: persisted.systemPrompt } : {}),
+      // Stage 2g item 2: the terminal theme. Carried through so a saved theme
+      // (possibly imported from Konsole) survives startup.
+      ...(persisted.terminalTheme !== undefined ? { terminalTheme: persisted.terminalTheme } : {}),
     },
   };
 }
@@ -147,6 +153,14 @@ export function toPersistedConfig(config: ConnectionConfig): PersistedConnection
   }
   if (config.approvalTimeoutSeconds !== undefined) {
     persisted.approvalTimeoutSeconds = config.approvalTimeoutSeconds;
+  }
+  // Stage 2g item 3: the global system prompt. Written only when the user set one.
+  if (config.systemPrompt !== undefined) {
+    persisted.systemPrompt = config.systemPrompt;
+  }
+  // Stage 2g item 2: the terminal theme. Written only when one is set.
+  if (config.terminalTheme !== undefined) {
+    persisted.terminalTheme = config.terminalTheme;
   }
   return persisted;
 }

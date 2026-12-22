@@ -801,6 +801,10 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       history: chat.history,
       model: config.model,
       ...(config.temperature !== undefined ? { temperature: config.temperature } : {}),
+      // Stage 2g item 3: the global system prompt. Sent as the first message of
+      // every request, before anything else, so prefix caching works. Character
+      // prompts (later) add on top; subagents inherit this.
+      ...(config.systemPrompt !== undefined ? { instructions: config.systemPrompt } : {}),
       messageId,
       // The chat's ONE sink, not a fresh emitter: the turn's events and the
       // service's events share a single per-chat counter (item 7).
