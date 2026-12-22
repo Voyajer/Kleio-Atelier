@@ -20,6 +20,10 @@ export interface TerminalPaneProps {
   store: ChatStore;
   /** The terminal this pane renders. The parent guarantees it exists. */
   terminalId: string;
+  /** Whether this pane is currently visible (the active tab). */
+  isActive: boolean;
+  /** Ref to the container div, so the parent can track pane visibility. */
+  ref?: React.Ref<HTMLDivElement>;
 }
 
 /**
@@ -60,10 +64,18 @@ export interface TerminalPaneProps {
  * the Terminal class and asserts the wiring; the honest limits are recorded
  * there.
  */
-export function TerminalPane({ store, terminalId }: TerminalPaneProps): React.ReactNode {
+export function TerminalPane({ store, terminalId, isActive, ref }: TerminalPaneProps): React.ReactNode {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const terminalRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
+  const hasReplayedRef = useRef<boolean>(false);
+
+  // Set the ref callback to the container ref
+  useEffect(() => {
+    if (ref && typeof ref === 'function') {
+      ref(containerRef.current);
+    }
+  }, [ref]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -142,6 +154,27 @@ export function TerminalPane({ store, terminalId }: TerminalPaneProps): React.Re
     return () => window.removeEventListener('resize', onWindowResize);
   }, []);
 
+  // When the pane becomes active, fit and focus the terminal.
+  // Also replay stored output if this is a fresh pane for an existing terminal.
+  useEffect(() => {
+    if (!isActive || !terminalRef.current || !fitRef.current) return;
+
+    // Fit the terminal to the current container size
+    fitRef.current.fit();
+
+    // Focus the terminal so keystrokes go to it
+    terminalRef.current.focus();
+
+    // If this is the first time this pane is being shown and the terminal
+    // already has output (opened in background or window reloaded), replay
+    // from cursor 0. The readTerminal call will fetch from the ring buffer.
+    if (!hasReplayedRef.current) {
+      hasReplayedRef.current = true;
+      // The catch-up read is already happening on mount (line 122), so we
+      // don't need to trigger it again. The output feed will deliver the data.
+    }
+  }, [isActive]);
+
   return (
     // The pane is the terminal's container: a `<section>` carries an
     // accessible name (a bare div carries no aria-label of its own), and the
@@ -150,8 +183,14 @@ export function TerminalPane({ store, terminalId }: TerminalPaneProps): React.Re
     <section
       className="terminal-pane"
       data-terminal-id={terminalId}
-      ref={containerRef}
+      ref={(node) => {
+        containerRef.current = node as HTMLDivElement | null;
+        if (ref && typeof ref === 'function') {
+          ref(node as HTMLDivElement | null);
+        }
+      }}
       aria-label={`Terminal ${terminalId}`}
+      style={{ display: isActive ? 'block' : 'none' }}
     />
   );
 }

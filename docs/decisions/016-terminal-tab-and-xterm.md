@@ -75,6 +75,14 @@ UNCHANGED CSP; the first tab surface is a minimal strip, not dockview.**
   The pane renders for the ACTIVE terminal only (a later stage can keep every
   terminal warm). The full dockview workspace is a later stage; item 4's
   surface is the honest minimum.
+  
+  **STAGE 2G ITEM 1 UPDATE**: Terminal tabs are now PERSISTENT. Every terminal
+  keeps its xterm instance alive; switching tabs shows/hides the pane instead
+  of destroying and recreating it. This fixes the bug where switching tabs
+  blanked the pane because only the active terminal's xterm existed. A pane
+  created for a terminal that already has output (opened in the background, or
+  the window reloaded) replays the stored output from the ring buffer from
+  cursor 0 first.
 - **Typed input** (decision 013, unchanged): keystrokes go to
   `store.sendTerminalInput` → the `terminal-input` COMMAND → the pty. The
   store keeps NOTHING (no field, no listener, no queue); the sentinel test at

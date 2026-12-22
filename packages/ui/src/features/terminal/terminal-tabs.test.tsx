@@ -37,6 +37,7 @@ vi.mock('@xterm/xterm', () => {
     clear(): void {
       clearCalls.push(1);
     }
+    focus(): void {}
     dispose(): void {}
     onData(listener: (data: string) => void): { dispose(): void } {
       dataListeners.push(listener);
