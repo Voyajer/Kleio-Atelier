@@ -78,6 +78,16 @@ export interface PendingApproval {
   exactAction: string;
   justification?: string;
   /**
+   * Stage 2g item 3: the call id of the tool call this approval belongs to,
+   * carried from `tools.run` (which knows the call id) onto the request and
+   * emitted with it, so the UI can render the approval card INLINE at the
+   * tool line's transcript position. Absent means the approval is not tied to
+   * a tool call (the dev scenario, or a sender that predates the field) and
+   * the card falls back to the banner area above the composer. Pure display
+   * data: it never decides anything.
+   */
+  callId?: string;
+  /**
    * Stage 2d item 2 (DESIGN.md §7): the rule the UI offers when the user
    * clicks "Always" on this request — the tool's suggestion, carried from
    * `tools.run` through the request. `undefined` means no rule is offered
@@ -212,6 +222,12 @@ export interface Approvals {
     summary: string;
     exactAction: string;
     justification?: string;
+    /**
+     * Stage 2g item 3: the call id of the tool call this approval belongs to,
+     * so the UI can render the approval card INLINE at the tool line's
+     * transcript position. Carried onto the request and emitted with it.
+     */
+    callId?: string;
     /**
      * Stage 2d item 2 (DESIGN.md §7): the rule the UI offers when the user
      * clicks "Always" on this request. Carried from the tool's suggestion
@@ -352,6 +368,9 @@ export function createApprovals(options: ApprovalsOptions): Approvals {
       summary: request.summary,
       exactAction: request.exactAction,
       ...(request.justification !== undefined ? { justification: request.justification } : {}),
+      // Stage 2g item 3: the tool call's id rides the request so the UI can
+      // anchor the approval card to the tool line inline. Absent stays absent.
+      ...(request.callId !== undefined ? { callId: request.callId } : {}),
       expiresAt: request.expiresAt,
       // Stage 2a gap fix: convey the core-owned pause state so the UI can
       // render it. The core re-emits this event on pause/resume, so the UI
@@ -535,6 +554,9 @@ export function createApprovals(options: ApprovalsOptions): Approvals {
           summary: input.summary,
           exactAction: input.exactAction,
           ...(input.justification !== undefined ? { justification: input.justification } : {}),
+          // Stage 2g item 3: the tool call's id, carried from tools.run onto
+          // the request so the emitted event (and the UI's inline card) sees it.
+          ...(input.callId !== undefined ? { callId: input.callId } : {}),
           // Stage 2d item 2: the tool's rule suggestion, carried onto the
           // request so the event (and the UI's "Always" button) see it.
           ...(input.ruleSuggestion !== undefined ? { ruleSuggestion: input.ruleSuggestion } : {}),

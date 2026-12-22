@@ -209,8 +209,30 @@ export function ChatView({
   const bannerRef = useRef<HTMLDivElement | null>(null);
   const lastCount = useRef(0);
   const lastBannerCount = useRef(0);
+  // Stage 2g item 3: whether the user is at the bottom of the transcript. The
+  // auto-scroll follows the stream ONLY from the bottom — a user reading
+  // backwards must not be yanked down by a new token. Tracked from scroll
+  // events, not from content changes, so a scroll the USER made is respected
+  // and a scroll the COMPONENT made does not flip the flag against itself.
+  const atBottomRef = useRef(true);
+  // Stage 2g item 3: the pill's click target — the first pending approval's
+  // card. Scroll to it only when the user clicks the pill; an approval that
+  // arrives off-screen does NOT move the viewport on its own.
+  const firstApprovalRef = useRef<HTMLDivElement | null>(null);
 
-  // Follow the stream: scroll to the bottom when new content arrives.
+  /** Whether the scroller sits at (or within a few px of) the bottom. */
+  const isAtBottom = (node: HTMLDivElement): boolean =>
+    node.scrollHeight - node.scrollTop - node.clientHeight <= 24;
+
+  const handleScroll = (): void => {
+    const node = scrollRef.current;
+    if (node === null) return;
+    atBottomRef.current = isAtBottom(node);
+  };
+
+  // Follow the stream: scroll to the bottom when new content arrives, but ONLY
+  // while the user is already at the bottom (stage 2g item 3). A user scrolled
+  // up is reading, and pulling them to the bottom would lose their place.
   useEffect(() => {
     const node = scrollRef.current;
     if (!node) return;
@@ -220,25 +242,53 @@ export function ChatView({
     );
     if (total !== lastCount.current) {
       lastCount.current = total;
-      node.scrollTop = node.scrollHeight;
+      if (atBottomRef.current) {
+        node.scrollTop = node.scrollHeight;
+      }
     }
   }, [state.transcript]);
 
-  // Stage 2e item 5: when a new approval banner appears, bring it into view —
-  // the banners now sit above the composer, and a banner that arrives while
-  // the user is scrolled up must not wait to be noticed.
+  // Stage 2g item 3 (REPLACES stage 2e item 5): an approval that appears while
+  // the user is scrolled up does NOT scroll the page. It would be a jump out
+  // of whatever they were reading, and the approval is still visible — the
+  // pill above the composer says how many are waiting and clicking it goes to
+  // the first one. When the user IS at the bottom, the new content's own
+  // auto-scroll above already brought the card into view, so nothing more is
+  // done here: no scrollIntoView, no page jump.
   useEffect(() => {
-    const node = bannerRef.current;
-    if (!node) return;
-    if (state.pendingApprovals.length !== lastBannerCount.current) {
-      lastBannerCount.current = state.pendingApprovals.length;
-      // jsdom has no scrollIntoView; the real browser does. Guarded so the
-      // component never throws in a test environment that lacks it.
-      if (typeof node.scrollIntoView === 'function') {
-        node.scrollIntoView({ block: 'nearest' });
-      }
-    }
+    lastBannerCount.current = state.pendingApprovals.length;
   }, [state.pendingApprovals.length]);
+
+  // Stage 2g item 3: the pill above the composer scrolls to the FIRST waiting
+  // approval's card. The pill is the scroll target's only entry point, so the
+  // ref must land on the card that owns the earliest ANCHORED pending approval
+  // (an approval without a tool-call link has no inline card; its banner sits
+  // above the composer and needs no scrolling). The transcript carries no
+  // pending-approval flag, so the first card is found by scanning the
+  // transcript for the first tool-call entry whose key matches a pending
+  // approval — the same match the inline-card render above uses.
+  const findFirstApprovalIndex = (): number => {
+    for (const approval of state.pendingApprovals) {
+      if (approval.toolCallKey === undefined) continue;
+      const index = state.transcript.findIndex(
+        (entry) => entry.kind === 'tool-call' && String(entry.call.key) === approval.toolCallKey,
+      );
+      if (index >= 0) return index;
+    }
+    return -1;
+  };
+
+  /** The pill's action: scroll to the first waiting approval's card. */
+  const scrollToFirstApproval = (): void => {
+    const node = firstApprovalRef.current;
+    if (node === null) return;
+    // jsdom has no scrollIntoView; the real browser does. Guarded so the
+    // component never throws in a test environment that lacks it.
+    if (typeof node.scrollIntoView === 'function') {
+      node.scrollIntoView({ block: 'center' });
+    }
+    atBottomRef.current = false;
+  };
 
   // Stage 2a gap fix: the UI owns NO countdown timer. The core owns the
   // deadline, the pause state and the expiry behaviour (it defers on its own
@@ -305,13 +355,13 @@ export function ChatView({
           calls of each step, interleaved as they happened. The store keeps one
           ordered list; the view renders it, so the transcript reads as a
           conversation instead of three separate blocks. */}
-      <div className="messages" ref={scrollRef}>
+      <div className="messages" ref={scrollRef} onScroll={handleScroll}>
         {state.transcript.length === 0 && (
           <p className="empty">
             No messages yet. Configure a server in Settings, then say something.
           </p>
         )}
-        {state.transcript.map((entry) =>
+        {state.transcript.map((entry, index) =>
           entry.kind === 'message' ? (
             <MessageBubble key={entry.message.id} message={entry.message} onRetry={onRetry} />
           ) : (
@@ -327,12 +377,22 @@ export function ChatView({
             // a note field, the countdown, and Approve/Deny/Defer/Always buttons.
             // When the approval resolves, the card collapses back to a normal
             // tool line with the note.
+            //
+            // Stage 2g item 3: the FIRST inline approval card gets the ref so the
+            // pill above the composer can scroll to it. The pill itself is always
+            // shown when approvals are pending (see below); this ref is its
+            // scroll target.
             <ToolCallLine
               key={entry.call.key}
               call={entry.call}
               approval={state.pendingApprovals.find(
                 (approval) => approval.toolCallKey === String(entry.call.key),
               )}
+              approvalCardRef={
+                state.pendingApprovals.length > 0 && index === findFirstApprovalIndex()
+                  ? firstApprovalRef
+                  : undefined
+              }
               onAnswerApproval={onAnswerApproval}
               onUpdateApprovalNote={onUpdateApprovalNote}
               onPauseApprovalTimer={onPauseApprovalTimer}
@@ -370,6 +430,25 @@ export function ChatView({
               />
             ))}
         </div>
+      )}
+
+      {/* Stage 2g item 3: the approvals pill. ALWAYS shown while approvals are
+          pending — an honest superset of "only when off-screen": it never
+          duplicates a card that is already visible in a confusing way, and it
+          removes any need for layout-dependent visibility detection. Clicking
+          it scrolls to the first waiting approval's inline card. It steals no
+          focus and moves the viewport on its own. */}
+      {state.pendingApprovals.length > 0 && (
+        <button
+          type="button"
+          className="approvals-pill"
+          data-testid="approvals-pill"
+          onClick={scrollToFirstApproval}
+        >
+          {state.pendingApprovals.length === 1
+            ? '1 approval waiting'
+            : `${String(state.pendingApprovals.length)} approvals waiting`}
+        </button>
       )}
 
       <footer className="composer">

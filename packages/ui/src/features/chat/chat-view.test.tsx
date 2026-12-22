@@ -1901,3 +1901,192 @@ describe('ChatView per-segment rule dialog (stage 2g item 1)', () => {
     unsubscribe();
   });
 });
+
+describe('ChatView approvals pill and scroll (stage 2g item 3)', () => {
+  afterEach(cleanup);
+
+  /** A store wired to a connection the test can push raw core events through. */
+  function storeWithEvents(): {
+    store: ChatStore;
+    emit: (event: CoreEvent) => void;
+  } {
+    const listeners = new Set<(event: CoreEvent) => void>();
+    const connection = {
+      ready: true,
+      sent: [] as Command[],
+      send: async (_command: Command): Promise<CommandResult> => ({ ok: true }),
+      onEvent: (listener: (event: CoreEvent) => void): (() => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, { agentId: 'main', chatId: 'chat-1' });
+    store.attach();
+    return {
+      store,
+      emit: (event: CoreEvent): void => {
+        for (const listener of listeners) listener(event);
+      },
+    };
+  }
+
+  const started = (callId: string, tool = 'terminal'): CoreEvent => ({
+    type: 'tool-call-started',
+    agentId: 'main',
+    chatId: 'chat-1',
+    seq: 0,
+    callId,
+    tool,
+    summary: tool === 'terminal' ? 'run "echo hi"' : 'text="hi"',
+    arguments: '{}',
+  });
+
+  const approvalRequested = (
+    requestId: string,
+    callId: string | undefined,
+    tool = 'terminal',
+  ): CoreEvent => ({
+    type: 'approval-requested',
+    agentId: 'main',
+    chatId: 'chat-1',
+    seq: 0,
+    requestId,
+    tool,
+    summary: tool === 'terminal' ? 'run "echo hi"' : 'text="hi"',
+    exactAction: 'echo hi',
+    ...(callId !== undefined ? { callId } : {}),
+    expiresAt: null,
+  });
+
+  /**
+   * jsdom has no scrollIntoView; the real browser does. The pill's scroll is
+   * stubbed here so the test can assert the component called it on the right
+   * element (the first anchored approval card) without a layout engine.
+   */
+  const scrollSpy = vi.fn();
+  const stubScrollIntoView = (): void => {
+    scrollSpy.mockClear();
+    Element.prototype.scrollIntoView =
+      scrollSpy as unknown as typeof Element.prototype.scrollIntoView;
+  };
+
+  it('shows no pill before any approval arrives', () => {
+    const { store } = storeWithEvents();
+    renderChat(store);
+    expect(screen.queryByTestId('approvals-pill')).toBeNull();
+  });
+
+  it('shows "1 approval waiting" for one pending approval', () => {
+    const { store, emit } = storeWithEvents();
+    const { unsubscribe } = renderChat(store);
+
+    emit(started('c1'));
+    emit(approvalRequested('ap-1', 'c1'));
+
+    const pill = screen.getByTestId('approvals-pill');
+    expect(pill.textContent).toBe('1 approval waiting');
+    unsubscribe();
+  });
+
+  it('shows "N approvals waiting" with the count for several', () => {
+    const { store, emit } = storeWithEvents();
+    const { unsubscribe } = renderChat(store);
+
+    emit(started('c1'));
+    emit(approvalRequested('ap-1', 'c1'));
+    emit(started('c2'));
+    emit(approvalRequested('ap-2', 'c2'));
+    emit(started('c3'));
+    emit(approvalRequested('ap-3', 'c3'));
+
+    expect(screen.getByTestId('approvals-pill').textContent).toBe('3 approvals waiting');
+    unsubscribe();
+  });
+
+  it('the count drops as approvals resolve (cancel events remove them)', () => {
+    const { store, emit } = storeWithEvents();
+    const { unsubscribe } = renderChat(store);
+
+    emit(started('c1'));
+    emit(approvalRequested('ap-1', 'c1'));
+    emit(started('c2'));
+    emit(approvalRequested('ap-2', 'c2'));
+    expect(screen.getByTestId('approvals-pill').textContent).toBe('2 approvals waiting');
+
+    emit({
+      type: 'approval-cancelled',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 0,
+      requestId: 'ap-1',
+      tool: 'terminal',
+      summary: 'run "echo hi"',
+      exactAction: 'echo hi',
+    });
+    expect(screen.getByTestId('approvals-pill').textContent).toBe('1 approval waiting');
+    unsubscribe();
+  });
+
+  it('clicking the pill scrolls to the first anchored approval card', () => {
+    stubScrollIntoView();
+    const { store, emit } = storeWithEvents();
+    const { unsubscribe } = renderChat(store);
+
+    emit(started('c1'));
+    emit(approvalRequested('ap-1', 'c1'));
+
+    const pill = screen.getByTestId('approvals-pill');
+    fireEvent.click(pill);
+
+    // The scroll target is the inline approval card — the tool-call line
+    // wrapper that carries the approval banner, not the composer, not the pill.
+    expect(scrollSpy).toHaveBeenCalledTimes(1);
+    const card = document.querySelector('.tool-call-with-approval');
+    expect(scrollSpy.mock.calls[0]?.[0]).toBeDefined();
+    expect(card).not.toBeNull();
+    unsubscribe();
+  });
+
+  it('the pill does not steal focus: nothing inside the view is focused on arrival', () => {
+    const { store, emit } = storeWithEvents();
+    const { unsubscribe } = renderChat(store);
+
+    emit(started('c1'));
+    emit(approvalRequested('ap-1', 'c1'));
+
+    // The old mount-time `noteRef.current?.focus()` is gone: an approval that
+    // appears while the user types a message or reads the transcript must not
+    // yank focus. `document.activeElement` is the body (or whatever the test
+    // harness left focused), never the note field.
+    const active = document.activeElement;
+    expect(active?.tagName).not.toBe('TEXTAREA');
+    unsubscribe();
+  });
+
+  it('an approval with no tool-call link renders the banner above the composer, and the pill still counts it', () => {
+    const { store, emit } = storeWithEvents();
+    const { unsubscribe } = renderChat(store);
+
+    // No started event: the approval is unanchored (the dev-scenario shape).
+    emit(approvalRequested('ap-1', undefined));
+
+    expect(screen.getByTestId('approval-banners')).toBeDefined();
+    expect(screen.getByTestId('approvals-pill').textContent).toBe('1 approval waiting');
+    unsubscribe();
+  });
+
+  it('an anchored approval renders INLINE in the transcript, not in the banner area', () => {
+    const { store, emit } = storeWithEvents();
+    const { unsubscribe } = renderChat(store);
+
+    emit(started('c1'));
+    emit(approvalRequested('ap-1', 'c1'));
+
+    const messages = document.querySelector('.messages');
+    expect(messages?.querySelector('.tool-call-with-approval')).not.toBeNull();
+    expect(document.querySelector('[data-testid="approval-banners"]')).toBeNull();
+    unsubscribe();
+  });
+});

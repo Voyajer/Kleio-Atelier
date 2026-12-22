@@ -61,6 +61,13 @@ function truncateNote(note: string, max = 80): string {
 export interface ToolCallLineProps {
   call: ToolCallUi;
   /**
+   * Stage 2g item 3: the pill above the composer scrolls to the FIRST waiting
+   * approval. This ref lands on the inline approval card's wrapper when this
+   * line is that first card, so the pill's scrollIntoView has a target.
+   * Optional: lines that are not the pill's target simply pass nothing.
+   */
+  approvalCardRef?: React.Ref<HTMLDivElement>;
+  /**
    * Stage 2g item 5: if this tool call has a pending approval, render the
    * approval card INLINE at this position instead of the collapsed line.
    * When the approval resolves, the card collapses back to a normal tool line
@@ -91,6 +98,7 @@ export interface ToolCallLineProps {
 export function ToolCallLine({
   call,
   approval,
+  approvalCardRef,
   onAnswerApproval,
   onUpdateApprovalNote,
   onPauseApprovalTimer,
@@ -120,6 +128,7 @@ export function ToolCallLine({
       <div
         className={`tool-call tool-call-${call.status} tool-call-with-approval`}
         data-testid="tool-call-line"
+        ref={approvalCardRef}
       >
         <ApprovalBanner
           approval={approval}

@@ -119,10 +119,12 @@ export function ApprovalBanner({
   // Always/Never, word chips, warnings, and the live coverage line.
   const [segmentDialogOpen, setSegmentDialogOpen] = useState(false);
 
-  // Focus the note field when the banner mounts, so the user can type immediately.
-  useEffect(() => {
-    noteRef.current?.focus();
-  }, []);
+  // Stage 2g item 3 (no focus stealing): the banner does NOT take focus when it
+  // appears. An approval is a question the USER must answer, and yanking focus
+  // out of whatever they were doing (a message being typed, a terminal being
+  // read) is exactly the disruption the inline placement is meant to avoid.
+  // The note field is still reachable by clicking it, and focusing it sends the
+  // pause command like any other focus. The hover pause is unchanged.
 
   // Re-read the clock once a second, ONLY to refresh the derived display. No
   // behaviour hangs off this: the core owns the deadline and defers on its own.

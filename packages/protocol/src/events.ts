@@ -148,6 +148,19 @@ export const approvalRequestedEventSchema = eventBaseSchema.extend({
   exactAction: z.string(),
   /** The agent's claim, labelled as such in the UI. Never read by rules. */
   justification: z.string().optional(),
+  /**
+   * Stage 2g item 3: the call id of the tool call this approval belongs to.
+   * The loop emits `tool-call-started` BEFORE it runs the call, so when the
+   * registry registers the approval request the started event is already on
+   * its way; the UI matches the request to the started event by this id and
+   * renders the approval card INLINE at the tool line's transcript position
+   * (and the "N approvals waiting" pill scrolls to the first such card).
+   * Absent means the approval is not tied to a tool call (the dev scenario,
+   * or a sender that predates the field) and the card falls back to the
+   * banner area above the composer. Pure display data: it never decides
+   * anything.
+   */
+  callId: z.string().optional(),
   /** Expiry as epoch milliseconds, or null when the request never expires. */
   expiresAt: z.number().nullable(),
   /**

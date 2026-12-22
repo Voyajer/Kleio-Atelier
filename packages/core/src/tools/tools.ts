@@ -599,6 +599,12 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
           summary: approval.summary,
           exactAction: approval.exactAction,
           justification: `The agent asked to run "${tool.name}"`,
+          // Stage 2g item 3: the call's id rides on the request so the UI can
+          // anchor the approval card to THIS call's tool line inline. The loop
+          // emitted `tool-call-started` (same id) before running the call, so
+          // the started event is already on its way when the approval is
+          // registered. Absent stays absent (a server that sent no call id).
+          ...(call.id.length > 0 ? { callId: call.id } : {}),
           ...(ruleSuggestion !== undefined ? { ruleSuggestion } : {}),
           ...(segments !== undefined ? { segments } : {}),
         });

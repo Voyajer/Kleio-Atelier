@@ -435,6 +435,42 @@ describe('the approval flow (decision 012)', () => {
     await running;
   });
 
+  it("a run request carries the tool call's id (stage 2g item 3: inline anchoring)", async () => {
+    const { registry, approvals, manager } = setup();
+    const created = manager.create('chat-1', '/work');
+    expect(created.ok).toBe(true);
+    const terminalId = created.ok ? created.value.id : '';
+
+    const running = registry.run(
+      call({ action: 'run', terminalId, command: 'echo hi' }, 'call-42'),
+      new AbortController().signal,
+    );
+    await waitUntil(() => approvals.pending().length > 0);
+    const request = approvals.pending()[0];
+    // The call id travels onto the request so the UI can anchor the approval
+    // card to this call's tool line inline (decision 029).
+    expect(request?.callId).toBe('call-42');
+    answerOldest(approvals, 'deny');
+    await running;
+  });
+
+  it('a run with NO call id sends no callId on the request (the unanchored fallback)', async () => {
+    const { registry, approvals, manager } = setup();
+    const created = manager.create('chat-1', '/work');
+    expect(created.ok).toBe(true);
+    const terminalId = created.ok ? created.value.id : '';
+
+    const running = registry.run(
+      call({ action: 'run', terminalId, command: 'echo hi' }, ''),
+      new AbortController().signal,
+    );
+    await waitUntil(() => approvals.pending().length > 0);
+    const request = approvals.pending()[0];
+    expect(request?.callId).toBeUndefined();
+    answerOldest(approvals, 'deny');
+    await running;
+  });
+
   it('deny → the command does NOT run and the result is the denial text', async () => {
     const { registry, approvals, ptys, manager } = setup();
     const created = manager.create('chat-1', '/work');

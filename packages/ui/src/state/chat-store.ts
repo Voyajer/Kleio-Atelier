@@ -641,6 +641,20 @@ export class ChatStore {
           this.set({ pendingApprovals: updated });
           break;
         }
+        // Stage 2g item 3: anchor the approval to its tool call's line. The
+        // loop emits `tool-call-started` (same callId) BEFORE the call runs,
+        // so the matching line already exists when the approval arrives; the
+        // key is the line's transcript position, the same identity the
+        // transcript render uses. No match (a server that sent no call id, or
+        // the dev scenario) stays unanchored and falls back to the banner
+        // area above the composer. Pure display linkage: it never decides
+        // anything and never resolves the request.
+        const anchoredCall =
+          event.callId !== undefined
+            ? this.state.toolCalls.find(
+                (call) => call.callId === event.callId && call.tool === event.tool,
+              )
+            : undefined;
         const approval: PendingApprovalUi = {
           requestId: event.requestId,
           agentId: event.agentId,
@@ -649,6 +663,7 @@ export class ChatStore {
           summary: event.summary,
           exactAction: event.exactAction,
           ...(event.justification !== undefined ? { justification: event.justification } : {}),
+          ...(anchoredCall !== undefined ? { toolCallKey: String(anchoredCall.key) } : {}),
           expiresAt: event.expiresAt,
           timerPaused: event.timerPaused ?? false,
           deferred: event.deferred ?? false,
