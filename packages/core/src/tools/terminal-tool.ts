@@ -49,21 +49,53 @@ const RUN_TIMEOUT_MAX_MS = 10 * 60_000;
 
 /**
  * The advertised schema: one flat object schema so the model's tool grammar
- * (llama.cpp, OpenAI template) can see the parameter names. Previously this
- * was a discriminated union that produced a top-level `oneOf` with no
- * `type: object` / `properties`, causing the model to emit empty arguments
- * because it couldn't see what parameters were available.
+ * (llama.cpp, OpenAI template) can see the parameter names. The validation
+ * schema below is the discriminated union — the advertised one must be
+ * flattenable to `type: object` / `properties` / `required` (decision 026),
+ * which `z.toJSONSchema` cannot do for a discriminated union (it emits a
+ * top-level `oneOf`), so the two are separate schemas by design.
+ *
+ * The descriptions match validation EXACTLY (decision 026(b)): which fields
+ * each action requires, and what is optional. `cwd` is OPTIONAL for `open`
+ * (it defaults to the chat's working folder) — the first version of this
+ * schema claimed it was required for `open`, which contradicted validation.
  */
 export const terminalAdvertisedSchema = z.object({
-  action: z.enum(['open', 'run', 'read', 'send_input', 'interrupt', 'close', 'list']).describe(
-    'The terminal action to perform',
-  ),
-  cwd: z.string().optional().describe('Working folder (required for open, optional for others)'),
-  terminalId: z.string().optional().describe('Terminal ID (required for run, read, send_input, interrupt, close)'),
-  command: z.string().optional().describe('Command to run (required for run)'),
-  timeoutMs: z.number().optional().describe('Timeout in milliseconds for run action'),
-  cursor: z.number().optional().describe('Cursor position for read action (0 = everything)'),
-  text: z.string().optional().describe('Text to send (required for send_input)'),
+  action: z
+    .enum(['open', 'run', 'read', 'send_input', 'interrupt', 'close', 'list'])
+    .describe(
+      'The action to perform. open: a new terminal. run: run a command and wait for it to finish. ' +
+        'read: new terminal output since a cursor. send_input: write text to a terminal. ' +
+        'interrupt: send Ctrl-C to the foreground job. close: close a terminal. list: list the chat terminals.',
+    ),
+  cwd: z
+    .string()
+    .optional()
+    .describe(
+      'Working folder for the new terminal. Optional: only used by "open", and when omitted the chat working folder is used.',
+    ),
+  terminalId: z
+    .string()
+    .optional()
+    .describe('Terminal id. REQUIRED for run, read, send_input, interrupt, close. Not used by open or list.'),
+  command: z
+    .string()
+    .optional()
+    .describe('The command text to run. REQUIRED for run. Exactly the bytes written to the shell.'),
+  timeoutMs: z
+    .number()
+    .optional()
+    .describe(
+      'How long run waits in milliseconds (clamped 1000-600000, default 30000). Optional, run only.',
+    ),
+  cursor: z
+    .number()
+    .optional()
+    .describe('Read output produced after this cursor; 0 or omitted means everything held. Optional, read only.'),
+  text: z
+    .string()
+    .optional()
+    .describe('The text to write to the terminal. REQUIRED for send_input.'),
 });
 
 /** The input schema: one `action` field plus the fields that action needs. */
@@ -345,6 +377,47 @@ export function createTerminalTool(options: TerminalToolOptions): ToolDefinition
       'Run commands in a persistent bash terminal and manage it: open, run (waits for the command to finish and returns the exit code and output), read output, send input, interrupt, close, list. Every action asks for approval first; the approval shows the exact command that will run. A run whose every sub-command matches an Always rule runs without asking, and the result says which rule covered it.',
     input: terminalInputSchema,
     advertisedSchema: terminalAdvertisedSchema,
+    // Decision 026(c): the per-action usage table the invalid-arguments
+    // error lists. The required fields and examples MUST match
+    // `terminalInputSchema` — pinned by a test in tools.test.ts that runs
+    // every example through the validation schema.
+    actionUsage: [
+      {
+        action: 'open',
+        requiredFields: [],
+        example: '{"action":"open"}',
+      },
+      {
+        action: 'run',
+        requiredFields: ['terminalId', 'command'],
+        example: '{"action":"run","terminalId":"t1","command":"ls"}',
+      },
+      {
+        action: 'read',
+        requiredFields: ['terminalId'],
+        example: '{"action":"read","terminalId":"t1"}',
+      },
+      {
+        action: 'send_input',
+        requiredFields: ['terminalId', 'text'],
+        example: '{"action":"send_input","terminalId":"t1","text":"y\\n"}',
+      },
+      {
+        action: 'interrupt',
+        requiredFields: ['terminalId'],
+        example: '{"action":"interrupt","terminalId":"t1"}',
+      },
+      {
+        action: 'close',
+        requiredFields: ['terminalId'],
+        example: '{"action":"close","terminalId":"t1"}',
+      },
+      {
+        action: 'list',
+        requiredFields: [],
+        example: '{"action":"list"}',
+      },
+    ],
     // Stage default trust (DESIGN.md addendum "Default trust"): everything
     // asks at first. Explicit, because the registry default is 'always'.
     approval: 'always',

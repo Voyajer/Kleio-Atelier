@@ -109,6 +109,22 @@ export interface RuleSuggestion {
   words: string[];
 }
 
+/**
+ * One action's usage line for a multi-action tool (decision 026(c)): what the
+ * invalid-arguments error lists so a model that sent the wrong (or no)
+ * arguments can correct itself in one more try. The `requiredFields` list and
+ * the `example` MUST match the tool's validation schema — a usage line that
+ * lies is worse than none.
+ */
+export interface ActionUsage {
+  /** The action's discriminator value (the `action` field's literal). */
+  action: string;
+  /** The fields this action REQUIRES, in order. Empty when none are required. */
+  requiredFields: string[];
+  /** A one-line example call, valid JSON, e.g. `{"action":"list"}`. */
+  example: string;
+}
+
 /** One declared tool (DESIGN.md §6's `defineTool` shape). */
 export interface ToolDefinition<I = z.ZodType> {
   /** Unique name the model calls this tool by. */
@@ -127,6 +143,14 @@ export interface ToolDefinition<I = z.ZodType> {
    * both advertising and validation.
    */
   advertisedSchema?: z.ZodType;
+  /**
+   * Optional (decision 026): the per-ACTION usage table for a multi-action
+   * tool, used to build the invalid-arguments error text — one line per
+   * action naming its required fields and a one-line example call. Pure
+   * data; the registry composes the error from it. Absent means a
+   * single-object tool, whose validation errors are already specific.
+   */
+  actionUsage?: ActionUsage[];
   /**
    * Whether the tool requires a user approval before running. Stage 2
    * default trust (DESIGN.md addendum): everything asks at first, so tools
@@ -266,6 +290,78 @@ function parseArguments(call: ToolCall): { ok: true; value: unknown } | { ok: fa
   }
 }
 
+/**
+ * The advertised JSON schema for one tool (decision 026). Two guarantees the
+ * live-testing fix pass pinned, both test-enforced on the production registry:
+ *
+ *  1. top-level `type: "object"` with `properties` and `required` — the shape
+ *     a chat template / llama.cpp tool grammar can enumerate. A discriminated
+ *     union through `z.toJSONSchema` produces a top-level `oneOf` with
+ *     neither, which is exactly why the real model sent `{}` every time;
+ *  2. NO `$schema` key — llama.cpp's grammar rejects the dialect marker and
+ *     the field buys nothing on the wire.
+ *
+ * `tool.advertisedSchema` when present (the flat schema of a multi-action
+ * tool), else `tool.input` (single-object tools already flatten cleanly).
+ */
+function advertisedParameters(tool: ToolDefinition): Record<string, unknown> {
+  const schema = z.toJSONSchema(tool.advertisedSchema ?? tool.input, { io: 'input' }) as Record<
+    string,
+    unknown
+  >;
+  const { $schema: _dropped, ...rest } = schema;
+  void _dropped;
+  return rest;
+}
+
+/**
+ * The invalid-arguments text for a FAILED validation (decision 026(c)).
+ *
+ * The first attempt ended here with a stub ("see tool description for
+ * available actions"), which told the model nothing it could act on. The
+ * real text:
+ *
+ *  - `{}` (or empty arguments) says "no arguments arrived" — the live bug's
+ *    exact symptom, named;
+ *  - a multi-action tool (one with `actionUsage`) lists EVERY valid action
+ *    with its required fields and a one-line example call each, so the model
+ *    can correct itself in one more try without guessing;
+ *  - a single-object tool keeps zod's own issue messages, which already name
+ *    the fields that failed.
+ */
+function invalidArgumentsText(
+  tool: ToolDefinition,
+  value: unknown,
+  issues: string,
+): string {
+  const head = `Invalid arguments for "${tool.name}"`;
+  // The empty-object case, whatever the tool: the model sent nothing.
+  const isEmptyObject =
+    typeof value === 'object' && value !== null && Object.keys(value).length === 0;
+  if (isEmptyObject) {
+    return `${head}: no arguments arrived (received {}).\n${actionUsageText(tool)}`.trimEnd();
+  }
+  if (tool.actionUsage !== undefined && tool.actionUsage.length > 0) {
+    return `${head}: ${issues}. Valid actions for "${tool.name}":\n${actionUsageText(tool)}`;
+  }
+  return `${head}: ${issues}`;
+}
+
+/** One line per action: the action, its required fields, its example call. */
+function actionUsageText(tool: ToolDefinition): string {
+  if (tool.actionUsage === undefined || tool.actionUsage.length === 0) {
+    return 'See the tool description for the valid fields.';
+  }
+  const lines = tool.actionUsage.map((usage) => {
+    const fields =
+      usage.requiredFields.length > 0
+        ? `required: ${usage.requiredFields.join(', ')}`
+        : 'no required fields';
+    return `- action "${usage.action}" (${fields}). Example: ${usage.example}`;
+  });
+  return lines.join('\n');
+}
+
 /** Turn whatever a tool returned into the text that goes to the model. */
 function resultToText(result: ToolRunResult): string {
   return typeof result === 'string' ? result : JSON.stringify(result, null, 2);
@@ -355,7 +451,7 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
       return [...tools.values()].map((tool) => ({
         name: tool.name,
         description: tool.description,
-        parameters: z.toJSONSchema(tool.advertisedSchema ?? tool.input, { io: 'input' }) as Record<string, unknown>,
+        parameters: advertisedParameters(tool),
       }));
     },
 
@@ -398,32 +494,13 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
       if (!validated.success) {
         const issues = validated.error.issues.map((issue) => issue.message).join('; ');
         log(`tools.run: ${call.name} input rejected: ${issues}`);
-        
-        // Build a helpful error message with examples
-        let helpText = `Invalid arguments for "${call.name}": ${issues}`;
-        
-        // If this is a discriminated union error, add helpful context
-        if (issues.includes('Invalid discriminator value')) {
-          helpText += '. Valid actions are: ';
-          if (tool.advertisedSchema) {
-            // Extract enum values from the advertised schema if available
-            helpText += 'see tool description for available actions';
-          } else {
-            helpText += 'see tool description for available actions';
-          }
-          helpText += '. Example: {"action": "list"}';
-        }
-        
-        // Check for empty arguments - this is a common model error
-        const isEmptyObject = typeof parsedArgs.value === 'object' && parsedArgs.value !== null && Object.keys(parsedArgs.value).length === 0;
-        if (isEmptyObject) {
-          helpText = `Invalid arguments for "${call.name}": no arguments received (empty {}). This tool requires arguments. See the tool description for the required fields.`;
-        }
-        
+        // Decision 026(c): the error says what arrived, lists every valid
+        // action with its required fields and a one-line example, so the
+        // model can correct itself in one more try. Tested on the exact text.
         return {
           ...base,
           status: 'invalid-arguments',
-          output: helpText,
+          output: invalidArgumentsText(tool, parsedArgs.value, issues),
         };
       }
 

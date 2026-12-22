@@ -14,6 +14,9 @@ import {
 } from './tools.js';
 import { NOTE_MARKER_LINE, noteMessageBody, stripNoteMarker } from './note-marker.js';
 import { isUntrustedEnvelope, untrustedEnvelope } from './envelope.js';
+import { createTerminalTool, terminalInputSchema } from './terminal-tool.js';
+import { createTerminalManager, type TerminalManager } from '../terminal/manager.js';
+import type { PtyHost } from '../terminal/pty-host.js';
 
 /** A registry with the real approvals path wired, as production does. */
 function setup(
@@ -409,7 +412,212 @@ describe('registry advertisement (DESIGN.md §5: tools wired into the model requ
     const { registry } = setup([echoTool()]);
     expect(registry.definitions().map((tool) => tool.name)).toEqual(['echo']);
   });
+
+  // Decision 026(c): the invalid-arguments texts, EXACT. The live bug's
+  // symptom (`{}` on a multi-action tool) gets "no arguments arrived"; every
+  // other rejection on a multi-action tool lists each action with its required
+  // fields and a one-line example; a single-object tool keeps zod's own text.
+  it('the empty-object error says no arguments arrived and lists every action with examples (decision 026c)', async () => {
+    const { registry } = setup([
+      createTerminalTool({
+        manager: createFakeManager(),
+        schedule: () => ({ cancel: () => undefined }),
+        defaultCwd: '/tmp',
+      }),
+    ]);
+    const result = await registry.run(call('terminal', '{}'), new AbortController().signal);
+    expect(result.status).toBe('invalid-arguments');
+    expect(result.output).toBe(
+      [
+        'Invalid arguments for "terminal": no arguments arrived (received {}).',
+        '- action "open" (no required fields). Example: {"action":"open"}',
+        '- action "run" (required: terminalId, command). Example: {"action":"run","terminalId":"t1","command":"ls"}',
+        '- action "read" (required: terminalId). Example: {"action":"read","terminalId":"t1"}',
+        '- action "send_input" (required: terminalId, text). Example: {"action":"send_input","terminalId":"t1","text":"y\\n"}',
+        '- action "interrupt" (required: terminalId). Example: {"action":"interrupt","terminalId":"t1"}',
+        '- action "close" (required: terminalId). Example: {"action":"close","terminalId":"t1"}',
+        '- action "list" (no required fields). Example: {"action":"list"}',
+      ].join('\n'),
+    );
+  });
+
+  it('a wrong action on a multi-action tool lists the actions and examples (decision 026c)', async () => {
+    const { registry } = setup([
+      createTerminalTool({
+        manager: createFakeManager(),
+        schedule: () => ({ cancel: () => undefined }),
+        defaultCwd: '/tmp',
+      }),
+    ]);
+    const result = await registry.run(
+      call('terminal', '{"action":"frobnicate"}'),
+      new AbortController().signal,
+    );
+    expect(result.status).toBe('invalid-arguments');
+    expect(result.output).toContain('Invalid arguments for "terminal"');
+    expect(result.output).toContain('Valid actions for "terminal":');
+    expect(result.output).toContain(
+      '- action "open" (no required fields). Example: {"action":"open"}',
+    );
+    expect(result.output).toContain(
+      '- action "run" (required: terminalId, command). Example: {"action":"run","terminalId":"t1","command":"ls"}',
+    );
+    expect(result.output).toContain(
+      '- action "list" (no required fields). Example: {"action":"list"}',
+    );
+  });
+
+  it('a missing required field keeps zod text and lists the actions (decision 026c)', async () => {
+    const { registry } = setup([
+      createTerminalTool({
+        manager: createFakeManager(),
+        schedule: () => ({ cancel: () => undefined }),
+        defaultCwd: '/tmp',
+      }),
+    ]);
+    // run without command: validation fails on the missing field.
+    const result = await registry.run(
+      call('terminal', '{"action":"run","terminalId":"t1"}'),
+      new AbortController().signal,
+    );
+    expect(result.status).toBe('invalid-arguments');
+    // Zod 4's discriminated-union message for a missing field.
+    expect(result.output).toContain('Invalid input: expected string, received undefined');
+    expect(result.output).toContain('Valid actions for "terminal":');
+  });
+
+  it('every actionUsage example is a VALID call for the terminal schema (decision 026c)', () => {
+    const tool = createTerminalTool({
+      manager: createFakeManager(),
+      schedule: () => ({ cancel: () => undefined }),
+      defaultCwd: '/tmp',
+    });
+    expect(tool.actionUsage).toBeDefined();
+    for (const usage of tool.actionUsage ?? []) {
+      const parsed = terminalInputSchema.safeParse(JSON.parse(usage.example));
+      expect({ action: usage.action, ok: parsed.success }).toEqual({
+        action: usage.action,
+        ok: true,
+      });
+    }
+  });
+
+  it('a single-object tool keeps its own specific text and no action list (decision 026c)', async () => {
+    const { registry } = setup([echoTool()]);
+    // Empty object on a single-field tool: "no arguments arrived" wins, and
+    // with no actionUsage there is no action list to follow — just the
+    // generic fields pointer on its own line.
+    const empty = await registry.run(call('echo', '{}'), new AbortController().signal);
+    expect(empty.status).toBe('invalid-arguments');
+    expect(empty.output).toBe(
+      [
+        'Invalid arguments for "echo": no arguments arrived (received {}).',
+        'See the tool description for the valid fields.',
+      ].join('\n'),
+    );
+    // A present-but-invalid field: zod's own message, verbatim shape.
+    const wrong = await registry.run(call('echo', '{"text":""}'), new AbortController().signal);
+    expect(wrong.status).toBe('invalid-arguments');
+    expect(wrong.output).toContain('Invalid arguments for "echo"');
+    expect(wrong.output).not.toContain('Valid actions');
+  });
+
+  // Decision 026(a): EVERY advertised schema — across every tool in the
+  // production registry — is a flat object the model's tool grammar can
+  // enumerate: top-level type "object" with "properties" and "required",
+  // and NO "$schema" key. The regression this pins: the discriminated union
+  // through z.toJSONSchema produced a top-level oneOf with neither, and the
+  // real model sent {} every time.
+  it('every advertised schema is a flat object: type, properties, required, no $schema (decision 026a)', () => {
+    const { registry } = setup([
+      echoTool(),
+      createTerminalTool({
+        manager: createFakeManager(),
+        schedule: () => ({ cancel: () => undefined }),
+        defaultCwd: '/tmp',
+      }),
+    ]);
+    const advertised = registry.advertised();
+    expect(advertised.length).toBeGreaterThanOrEqual(2);
+    for (const tool of advertised) {
+      const parameters = tool.parameters;
+      expect({ tool: tool.name, hasType: parameters.type }).toEqual({
+        tool: tool.name,
+        hasType: 'object',
+      });
+      expect(parameters.properties, `${tool.name} must have top-level properties`).toBeDefined();
+      expect(typeof parameters.properties).toBe('object');
+      expect(parameters.required, `${tool.name} must have top-level required`).toBeDefined();
+      expect(Array.isArray(parameters.required), `${tool.name} required must be an array`).toBe(
+        true,
+      );
+      expect(parameters.$schema, `${tool.name} must not carry $schema`).toBeUndefined();
+      expect(JSON.stringify(parameters)).not.toContain('"$schema"');
+      // The flat shape means no top-level combinators the grammar cannot use.
+      expect(parameters.oneOf, `${tool.name} must not use top-level oneOf`).toBeUndefined();
+      expect(parameters.anyOf, `${tool.name} must not use top-level anyOf`).toBeUndefined();
+    }
+    // The terminal tool specifically: the action enum is visible at the top.
+    const terminal = advertised.find((tool) => tool.name === 'terminal');
+    const props = terminal?.parameters.properties as Record<
+      string,
+      { enum?: string[]; description?: string }
+    >;
+    expect(props?.action?.enum).toEqual([
+      'open',
+      'run',
+      'read',
+      'send_input',
+      'interrupt',
+      'close',
+      'list',
+    ]);
+  });
 });
+
+/**
+ * A minimal in-test terminal manager so the advertisement test can build the
+ * REAL production terminal tool (decision 026(a): the test runs on every tool
+ * in the production registry, which means the real terminal tool, not a stub).
+ * Nothing spawns in this test: the pty host rejects a spawn if it is ever
+ * reached.
+ */
+function createFakeManager(): TerminalManager {
+  const host: PtyHost = {
+    spawn() {
+      throw new Error('the advertisement test must never spawn a pty');
+    },
+    write() {
+      return undefined;
+    },
+    resize() {
+      return undefined;
+    },
+    interrupt() {
+      return undefined;
+    },
+    kill() {
+      return undefined;
+    },
+    onData() {
+      return null;
+    },
+    onExit() {
+      return null;
+    },
+    dispose() {
+      return undefined;
+    },
+  };
+  return createTerminalManager({
+    pty: host,
+    dataDir: '/tmp/kleio-advertisement-test',
+    emit: () => undefined,
+    scheduleTimer: () => ({ cancel: () => undefined }),
+    cancelTimer: () => undefined,
+    sinkFor: () => ({ emit: () => undefined }),
+  });
+}
 
 describe('the ruleCheck blocked outcome (stage 2d fix item 1)', () => {
   /** A tool whose rule check reports a blocked call (a Never rule matched). */
