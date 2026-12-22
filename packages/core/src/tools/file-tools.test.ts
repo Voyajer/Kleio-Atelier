@@ -303,14 +303,23 @@ function inner(output: string): string {
   return output.slice(output.indexOf('\n') + 1, output.lastIndexOf('\n'));
 }
 
+/** Read the file through the registry, approving its request (stage 2h item 1: reads ask). */
+async function readApproved(
+  registry: ToolRegistry,
+  approvals: Approvals,
+  args: unknown,
+): Promise<Awaited<ReturnType<ToolRegistry['run']>>> {
+  const running = registry.run(readCall(args), new AbortController().signal);
+  await waitUntil(() => approvals.pending().length > 0);
+  answerOldest(approvals, 'approve');
+  return running;
+}
+
 describe('file_read (stage 2c item 5)', () => {
   it('reads a file and returns its content', async () => {
-    const { registry } = setup({ '/work/a.txt': { content: 'hello\nworld\n' } });
-    // Stage 2g item 9: file_read does NOT ask — it runs straight through.
-    const result = await registry.run(
-      readCall({ path: '/work/a.txt' }),
-      new AbortController().signal,
-    );
+    const { registry, approvals } = setup({ '/work/a.txt': { content: 'hello\nworld\n' } });
+    // Stage 2h item 1: file_read asks — approve the request, then read.
+    const result = await readApproved(registry, approvals, { path: '/work/a.txt' });
     expect(result.status).toBe('ok');
     const parsed: { content: string; totalLines: number } = JSON.parse(inner(result.output));
     // A trailing newline does NOT produce a final empty line: 'hello\nworld\n'
@@ -642,8 +651,14 @@ describe('the changed-on-disk check (item 5)', () => {
   it('the file changed since file_read → file_edit refuses', async () => {
     const { registry, approvals, fs } = setup({ '/work/a.txt': { content: 'hello world\n' } });
     // The agent reads the file first (registering the fingerprint).
-    // Stage 2g item 9: file_read does NOT ask — it runs straight through.
-    await registry.run(readCall({ path: '/work/a.txt' }), new AbortController().signal);
+    // Stage 2h item 1: file_read asks — approve its request, then read.
+    const readPromise = registry.run(
+      readCall({ path: '/work/a.txt' }),
+      new AbortController().signal,
+    );
+    await waitUntil(() => approvals.pending().length > 0);
+    answerOldest(approvals, 'approve');
+    await readPromise;
     // The file changes on disk after the read.
     fs.mutate('/work/a.txt', 'hello world, changed\n');
     // The edit is refused: the file changed since the agent last read it.
@@ -1255,25 +1270,41 @@ describe("history persistence (item 8's rule, applied now)", () => {
   });
 });
 
-describe('the approval flags (decision 017(a), reversed AGAIN in stage 2g item 9)', () => {
-  it('file_read is approval: never (a pure observation) and file_edit is approval: always', () => {
+describe('the approval flags (decision 017(a), restored in stage 2h item 1)', () => {
+  it('file_read is approval: always (reads ask) and file_edit is approval: always', () => {
     const fs = createFakeFs({});
     const tools = createFileTools({ fs: fs.host, backupsDir: '/tmp/x', state: createFileState() });
-    // Stage 2g item 9: a read changes nothing on disk — it does not ask.
-    // The edit changes the file — it always asks (the diff is shown).
-    expect(tools.read.approval).toBe('never');
+    // Stage 2h item 1: the default trust is that anything that touches a file
+    // asks — the read gate the 2g reversal removed is restored. The edit
+    // changes the file — it always asks (the diff is shown).
+    expect(tools.read.approval).toBe('always');
     expect(tools.edit.approval).toBe('always');
   });
 
-  it('stage 2g item 9: file_read runs with NO approval request; file_edit still asks', async () => {
-    const { registry, approvals, fs } = setup({ '/work/a.txt': { content: 'hello\n' } });
-    // The read: straight through, nothing pending.
-    const readResult = await registry.run(
+  it('stage 2h item 1: file_read ASKS — the request names the path, and the file is NOT read until approved; file_edit still asks', async () => {
+    const { registry, approvals, fs, state } = setup({ '/work/a.txt': { content: 'hello\n' } });
+    // The read: it ASKS — a pending request whose exactAction is the path.
+    const readPromise = registry.run(
       readCall({ path: '/work/a.txt' }),
       new AbortController().signal,
     );
+    await waitUntil(() => approvals.pending().length > 0);
+    const request = approvals.pending()[0];
+    expect(request).toBeDefined();
+    expect(request?.tool).toBe('file_read');
+    // The approval box names the exact path being read (decision 017(a)).
+    expect(request?.exactAction).toBe('/work/a.txt');
+    expect(request?.summary).toContain('file_read');
+    // NOT read yet: no fingerprint is registered — the read happens only
+    // after the user approves.
+    expect(state.fingerprintsFor('chat-1').get('/work/a.txt')).toBeUndefined();
+    // Approve: now the read runs and returns the content.
+    answerOldest(approvals, 'approve');
+    const readResult = await readPromise;
     expect(readResult.status).toBe('ok');
     expect(approvals.pending()).toHaveLength(0);
+    // The fingerprint is registered only after the approved read.
+    expect(state.fingerprintsFor('chat-1').get('/work/a.txt')).toBeDefined();
     // The edit: still asks (the diff must be seen before the file changes).
     const editPromise = registry.run(
       editCall({ path: '/work/a.txt', oldText: 'hello', newText: 'there' }),

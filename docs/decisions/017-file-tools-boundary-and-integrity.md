@@ -23,7 +23,7 @@ Two boundaries had to be chosen before code: where the fs operations live
 (core has no Node lib, decision 008), and where the per-chat "last read"
 fingerprint lives (the file tools share state).
 
-## Decision (a): file_read asks for approval in 2d — reads can pull secrets into context (REVERSED from 2c; REVERSED AGAIN in stage 2g item 9)
+## Decision (a): file_read asks for approval in 2d — reads can pull secrets into context (REVERSED from 2c; REVERSED AGAIN in stage 2g item 9; REVERTED BACK in stage 2h item 1 — reads ask again)
 
 **Reversed in stage 2d item 1** (commit f4c5dc6). The original 2c reasoning was:
 
@@ -70,6 +70,21 @@ to approve beyond the read itself.
 the same table per action through the registry's new `approvalFor` seam
 (`approval` stays tool-level; `approvalFor` answers per action, and absent
 means the tool-level field decides — every existing tool is unchanged).
+
+**REVERTED BACK in stage 2h item 1: the 2g reversal is undone — file_read
+asks again.** The user never asked for the 2g change: "the default trust is
+that everything that runs a command or touches a file asks, including
+file_read (decision 017(a) as of stage 2d)." The approval-fatigue argument
+in the 2g reasoning was the agent's, not the user's; the exfiltration path
+the 2d reversal named (a read pulls file contents into the model's context,
+and a secret in a file becomes part of the conversation) stands, and it is
+exactly what the 2d reversal was about. So `file_read` is back to
+`approval: 'always'`: the read goes through the REAL approvals registry, the
+approval box names the exact path being read (the resolved path for a
+relative one — the `approvalText` seam composes it), and the file is NOT
+read until the user approves. The terminal tool's per-action `approvalFor`
+seam (the 2g table for terminal `list`/`read`) is untouched — only
+`file_read`'s gate is restored.
 
 ## Decision (b): the fingerprint registry lives in the file-tools factory, keyed per chat
 
@@ -215,7 +230,8 @@ atomic write.
   integration test over real temp files.
 - `createAgentService` gains an optional `fs: FsHost` + `backupsDir?: string`
   option; without both, the file tools are not advertised.
-- `file_read` is `approval: 'never'` (explicit, documented); `file_edit` is
+- `file_read` is `approval: 'always'` (explicit, documented; restored in
+  stage 2h item 1 — the 2g reversal was reverted); `file_edit` is
   `approval: 'always'` with the diff in `exactAction` through the
   `approvalText` seam (decision 012).
 - Tests: fake fs host for the unit tests (the diff-integrity and

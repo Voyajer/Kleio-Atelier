@@ -542,8 +542,9 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     // there is no refusal stub and no bypass. They travel the REAL
     // registry/approvals path like every other tool: `file_edit` is
     // `approval: 'always'` with the diff in the approval box (decision
-    // 012), `file_read` is `approval: 'never'` (decision 017(a)), and the
-    // agent can never be its own decider.
+    // 012), `file_read` is `approval: 'always'` too (decision 017(a),
+    // restored in stage 2h item 1 — the 2g reversal was reverted: reads
+    // ask), and the agent can never be its own decider.
     if (options.fs !== undefined && options.backupsDir !== undefined) {
       const fileTools = createFileTools({
         fs: options.fs,
