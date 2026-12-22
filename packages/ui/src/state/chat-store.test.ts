@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { Command, CommandResult, CoreEvent } from '@kleio/protocol';
 
 import { createFakeConnection } from '../connection/fake-connection.js';
-import { ChatStore } from './chat-store.js';
+import { ChatStore, type TranscriptEntry } from './chat-store.js';
 
 const ids = { agentId: 'main', chatId: 'chat-1' };
 
@@ -1227,6 +1227,10 @@ describe('ChatStore tool calls (stage 2b item 5)', () => {
         status: 'pending',
         output: '',
         note: undefined,
+        noteKind: 'none',
+        // No assistant message has arrived: the call started before any
+        // step anchor, so its step is -1 (the oldest activity).
+        step: -1,
       },
     ]);
 
@@ -1241,6 +1245,8 @@ describe('ChatStore tool calls (stage 2b item 5)', () => {
         status: 'ok',
         output: 'the text that went back',
         note: undefined,
+        noteKind: 'none',
+        step: -1,
       },
     ]);
   });
@@ -1342,6 +1348,184 @@ describe('ChatStore tool calls (stage 2b item 5)', () => {
 
     store.reset();
     expect(store.getState().toolCalls).toEqual([]);
+  });
+});
+
+/**
+ * Stage 2e item 4: the store's transcript — the conversation in ORDER.
+ * The store keeps ONE ordered list (user messages, assistant step messages,
+ * tool-call lines) so the view renders a conversation instead of three
+ * separate blocks. These tests drive the store with raw events and assert on
+ * `transcript`, the ordered view the ChatView renders.
+ */
+describe('ChatStore transcript ordering (stage 2e item 4)', () => {
+  /** A store with a connection the test can push raw core events through. */
+  function storeWithEventSink(): {
+    store: ChatStore;
+    emit: (event: CoreEvent) => void;
+  } {
+    const listeners = new Set<(event: CoreEvent) => void>();
+    const connection = {
+      ready: true,
+      sent: [] as Command[],
+      send: async (): Promise<CommandResult> => ({ ok: true }),
+      onEvent: (listener: (event: CoreEvent) => void): (() => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, ids);
+    store.attach();
+    return {
+      store,
+      emit: (event: CoreEvent): void => {
+        for (const listener of listeners) listener(event);
+      },
+    };
+  }
+
+  const started = (
+    over: Partial<Extract<CoreEvent, { type: 'tool-call-started' }>> = {},
+  ): CoreEvent => ({
+    type: 'tool-call-started',
+    agentId: 'main',
+    chatId: 'chat-1',
+    seq: 0,
+    callId: 'c1',
+    tool: 'echo',
+    summary: 'text="hi"',
+    arguments: '{"text":"hi"}',
+    ...over,
+  });
+
+  const finished = (
+    over: Partial<Extract<CoreEvent, { type: 'tool-call-finished' }>> = {},
+  ): CoreEvent => ({
+    type: 'tool-call-finished',
+    agentId: 'main',
+    chatId: 'chat-1',
+    seq: 1,
+    callId: 'c1',
+    tool: 'echo',
+    status: 'ok',
+    arguments: '{"text":"hi"}',
+    output: 'the text that went back',
+    ...over,
+  });
+
+  const textDelta = (messageId: string, text: string): CoreEvent => ({
+    type: 'text-delta',
+    agentId: 'main',
+    chatId: 'chat-1',
+    seq: 0,
+    messageId,
+    text,
+  });
+
+  const reasoningDelta = (messageId: string, text: string): CoreEvent => ({
+    type: 'reasoning-delta',
+    agentId: 'main',
+    chatId: 'chat-1',
+    seq: 0,
+    messageId,
+    text,
+  });
+
+  const completed = (messageId: string, content: string): CoreEvent => ({
+    type: 'message-completed',
+    agentId: 'main',
+    chatId: 'chat-1',
+    seq: 0,
+    message: { id: messageId, role: 'assistant', content },
+  });
+
+  it('interleaves a step tool call AFTER the assistant message that asked for it', () => {
+    const { store, emit } = storeWithEventSink();
+
+    // The user message, then the assistant step 0 message (a reasoning + a
+    // text delta + completion), then the step's tool call, then its result.
+    emit(textDelta('m1', 'Let me check.'));
+    emit(completed('m1', 'Let me check.'));
+    emit(started());
+    emit(finished());
+
+    const transcript = store.getState().transcript;
+    expect(transcript.map((entry) => entry.kind)).toEqual(['message', 'tool-call']);
+    expect(transcript[0]).toMatchObject({ kind: 'message' });
+    expect(transcript[1]).toMatchObject({ kind: 'tool-call' });
+  });
+
+  it('a second step tool call lands after the SECOND assistant message', () => {
+    const { store, emit } = storeWithEventSink();
+
+    // Step 0: assistant message + tool call.
+    emit(textDelta('m1', 'first'));
+    emit(completed('m1', 'first'));
+    emit(started({ callId: 'c1' }));
+    emit(finished({ callId: 'c1' }));
+    // Step 1: a NEW assistant message (a new step) + its tool call.
+    emit(textDelta('m2', 'second'));
+    emit(completed('m2', 'second'));
+    emit(started({ callId: 'c2', seq: 2 }));
+    emit(finished({ callId: 'c2', seq: 3 }));
+
+    const kinds = store
+      .getState()
+      .transcript.map((entry) =>
+        entry.kind === 'message' ? `message:${entry.message.id}` : `tool:${entry.call.callId}`,
+      );
+    // The calls follow the assistant message of their own step, in order.
+    expect(kinds).toEqual(['message:m1', 'tool:c1', 'message:m2', 'tool:c2']);
+  });
+
+  it('each assistant step keeps its OWN reasoning, separate from the text', () => {
+    const { store, emit } = storeWithEventSink();
+
+    emit(reasoningDelta('m1', 'thinking about step one'));
+    emit(textDelta('m1', 'step one text'));
+    emit(completed('m1', 'step one text'));
+    emit(reasoningDelta('m2', 'thinking about step two'));
+    emit(textDelta('m2', 'step two text'));
+    emit(completed('m2', 'step two text'));
+
+    const assistant = store
+      .getState()
+      .transcript.filter(
+        (entry): entry is Extract<TranscriptEntry, { kind: 'message' }> =>
+          entry.kind === 'message' && entry.message.role === 'assistant',
+      );
+    expect(assistant).toHaveLength(2);
+    expect(assistant[0]?.message.reasoning).toBe('thinking about step one');
+    expect(assistant[0]?.message.content).toBe('step one text');
+    expect(assistant[1]?.message.reasoning).toBe('thinking about step two');
+    expect(assistant[1]?.message.content).toBe('step two text');
+  });
+
+  it('a tool call before any assistant message lands after the message that arrives later', () => {
+    const { store, emit } = storeWithEventSink();
+
+    // No assistant message yet: the call is the only entry so far.
+    emit(started({ callId: 'c1' }));
+    expect(store.getState().transcript.map((entry) => entry.kind)).toEqual(['tool-call']);
+    // The assistant message arrives later: the call (step -1, started before
+    // any anchor) lands after the message — the message is the step anchor,
+    // and the call is the oldest activity the transcript shows after it.
+    emit(textDelta('m1', 'answer'));
+    emit(completed('m1', 'answer'));
+    expect(store.getState().transcript.map((entry) => entry.kind)).toEqual([
+      'message',
+      'tool-call',
+    ]);
+  });
+
+  it('reset clears the transcript with the rest of the state', () => {
+    const { store, emit } = storeWithEventSink();
+    emit(textDelta('m1', 'hi'));
+    emit(started());
+    store.reset();
+    expect(store.getState().transcript).toEqual([]);
   });
 });
 

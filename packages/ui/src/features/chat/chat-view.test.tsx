@@ -1000,11 +1000,13 @@ describe('ChatView tool-call lines (stage 2b item 5)', () => {
       }),
     );
 
-    // The note is visible on the collapsed line, verbatim.
+    // The note is visible on the collapsed line, verbatim (the store's
+    // classification marks it as the user's own decision).
     const note = screen.getByTestId('tool-call-note');
     expect(note.textContent).toBe(
-      'ran under Always rule "echo hi" (id rule-1) — no approval needed',
+      'You: ran under Always rule "echo hi" (id rule-1) — no approval needed',
     );
+    expect(note.getAttribute('data-note-kind')).toBe('user');
     // And the line itself shows the ok status.
     const line = screen.getByTestId('tool-call-line');
     expect(line.getAttribute('data-status')).toBe('ok');
@@ -1020,6 +1022,299 @@ describe('ChatView tool-call lines (stage 2b item 5)', () => {
     emit(finished());
 
     expect(screen.queryByTestId('tool-call-note')).toBeNull();
+    unsubscribe();
+  });
+
+  /**
+   * Stage 2e item 6: the four note KINDS on the collapsed line — the approve
+   * note, the deny note, the dismiss, and the Never-rule refusal — each
+   * truncated collapsed and shown in full expanded, styled as the user's.
+   */
+  describe('the four note kinds (stage 2e item 6)', () => {
+    const longNote = 'a note long enough to be truncated on the collapsed line, yes';
+
+    it('an approve note rides the ok result, truncated collapsed, full expanded', () => {
+      const { store, emit } = storeWithToolEvents();
+      const { unsubscribe } = renderChat(store);
+
+      emit(started());
+      emit(finished({ status: 'ok', note: longNote }));
+
+      // Collapsed: the whole prefixed string is truncated to one line, the
+      // full note rides the title.
+      const whole = `You: ${longNote}`;
+      const note = screen.getByTestId('tool-call-note');
+      expect(note.textContent).toBe(whole.length > 80 ? `${whole.slice(0, 80)}…` : whole);
+      expect(note.getAttribute('title')).toBe(longNote);
+      expect(note.getAttribute('data-note-kind')).toBe('user');
+      // Expanded: the full note, no truncation.
+      fireEvent.click(screen.getByRole('button', { name: /Tool call echo/ }));
+      expect(screen.getByText(`You: ${longNote}`)).toBeTruthy();
+      unsubscribe();
+    });
+
+    it('a deny note rides the refusal, styled as the user denial', () => {
+      const { store, emit } = storeWithToolEvents();
+      const { unsubscribe } = renderChat(store);
+
+      emit(started());
+      emit(
+        finished({
+          status: 'denied',
+          note: longNote,
+          output: 'The user denied this action.',
+        }),
+      );
+
+      const whole = `You denied: ${longNote}`;
+      const note = screen.getByTestId('tool-call-note');
+      expect(note.textContent).toBe(whole.length > 80 ? `${whole.slice(0, 80)}…` : whole);
+      expect(note.getAttribute('data-note-kind')).toBe('deny');
+      unsubscribe();
+    });
+
+    it('a dismissal rides the deferred result, styled as the user dismissal', () => {
+      const { store, emit } = storeWithToolEvents();
+      const { unsubscribe } = renderChat(store);
+
+      emit(started());
+      emit(
+        finished({
+          status: 'deferred',
+          note: longNote,
+          output: 'Deferred: the request is still pending.',
+        }),
+      );
+
+      const whole = `You dismissed: ${longNote}`;
+      const note = screen.getByTestId('tool-call-note');
+      expect(note.textContent).toBe(whole.length > 80 ? `${whole.slice(0, 80)}…` : whole);
+      expect(note.getAttribute('data-note-kind')).toBe('dismissed');
+      unsubscribe();
+    });
+
+    it('a Never-rule refusal shows the blocked line, styled as the user refusal', () => {
+      const { store, emit } = storeWithToolEvents();
+      const { unsubscribe } = renderChat(store);
+
+      // A blocked call carries the blocked text in the OUTPUT and no note.
+      emit(started({ tool: 'terminal', summary: 'run "rm -rf /"' }));
+      emit(
+        finished({
+          tool: 'terminal',
+          status: 'denied',
+          arguments: '{"action":"run","command":"rm -rf /"}',
+          output: `Not run: blocked by the user's Never rule "rm -rf"`,
+        }),
+      );
+
+      // The blocked line is the note itself (kind 'blocked'), no prefix guess.
+      const note = screen.getByTestId('tool-call-note');
+      expect(note.getAttribute('data-note-kind')).toBe('blocked');
+      expect(note.textContent).toContain('Blocked: ');
+      expect(note.textContent).toContain('rm -rf');
+      unsubscribe();
+    });
+  });
+});
+
+/**
+ * Stage 2e item 4: the transcript renders in CONVERSATION ORDER — user
+ * messages, assistant step messages (each with its own reasoning), and the
+ * tool calls of each step, interleaved as they happened. Stage 2e item 5:
+ * the approval banners sit ABOVE the composer, not above the messages.
+ */
+describe('ChatView transcript order and banner position (stage 2e items 4-5)', () => {
+  afterEach(cleanup);
+
+  /** A store wired to a connection the test can push raw core events through. */
+  function storeWithEvents(): {
+    store: ChatStore;
+    emit: (event: CoreEvent) => void;
+  } {
+    const listeners = new Set<(event: CoreEvent) => void>();
+    const connection = {
+      ready: true,
+      sent: [] as Command[],
+      send: async (_command: Command): Promise<CommandResult> => ({ ok: true }),
+      onEvent: (listener: (event: CoreEvent) => void): (() => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, { agentId: 'main', chatId: 'chat-1' });
+    store.attach();
+    return {
+      store,
+      emit: (event: CoreEvent): void => {
+        for (const listener of listeners) listener(event);
+      },
+    };
+  }
+
+  const started = (
+    over: Partial<Extract<CoreEvent, { type: 'tool-call-started' }>> = {},
+  ): CoreEvent => ({
+    type: 'tool-call-started',
+    agentId: 'main',
+    chatId: 'chat-1',
+    seq: 0,
+    callId: 'c1',
+    tool: 'echo',
+    summary: 'text="hi"',
+    arguments: '{"text":"hi"}',
+    ...over,
+  });
+
+  const finished = (
+    over: Partial<Extract<CoreEvent, { type: 'tool-call-finished' }>> = {},
+  ): CoreEvent => ({
+    type: 'tool-call-finished',
+    agentId: 'main',
+    chatId: 'chat-1',
+    seq: 1,
+    callId: 'c1',
+    tool: 'echo',
+    status: 'ok',
+    arguments: '{"text":"hi"}',
+    output: 'the text that went back',
+    ...over,
+  });
+
+  const textDelta = (messageId: string, text: string): CoreEvent => ({
+    type: 'text-delta',
+    agentId: 'main',
+    chatId: 'chat-1',
+    seq: 0,
+    messageId,
+    text,
+  });
+
+  const completed = (messageId: string, content: string): CoreEvent => ({
+    type: 'message-completed',
+    agentId: 'main',
+    chatId: 'chat-1',
+    seq: 0,
+    message: { id: messageId, role: 'assistant', content },
+  });
+
+  const approvalRequested = (
+    over: Partial<Extract<CoreEvent, { type: 'approval-requested' }>> = {},
+  ): CoreEvent => ({
+    type: 'approval-requested',
+    agentId: 'main',
+    chatId: 'chat-1',
+    seq: 0,
+    requestId: 'ap-1',
+    tool: 'terminal',
+    summary: 'run "echo hi"',
+    exactAction: 'echo hi',
+    expiresAt: null,
+    ...over,
+  });
+
+  it('renders the transcript in conversation order: message, then the step tool call', () => {
+    const { store, emit } = storeWithEvents();
+    const { unsubscribe } = renderChat(store);
+
+    // The assistant step message, then its tool call.
+    emit(textDelta('m1', 'Let me check.'));
+    emit(completed('m1', 'Let me check.'));
+    emit(started());
+    emit(finished());
+
+    // The tool line is INSIDE the transcript, after the message that asked
+    // for it — not in a separate block above the messages.
+    const messages = document.querySelector('.messages');
+    expect(messages?.children).toHaveLength(2);
+    expect(messages?.children[0]?.className).toBe('message message-assistant');
+    expect(messages?.children[1]?.getAttribute('data-testid')).toBe('tool-call-line');
+    // And there is NO separate tool-calls block any more.
+    expect(document.querySelector('.tool-calls')).toBeNull();
+    unsubscribe();
+  });
+
+  it('a second step renders its call after the second message', () => {
+    const { store, emit } = storeWithEvents();
+    const { unsubscribe } = renderChat(store);
+
+    emit(textDelta('m1', 'first'));
+    emit(completed('m1', 'first'));
+    emit(started({ callId: 'c1' }));
+    emit(finished({ callId: 'c1' }));
+    emit(textDelta('m2', 'second'));
+    emit(completed('m2', 'second'));
+    emit(started({ callId: 'c2', seq: 2 }));
+    emit(finished({ callId: 'c2', seq: 3 }));
+
+    const messages = document.querySelector('.messages');
+    const order = Array.from(messages?.children ?? []).map((child) =>
+      child.getAttribute('data-testid') === 'tool-call-line' ? 'tool' : 'message',
+    );
+    expect(order).toEqual(['message', 'tool', 'message', 'tool']);
+    unsubscribe();
+  });
+
+  it('each assistant step keeps its own reasoning, collapsed separately', () => {
+    const { store, emit } = storeWithEvents();
+    const { unsubscribe } = renderChat(store);
+
+    emit({
+      type: 'reasoning-delta',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 0,
+      messageId: 'm1',
+      text: 'step one thought',
+    });
+    emit(textDelta('m1', 'one'));
+    emit(completed('m1', 'one'));
+    emit({
+      type: 'reasoning-delta',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 0,
+      messageId: 'm2',
+      text: 'step two thought',
+    });
+    emit(textDelta('m2', 'two'));
+    emit(completed('m2', 'two'));
+
+    // Two reasoning toggles — one per step — each collapsed.
+    const toggles = screen.getAllByRole('button', { name: 'Show reasoning' });
+    expect(toggles).toHaveLength(2);
+    // Neither reasoning text is on screen while collapsed.
+    expect(screen.queryByText('step one thought')).toBeNull();
+    expect(screen.queryByText('step two thought')).toBeNull();
+    // Opening the FIRST shows only its own reasoning.
+    fireEvent.click(toggles[0] as HTMLElement);
+    expect(screen.getByText('step one thought')).toBeTruthy();
+    expect(screen.queryByText('step two thought')).toBeNull();
+    unsubscribe();
+  });
+
+  it('the approval banner renders ABOVE the composer, not above the messages', () => {
+    const { store, emit } = storeWithEvents();
+    const { unsubscribe } = renderChat(store);
+
+    emit(approvalRequested());
+
+    // The banner exists and is a SIBLING of the composer, after the messages.
+    const banners = screen.getByTestId('approval-banners');
+    const composer = document.querySelector('.composer');
+    const messages = document.querySelector('.messages');
+    expect(banners.parentElement?.contains(composer)).toBe(true);
+    expect(messages?.parentElement?.contains(banners)).toBe(true);
+    // The banner comes AFTER the messages in the DOM (above the composer).
+    const section = document.querySelector('.chat-view');
+    const children = Array.from(section?.children ?? []);
+    const messagesIndex = children.indexOf(messages as Element);
+    const bannersIndex = children.indexOf(banners);
+    const composerIndex = children.indexOf(composer as Element);
+    expect(messagesIndex).toBeLessThan(bannersIndex);
+    expect(bannersIndex).toBeLessThan(composerIndex);
     unsubscribe();
   });
 });

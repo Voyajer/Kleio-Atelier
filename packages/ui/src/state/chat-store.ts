@@ -84,6 +84,40 @@ function readUsage(usage: WireUsage | undefined): WireUsage | undefined {
   return { inputTokens, outputTokens };
 }
 
+/**
+ * Stage 2e item 6: classify a finished event's note into the KIND the
+ * collapsed line styles it as. The four kinds are told apart by the event
+ * alone — never by a guess at the note's content:
+ *
+ *  - a Never-rule refusal carries the blocked text in the OUTPUT and no note,
+ *    so it is recognised by the `denied` status + the blocked marker in the
+ *    output;
+ *  - a denial with a note carries the note alongside the refusal output;
+ *  - a dismissal is a `deferred`/`not-run` line the user dismissed (the note
+ *    the core reports for a dismissed request);
+ *  - everything else with a note (the user's own approval note, a rule-covered
+ *    run's visible line) is the user's own decision made visible.
+ *
+ * The `denied` + blocked-marker case is checked FIRST because a blocked call
+ * has no note of its own — the marker is in the output, and the line must be
+ * styled as the user's refusal, not as a generic denial.
+ */
+function classifyNoteKind(event: {
+  status: ToolCallUi['status'];
+  note?: string | undefined;
+  output: string;
+}): ToolCallUi['noteKind'] {
+  if (event.status === 'denied' && event.output.includes('blocked by the user')) {
+    return 'blocked';
+  }
+  if (event.note === undefined || event.note.length === 0) {
+    return 'none';
+  }
+  if (event.status === 'denied') return 'deny';
+  if (event.status === 'deferred' || event.status === 'not-run') return 'dismissed';
+  return 'user';
+}
+
 /** One message as the chat view shows it. */
 export interface UiMessage {
   id: string;
@@ -205,7 +239,31 @@ export interface ToolCallUi {
    * rendered like every other core-reported string.
    */
   note: string | undefined;
+  /**
+   * Stage 2e item 6: which of the four note KINDS this line carries, so the
+   * collapsed line can style the note like the user's own. `'none'` means no
+   * note; `'user'` is the user's approval note (or a rule-covered run's line,
+   * which is the user's own decision made visible); `'deny'` is the user's
+   * denial note riding with the refusal output; `'blocked'` is the Never-rule
+   * refusal; `'dismissed'` is the deferred request the user dismissed.
+   */
+  noteKind: 'none' | 'user' | 'deny' | 'blocked' | 'dismissed';
+  /**
+   * Stage 2e item 4: the model step this call belongs to, assigned when the
+   * started event arrives. The transcript interleaves calls with assistant
+   * messages in conversation order; the step groups a step's calls together.
+   */
+  step: number;
 }
+
+/**
+ * Stage 2e item 4: one entry of the conversation transcript. The store keeps
+ * ONE ordered list — user messages, assistant step messages (each with its
+ * own reasoning) and tool-call lines — in the order they happened, so the
+ * transcript reads as a conversation instead of three separate blocks.
+ */
+export type TranscriptEntry =
+  { kind: 'message'; message: UiMessage } | { kind: 'tool-call'; call: ToolCallUi };
 
 export interface ChatStoreState {
   messages: UiMessage[];
@@ -250,6 +308,16 @@ export interface ChatStoreState {
    * Empty until the first tool call starts.
    */
   toolCalls: ToolCallUi[];
+  /**
+   * Stage 2e item 4: the conversation transcript — user messages, assistant
+   * step messages (each carrying its own reasoning) and tool-call lines, in
+   * the order they happened. The view renders THIS, not `messages` +
+   * `toolCalls` separately, so the transcript reads as a conversation. Kept
+   * in step with `messages` and `toolCalls` by every mutation of those; the
+   * two lists remain the source of truth for their own concerns (the failed
+   * marker lives on messages, the line state on toolCalls).
+   */
+  transcript: TranscriptEntry[];
   /**
    * Stage 2c item 4 (decision 016): this chat's terminals, oldest first —
    * one entry per LIVE terminal, rendered as one tab each. Empty until the
@@ -304,6 +372,8 @@ export class ChatStore {
     pendingApprovals: [],
     // Stage 2b item 5: no tool calls yet.
     toolCalls: [],
+    // Stage 2e item 4: the transcript starts empty, in conversation order.
+    transcript: [],
     // Stage 2c item 4: no terminals yet; the tab strip renders nothing.
     terminals: [],
     activeTerminalId: undefined,
@@ -478,6 +548,11 @@ export class ChatStore {
           error: { code: event.code, message: event.message, retryable: event.retryable },
           running: false,
           messages: failedMessages,
+          // Stage 2e item 4: a failed turn drops the streaming partial, so the
+          // transcript is rebuilt from the KEPT messages (failedMessages), not
+          // the old list — rebuilding from the old list would leave the dropped
+          // streaming partial in the transcript.
+          transcript: this.rebuildTranscriptFrom(this.state.toolCalls, failedMessages),
         });
         break;
       }
@@ -589,7 +664,7 @@ export class ChatStore {
               ? { ...call, summary: event.summary, arguments: event.arguments }
               : call,
           );
-          this.set({ toolCalls: updated });
+          this.set({ toolCalls: updated, transcript: this.rebuildTranscript(updated) });
           break;
         }
         const call: ToolCallUi = {
@@ -603,8 +678,19 @@ export class ChatStore {
           status: 'pending',
           output: '',
           note: undefined,
+          noteKind: 'none',
+          // Stage 2e item 4: the step the call belongs to. The store owns no
+          // turn graph, so the step is the index of the LAST assistant
+          // message seen when the call started — the message that asked for
+          // it (the call always arrives after its step's message). A call
+          // that started before any assistant message gets step -1 and
+          // lands at the front of the transcript as the oldest activity.
+          step: this.state.messages.filter((message) => message.role === 'assistant').length - 1,
         };
-        this.set({ toolCalls: [...this.state.toolCalls, call] });
+        this.set({
+          toolCalls: [...this.state.toolCalls, call],
+          transcript: this.rebuildTranscript([...this.state.toolCalls, call]),
+        });
         break;
       }
 
@@ -618,6 +704,16 @@ export class ChatStore {
         const updated = [...this.state.toolCalls].reverse().map((call) => {
           if (matched || call.callId !== event.callId || call.tool !== event.tool) return call;
           matched = true;
+          // Stage 2e item 6: classify the note so the collapsed line can
+          // style it like the user's own. The four kinds are told apart by
+          // the event alone (status + note + output), never by a guess.
+          const noteKind = classifyNoteKind(event);
+          // A Never-rule refusal carries the blocked text in the OUTPUT and
+          // no note of its own: the note IS the blocked line, so the line
+          // shows it as the user's refusal instead of leaving the claim
+          // buried in the expanded output.
+          const note =
+            noteKind === 'blocked' && event.note === undefined ? event.output : event.note;
           return {
             ...call,
             status: event.status,
@@ -625,10 +721,15 @@ export class ChatStore {
             output: event.output,
             // Stage 2d fix item 4: the note rides the finished event; absent
             // stays absent (never an empty string pretending to be one).
-            note: event.note,
+            note,
+            noteKind,
           };
         });
-        this.set({ toolCalls: updated.reverse() });
+        // The reverse-map walk above produced the list in REVERSE arrival
+        // order; put it back ONCE so the lines keep their transcript
+        // positions (reverse() mutates, so this is called exactly once).
+        const ordered = updated.reverse();
+        this.set({ toolCalls: ordered, transcript: this.rebuildTranscript(ordered) });
         break;
       }
 
@@ -741,6 +842,62 @@ export class ChatStore {
     return `${prefix}-${this.nextId}`;
   }
 
+  /**
+   * Stage 2e item 4: rebuild the conversation transcript from the two source
+   * lists, in conversation order. Assistant messages are the step anchors:
+   * the first assistant message is step 0, the second step 1, and so on. A
+   * tool call of step N is placed AFTER the assistant message of step N (the
+   * model asked, then the tools ran); a call whose step is beyond the messages
+   * seen (a tool call that started before any assistant message arrived) lands
+   * at the end. User messages and tool lines keep their own order. Rebuilt
+   * from scratch on every mutation so the ordering rule lives in exactly one
+   * place — the two lists stay the source of truth.
+   */
+  private rebuildTranscript(toolCalls: ToolCallUi[]): TranscriptEntry[] {
+    return this.rebuildTranscriptFrom(toolCalls, this.state.messages);
+  }
+
+  /**
+   * The same rebuild, but over an explicit message list: the error path drops
+   * the streaming partial, so it must rebuild from the KEPT messages, not the
+   * old list. The two lists stay the source of truth; this is the one place
+   * the ordering rule is applied to a given message list.
+   */
+  private rebuildTranscriptFrom(toolCalls: ToolCallUi[], messages: UiMessage[]): TranscriptEntry[] {
+    // The calls of each step, in arrival order (key order).
+    const callsByStep = new Map<number, ToolCallUi[]>();
+    for (const call of [...toolCalls].sort((a, b) => a.key - b.key)) {
+      const bucket = callsByStep.get(call.step);
+      if (bucket) bucket.push(call);
+      else callsByStep.set(call.step, [call]);
+    }
+
+    const transcript: TranscriptEntry[] = [];
+    let step = 0;
+    for (const message of messages) {
+      transcript.push({ kind: 'message', message });
+      if (message.role === 'assistant') {
+        // The step's calls follow the assistant message that asked for them.
+        const bucket = callsByStep.get(step);
+        if (bucket) {
+          for (const call of bucket) transcript.push({ kind: 'tool-call', call });
+          callsByStep.delete(step);
+        }
+        step += 1;
+      }
+    }
+    // Calls whose step never got an anchor (started before the first assistant
+    // message arrived, or beyond the messages seen) land at the end, in step
+    // order — a call that started before the first assistant message is the
+    // OLDEST activity, so it lands first among the leftovers, not last.
+    for (const bucket of [...callsByStep.values()].sort(
+      (a, b) => (a[0]?.step ?? 0) - (b[0]?.step ?? 0),
+    )) {
+      for (const call of bucket) transcript.push({ kind: 'tool-call', call });
+    }
+    return transcript;
+  }
+
   private appendDelta(messageId: string, field: 'content' | 'reasoning', text: string): void {
     const existing = this.state.messages.find((message) => message.id === messageId);
     if (existing) {
@@ -749,7 +906,7 @@ export class ChatStore {
           ? { ...message, [field]: message[field] + text, streaming: true }
           : message,
       );
-      this.set({ messages });
+      this.set({ messages, transcript: this.rebuildTranscript(this.state.toolCalls) });
       return;
     }
 
@@ -760,7 +917,11 @@ export class ChatStore {
       reasoning: field === 'reasoning' ? text : '',
       streaming: true,
     };
-    this.set({ messages: [...this.state.messages, created], running: true });
+    this.set({
+      messages: [...this.state.messages, created],
+      transcript: this.rebuildTranscript(this.state.toolCalls),
+      running: true,
+    });
   }
 
   private finishMessage(event: MessageCompletedEvent): void {
@@ -774,7 +935,7 @@ export class ChatStore {
           }
         : message,
     );
-    this.set({ messages });
+    this.set({ messages, transcript: this.rebuildTranscript(this.state.toolCalls) });
   }
 
   /** Send a user message. Resolves with the core's answer. */
@@ -812,6 +973,7 @@ export class ChatStore {
 
     this.set({
       messages: [...this.state.messages, userMessage],
+      transcript: this.rebuildTranscript(this.state.toolCalls),
       running: true,
       error: undefined,
       status: 'connecting',
@@ -853,7 +1015,13 @@ export class ChatStore {
     const messages = this.state.messages.map((message) =>
       message.id === failed.id ? { ...message, failed: undefined } : message,
     );
-    this.set({ messages, running: true, error: undefined, status: 'connecting' });
+    this.set({
+      messages,
+      transcript: this.rebuildTranscript(this.state.toolCalls),
+      running: true,
+      error: undefined,
+      status: 'connecting',
+    });
 
     const result = await this.connection.send({
       type: 'send-message',
@@ -1320,6 +1488,7 @@ export class ChatStore {
       status: 'idle',
       error: undefined,
       toolCalls: [],
+      transcript: [],
       // Stage 2c item 4: a reset clears the transcript, not the terminals —
       // the shells outlive a chat reset (DESIGN.md addendum: shells stay
       // open). The tab strip keeps showing them.

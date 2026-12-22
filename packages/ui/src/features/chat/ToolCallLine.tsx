@@ -17,6 +17,13 @@ import type { ToolCallUi } from '../../state/chat-store.js';
  * rendered as PLAIN TEXT inside `<pre>` elements — the same rendering the
  * message bubbles use — never as HTML. Tool output is data, not markup, and
  * React's text children guarantee it cannot become either.
+ *
+ * Stage 2e item 6: the note rides the COLLAPSED line too — truncated to one
+ * line while collapsed (the full text is in the title), shown in full when
+ * expanded — and is styled like the user's own message (a note is the user's
+ * decision made visible: an approval note, a denial note, a dismissal, or a
+ * Never-rule refusal). The four kinds are told apart by the store's
+ * `noteKind`, never by guessing at the note's content.
  */
 
 /** The label shown for each status, so the line reads as a sentence. */
@@ -31,9 +38,31 @@ const STATUS_LABELS: Record<ToolCallUi['status'], string> = {
   stopped: 'stopped',
 };
 
+/**
+ * The note's prefix on the collapsed line, per kind — the note reads as the
+ * user's own words, so each kind says whose decision it was. The prefix is
+ * part of the line's text (not a separate element) so a screen reader reads
+ * the whole note as one sentence.
+ */
+const NOTE_PREFIXES: Record<ToolCallUi['noteKind'], string> = {
+  none: '',
+  user: 'You: ',
+  deny: 'You denied: ',
+  dismissed: 'You dismissed: ',
+  blocked: 'Blocked: ',
+};
+
+/** Truncate a note to one line on the collapsed line; the title keeps the full text. */
+function truncateNote(note: string, max = 80): string {
+  return note.length > max ? `${note.slice(0, max)}…` : note;
+}
+
 export function ToolCallLine({ call }: { call: ToolCallUi }): React.ReactNode {
   const [open, setOpen] = useState(false);
   const label = STATUS_LABELS[call.status];
+  const note = call.note;
+  const hasNote = note !== undefined && note.length > 0;
+  const prefix = NOTE_PREFIXES[call.noteKind];
 
   return (
     <div
@@ -51,13 +80,17 @@ export function ToolCallLine({ call }: { call: ToolCallUi }): React.ReactNode {
       >
         <span className="tool-call-name">{call.tool}</span>
         {call.summary.length > 0 && <span className="tool-call-summary">{call.summary}</span>}
-        {/* Stage 2d fix item 4: the rule note — a rule-covered run's visible
-            "ran under rule X" line — sits on the COLLAPSED line, so the
-            claim is observable without expanding anything. Plain text, the
-            same honest framing as the rest of the line. */}
-        {call.note !== undefined && call.note.length > 0 && (
-          <span className="tool-call-note" data-testid="tool-call-note">
-            {call.note}
+        {/* Stage 2e item 6: the note sits on the COLLAPSED line, styled like
+            the user's own message. Collapsed it is truncated to one line (the
+            full text rides the title); expanded it is shown in full. */}
+        {hasNote && (
+          <span
+            className={`tool-call-note tool-call-note-${call.noteKind}`}
+            data-testid="tool-call-note"
+            data-note-kind={call.noteKind}
+            title={note}
+          >
+            {open ? `${prefix}${note}` : truncateNote(`${prefix}${note}`)}
           </span>
         )}
         <span className="tool-call-status">{label}</span>

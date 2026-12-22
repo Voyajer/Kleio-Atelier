@@ -788,6 +788,38 @@ button.danger {
 }
 
 /*
+ * Stage 2e item 6: the note on the collapsed tool line, styled like the
+ * user's own message — a note is the user's decision made visible (an
+ * approval note, a denial note, a dismissal, or a Never-rule refusal).
+ * Collapsed it is one truncated line (the full text rides the title);
+ * expanded it is shown in full. The user-message palette (`.message-user`
+ * uses `--panel-2`) keeps the "this is you" reading without copying the
+ * bubble's shape: a note is a line, not a bubble.
+ */
+.tool-call-note {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--muted);
+  font-style: italic;
+}
+
+.tool-call-note-user {
+  color: var(--accent);
+}
+
+.tool-call-note-deny,
+.tool-call-note-blocked {
+  color: var(--danger);
+}
+
+.tool-call-note-dismissed {
+  color: var(--muted);
+}
+
+/*
  * Stage 2c item 4 (decision 016): the terminal workspace — the tab strip plus
  * the active terminal's pane.
  *

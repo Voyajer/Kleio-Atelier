@@ -194,18 +194,39 @@ export function ChatView({
 }: ChatViewProps): React.ReactNode {
   const [draft, setDraft] = useState('');
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const bannerRef = useRef<HTMLDivElement | null>(null);
   const lastCount = useRef(0);
+  const lastBannerCount = useRef(0);
 
   // Follow the stream: scroll to the bottom when new content arrives.
   useEffect(() => {
     const node = scrollRef.current;
     if (!node) return;
-    const total = state.messages.reduce((sum, message) => sum + message.content.length, 0);
+    const total = state.transcript.reduce(
+      (sum, entry) => sum + (entry.kind === 'message' ? entry.message.content.length : 0),
+      0,
+    );
     if (total !== lastCount.current) {
       lastCount.current = total;
       node.scrollTop = node.scrollHeight;
     }
-  }, [state.messages]);
+  }, [state.transcript]);
+
+  // Stage 2e item 5: when a new approval banner appears, bring it into view —
+  // the banners now sit above the composer, and a banner that arrives while
+  // the user is scrolled up must not wait to be noticed.
+  useEffect(() => {
+    const node = bannerRef.current;
+    if (!node) return;
+    if (state.pendingApprovals.length !== lastBannerCount.current) {
+      lastBannerCount.current = state.pendingApprovals.length;
+      // jsdom has no scrollIntoView; the real browser does. Guarded so the
+      // component never throws in a test environment that lacks it.
+      if (typeof node.scrollIntoView === 'function') {
+        node.scrollIntoView({ block: 'nearest' });
+      }
+    }
+  }, [state.pendingApprovals.length]);
 
   // Stage 2a gap fix: the UI owns NO countdown timer. The core owns the
   // deadline, the pause state and the expiry behaviour (it defers on its own
@@ -267,9 +288,38 @@ export function ChatView({
 
       {state.error && <ErrorBanner error={state.error} onDismiss={() => undefined} />}
 
-      {/* Stage 2a: inline approval banners, shown above the messages. */}
+      {/* Stage 2e item 4: the transcript in CONVERSATION ORDER — user messages,
+          assistant step messages (each with its own reasoning), and the tool
+          calls of each step, interleaved as they happened. The store keeps one
+          ordered list; the view renders it, so the transcript reads as a
+          conversation instead of three separate blocks. */}
+      <div className="messages" ref={scrollRef}>
+        {state.transcript.length === 0 && (
+          <p className="empty">
+            No messages yet. Configure a server in Settings, then say something.
+          </p>
+        )}
+        {state.transcript.map((entry) =>
+          entry.kind === 'message' ? (
+            <MessageBubble key={entry.message.id} message={entry.message} onRetry={onRetry} />
+          ) : (
+            // Stage 2b item 5: one collapsed line per tool call (name, summary,
+            // status), expandable on click. The key is the line's position in
+            // the transcript: call ids may repeat (a server that sends none),
+            // and the store appends in arrival order, so the position is the
+            // only stable identity for a line.
+            <ToolCallLine key={entry.call.key} call={entry.call} />
+          ),
+        )}
+      </div>
+
+      {/* Stage 2e item 5: the approval banners sit ABOVE the composer, not
+          above the messages — a pending request is an action the user must
+          take NOW, and a banner buried under a long transcript is one the user
+          scrolls past. The tool line for the call stays in the transcript
+          above (its history); the banner is the live decision point. */}
       {state.pendingApprovals.length > 0 && (
-        <div className="approval-banners" data-testid="approval-banners">
+        <div className="approval-banners" data-testid="approval-banners" ref={bannerRef}>
           {state.pendingApprovals.map((approval) => (
             <ApprovalBanner
               key={approval.requestId}
@@ -283,33 +333,6 @@ export function ChatView({
           ))}
         </div>
       )}
-
-      {/* Stage 2b item 5: the tool calls of this transcript, each collapsed to
-          ONE line (name, summary, status), expandable on click. Rendered above
-          the messages: the transcript's tool activity is the running context,
-          and the store holds one flat list per chat. */}
-      {state.toolCalls.length > 0 && (
-        <div className="tool-calls" data-testid="tool-calls">
-          {state.toolCalls.map((call) => (
-            // The key is position in the transcript: call ids may repeat (a
-            // server that sends none), and the store appends in arrival order,
-            // so the index is the only stable identity for a line. A finished
-            // event updates the line in place; the list order never changes.
-            <ToolCallLine key={call.key} call={call} />
-          ))}
-        </div>
-      )}
-
-      <div className="messages" ref={scrollRef}>
-        {state.messages.length === 0 && (
-          <p className="empty">
-            No messages yet. Configure a server in Settings, then say something.
-          </p>
-        )}
-        {state.messages.map((message) => (
-          <MessageBubble key={message.id} message={message} onRetry={onRetry} />
-        ))}
-      </div>
 
       <footer className="composer">
         <textarea
