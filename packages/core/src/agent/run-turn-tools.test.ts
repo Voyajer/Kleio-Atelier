@@ -2423,3 +2423,198 @@ describe('the rule note lands in history (stage 2d item 2)', () => {
     expect(snapshot.some((message) => message.content.startsWith(NOTE_MARKER_LINE))).toBe(false);
   });
 });
+
+/**
+ * Stage 2h fix pass item 3: one assistant message per model step. This is the
+ * comprehensive test proving that a multi-step turn produces exactly one
+ * assistant message per step, in order, with the correct text/reasoning for
+ * each step and all tool calls properly paired with results.
+ */
+describe('one assistant message per step (stage 2h fix pass item 3)', () => {
+  it('produces exactly one assistant message per step with correct text, reasoning, and tool pairing', async () => {
+    const { registry, approvals } = registryFor([echoTool()]);
+
+    // Five pure-tool steps (no text, just tool calls)
+    const fivePureToolSteps = Array.from({ length: 5 }, (_, i) => ({
+      toolCalls: [
+        { id: `step${i}-tool`, name: 'echo', arguments: '{"text":"pure tool step ' + i + '"}' },
+      ],
+    }));
+
+    // Two text+tool steps (each with text AND tool calls)
+    const twoTextToolSteps = [
+      {
+        textChunks: ['Step 5 reasoning and text.'],
+        toolCalls: [{ id: 'step5-tool', name: 'echo', arguments: '{"text":"text+tool step 5"}' }],
+      },
+      {
+        textChunks: ['Step 6 reasoning and text.'],
+        toolCalls: [{ id: 'step6-tool', name: 'echo', arguments: '{"text":"text+tool step 6"}' }],
+      },
+    ];
+
+    // Final text-only reply
+    const finalTextStep = {
+      textChunks: ['Final answer after all tools.'],
+    };
+
+    const client = createFakeModel({
+      steps: [...fivePureToolSteps, ...twoTextToolSteps, finalTextStep],
+    });
+
+    const history = createInMemoryHistory([{ role: 'user', content: 'go' }]);
+    const { events, sink } = collector();
+
+    const running = runTurn({
+      client,
+      history,
+      model: 'fake-model',
+      tools: registry,
+      ...base,
+      sink,
+      signal: new AbortController().signal,
+    });
+
+    // Answer all approvals as they come up
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      const pending = approvals.pending();
+      if (pending.length > 0) {
+        for (const request of pending) {
+          approvals.answer(request.requestId, 'user', 'approve');
+        }
+      }
+      // Check if turn is done
+      const finished = events.find((e) => e.type === 'turn-finished');
+      if (finished) break;
+    }
+
+    const result = await running;
+    expect(result).toBe('done');
+
+    // Get the history snapshot and extract assistant messages
+    const snapshot = history.snapshot();
+    const assistantMessages = snapshot.filter((m) => m.role === 'assistant');
+
+    // Should have 5 + 2 + 1 = 8 assistant messages (one per step)
+    expect(assistantMessages.length).toBe(8);
+
+    // Verify each of the 5 pure-tool steps has empty text content
+    for (let i = 0; i < 5; i++) {
+      const msg = assistantMessages[i];
+      expect(msg).toBeDefined();
+      expect(msg?.content).toBe('');
+      expect(msg?.tool_calls?.length).toBeGreaterThan(0);
+    }
+
+    // Verify the 2 text+tool steps have their own text content (no concatenation)
+    expect(assistantMessages[5]?.content).toBe('Step 5 reasoning and text.');
+    expect(assistantMessages[5]?.tool_calls?.length).toBeGreaterThan(0);
+
+    expect(assistantMessages[6]?.content).toBe('Step 6 reasoning and text.');
+    expect(assistantMessages[6]?.tool_calls?.length).toBeGreaterThan(0);
+
+    // Verify the final text-only message
+    expect(assistantMessages[7]?.content).toBe('Final answer after all tools.');
+    expect(assistantMessages[7]?.tool_calls).toBeUndefined();
+
+    // Verify all tool calls are paired with tool results
+    const toolCallIds = new Set<string>();
+    for (const msg of assistantMessages) {
+      if (msg.tool_calls) {
+        for (const call of msg.tool_calls) {
+          toolCallIds.add(call.id);
+        }
+      }
+    }
+
+    const toolResultIds = new Set<string>();
+    for (const msg of snapshot) {
+      if (msg.role === 'tool' && msg.tool_call_id) {
+        toolResultIds.add(msg.tool_call_id);
+      }
+    }
+
+    // Every tool call should have a matching result
+    for (const callId of toolCallIds) {
+      expect(toolResultIds.has(callId)).toBe(true);
+    }
+
+    // Verify step field is present on message-completed events
+    const completedEvents = events.filter((e) => e.type === 'message-completed');
+    expect(completedEvents.length).toBeGreaterThanOrEqual(1);
+
+    // The final message-completed should have step = 7 (0-indexed)
+    const finalCompleted = completedEvents.find(
+      (e) => e.type === 'message-completed' && e.message.step === 7,
+    );
+    expect(finalCompleted).toBeDefined();
+  });
+
+  it('maintains correct ordering: assistant message, tool lines, next message, etc.', async () => {
+    const { registry, approvals } = registryFor([echoTool()]);
+
+    // Simpler case: 3 steps to verify ordering
+    const client = createFakeModel({
+      steps: [
+        { toolCalls: [{ id: 'c1', name: 'echo', arguments: '{"text":"step 0"}' }] },
+        {
+          textChunks: ['Step 1 text.'],
+          toolCalls: [{ id: 'c2', name: 'echo', arguments: '{"text":"step 1"}' }],
+        },
+        { textChunks: ['Final response.'] },
+      ],
+    });
+
+    const history = createInMemoryHistory([{ role: 'user', content: 'go' }]);
+    const { events, sink } = collector();
+
+    const running = runTurn({
+      client,
+      history,
+      model: 'fake-model',
+      tools: registry,
+      ...base,
+      sink,
+      signal: new AbortController().signal,
+    });
+
+    // Answer approvals
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      const pending = approvals.pending();
+      if (pending.length > 0) {
+        for (const request of pending) {
+          approvals.answer(request.requestId, 'user', 'approve');
+        }
+      }
+      const finished = events.find((e) => e.type === 'turn-finished');
+      if (finished) break;
+    }
+
+    const result = await running;
+    expect(result).toBe('done');
+
+    const snapshot = history.snapshot();
+
+    // Expected sequence:
+    // 0: user "go"
+    // 1: assistant (empty, step 0 tool call)
+    // 2: tool result for c1
+    // 3: assistant (text + tool call, step 1)
+    // 4: tool result for c2
+    // 5: assistant (final text, step 2)
+
+    expect(snapshot.length).toBe(6);
+    expect(snapshot[0]).toMatchObject({ role: 'user', content: 'go' });
+    expect(snapshot[1]).toMatchObject({ role: 'assistant', content: '' });
+    expect(snapshot[1]?.tool_calls?.[0]?.id).toBe('c1');
+    expect(snapshot[2]?.role).toBe('tool');
+    expect(snapshot[2]?.tool_call_id).toBe('c1');
+    expect(snapshot[3]).toMatchObject({ role: 'assistant', content: 'Step 1 text.' });
+    expect(snapshot[3]?.tool_calls?.[0]?.id).toBe('c2');
+    expect(snapshot[4]?.role).toBe('tool');
+    expect(snapshot[4]?.tool_call_id).toBe('c2');
+    expect(snapshot[5]).toMatchObject({ role: 'assistant', content: 'Final response.' });
+  });
+});

@@ -1639,6 +1639,142 @@ describe('ChatStore transcript ordering (stage 2e item 4)', () => {
     store.reset();
     expect(store.getState().transcript).toEqual([]);
   });
+
+  /**
+   * Stage 2h fix pass item 3: the UI store must produce the right transcript
+   * order for a multi-step turn: step 0 message, its tool lines, step 1 message,
+   * its tool lines, ..., final answer last. This test drives the store with the
+   * event sequence from a fake model turn of 5 pure-tool steps, then 2 text+tool
+   * steps, then a final text-only reply.
+   */
+  it('multi-step transcript: step messages and tool lines interleave correctly', () => {
+    const { store, emit } = storeWithEventSink();
+
+    // Step 0: pure-tool step (no text message, just tool call)
+    emit(started({ callId: 'step0-tool' }));
+    emit(finished({ callId: 'step0-tool' }));
+
+    // Step 1: pure-tool step
+    emit(started({ callId: 'step1-tool' }));
+    emit(finished({ callId: 'step1-tool' }));
+
+    // Step 2: pure-tool step
+    emit(started({ callId: 'step2-tool' }));
+    emit(finished({ callId: 'step2-tool' }));
+
+    // Step 3: pure-tool step
+    emit(started({ callId: 'step3-tool' }));
+    emit(finished({ callId: 'step3-tool' }));
+
+    // Step 4: pure-tool step
+    emit(started({ callId: 'step4-tool' }));
+    emit(finished({ callId: 'step4-tool' }));
+
+    // Step 5: text+tool step (message + tool call)
+    emit(textDelta('m5', 'Step 5 text.'));
+    emit(completed('m5', 'Step 5 text.'));
+    emit(started({ callId: 'step5-tool' }));
+    emit(finished({ callId: 'step5-tool' }));
+
+    // Step 6: text+tool step
+    emit(textDelta('m6', 'Step 6 text.'));
+    emit(completed('m6', 'Step 6 text.'));
+    emit(started({ callId: 'step6-tool' }));
+    emit(finished({ callId: 'step6-tool' }));
+
+    // Step 7: final text-only reply (no tool call)
+    emit(textDelta('m7', 'Final answer.'));
+    emit(completed('m7', 'Final answer.'));
+
+    const transcript = store.getState().transcript;
+
+    // Verify the transcript structure:
+    // - 5 pure-tool steps produce 5 tool lines (no assistant messages before them)
+    // - Step 5 produces: message m5, then tool line step5-tool
+    // - Step 6 produces: message m6, then tool line step6-tool
+    // - Step 7 produces: message m7 (final, no tool)
+
+    // Count entries by kind
+    const messageEntries = transcript.filter((e) => e.kind === 'message');
+    const toolCallEntries = transcript.filter((e) => e.kind === 'tool-call');
+
+    // Should have 3 assistant messages (steps 5, 6, 7)
+    expect(messageEntries.length).toBeGreaterThanOrEqual(3);
+
+    // Should have 7 tool calls (steps 0-6)
+    expect(toolCallEntries.length).toBe(7);
+
+    // Verify ordering: tool calls come after their corresponding messages
+    // Find positions of key entries
+    const m5Index = transcript.findIndex((e) => e.kind === 'message' && e.message.id === 'm5');
+    const step5ToolIndex = transcript.findIndex(
+      (e) => e.kind === 'tool-call' && e.call.callId === 'step5-tool',
+    );
+    const m6Index = transcript.findIndex((e) => e.kind === 'message' && e.message.id === 'm6');
+    const step6ToolIndex = transcript.findIndex(
+      (e) => e.kind === 'tool-call' && e.call.callId === 'step6-tool',
+    );
+    const m7Index = transcript.findIndex((e) => e.kind === 'message' && e.message.id === 'm7');
+
+    // Verify the ordering constraints
+    expect(m5Index).toBeGreaterThan(-1);
+    expect(step5ToolIndex).toBeGreaterThan(m5Index);
+    expect(m6Index).toBeGreaterThan(step5ToolIndex);
+    expect(step6ToolIndex).toBeGreaterThan(m6Index);
+    expect(m7Index).toBeGreaterThan(step6ToolIndex);
+
+    // Verify the final message exists and comes after all tool calls for steps 0-6
+    // (It may not be the absolute last entry if there are trailing tool calls,
+    // but it should come after step6-tool)
+    expect(m7Index).toBeGreaterThan(step6ToolIndex);
+
+    // Verify we have the right number of assistant messages
+    expect(messageEntries.length).toBeGreaterThanOrEqual(3);
+  });
+
+  it('multi-step transcript preserves step field on each message', () => {
+    const { store, emit } = storeWithEventSink();
+
+    // Simulate a 3-step turn with step markers
+    emit(textDelta('m0', 'Step 0.'));
+    emit({
+      type: 'message-completed',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 1,
+      message: { id: 'm0', role: 'assistant', content: 'Step 0.', step: 0 },
+    });
+
+    emit(textDelta('m1', 'Step 1.'));
+    emit({
+      type: 'message-completed',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 3,
+      message: { id: 'm1', role: 'assistant', content: 'Step 1.', step: 1 },
+    });
+
+    emit(textDelta('m2', 'Step 2.'));
+    emit({
+      type: 'message-completed',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 5,
+      message: { id: 'm2', role: 'assistant', content: 'Step 2.', step: 2 },
+    });
+
+    const assistantMessages = store
+      .getState()
+      .transcript.filter(
+        (entry): entry is Extract<TranscriptEntry, { kind: 'message' }> =>
+          entry.kind === 'message' && entry.message.role === 'assistant',
+      );
+
+    expect(assistantMessages.length).toBe(3);
+    expect(assistantMessages[0]?.message.step).toBe(0);
+    expect(assistantMessages[1]?.message.step).toBe(1);
+    expect(assistantMessages[2]?.message.step).toBe(2);
+  });
 });
 
 /**

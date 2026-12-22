@@ -1803,23 +1803,49 @@ async function checkOneMessagePerStep(ctx) {
   // step that produced text, exactly the DESIGN.md storage shape.
   const finalMessageIsAssistant =
     entries.at(-1)?.kind === 'message' && entries.at(-1)?.role === 'assistant';
+  // Stage 2h fix pass item 3: require REAL multi-step ordering.
+  // The term-open-run scenario produces 3 steps: open (tool), run (tool), final text.
+  // So we expect exactly 1 assistant message (the final text) after all tool lines.
+
+  // Find the index of the last tool line and the first assistant message
+  const lastToolLineIndex = entries.reduce(
+    (last, entry, idx) => (entry.kind === 'tool-call' ? idx : last),
+    -1,
+  );
+  const firstAssistantMessageIndex = entries.findIndex(
+    (entry) => entry.kind === 'message' && entry.role === 'assistant',
+  );
+
+  // The final assistant message must come after all tool lines
+  const finalMessageComesAfterAllToolLines =
+    lastToolLineIndex === -1 || firstAssistantMessageIndex > lastToolLineIndex;
+
+  // Count steps that produced text (in this scenario, only the final step)
+  const stepsProducingText = 1; // The final answer step
+
   const passed =
-    assistantMessages.length >= 1 &&
+    assistantMessages.length >= stepsProducingText &&
     toolLines.length >= 2 &&
     interleaved &&
-    finalMessageIsAssistant;
+    finalMessageIsAssistant &&
+    finalMessageComesAfterAllToolLines;
+
   record('one-message-per-step', passed ? 'PASS' : 'FAIL', {
     transcript: entries,
     assistantMessageCount: assistantMessages.length,
     toolLineCount: toolLines.length,
     interleaved,
     finalMessageIsAssistant,
+    finalMessageComesAfterAllToolLines,
+    lastToolLineIndex,
+    firstAssistantMessageIndex,
+    stepsProducingText,
     screenshot: shot,
     note:
       'PASS requires: the transcript keeps one ordered list where the tool lines land after the ' +
-      'user message that started the turn, and the turn ends with the assistant text message — ' +
-      'one assistant message per model step that produced text (the open/run steps here stream ' +
-      'tool calls, no text).',
+      'user message that started the turn, the final assistant message comes AFTER every tool line, ' +
+      'and there is at least one assistant message per step that produced text (the open/run steps ' +
+      'here stream tool calls with no text, so only the final step produces text).',
   });
 }
 
