@@ -8,14 +8,12 @@ import {
   konsoleSchemeToTheme,
   parseKonsoleProfile,
 } from '@kleio/core';
-import type { Rule } from '@kleio/core';
 import type { Command, ConnectionConfig } from '@kleio/protocol';
 
 import { runAllChecks } from './doctor.js';
 import { CoreProcess } from './core-process.js';
 import { createControlSocket, type ControlSocket } from './control-socket.js';
 import { createTray, type TrayHandle } from './tray.js';
-import { loadRules, rulesPath, saveRules } from './rules-store.js';
 import {
   backendName,
   getSecret,
@@ -151,58 +149,13 @@ function onConfigChanged(config: ConnectionConfig): void {
 }
 
 /**
- * Stage 2d item 2: the `apply-rules` command that carries the persisted rules
- * (or the load problem) to the core at startup. The core has no file access,
- * so the main process owns the rules file and hands the result over before any
- * UI command can act on the rules. Ids live in a namespace far from the
- * renderer's so a response can never be confused with a renderer request.
+ * Stage 3a item 4 (decision 033): the legacy rules.json path is RETIRED. The
+ * core host imports it into the database's `rules` table once at startup and
+ * renames the file to `rules.json.migrated`; from then on the rules live in
+ * the database and the main process neither reads nor writes the file. The
+ * old `startupRulesCommand` / `onRulesChanged` / `rulesFilePath` plumbing is
+ * gone with it — a stale rules.json can never overwrite the database's rows.
  */
-function startupRulesCommand(): Command {
-  const loaded = loadRules(rulesFilePath());
-  if (loaded.kind === 'loaded') {
-    return {
-      type: 'apply-rules',
-      agentId: 'main',
-      chatId: 'main',
-      result: { rules: loaded.rules },
-    };
-  }
-  if (loaded.kind === 'problem') {
-    return {
-      type: 'apply-rules',
-      agentId: 'main',
-      chatId: 'main',
-      result: { rulesProblem: loaded.problem },
-    };
-  }
-  // Unreachable: the caller only builds this command when the file is not
-  // missing. Kept as an explicit fallback so a future caller cannot send a
-  // half-built command.
-  throw new Error('startupRulesCommand called for a missing rules file');
-}
-
-/**
- * Stage 2d item 2: where the Always/Never rules file lives. User data only,
- * never the repo (DESIGN.md section 3: the main process owns the file; the
- * core never touches Node fs).
- */
-function rulesFilePath(): string {
-  return rulesPath(app.getPath('userData'));
-}
-
-/**
- * Stage 2d item 2: persist a rule change to the rules file, atomically. Called
- * by the core host through the `onRulesChange` hook (which the core's rule
- * store fires on every create/edit/delete). A failure to write is logged,
- * never thrown into the core.
- */
-function onRulesChanged(rules: Rule[]): void {
-  try {
-    saveRules(rulesFilePath(), rules);
-  } catch (error) {
-    console.error('[main] failed to save rules:', error);
-  }
-}
 
 function createWindow(): void {
   mainWindow = new BrowserWindow({
@@ -407,17 +360,15 @@ void app.whenReady().then(async () => {
     },
     {
       onConfigChanged,
-      // Stage 2d item 2: report rule changes back to the main process so it
-      // can persist them. Same boundary as settings: the core never touches
-      // Node fs; the main process owns the rules file.
-      onRulesChanged,
+      // Stage 3a item 4 (decision 033): no `apply-rules` and no
+      // `onRulesChanged` any more. The core host imports the legacy
+      // rules.json into the database once at startup (renaming it to
+      // rules.json.migrated) and the rules live in the `rules` table from
+      // then on; the main process never touches them.
       // The persisted config (or the load problem) reaches the core before any
       // UI command can act on it. A missing file sends no command at all.
-      // Stage 2d item 2: the persisted rules (or the load problem) reach the
-      // core the same way. A missing rules file sends no command at all.
       initialCommands: [
         ...(loadSettings(settingsPath()).kind === 'missing' ? [] : [startupSettingsCommand()]),
-        ...(loadRules(rulesFilePath()).kind === 'missing' ? [] : [startupRulesCommand()]),
       ],
       // Re-push the API key every time the core (re)starts, so the key
       // survives a core-host restart instead of the user seeing a 401.

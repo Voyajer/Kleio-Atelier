@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -23,6 +23,7 @@ import { z } from 'zod';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { backupDatabase, createNodeSqliteDatabase } from './node-sqlite-host.js';
+import { importRulesFile, legacyRulesPath, migratedRulesPath } from './rules-import.js';
 
 /**
  * Stage 3a item 2, the REAL end-to-end proof: the five stored-history
@@ -808,5 +809,239 @@ describe('db-backed history: crash safety — recovery after a restart (stage 3a
     expect(second.ok).toBe(true);
     expect((second as { terminals: unknown[] }).terminals).toHaveLength(0);
     h.db.close();
+  });
+});
+
+describe('db-backed state: the rules.json import and retirement (stage 3a item 4, decision 033)', () => {
+  /** Write a legacy rules file into a temp userData dir. */
+  function seedRulesFile(dir: string, rules: unknown[]): string {
+    writeFileSync(legacyRulesPath(dir), JSON.stringify({ rules }));
+    return legacyRulesPath(dir);
+  }
+
+  it('imports the file into the rules table, keeps the ids, and retires the file', () => {
+    const dir = tempDir();
+    const { db } = openDb();
+    const source = seedRulesFile(dir, [
+      {
+        id: 'rule-1',
+        words: ['pacman', '-Syu'],
+        decision: 'always',
+        tool: 'terminal',
+        createdAt: 1_000_000,
+      },
+      {
+        id: 'rule-2',
+        words: ['rm', '-rf'],
+        decision: 'never',
+        tool: 'terminal',
+        createdAt: 2_000_000,
+      },
+    ]);
+
+    const result = importRulesFile(db, dir);
+    expect(result).toEqual({ kind: 'imported', count: 2 });
+
+    // The rows are the stored truth, read with SQL — ids kept from the file.
+    const rows = db
+      .prepare('SELECT id, tool, words_json, decision, created_at FROM rules ORDER BY rowid')
+      .all();
+    expect(rows).toHaveLength(2);
+    expect(String(rows[0]?.['id'])).toBe('rule-1');
+    expect(String(rows[0]?.['tool'])).toBe('terminal');
+    expect(String(rows[0]?.['words_json'])).toBe('["pacman","-Syu"]');
+    expect(String(rows[0]?.['decision'])).toBe('always');
+    expect(Number(rows[0]?.['created_at'])).toBe(1_000_000);
+    expect(String(rows[1]?.['id'])).toBe('rule-2');
+    expect(String(rows[1]?.['decision'])).toBe('never');
+
+    // The file is retired by rename: gone from its old name, kept as a copy.
+    expect(existsSync(source)).toBe(false);
+    expect(existsSync(migratedRulesPath(dir))).toBe(true);
+    // The migrated copy is the ORIGINAL content (a copy the user keeps).
+    expect(JSON.parse(readFileSync(migratedRulesPath(dir), 'utf8'))).toEqual({
+      rules: [
+        {
+          id: 'rule-1',
+          words: ['pacman', '-Syu'],
+          decision: 'always',
+          tool: 'terminal',
+          createdAt: 1_000_000,
+        },
+        {
+          id: 'rule-2',
+          words: ['rm', '-rf'],
+          decision: 'never',
+          tool: 'terminal',
+          createdAt: 2_000_000,
+        },
+      ],
+    });
+    db.close();
+  });
+
+  it('a second run does NOT re-import (the rename is the marker)', () => {
+    const dir = tempDir();
+    const { db } = openDb();
+    seedRulesFile(dir, [
+      { id: 'rule-1', words: ['ls'], decision: 'always', tool: 'terminal', createdAt: 1 },
+    ]);
+
+    expect(importRulesFile(db, dir)).toEqual({ kind: 'imported', count: 1 });
+    // The second run finds no rules.json: a no-op, the table untouched.
+    expect(importRulesFile(db, dir)).toEqual({ kind: 'missing' });
+    const rows = db.prepare('SELECT COUNT(*) AS count FROM rules').get();
+    expect(Number(rows?.['count'])).toBe(1);
+    db.close();
+  });
+
+  it('a missing file is a no-op, never a problem', () => {
+    const dir = tempDir();
+    const { db } = openDb();
+    expect(importRulesFile(db, dir)).toEqual({ kind: 'missing' });
+    const rows = db.prepare('SELECT COUNT(*) AS count FROM rules').get();
+    expect(Number(rows?.['count'])).toBe(0);
+    db.close();
+  });
+
+  it('a corrupt file is left ALONE (not renamed, nothing imported)', () => {
+    const dir = tempDir();
+    const { db } = openDb();
+    const source = legacyRulesPath(dir);
+    writeFileSync(source, '{ not json');
+
+    const result = importRulesFile(db, dir);
+    expect(result.kind).toBe('problem');
+    // The file survives for the user to see; the table stays empty.
+    expect(existsSync(source)).toBe(true);
+    expect(existsSync(migratedRulesPath(dir))).toBe(false);
+    const rows = db.prepare('SELECT COUNT(*) AS count FROM rules').get();
+    expect(Number(rows?.['count'])).toBe(0);
+    db.close();
+  });
+
+  it('a schema-invalid file is a problem, nothing imported, file left alone', () => {
+    const dir = tempDir();
+    const { db } = openDb();
+    const source = seedRulesFile(dir, [
+      { id: '', words: ['ls'], decision: 'always', tool: 'terminal', createdAt: 1 },
+    ]);
+
+    const result = importRulesFile(db, dir);
+    expect(result.kind).toBe('problem');
+    expect(existsSync(source)).toBe(true);
+    const rows = db.prepare('SELECT COUNT(*) AS count FROM rules').get();
+    expect(Number(rows?.['count'])).toBe(0);
+    db.close();
+  });
+
+  it('an empty rules list imports as zero rows and still retires the file', () => {
+    const dir = tempDir();
+    const { db } = openDb();
+    seedRulesFile(dir, []);
+
+    expect(importRulesFile(db, dir)).toEqual({ kind: 'imported', count: 0 });
+    expect(existsSync(migratedRulesPath(dir))).toBe(true);
+    db.close();
+  });
+});
+
+describe('db-backed state: the rule commands round-trip over the database (stage 3a item 4)', () => {
+  it('create/edit/delete/list go through the stored rows, not a cache', async () => {
+    const { db } = openDb();
+    const h = harness({ db });
+
+    // Create through the command; the ROW is the truth.
+    const created = await h.service.handle({
+      ...base,
+      type: 'create-rule',
+      words: ['pacman', '-Syu'],
+      decision: 'always',
+      tool: 'terminal',
+    });
+    expect(created.ok).toBe(true);
+    const rows = db.prepare('SELECT id, words_json, decision FROM rules').all();
+    expect(rows).toHaveLength(1);
+    expect(String(rows[0]?.['words_json'])).toBe('["pacman","-Syu"]');
+    expect(String(rows[0]?.['decision'])).toBe('always');
+    const ruleId = String(rows[0]?.['id']);
+
+    // Edit through the command; the row changes in place.
+    const edited = await h.service.handle({
+      ...base,
+      type: 'edit-rule',
+      id: ruleId,
+      decision: 'never',
+    });
+    expect(edited.ok).toBe(true);
+    const afterEdit = db.prepare('SELECT decision FROM rules WHERE id = ?').get(ruleId);
+    expect(String(afterEdit?.['decision'])).toBe('never');
+
+    // A restarted service reads the same rows (no cache to disagree with).
+    const restarted = harness({ db });
+    const listed = await restarted.service.handle({ ...base, type: 'list-rules' });
+    expect(listed.ok).toBe(true);
+    const rules = (listed as { rules: Array<{ id: string; decision: string }> }).rules;
+    expect(rules).toHaveLength(1);
+    expect(rules[0]?.id).toBe(ruleId);
+    expect(rules[0]?.decision).toBe('never');
+
+    // Delete through the command; the row is gone.
+    const deleted = await restarted.service.handle({
+      ...base,
+      type: 'delete-rule',
+      id: ruleId,
+    });
+    expect(deleted.ok).toBe(true);
+    const afterDelete = db.prepare('SELECT COUNT(*) AS count FROM rules').get();
+    expect(Number(afterDelete?.['count'])).toBe(0);
+    db.close();
+  });
+
+  it('the check path runs over the stored rules (never beats always)', async () => {
+    const { db } = openDb();
+    // Seed the rules table directly (the import path's own writes), then run a
+    // real turn whose terminal tool call must be BLOCKED by the Never rule.
+    db.prepare(
+      `INSERT INTO rules (id, tool, words_json, decision, created_at) VALUES (?, 'terminal', ?, ?, ?)`,
+    ).run('rule-1', '["ls"]', 'always', 1);
+    db.prepare(
+      `INSERT INTO rules (id, tool, words_json, decision, created_at) VALUES (?, 'terminal', ?, ?, ?)`,
+    ).run('rule-2', '["rm"]', 'never', 2);
+
+    const client = createFakeModel({
+      steps: [
+        { toolCalls: [{ name: 'terminal', arguments: '{"action":"run","command":"rm -rf /"}' }] },
+        { textChunks: ['blocked.'] },
+      ],
+    });
+    const dir = tempDir();
+    const { host } = fakePtyHost();
+    const h = harness({
+      client,
+      db,
+      service: { fs: fakeFsHost([dir]), pty: host, dataDir: dir, homeDir: dir },
+    });
+    await connect(h);
+    const running = h.service.handle({ ...base, type: 'send-message', text: 'clean up' });
+    // NO approval is ever asked: the Never rule refuses the line before the
+    // registry can register a request (stage 2d fix item 1). The turn still
+    // completes — the model gets the blocked result and answers.
+    await running;
+
+    // The stored history records the refusal: the tool result carries the
+    // blocked note naming the user's Never rule (the stored truth, read with
+    // SQL). The note text is the registry's blocked line (stage 2d fix item 1:
+    // "blocked by the user's Never rule ...").
+    const rows = storedRows(db);
+    const toolRow = rows.find((row) => kindOf(row).includes('tool_result'));
+    expect(toolRow).toBeDefined();
+    const part = partsOf(toolRow!)[0];
+    expect(String(part?.['output'])).toContain('Never rule');
+    // And no approval audit row was written for the refused line.
+    const approvals = db.prepare('SELECT COUNT(*) AS count FROM approvals').get();
+    expect(Number(approvals?.['count'])).toBe(0);
+    h.db.close();
+    db.close();
   });
 });

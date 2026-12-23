@@ -2643,6 +2643,7 @@ describe('ChatStore crash safety hydration (stage 3a item 3, decision 032)', () 
     history: ChatMessage[];
     incomplete?: number[];
     recovery?: string;
+    workingFolder?: string;
   }) {
     const listeners = new Set<(event: CoreEvent) => void>();
     return {
@@ -2661,6 +2662,7 @@ describe('ChatStore crash safety hydration (stage 3a item 3, decision 032)', () 
             state: { reachable: true, models: ['fake-model'] },
             ...(state.incomplete !== undefined ? { incomplete: state.incomplete } : {}),
             ...(state.recovery !== undefined ? { recovery: state.recovery } : {}),
+            ...(state.workingFolder !== undefined ? { workingFolder: state.workingFolder } : {}),
           };
         }
         return { ok: true };
@@ -2780,5 +2782,34 @@ describe('ChatStore crash safety hydration (stage 3a item 3, decision 032)', () 
     // (the UI cannot import core — the same duplication pattern as the note
     // marker line). A drift breaks the restored status.
     expect(line?.output).toBe('Not run: Kleio restarted.');
+  });
+
+  it('a get-state carrying workingFolder hydrates the store (stage 3a item 4)', async () => {
+    const connection = connectionWithState({
+      history: [{ role: 'user', content: 'hi' }],
+      workingFolder: '/home/user/projects',
+    });
+    const store = new ChatStore(connection, ids);
+    store.attach();
+
+    await store.load();
+
+    // The persisted folder rides the get-state result (decision 033): the
+    // store shows it after a load, the same as an announcement would.
+    expect(store.getState().workingFolder).toBe('/home/user/projects');
+  });
+
+  it('an absent workingFolder field leaves the store showing nothing', async () => {
+    const connection = connectionWithState({
+      history: [{ role: 'user', content: 'hi' }],
+    });
+    const store = new ChatStore(connection, ids);
+    store.attach();
+
+    await store.load();
+
+    // A chat that never set a folder: absent means absent — never a guessed
+    // default (decision 018(b), decision 033).
+    expect(store.getState().workingFolder).toBeUndefined();
   });
 });

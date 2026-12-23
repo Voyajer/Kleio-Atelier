@@ -5,15 +5,22 @@
  * This file runs in a separate process with no Electron renderer APIs, which is
  * the point: the core never learns about the UI (DESIGN.md section 1).
  */
+import { mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
-import { createAgentService } from '@kleio/core';
+import { createAgentService, migrate } from '@kleio/core';
 import { eventEnvelopeSchema, rpcRequestSchema } from '@kleio/protocol';
 import type { CommandResult, ConnectionConfig, CoreEvent } from '@kleio/protocol';
 
 import { createNodeFsHost } from './node-fs-host.js';
 import { createNodePtyHost } from './node-pty-host.js';
+import {
+  backupDatabase,
+  checkpointForBackup,
+  createNodeSqliteDatabase,
+} from './node-sqlite-host.js';
+import { importRulesFile } from './rules-import.js';
 
 /**
  * Message port for talking to the main process. Inside an Electron
@@ -88,7 +95,76 @@ interface HostEvent {
  */
 const dataDir = process.env.KLEIO_DATA_DIR ?? join(homedir(), '.local', 'share', 'kleio');
 
+/**
+ * The directory the LEGACY rules file lives in (stage 3a item 4, decision
+ * 033). The main process writes it under `app.getPath('userData')`, which is
+ * `<appData>/kleio`; on Linux `appData` is `$XDG_CONFIG_HOME` or
+ * `$HOME/.config` (verified with a path probe against the real binary, see
+ * verify-2d-window.mjs). The utility process has no `app` module, so it
+ * resolves the same paths here. `KLEIO_USER_DATA_DIR` overrides it for tests
+ * and isolated runs, exactly like `KLEIO_DATA_DIR` above.
+ */
+function legacyUserDataDir(): string {
+  if (process.env.KLEIO_USER_DATA_DIR !== undefined && process.env.KLEIO_USER_DATA_DIR.length > 0) {
+    return process.env.KLEIO_USER_DATA_DIR;
+  }
+  const xdgConfig = process.env.XDG_CONFIG_HOME;
+  const appData =
+    xdgConfig !== undefined && xdgConfig.length > 0 ? xdgConfig : join(homedir(), '.config');
+  return join(appData, 'kleio');
+}
+
+/**
+ * Stage 3a item 4 (decision 033): open and migrate the database. The backup
+ * runs before any schema change (the migration runner's own rule); a failed
+ * open or a failed migration is logged and the service starts WITHOUT a
+ * database — the fail-closed shape of the pty/fs conditions (the in-memory
+ * history and the in-memory rule store keep the app usable).
+ */
+function openDatabase(): ReturnType<typeof createNodeSqliteDatabase> | undefined {
+  const path = join(dataDir, 'kleio.db');
+  try {
+    mkdirSync(dataDir, { recursive: true });
+    const db = createNodeSqliteDatabase(path);
+    const result = migrate(db, {
+      databasePath: path,
+      backup: (targetPath) => {
+        checkpointForBackup(db);
+        backupDatabase(path, targetPath);
+      },
+    });
+    if (!result.ok) {
+      console.error(`[core] database not opened: ${JSON.stringify(result.failure)}`);
+      db.close();
+      return undefined;
+    }
+    return db;
+  } catch (error) {
+    console.error('[core] database not opened:', error);
+    return undefined;
+  }
+}
+
+const database = openDatabase();
+
+/**
+ * Stage 3a item 4 (decision 033): the one-time rules.json import. Runs
+ * BEFORE the service is created so the rules table holds the imported rules
+ * before any command can act on them. A missing file is a no-op; a problem
+ * is logged and the file is left alone (the main process still reports it
+ * through `apply-rules`).
+ */
+if (database !== undefined) {
+  const result = importRulesFile(database, legacyUserDataDir());
+  if (result.kind === 'imported') {
+    console.log(`[core] imported ${String(result.count)} rules from rules.json`);
+  } else if (result.kind === 'problem') {
+    console.error(`[core] rules import problem: ${result.message}`);
+  }
+}
+
 const service = createAgentService({
+  database,
   emit: (event: CoreEvent) => {
     const envelope = eventEnvelopeSchema.parse({ event });
     postToMain({ type: 'event', envelope } satisfies HostEvent);

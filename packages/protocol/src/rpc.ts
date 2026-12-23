@@ -127,6 +127,13 @@ export const stateResultSchema = z.object({
    * says so in the user's terms. Absent when there is nothing to say.
    */
   recovery: z.string().optional(),
+  /**
+   * Stage 3a item 4 (decision 033): the chat's PERSISTED working folder,
+   * when the chat set one (decision 018(g): the folder survives a restart).
+   * Absent when the chat never set one — the UI shows nothing then, exactly
+   * as before a folder was announced (never a guessed default).
+   */
+  workingFolder: z.string().min(1).optional(),
 });
 
 export const failureResultSchema = z.object({

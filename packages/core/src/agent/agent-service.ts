@@ -28,6 +28,7 @@ import {
 
 import { createApprovals, type Approvals, type PendingApproval } from '../approvals/approvals.js';
 import { createRuleStore, type Rule, type RuleStore } from '../approvals/rules.js';
+import { createDbRuleStore } from '../store/db-rules.js';
 import {
   createDevApprovalScenario,
   isDevToolsEnabled,
@@ -119,6 +120,14 @@ interface ChatState {
    * by `set-working-folder`, so a chat survives a restart with its folder.
    */
   workingFolder: string;
+  /**
+   * Stage 3a item 4 (decision 033): the folder that was actually PERSISTED
+   * for this chat — set when the state was created from a stored row, and by
+   * `set-working-folder` when the database is present. Undefined when the
+   * chat never set one (the injected default is NOT reported: the UI shows
+   * nothing until the core announces a real folder, decision 018).
+   */
+  persistedWorkingFolder?: string;
   /**
    * Stage 3a item 3 (decision 032): the recovery notice for this chat, set
    * once when the chat's state is first created after a restart that found
@@ -527,19 +536,23 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
 
   /**
    * The rule store (stage 2d item 2). When the host supplied one, it is used
-   * as-is (its own `onChange` reports to the host); otherwise a fresh store is
-   * created with an `onChange` hook that reports the snapshot to the host
-   * (the host persists it — the core has no file access, DESIGN.md section 3).
-   * The store is the ONLY holder of rules in memory; every rule command reads
-   * and writes through it.
+   * as-is (its own `onChange` reports to the host). Stage 3a item 4
+   * (decision 033): when the host supplied a DATABASE and no store, the rules
+   * live in the `rules` table (the same interface, no file). Only the
+   * no-database fallback is the in-memory store with the `onChange` hook that
+   * reports the snapshot to the host (the host persists it — the core has no
+   * file access, DESIGN.md section 3). The store is the ONLY holder of rules
+   * in memory; every rule command reads and writes through it.
    */
   const ruleStore: RuleStore =
     options.rules ??
-    createRuleStore({
-      onChange: () => {
-        options.onRulesChange?.(ruleStore.snapshot());
-      },
-    });
+    (options.database !== undefined
+      ? createDbRuleStore(options.database)
+      : createRuleStore({
+          onChange: () => {
+            options.onRulesChange?.(ruleStore.snapshot());
+          },
+        }));
 
   // In-memory only. Set by the main process at startup and on keyring change;
   // never persisted, never emitted, never in a result.
@@ -583,12 +596,16 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     // `chats.working_folder` is read when the database is present; a chat
     // that never set one keeps the injected default (decision 018(b)).
     let workingFolder = defaultWorkingFolder;
+    let persistedWorkingFolder: string | undefined;
     if (options.database !== undefined) {
       const row = options.database
         .prepare(`SELECT working_folder FROM chats WHERE id = ?`)
         .get(chatId);
       const stored = row?.['working_folder'];
-      if (typeof stored === 'string' && stored.length > 0) workingFolder = stored;
+      if (typeof stored === 'string' && stored.length > 0) {
+        workingFolder = stored;
+        persistedWorkingFolder = stored;
+      }
     }
     // Stage 3a item 3 (decision 032): the recovery notice. A chat whose turn
     // was killed at the last restart carries the notice once: reported
@@ -611,6 +628,7 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       // default (the home, or the data dir when no home was supplied). Only
       // the `set-working-folder` handler writes this field (decision 018(f)).
       workingFolder,
+      ...(persistedWorkingFolder !== undefined ? { persistedWorkingFolder } : {}),
       ...(notice !== undefined ? { recoveryNotice: notice } : {}),
     };
     chats.set(chatId, created);
@@ -1312,7 +1330,8 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     // Stage 3a item 3 (decision 032): persist the folder so it survives a
     // restart. The chat row is created lazily on the first write; the UPDATE
     // is a no-op when the row does not exist yet, so the INSERT OR IGNORE
-    // runs first.
+    // runs first. Stage 3a item 4 (decision 033): the persisted folder is
+    // also what `get-state` reports, so the field is set here too.
     if (options.database !== undefined) {
       options.database
         .prepare(
@@ -1322,6 +1341,7 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       options.database
         .prepare(`UPDATE chats SET working_folder = ?, updated_at = ? WHERE id = ?`)
         .run(command.path, Date.now(), command.chatId);
+      chat.persistedWorkingFolder = command.path;
     }
     emitFor(command.chatId, {
       type: 'working-folder-changed',
@@ -1479,6 +1499,12 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
           state,
           ...(incomplete.length > 0 ? { incomplete } : {}),
           ...(chat.recoveryNotice !== undefined ? { recovery: chat.recoveryNotice } : {}),
+          // Stage 3a item 4 (decision 033): the persisted working folder,
+          // when the chat set one. Absent when it never did — the UI shows
+          // nothing then (never a guessed default).
+          ...(chat.persistedWorkingFolder !== undefined
+            ? { workingFolder: chat.persistedWorkingFolder }
+            : {}),
         };
       }
 

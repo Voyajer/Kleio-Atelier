@@ -449,9 +449,9 @@ export interface ChatStoreState {
    * new terminals start in and file tools resolve relative paths against.
    * `undefined` until the core announces one through a
    * `working-folder-changed` event (the honest "not announced yet" state —
-   * never a guessed default). The UI is a DISPLAY: it renders what the core
-   * reports and sends the user-only `set-working-folder` command; it never
-   * decides the folder itself.
+   * never a guessed default). Stage 3a item 4 (decision 033): a PERSISTED
+   * folder arrives on `get-state` (`workingFolder` field) and is applied the
+   * same way — the core is the single source, the UI is the display.
    */
   workingFolder: string | undefined;
   /**
@@ -1525,7 +1525,14 @@ export class ChatStore {
       // same result; both are optional, so an older core's result simply
       // marks nothing and says nothing.
       this.hydrateFromHistory(result.history, 'incomplete' in result ? result.incomplete : []);
-      this.set({ recoveryNotice: 'recovery' in result ? result.recovery : undefined });
+      // Stage 3a item 4 (decision 033): the persisted working folder rides
+      // the same result. Applied ONLY when present — an absent field means
+      // the chat never set one, and the store keeps showing nothing (never a
+      // guessed default). The event path keeps its own announcement.
+      this.set({
+        recoveryNotice: 'recovery' in result ? result.recovery : undefined,
+        ...('workingFolder' in result ? { workingFolder: result.workingFolder } : {}),
+      });
     } else if (!result.ok) {
       this.recordFailure(result);
     }
