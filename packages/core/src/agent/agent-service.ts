@@ -32,6 +32,7 @@ import {
   type PinChatCommand,
   type RegenerateTitleCommand,
   type RenameChatCommand,
+  type SearchCommand,
   type TrashChatCommand,
 } from '@kleio/protocol';
 
@@ -52,6 +53,7 @@ import {
 import { createDbHistory } from '../store/chat-history.js';
 import { createDbChatStore, type DbChatStore } from '../store/db-chats.js';
 import type { Database } from '../store/database.js';
+import { createDbSearchStore, type DbSearchStore } from '../store/db-search.js';
 import { preserveReasoningFor, type ModelProfiles } from '../store/model-profiles.js';
 import { createPartialWriter } from '../store/partial-writer.js';
 import {
@@ -389,6 +391,10 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
   // after, once `chats` and `approvals` exist below.
   const chatStore: DbChatStore | undefined =
     options.database !== undefined ? createDbChatStore(options.database) : undefined;
+  // Stage 3a item 7: the search store over the FTS5 index. Same fail-closed
+  // shape as the chat store: without a database, `search` refuses readably.
+  const searchStore: DbSearchStore | undefined =
+    options.database !== undefined ? createDbSearchStore(options.database) : undefined;
   let config: ConnectionConfig = DEFAULT_CONFIG;
   let state: ConnectionState = { reachable: false, models: [] };
   // Stage 2a: the in-memory approval registry. Created with the service's own
@@ -1657,6 +1663,26 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     };
   };
 
+  /**
+   * Stage 3a item 7: the `search` command. The FTS5 index is the single
+   * source — the store reads it, never writes it (the triggers keep it in
+   * step). An empty query is the honest "nothing to search for"; the toggles
+   * are the stage's own (tool output off, archived/trash off).
+   */
+  const handleSearch = (command: SearchCommand): CommandResult => {
+    if (searchStore === undefined) return noDatabaseResult();
+    const hits = searchStore.search(command.query, {
+      ...(command.includeToolOutput !== undefined
+        ? { includeToolOutput: command.includeToolOutput }
+        : {}),
+      ...(command.includeArchived !== undefined
+        ? { includeArchived: command.includeArchived }
+        : {}),
+      ...(command.limit !== undefined ? { limit: command.limit } : {}),
+    });
+    return { ok: true, hits };
+  };
+
   const handleCreateChat = (command: CreateChatCommand): CommandResult => {
     if (chatStore === undefined) return noDatabaseResult();
     // LAZY (STAGE-3.md item 5: "no empty chats saved"): allocate the id and
@@ -1975,6 +2001,10 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       case 'regenerate-title':
         // Stage 3a item 6: regenerate the title on demand (never a typed title).
         return await handleRegenerateTitle(command);
+
+      case 'search':
+        // Stage 3a item 7: search the FTS5 index (titles + message text).
+        return handleSearch(command);
 
       default: {
         const exhaustive: never = command;

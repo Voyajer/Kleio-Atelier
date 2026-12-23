@@ -317,6 +317,46 @@ export const regenerateTitleCommandSchema = commandBaseSchema.extend({
 });
 
 /**
+ * Stage 3a item 7: search the stored history. The query runs over the FTS5
+ * index (chat titles + message text parts; tool output excluded by default,
+ * reasoning never). The result carries the hits (see `searchResultSchema` in
+ * rpc.ts): chat id + message id to jump to, and a snippet to show.
+ *
+ * The toggles are the stage's own: `includeToolOutput` adds tool output back
+ * (off by default), `includeArchived` widens the search to archived and
+ * trashed chats (off by default — the active list is what the user means).
+ */
+export const searchCommandSchema = commandBaseSchema.extend({
+  type: z.literal('search'),
+  /** The search text. Empty means "nothing to search for" (no hits). */
+  query: z.string(),
+  /** Include tool output in the message search (default: off). */
+  includeToolOutput: z.boolean().optional(),
+  /** Include archived and trashed chats (default: off). */
+  includeArchived: z.boolean().optional(),
+  /** How many hits at most (the core caps it; default 50). */
+  limit: z.number().int().positive().max(200).optional(),
+});
+
+/**
+ * One search hit (stage 3a item 7): where to jump and what to show. `kind`
+ * says whether the hit is a chat title or a message; `messageId` is present
+ * only for a message hit (the jump target for "jump to the message").
+ */
+export const searchHitSchema = z.object({
+  /** The chat the hit lives in (the jump target). */
+  chatId: z.string().min(1),
+  /** The message row id, for a message hit; absent for a title hit. */
+  messageId: z.string().min(1).optional(),
+  /** The chat's title at hit time. */
+  chatTitle: z.string(),
+  /** The snippet: the matched text with the query wrapped in markers. */
+  snippet: z.string(),
+  /** Where the hit came from: the chat title, or a message. */
+  kind: z.enum(['title', 'message']),
+});
+
+/**
  * Out-of-band delivery of an API key to the core. The key never travels in a
  * command result, an event or the persisted config (DESIGN.md section 4; stage
  * 1.5 item 2; decision 001). Two kinds:
@@ -643,6 +683,7 @@ export const commandSchema = z.discriminatedUnion('type', [
   openChatCommandSchema,
   renameChatCommandSchema,
   regenerateTitleCommandSchema,
+  searchCommandSchema,
   pinChatCommandSchema,
   archiveChatCommandSchema,
   trashChatCommandSchema,
@@ -703,6 +744,8 @@ export type CreateChatCommand = z.infer<typeof createChatCommandSchema>;
 export type OpenChatCommand = z.infer<typeof openChatCommandSchema>;
 export type RenameChatCommand = z.infer<typeof renameChatCommandSchema>;
 export type RegenerateTitleCommand = z.infer<typeof regenerateTitleCommandSchema>;
+export type SearchCommand = z.infer<typeof searchCommandSchema>;
+export type SearchHit = z.infer<typeof searchHitSchema>;
 export type PinChatCommand = z.infer<typeof pinChatCommandSchema>;
 export type ArchiveChatCommand = z.infer<typeof archiveChatCommandSchema>;
 export type TrashChatCommand = z.infer<typeof trashChatCommandSchema>;

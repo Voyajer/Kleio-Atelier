@@ -255,6 +255,13 @@ export {
   type DbChatStoreOptions,
 } from './store/db-chats.js';
 export {
+  createDbSearchStore,
+  sanitiseQuery,
+  type DbSearchStore,
+  type SearchHit,
+  type SearchOptions,
+} from './store/db-search.js';
+export {
   RESTART_CANCELLED_NOTE,
   RESTART_NOT_RUN_TEXT,
   incompleteIndices,

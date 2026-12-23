@@ -2864,6 +2864,9 @@ describe('ChatStore chat management (stage 3a item 5, decision 034)', () => {
         if (command.type === 'list-chats') {
           return { ok: true, chats: [chatInfo()], lastOpenChatId: 'chat-1' };
         }
+        if (command.type === 'search') {
+          return { ok: true, hits: [] };
+        }
         if (command.type === 'create-chat') {
           return { ok: true, chatId: (command as { newChatId: string }).newChatId };
         }
@@ -3035,6 +3038,32 @@ describe('ChatStore chat management (stage 3a item 5, decision 034)', () => {
   it('a failed regenerate-title surfaces via state.error (stage 3a item 6)', async () => {
     const { store } = setup({ failCommands: true });
     await store.regenerateTitle('chat-3');
+    expect(store.getState().error?.message).toBe('the core refused that on purpose');
+  });
+
+  it('search sends the search command with the query and the toggles (stage 3a item 7)', async () => {
+    const { store, commandsSent } = setup();
+    const result = await store.search('groceries', { includeToolOutput: true, limit: 10 });
+
+    expect(result.ok).toBe(true);
+    const command = commandsSent[0];
+    expect(command?.type).toBe('search');
+    expect(command?.agentId).toBe('main');
+    expect(command?.chatId).toBe('chat-1');
+    expect((command as { query?: string }).query).toBe('groceries');
+    expect((command as { includeToolOutput?: boolean }).includeToolOutput).toBe(true);
+    expect((command as { limit?: number }).limit).toBe(10);
+  });
+
+  it('an empty result is stored as the honest empty list (stage 3a item 7)', async () => {
+    const { store } = setup();
+    await store.search('nothing-here');
+    expect(store.getState().searchResults).toEqual([]);
+  });
+
+  it('a failed search surfaces via state.error (stage 3a item 7)', async () => {
+    const { store } = setup({ failCommands: true });
+    await store.search('groceries');
     expect(store.getState().error?.message).toBe('the core refused that on purpose');
   });
 });

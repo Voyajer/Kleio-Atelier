@@ -168,6 +168,18 @@ export function App({ store, doctor, konsoleImport }: AppProps): React.ReactNode
     },
     [store],
   );
+  // Stage 3a item 7 (decision 036): search the stored history. The result
+  // lands in `state.searchResults` (the store swaps it in); clicking a hit
+  // opens its chat through the same `openChat` path.
+  const searchChats = useCallback(
+    (
+      query: string,
+      options: { includeToolOutput?: boolean; includeArchived?: boolean; limit?: number },
+    ) => {
+      void store.search(query, options);
+    },
+    [store],
+  );
 
   return (
     <main className="app">
@@ -184,6 +196,7 @@ export function App({ store, doctor, konsoleImport }: AppProps): React.ReactNode
           onArchive={archiveChat}
           onTrash={trashChat}
           onDelete={deleteChat}
+          onSearch={searchChats}
         />
         <ChatView
           state={state}

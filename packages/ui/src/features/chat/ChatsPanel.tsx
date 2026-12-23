@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { ChatInfo } from '@kleio/protocol';
+import type { ChatInfo, SearchHit } from '@kleio/protocol';
 
 import type { ChatStoreState } from '../../state/chat-store.js';
 
@@ -25,6 +25,14 @@ export interface ChatsPanelProps {
   onTrash: (chatId: string, trashed: boolean) => void;
   /** Delete forever (no undo; the panel asks for confirmation). */
   onDelete: (chatId: string) => void;
+  /**
+   * Stage 3a item 7 (decision 036): run a search over the stored history.
+   * The result lands in `state.searchResults`; clicking a hit opens its chat.
+   */
+  onSearch?: (
+    query: string,
+    options: { includeToolOutput?: boolean; includeArchived?: boolean; limit?: number },
+  ) => void;
 }
 
 /**
@@ -52,6 +60,7 @@ export function ChatsPanel({
   onArchive,
   onTrash,
   onDelete,
+  onSearch,
 }: ChatsPanelProps): React.ReactNode {
   useEffect(() => {
     onLoad();
@@ -61,6 +70,12 @@ export function ChatsPanel({
   const [renamingId, setRenamingId] = useState<string | undefined>(undefined);
   const [renameDraft, setRenameDraft] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | undefined>(undefined);
+  // Stage 3a item 7: the search box state. The draft is local; the RESULTS
+  // come from the core (`state.searchResults`) — the panel never filters.
+  const [searchDraft, setSearchDraft] = useState('');
+  const [includeToolOutput, setIncludeToolOutput] = useState(false);
+  const [includeArchived, setIncludeArchived] = useState(false);
+  const [searched, setSearched] = useState(false);
 
   // Close the context menu on a click anywhere else.
   useEffect(() => {
@@ -284,6 +299,35 @@ export function ChatsPanel({
     );
   };
 
+  /**
+   * Split a snippet into plain text and the marked span. The snippet contract
+   * (FTS5 snippet() and the store's own builder): the match is wrapped in
+   * `[` `]`, ellipses mark cuts. Rendered as TEXT (never HTML) — the markers
+   * are the only markup, and `dangerouslySetInnerHTML` is forbidden.
+   */
+  const renderSnippet = (snippet: string): React.ReactNode => {
+    const open = snippet.indexOf('[');
+    const close = snippet.indexOf(']');
+    if (open < 0 || close < 0 || close < open) return snippet;
+    return (
+      <>
+        {snippet.slice(0, open)}
+        <mark className="search-hit-mark">{snippet.slice(open + 1, close)}</mark>
+        {snippet.slice(close + 1)}
+      </>
+    );
+  };
+
+  const runSearch = (): void => {
+    if (onSearch === undefined) return;
+    setSearched(true);
+    onSearch(searchDraft, { includeToolOutput, includeArchived, limit: 50 });
+  };
+
+  const openHit = (hit: SearchHit): void => {
+    onOpen(hit.chatId);
+  };
+
   return (
     <aside className="chats-panel" aria-label="Chats">
       <header className="chats-header">
@@ -292,6 +336,66 @@ export function ChatsPanel({
           + New
         </button>
       </header>
+      {onSearch !== undefined && (
+        <div className="chats-search">
+          <input
+            type="search"
+            className="chats-search-input"
+            aria-label="Search chats and messages"
+            placeholder="Search…"
+            value={searchDraft}
+            onChange={(event) => setSearchDraft(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') runSearch();
+            }}
+          />
+          <button
+            type="button"
+            className="chats-search-button"
+            aria-label="Search"
+            onClick={runSearch}
+          >
+            Search
+          </button>
+          <label className="chats-search-toggle">
+            <input
+              type="checkbox"
+              checked={includeToolOutput}
+              onChange={(event) => setIncludeToolOutput(event.target.checked)}
+            />
+            Tool output
+          </label>
+          <label className="chats-search-toggle">
+            <input
+              type="checkbox"
+              checked={includeArchived}
+              onChange={(event) => setIncludeArchived(event.target.checked)}
+            />
+            Archived & trash
+          </label>
+        </div>
+      )}
+      {onSearch !== undefined && searched && (
+        <section className="chats-search-results" aria-label="Search results">
+          {state.searchResults.length === 0 ? (
+            <p className="chats-search-empty">No matches.</p>
+          ) : (
+            state.searchResults.map((hit) => (
+              <button
+                type="button"
+                key={`${hit.kind}-${hit.chatId}-${hit.messageId ?? 'title'}`}
+                className="chats-search-hit"
+                onClick={() => openHit(hit)}
+              >
+                <span className="chats-search-hit-title">
+                  {hit.chatTitle.length > 0 ? hit.chatTitle : 'New chat'}
+                </span>
+                <span className="chats-search-hit-snippet">{renderSnippet(hit.snippet)}</span>
+              </button>
+            ))
+          )}
+        </section>
+      )}
       <div className="chats-list">
         {roots.map((chat) => renderChatRow(chat, 0))}
         {roots.length === 0 && archived.length === 0 && trashed.length === 0 && (

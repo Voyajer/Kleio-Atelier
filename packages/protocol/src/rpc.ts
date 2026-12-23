@@ -3,7 +3,7 @@ import './zod-env.js';
 import { z } from 'zod';
 
 import { connectionConfigSchema, connectionStateSchema } from './connection.js';
-import { chatInfoSchema, commandSchema, ruleSchema } from './commands.js';
+import { chatInfoSchema, commandSchema, ruleSchema, searchHitSchema } from './commands.js';
 import { coreEventSchema } from './events.js';
 import { chatMessageSchema } from './messages.js';
 
@@ -130,6 +130,16 @@ export const createChatResultSchema = z.object({
 });
 
 /**
+ * Stage 3a item 7: the answer to `search` — the hits, in rank order. An empty
+ * array is the honest "nothing found" (the same "empty is not an error" rule
+ * as `list-chats` and `list-rules`).
+ */
+export const searchResultSchema = z.object({
+  ok: z.literal(true),
+  hits: z.array(searchHitSchema),
+});
+
+/**
  * Stage 3a item 5: the answer to `open-chat` — the FULL get-state shape for
  * the opened chat (opening a chat IS loading it). Distinct from
  * `stateResultSchema` only by name at the wire level; the discriminating
@@ -210,6 +220,9 @@ export const commandResultSchema = z.union([
   // precede it (the bugfix-5 lesson).
   chatListResultSchema,
   createChatResultSchema,
+  // Stage 3a item 7: the search result carries a `hits` key that `okResult`
+  // would strip, so it must precede it too.
+  searchResultSchema,
   // Stage 2c item 4 (decision 016): most-specific-first — both terminal
   // results carry discriminating keys (`terminals` / `data`) that `okResult`
   // would strip, so they must precede it (the bugfix-5 lesson).
@@ -235,6 +248,7 @@ export type ListRulesResult = z.infer<typeof listRulesResultSchema>;
 export type ChatListResult = z.infer<typeof chatListResultSchema>;
 export type CreateChatResult = z.infer<typeof createChatResultSchema>;
 export type OpenChatResult = z.infer<typeof openChatResultSchema>;
+export type SearchResult = z.infer<typeof searchResultSchema>;
 
 /**
  * Wire format for one IPC round trip. Both sides validate with Zod, so a bad or

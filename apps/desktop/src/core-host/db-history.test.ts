@@ -18,7 +18,13 @@ import {
   type PtyHost,
   type SqlValue,
 } from '@kleio/core';
-import type { ChatMessage, CommandResult, CoreEvent, StateResult } from '@kleio/protocol';
+import type {
+  ChatMessage,
+  CommandResult,
+  CoreEvent,
+  SearchHit,
+  StateResult,
+} from '@kleio/protocol';
 import type { Database } from '@kleio/core';
 import { z } from 'zod';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -1651,6 +1657,88 @@ describe('db-backed state: the title flow (stage 3a item 6, decision 035)', () =
       agentId: 'main',
     });
     const result = await noDb.handle({ ...base, type: 'regenerate-title' });
+    expect(result.ok).toBe(false);
+    if (result.ok) throw new Error('unreachable');
+    expect(result.message).toContain('database');
+  });
+});
+
+describe('db-backed state: search over the stored history (stage 3a item 7, decision 036)', () => {
+  /** Run one turn to completion (the fake model answers immediately). */
+  async function turn(h: Harness, chatId: string, text: string): Promise<void> {
+    await h.service.handle({ ...base, chatId, type: 'send-message', text });
+  }
+
+  function asHits(result: CommandResult): SearchHit[] {
+    if (!result.ok || !('hits' in result)) {
+      throw new Error(`expected a search result, got ${JSON.stringify(result)}`);
+    }
+    return result.hits;
+  }
+
+  it('a stored message is found by its text, through the stored rows', async () => {
+    const { db } = openDb();
+    const client = createFakeModel({
+      steps: [{ textChunks: ['reply'] }],
+      utilitySteps: [{ textChunks: ['NONE'] }],
+    });
+    const h = harness({ client, db });
+    await connect(h);
+    await turn(h, 'chat-1', 'buy groceries for the week');
+
+    // The search goes through the COMMAND, over the SAME database the turn
+    // stored into — the stored rows are the source, not a cache.
+    const result = await h.service.handle({ ...base, type: 'search', query: 'groceries' });
+    const hits = asHits(result);
+    expect(hits.length).toBeGreaterThan(0);
+    const messageHit = hits.find((hit) => hit.kind === 'message');
+    expect(messageHit).toBeDefined();
+    expect(messageHit?.chatId).toBe('chat-1');
+    expect(messageHit?.snippet).toContain('groceries');
+    db.close();
+  });
+
+  it('the search finds the chat by title once the title flow stored one', async () => {
+    const { db } = openDb();
+    const client = createFakeModel({
+      steps: [{ textChunks: ['reply'] }],
+      utilitySteps: [{ textChunks: ['Shopping list'] }],
+    });
+    const h = harness({ client, db });
+    await connect(h);
+    await turn(h, 'chat-1', 'buy groceries for the week');
+    // The title flow is fire-and-forget; poll the stored row like the title
+    // tests do, so the search runs only after the index has the new title.
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      const row = db.prepare('SELECT title FROM chats WHERE id = ?').get('chat-1');
+      if (row !== undefined && row['title'] === 'Shopping list') break;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+
+    const result = await h.service.handle({ ...base, type: 'search', query: 'shopping' });
+    const hits = asHits(result);
+    const titleHit = hits.find((hit) => hit.kind === 'title');
+    expect(titleHit).toBeDefined();
+    expect(titleHit?.chatId).toBe('chat-1');
+    db.close();
+  });
+
+  it('an empty query is the honest nothing, never an error', async () => {
+    const { db } = openDb();
+    const h = harness({ db });
+    await connect(h);
+    const result = await h.service.handle({ ...base, type: 'search', query: '   ' });
+    expect(asHits(result)).toEqual([]);
+    db.close();
+  });
+
+  it('search without a database refuses with the readable message', async () => {
+    const noDb = createAgentService({
+      emit: () => {},
+      createClient: () => createFakeModel(),
+      agentId: 'main',
+    });
+    const result = await noDb.handle({ ...base, type: 'search', query: 'anything' });
     expect(result.ok).toBe(false);
     if (result.ok) throw new Error('unreachable');
     expect(result.message).toContain('database');

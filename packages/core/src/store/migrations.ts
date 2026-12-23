@@ -15,7 +15,7 @@
 import type { Database } from './database.js';
 
 /** The schema version this build of Kleio writes. Bump it with a new migration. */
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 /**
  * Why opening a database failed. The codes are distinct on purpose: a
@@ -156,6 +156,98 @@ export const MIGRATIONS: Migration[] = [
           key TEXT PRIMARY KEY,
           value TEXT NOT NULL
         );
+      `);
+    },
+  },
+  {
+    version: 3,
+    up(db) {
+      // Stage 3a item 7: the FTS5 index must stay IN STEP with the tables it
+      // indexes — edits, deletes and the lazy chat row must keep it correct
+      // without application code remembering to update it. Triggers do that.
+      //
+      // The message index covers the TEXT parts only (user and assistant text;
+      // tool output is excluded by default, reasoning excluded — the stage's
+      // own rule). parts_json is an array of typed parts, so the trigger
+      // indexes a row only when it has a text part: role + the concatenated
+      // text. A row with no text part indexes nothing (it stays out of the
+      // index, which is correct — there is nothing to find in it).
+      //
+      // The title index covers the chats.title column (empty titles index as
+      // the empty string, which FTS5 treats as no tokens — honest).
+      db.exec(`
+        CREATE TRIGGER chats_ai AFTER INSERT ON chats BEGIN
+          INSERT INTO chat_search (rowid, title) VALUES (new.rowid, new.title);
+        END;
+        CREATE TRIGGER chats_ad AFTER DELETE ON chats BEGIN
+          INSERT INTO chat_search (chat_search, rowid, title)
+            VALUES ('delete', old.rowid, old.title);
+        END;
+        CREATE TRIGGER chats_au AFTER UPDATE OF title ON chats BEGIN
+          INSERT INTO chat_search (chat_search, rowid, title)
+            VALUES ('delete', old.rowid, old.title);
+          INSERT INTO chat_search (rowid, title) VALUES (new.rowid, new.title);
+        END;
+
+        CREATE TRIGGER messages_ai AFTER INSERT ON messages BEGIN
+          INSERT INTO message_search (rowid, body)
+            SELECT new.rowid,
+                   (SELECT group_concat(j1.value, ' ')
+                      FROM json_each(new.parts_json) j1
+                     WHERE json_extract(j1.value, '$.kind') = 'text')
+            WHERE EXISTS (
+              SELECT 1 FROM json_each(new.parts_json) j2
+               WHERE json_extract(j2.value, '$.kind') = 'text'
+            );
+        END;
+        CREATE TRIGGER messages_ad AFTER DELETE ON messages BEGIN
+          INSERT INTO message_search (message_search, rowid, body)
+            SELECT 'delete', old.rowid,
+                   (SELECT group_concat(j1.value, ' ')
+                     FROM json_each(old.parts_json) j1
+                    WHERE json_extract(j1.value, '$.kind') = 'text')
+             WHERE EXISTS (
+               SELECT 1 FROM json_each(old.parts_json) j2
+                WHERE json_extract(j2.value, '$.kind') = 'text'
+             );
+        END;
+        CREATE TRIGGER messages_au AFTER UPDATE OF parts_json ON messages BEGIN
+          INSERT INTO message_search (message_search, rowid, body)
+            SELECT 'delete', old.rowid,
+                   (SELECT group_concat(j1.value, ' ')
+                     FROM json_each(old.parts_json) j1
+                    WHERE json_extract(j1.value, '$.kind') = 'text')
+             WHERE EXISTS (
+               SELECT 1 FROM json_each(old.parts_json) j2
+                WHERE json_extract(j2.value, '$.kind') = 'text'
+             );
+          INSERT INTO message_search (rowid, body)
+            SELECT new.rowid,
+                   (SELECT group_concat(j1.value, ' ')
+                     FROM json_each(new.parts_json) j1
+                    WHERE json_extract(j1.value, '$.kind') = 'text')
+            WHERE EXISTS (
+              SELECT 1 FROM json_each(new.parts_json) j2
+               WHERE json_extract(j2.value, '$.kind') = 'text'
+            );
+        END;
+      `);
+      // Rebuild both indexes from the rows that already exist (the migration
+      // runs on a database that may already hold chats and messages — the
+      // import path and the tests both hit this).
+      db.exec(`
+        INSERT INTO chat_search (rowid, title)
+          SELECT rowid, title FROM chats WHERE title <> '';
+        INSERT INTO message_search (rowid, body)
+          SELECT m.rowid,
+                 (SELECT group_concat(j1.value, ' ')
+                    FROM json_each(m.parts_json) j1
+                   WHERE json_extract(j1.value, '$.kind') = 'text')
+            FROM messages m
+           WHERE EXISTS (
+             SELECT 1 FROM json_each(m.parts_json) j2
+              WHERE json_extract(j2.value, '$.kind') = 'text'
+           );
       `);
     },
   },

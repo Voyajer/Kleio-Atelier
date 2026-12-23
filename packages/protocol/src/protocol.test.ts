@@ -1781,3 +1781,72 @@ describe('utility model and titles (stage 3a item 6, decision 035)', () => {
     expect(parsed.utilityModel).toEqual(utility);
   });
 });
+
+describe('search (stage 3a item 7)', () => {
+  it('parses a search command through the discriminated union', () => {
+    const command = commandSchema.parse({
+      ...base,
+      type: 'search',
+      query: 'groceries',
+      includeToolOutput: true,
+      includeArchived: false,
+      limit: 10,
+    });
+    if (command.type !== 'search') throw new Error('unreachable');
+    expect(command.query).toBe('groceries');
+    expect(command.includeToolOutput).toBe(true);
+    expect(command.includeArchived).toBe(false);
+    expect(command.limit).toBe(10);
+    // The base ids ride along (the chat the search belongs to).
+    expect(command.chatId).toBe('chat-1');
+    expect(command.agentId).toBe('main');
+  });
+
+  it('the toggles and limit are optional; an empty query is allowed', () => {
+    const command = commandSchema.parse({ ...base, type: 'search', query: '' });
+    if (command.type !== 'search') throw new Error('unreachable');
+    expect(command.query).toBe('');
+    expect(command.includeToolOutput).toBeUndefined();
+    expect(command.includeArchived).toBeUndefined();
+    expect(command.limit).toBeUndefined();
+  });
+
+  it('refuses a limit above the cap (the core caps it anyway)', () => {
+    expect(() =>
+      commandSchema.parse({ ...base, type: 'search', query: 'x', limit: 500 }),
+    ).toThrow();
+  });
+
+  it('parses a search result with hits and keeps it out of okResult', () => {
+    const result = commandResultSchema.parse({
+      ok: true,
+      hits: [
+        {
+          chatId: 'chat-1',
+          messageId: 'msg-1',
+          chatTitle: 'Shopping list',
+          snippet: 'buy [groceries] for the week',
+          kind: 'message',
+        },
+        {
+          chatId: 'chat-2',
+          chatTitle: 'Errands',
+          snippet: 'Errands',
+          kind: 'title',
+        },
+      ],
+    });
+    if (!result.ok || !('hits' in result)) throw new Error('unreachable');
+    expect(result.hits.length).toBe(2);
+    expect(result.hits[0]?.messageId).toBe('msg-1');
+    expect(result.hits[1]?.messageId).toBeUndefined();
+    expect(result.hits[0]?.kind).toBe('message');
+    expect(result.hits[1]?.kind).toBe('title');
+  });
+
+  it('an empty hits array is the honest "nothing found"', () => {
+    const result = commandResultSchema.parse({ ok: true, hits: [] });
+    if (!result.ok || !('hits' in result)) throw new Error('unreachable');
+    expect(result.hits).toEqual([]);
+  });
+});

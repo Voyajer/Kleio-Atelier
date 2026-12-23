@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
-import type { ChatInfo } from '@kleio/protocol';
+import type { ChatInfo, SearchHit } from '@kleio/protocol';
 
 import type { ChatStoreState } from '../../state/chat-store.js';
 import { ChatsPanel } from './ChatsPanel.js';
@@ -34,6 +34,11 @@ function renderPanel(
     onDelete?: (chatId: string) => void;
     onCreate?: () => void;
     activeChatId?: string;
+    onSearch?: (
+      query: string,
+      options: { includeToolOutput?: boolean; includeArchived?: boolean; limit?: number },
+    ) => void;
+    searchResults?: SearchHit[];
   } = {},
 ) {
   const onOpen = handlers.onOpen ?? (() => undefined);
@@ -44,6 +49,7 @@ function renderPanel(
   const onTrash = handlers.onTrash ?? (() => undefined);
   const onDelete = handlers.onDelete ?? (() => undefined);
   const onCreate = handlers.onCreate ?? (() => undefined);
+  const onSearch = handlers.onSearch;
   const state: ChatStoreState = {
     messages: [],
     running: false,
@@ -64,6 +70,7 @@ function renderPanel(
     rules: [],
     chats,
     lastOpenChatId: undefined,
+    searchResults: handlers.searchResults ?? [],
   };
   const view = render(
     <ChatsPanel
@@ -78,6 +85,7 @@ function renderPanel(
       onArchive={onArchive}
       onTrash={onTrash}
       onDelete={onDelete}
+      {...(onSearch !== undefined ? { onSearch } : {})}
     />,
   );
   return view;
@@ -254,5 +262,91 @@ describe('ChatsPanel (stage 3a item 5, decision 034)', () => {
   it('the empty state is honest: "No chats yet"', () => {
     renderPanel([]);
     expect(screen.getByText('No chats yet. Create one to begin.')).toBeDefined();
+  });
+});
+
+describe('ChatsPanel search (stage 3a item 7, decision 036)', () => {
+  afterEach(() => {
+    cleanup();
+  });
+
+  function searchHit(overrides: Partial<SearchHit> = {}): SearchHit {
+    return {
+      chatId: 'chat-1',
+      messageId: 'msg-1',
+      chatTitle: 'Shopping list',
+      snippet: 'buy [groceries] for the week',
+      kind: 'message',
+      ...overrides,
+    };
+  }
+
+  it('the search box runs a search on Enter and shows the hits', () => {
+    const onSearch = vi.fn();
+    renderPanel([chatInfo({ id: 'chat-1', title: 'Shopping list' })], {
+      onSearch,
+      searchResults: [searchHit()],
+    });
+    const box = screen.getByLabelText('Search chats and messages');
+    fireEvent.change(box, { target: { value: 'groceries' } });
+    fireEvent.keyDown(box, { key: 'Enter' });
+    expect(onSearch).toHaveBeenCalledWith('groceries', {
+      includeToolOutput: false,
+      includeArchived: false,
+      limit: 50,
+    });
+    // The hits render with the snippet text (never HTML). The chat title
+    // appears twice (the list row and the hit row), so query, not get.
+    expect(screen.getAllByText('Shopping list').length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText('groceries')).toBeDefined();
+  });
+
+  it('the Search button runs the search too', () => {
+    const onSearch = vi.fn();
+    renderPanel([], { onSearch });
+    fireEvent.change(screen.getByLabelText('Search chats and messages'), {
+      target: { value: 'errands' },
+    });
+    fireEvent.click(screen.getByLabelText('Search'));
+    expect(onSearch).toHaveBeenCalledWith('errands', {
+      includeToolOutput: false,
+      includeArchived: false,
+      limit: 50,
+    });
+  });
+
+  it('an empty result is the honest "No matches."', () => {
+    renderPanel([], { onSearch: vi.fn(), searchResults: [] });
+    fireEvent.click(screen.getByLabelText('Search'));
+    expect(screen.getByText('No matches.')).toBeDefined();
+  });
+
+  it('the toggles ride the command: tool output and archived', () => {
+    const onSearch = vi.fn();
+    renderPanel([], { onSearch });
+    fireEvent.change(screen.getByLabelText('Search chats and messages'), {
+      target: { value: 'tool' },
+    });
+    fireEvent.click(screen.getByLabelText('Tool output'));
+    fireEvent.click(screen.getByLabelText('Archived & trash'));
+    fireEvent.click(screen.getByLabelText('Search'));
+    expect(onSearch).toHaveBeenCalledWith('tool', {
+      includeToolOutput: true,
+      includeArchived: true,
+      limit: 50,
+    });
+  });
+
+  it('clicking a hit opens its chat', () => {
+    const onOpen = vi.fn();
+    renderPanel([], { onOpen, onSearch: vi.fn(), searchResults: [searchHit()] });
+    fireEvent.click(screen.getByLabelText('Search'));
+    fireEvent.click(screen.getByText('Shopping list'));
+    expect(onOpen).toHaveBeenCalledWith('chat-1');
+  });
+
+  it('no search box without an onSearch handler (the panel stays a list)', () => {
+    renderPanel([chatInfo()]);
+    expect(screen.queryByLabelText('Search chats and messages')).toBeNull();
   });
 });

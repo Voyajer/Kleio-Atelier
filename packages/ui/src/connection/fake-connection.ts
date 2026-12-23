@@ -7,6 +7,7 @@ import {
   type ConnectionState,
   type CoreEvent,
   type ErrorCode,
+  type SearchHit,
   type TerminalInfoResult,
 } from '@kleio/protocol';
 
@@ -53,6 +54,12 @@ export interface FakeConnectionOptions {
    * terminals, the same "empty is not an error" rule as `list-models`.
    */
   terminals?: TerminalInfoResult[];
+  /**
+   * Stage 3a item 7 (decision 036): the hits `search` answers with. Absent by
+   * default — an empty list is the honest "nothing found", the same rule as
+   * `list-models` and `terminal-list`.
+   */
+  searchHits?: SearchHit[];
 }
 
 export interface FakeConnection {
@@ -416,6 +423,14 @@ export function createFakeConnection(options: FakeConnectionOptions = {}): FakeC
           // `packages/core/src/agent/agent-service.test.ts`); the fake can
           // also announce the event itself via `announceWorkingFolderChanged`.
           return { ok: true };
+        }
+        case 'search': {
+          // Stage 3a item 7 (decision 036): the fake mirrors the core's
+          // command — the UI's job is only to SEND it and render what comes
+          // back. The fake answers with the scripted `searchHits` (default:
+          // the honest empty list); a test that needs the real index drives
+          // the real core in `apps/desktop/src/core-host/db-search.test.ts`.
+          return { ok: true, hits: options.searchHits ?? [] };
         }
         default:
           return { ok: false, code: 'invalid-command', message: 'Unknown command' };

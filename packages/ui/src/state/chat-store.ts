@@ -6,6 +6,7 @@ import type {
   ConnectionState,
   CoreEvent,
   MessageCompletedEvent,
+  SearchHit,
   TerminalClosedEvent,
   TerminalCreatedEvent,
   TerminalOutputEvent,
@@ -484,6 +485,12 @@ export interface ChatStoreState {
    * in `app_meta`, decision 034). Undefined until a chat was opened.
    */
   lastOpenChatId: string | undefined;
+  /**
+   * Stage 3a item 7 (decision 036): the last search result — the hits the
+   * search box shows. Empty until the user searches; the core is the single
+   * holder (the FTS5 index is the source), so every search is a command.
+   */
+  searchResults: SearchHit[];
 }
 
 /**
@@ -522,6 +529,8 @@ export class ChatStore {
     // Stage 3a item 5: no chats loaded yet; the panel loads them.
     chats: [],
     lastOpenChatId: undefined,
+    // Stage 3a item 7: no search results until the user searches.
+    searchResults: [],
   };
 
   private readonly listeners = new Set<(state: ChatStoreState) => void>();
@@ -2101,6 +2110,39 @@ export class ChatStore {
       agentId: this.agentId,
       chatId,
     });
+    if (!result.ok) {
+      this.recordFailure(result);
+    }
+    return result;
+  }
+
+  /**
+   * Stage 3a item 7 (decision 036): search the stored history. The core's
+   * FTS5 index is the single source — this is a command, never a local scan.
+   * The result swaps `searchResults`; an empty result is the honest "nothing
+   * found" and is stored as such (never an error).
+   */
+  async search(
+    query: string,
+    options: { includeToolOutput?: boolean; includeArchived?: boolean; limit?: number } = {},
+  ): Promise<CommandResult> {
+    const result = await this.connection.send({
+      type: 'search',
+      agentId: this.agentId,
+      chatId: this.chatId,
+      query,
+      ...(options.includeToolOutput !== undefined
+        ? { includeToolOutput: options.includeToolOutput }
+        : {}),
+      ...(options.includeArchived !== undefined
+        ? { includeArchived: options.includeArchived }
+        : {}),
+      ...(options.limit !== undefined ? { limit: options.limit } : {}),
+    });
+    if (result.ok && 'hits' in result) {
+      this.set({ searchResults: result.hits });
+      return result;
+    }
     if (!result.ok) {
       this.recordFailure(result);
     }
