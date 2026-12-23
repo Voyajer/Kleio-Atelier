@@ -206,6 +206,41 @@ export interface ApprovalsOptions {
   scheduleTimer: (delayMs: number, callback: () => void) => TimerHandle;
   /** Disarm a timer previously armed by `scheduleTimer`. REQUIRED. */
   cancelTimer: (handle: TimerHandle) => void;
+  /**
+   * Stage 3a item 3 (decision 032): the audit hook. Called when a request is
+   * registered (`kind: 'request'`) and when it reaches a final decision
+   * (`kind: 'resolved'`, with the decision and the optional note). The
+   * service uses it to persist the pending/decision state for crash recovery
+   * (item 3) and the full audit record (item 4). OPTIONAL — a registry with
+   * no hook behaves exactly as before; the in-memory tests are unaffected.
+   *
+   * The hook never decides anything: it is a record of what the registry
+   * already did, and a throw inside it must not break the approval flow
+   * (the service wraps it).
+   */
+  onAudit?: (event: ApprovalAuditEvent) => void;
+}
+
+/**
+ * Stage 3a item 3 (decision 032): one audit event the registry reports
+ * through `onAudit`. A `request` event carries the request as registered; a
+ * `resolved` event carries the final decision (approve/deny/dismiss/defer)
+ * and the user's note when they left one. `cancelAll` resolves every pending
+ * request as a deny with the `cancelled: emergency stop` note, and that
+ * resolution is reported here too — the audit record never misses a decision.
+ */
+export interface ApprovalAuditEvent {
+  kind: 'request' | 'resolved';
+  requestId: string;
+  chatId: string;
+  tool: string;
+  summary: string;
+  exactAction: string;
+  justification?: string;
+  /** The decider's id on a resolution. */
+  decidedBy?: string;
+  decision?: 'approve' | 'deny' | 'defer' | 'dismiss';
+  note?: string;
 }
 
 export interface Approvals {
@@ -516,11 +551,45 @@ export function createApprovals(options: ApprovalsOptions): Approvals {
     options.emit(request.chatId, event);
   };
 
-  const resolveAndForget = (requestId: string, decision: ApprovalDecision): void => {
+  /**
+   * Stage 3a item 3 (decision 032): report an audit event through the
+   * optional hook. A throw inside the hook must never break the approval
+   * flow — the registry's own bookkeeping (resolve, forget, emit) is the
+   * contract; the hook is a record of it.
+   */
+  const audit = (event: ApprovalAuditEvent): void => {
+    try {
+      options.onAudit?.(event);
+    } catch {
+      // The audit record is best-effort; the approval flow is not.
+    }
+  };
+
+  const resolveAndForget = (
+    requestId: string,
+    decision: ApprovalDecision,
+    deciderId?: string,
+  ): void => {
     const entry = pending.get(requestId);
     if (entry) disarm(entry);
     pending.delete(requestId);
     resolvedIds.add(requestId);
+    if (entry !== undefined) {
+      audit({
+        kind: 'resolved',
+        requestId,
+        chatId: entry.request.chatId,
+        tool: entry.request.tool,
+        summary: entry.request.summary,
+        exactAction: entry.request.exactAction,
+        ...(entry.request.justification !== undefined
+          ? { justification: entry.request.justification }
+          : {}),
+        ...(deciderId !== undefined ? { decidedBy: deciderId } : {}),
+        decision: decision.decision,
+        ...(decision.note !== undefined ? { note: decision.note } : {}),
+      });
+    }
     entry?.resolve(decision);
   };
 
@@ -591,6 +660,19 @@ export function createApprovals(options: ApprovalsOptions): Approvals {
         pending.set(requestId, entry);
       });
       emitRequest(entry);
+      // Stage 3a item 3 (decision 032): record the request for the audit and
+      // for crash recovery. The service persists it as a `pending` row; a
+      // restart cancels every pending row because the turn waiting on it is
+      // gone. Best-effort: the hook never breaks the request.
+      audit({
+        kind: 'request',
+        requestId,
+        chatId: input.chatId,
+        tool: input.tool,
+        summary: input.summary,
+        exactAction: input.exactAction,
+        ...(input.justification !== undefined ? { justification: input.justification } : {}),
+      });
       // Arm the deadline timer now, so expiry is the core's own schedule and
       // does not depend on any client being alive to drive it.
       armExpiry(entry);
@@ -643,6 +725,22 @@ export function createApprovals(options: ApprovalsOptions): Approvals {
         // but the announcement, which is the same honest picture each time.
         entry.request = { ...entry.request, deferred: true };
         announce(entry);
+        // Stage 3a item 3: a deferral is a decision the audit records (the
+        // request stays pending in the core, but the user's deferral is real).
+        audit({
+          kind: 'resolved',
+          requestId,
+          chatId: entry.request.chatId,
+          tool: entry.request.tool,
+          summary: entry.request.summary,
+          exactAction: entry.request.exactAction,
+          ...(entry.request.justification !== undefined
+            ? { justification: entry.request.justification }
+            : {}),
+          decidedBy: deciderId,
+          decision,
+          ...(note !== undefined ? { note } : {}),
+        });
         return {
           ok: true,
           resolution: {
@@ -663,7 +761,7 @@ export function createApprovals(options: ApprovalsOptions): Approvals {
           decision: 'dismiss',
           ...(note !== undefined ? { note } : {}),
         };
-        resolveAndForget(requestId, approvalDecision);
+        resolveAndForget(requestId, approvalDecision, deciderId);
         return { ok: true, resolution: { request: entry.request, decision: approvalDecision } };
       }
       const approvalDecision: ApprovalDecision = {
@@ -671,7 +769,7 @@ export function createApprovals(options: ApprovalsOptions): Approvals {
         decision,
         ...(note !== undefined ? { note } : {}),
       };
-      resolveAndForget(requestId, approvalDecision);
+      resolveAndForget(requestId, approvalDecision, deciderId);
       return { ok: true, resolution: { request: entry.request, decision: approvalDecision } };
     },
 
@@ -721,11 +819,15 @@ export function createApprovals(options: ApprovalsOptions): Approvals {
         // honest "already resolved" refusal for a request that is genuinely
         // gone, rather than resolving a request twice.
         emitCancelled(snapshot);
-        resolveAndForget(entry.request.requestId, {
-          requestId: entry.request.requestId,
-          decision: 'deny',
-          note: 'cancelled: emergency stop',
-        });
+        resolveAndForget(
+          entry.request.requestId,
+          {
+            requestId: entry.request.requestId,
+            decision: 'deny',
+            note: 'cancelled: emergency stop',
+          },
+          'emergency-stop',
+        );
       }
       return requests.length > 0 ? { cancelled: true, requests } : { cancelled: false, requests };
     },

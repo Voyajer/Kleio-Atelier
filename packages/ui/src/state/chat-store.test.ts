@@ -2403,8 +2403,15 @@ describe('ChatStore rule management (stage 2d item 2)', () => {
  * with a connection that answers `get-state` with a stored conversation.
  */
 describe('ChatStore hydration from stored history (stage 3a item 2)', () => {
-  /** A connection whose get-state answers with the given stored history. */
-  function connectionWithHistory(history: ChatMessage[]) {
+  /**
+   * A connection whose get-state answers with the given stored history.
+   * `incomplete` / `recovery` are the optional stage-3a item-3 result fields:
+   * absent by default (an older core's result marks nothing, says nothing).
+   */
+  function connectionWithHistory(
+    history: ChatMessage[],
+    extra: { incomplete?: number[]; recovery?: string } = {},
+  ) {
     const listeners = new Set<(event: CoreEvent) => void>();
     return {
       ready: true,
@@ -2420,6 +2427,8 @@ describe('ChatStore hydration from stored history (stage 3a item 2)', () => {
               model: 'fake-model',
             },
             state: { reachable: true, models: ['fake-model'] },
+            ...(extra.incomplete !== undefined ? { incomplete: extra.incomplete } : {}),
+            ...(extra.recovery !== undefined ? { recovery: extra.recovery } : {}),
           };
         }
         return { ok: true };
@@ -2625,5 +2634,151 @@ describe('ChatStore hydration from stored history (stage 3a item 2)', () => {
     expect(state.messages).toHaveLength(0);
     expect(state.transcript).toHaveLength(0);
     expect(state.toolCalls).toHaveLength(0);
+  });
+});
+
+describe('ChatStore crash safety hydration (stage 3a item 3, decision 032)', () => {
+  /** A connection whose get-state answers with the given result fields. */
+  function connectionWithState(state: {
+    history: ChatMessage[];
+    incomplete?: number[];
+    recovery?: string;
+  }) {
+    const listeners = new Set<(event: CoreEvent) => void>();
+    return {
+      ready: true,
+      sent: [] as Command[],
+      send: async (command: Command): Promise<CommandResult> => {
+        if (command.type === 'get-state') {
+          return {
+            ok: true,
+            history: state.history,
+            running: false,
+            config: {
+              provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://x/v1' },
+              model: 'fake-model',
+            },
+            state: { reachable: true, models: ['fake-model'] },
+            ...(state.incomplete !== undefined ? { incomplete: state.incomplete } : {}),
+            ...(state.recovery !== undefined ? { recovery: state.recovery } : {}),
+          };
+        }
+        return { ok: true };
+      },
+      onEvent: (listener: (event: CoreEvent) => void): (() => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+  }
+
+  it('the incomplete indices mark the cut-short reply, kept as real content', async () => {
+    const connection = connectionWithState({
+      history: [
+        { role: 'user', content: 'hi' },
+        { role: 'assistant', content: 'Let me' },
+      ],
+      incomplete: [1],
+    });
+    const store = new ChatStore(connection, ids);
+    store.attach();
+
+    await store.load();
+
+    const state = store.getState();
+    expect(state.messages[0]?.incomplete).toBeUndefined();
+    expect(state.messages[1]?.incomplete).toBe(true);
+    // The partial is KEPT — real content the user saw being written, never
+    // dropped.
+    expect(state.messages[1]?.content).toBe('Let me');
+    expect(state.recoveryNotice).toBeUndefined();
+  });
+
+  it('an absent incomplete field marks nothing — an older core marks nothing', async () => {
+    const connection = connectionWithState({
+      history: [
+        { role: 'user', content: 'hi' },
+        { role: 'assistant', content: 'Hello there.' },
+      ],
+    });
+    const store = new ChatStore(connection, ids);
+    store.attach();
+
+    await store.load();
+
+    const state = store.getState();
+    expect(state.messages.every((message) => message.incomplete === undefined)).toBe(true);
+  });
+
+  it('the recovery notice is taken from the result once, and the chat comes back idle', async () => {
+    const connection = connectionWithState({
+      history: [
+        { role: 'user', content: 'hi' },
+        { role: 'assistant', content: 'Let me' },
+      ],
+      incomplete: [1],
+      recovery:
+        'Kleio restarted while a reply was being written — the partial reply is kept and marked incomplete. No turn was resumed.',
+    });
+    const store = new ChatStore(connection, ids);
+    store.attach();
+
+    await store.load();
+
+    const state = store.getState();
+    expect(state.recoveryNotice).toContain('Kleio restarted');
+    expect(state.recoveryNotice).toContain('No turn was resumed.');
+    expect(state.running).toBe(false);
+    expect(state.status).toBe('idle');
+  });
+
+  it('an absent recovery field says nothing — no invented notice', async () => {
+    const connection = connectionWithState({
+      history: [{ role: 'user', content: 'hi' }],
+    });
+    const store = new ChatStore(connection, ids);
+    store.attach();
+
+    await store.load();
+
+    expect(store.getState().recoveryNotice).toBeUndefined();
+  });
+
+  it('a restart-repaired tool result restores as a not-run line', async () => {
+    const connection = connectionWithState({
+      history: [
+        { role: 'user', content: 'echo that' },
+        {
+          role: 'assistant',
+          content: 'Echoing.',
+          tool_calls: [
+            {
+              id: 'call-1',
+              type: 'function',
+              function: { name: 'echo', arguments: '{"text":"x"}' },
+            },
+          ],
+        },
+        {
+          role: 'tool',
+          content: 'Not run: Kleio restarted.',
+          tool_call_id: 'call-1',
+          name: 'echo',
+        },
+      ],
+    });
+    const store = new ChatStore(connection, ids);
+    store.attach();
+
+    await store.load();
+
+    const line = store.getState().toolCalls[0];
+    expect(line?.status).toBe('not-run');
+    // The literal is pinned: it MUST equal the core's RESTART_NOT_RUN_TEXT
+    // (the UI cannot import core — the same duplication pattern as the note
+    // marker line). A drift breaks the restored status.
+    expect(line?.output).toBe('Not run: Kleio restarted.');
   });
 });

@@ -113,6 +113,20 @@ export const stateResultSchema = z.object({
   running: z.boolean(),
   config: connectionConfigSchema,
   state: connectionStateSchema,
+  /**
+   * Stage 3a item 3 (decision 032): the indices into `history` of the
+   * messages whose stored row is `incomplete` — a reply a hard kill cut
+   * short, kept as real content and marked in the UI. Read from the stored
+   * rows, never from events. Absent (or empty) means nothing is incomplete.
+   */
+  incomplete: z.array(z.number().int().min(0)).optional(),
+  /**
+   * Stage 3a item 3 (decision 032): the per-chat recovery notice, present
+   * once after a restart that found something to repair (orphaned tool
+   * calls or an incomplete message). The chat comes back idle; the notice
+   * says so in the user's terms. Absent when there is nothing to say.
+   */
+  recovery: z.string().optional(),
 });
 
 export const failureResultSchema = z.object({

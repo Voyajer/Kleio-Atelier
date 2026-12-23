@@ -44,8 +44,35 @@ export interface History {
    * Append one message. `meta` carries the turn/step/status/usage a
    * persistence layer records alongside the wire message; an in-memory
    * history ignores it.
+   *
+   * Stage 3a item 3 (decision 032): when the meta identifies an assistant
+   * row that is already stored `incomplete` (the same turn id and step the
+   * partial writer was flushing), the DB history PROMOTES that row in place
+   * — parts, status and usage updated, one row — so the partial IS the
+   * final row and the "exactly one assistant message per step" invariant
+   * survives the crash-safety path. An in-memory history has nothing to
+   * promote and behaves as a plain append.
    */
   append(message: ChatMessage, meta?: HistoryAppendMeta): void;
+  /**
+   * Stage 3a item 3 (decision 032): insert-or-update the ONE in-progress
+   * assistant row for the meta's (turn, step), stored `incomplete`. The
+   * partial writer calls this on every throttled flush; a second flush for
+   * the same identity updates the existing row instead of adding another.
+   *
+   * OPTIONAL because the in-memory history cannot be crashed into: memory
+   * dies with the process, so there is no row to keep and no recovery to
+   * feed. Only the DB history implements it.
+   */
+  upsertPartial?(message: ChatMessage, meta: HistoryAppendMeta): void;
+  /**
+   * Stage 3a item 3 (decision 032): delete the ONE in-progress assistant
+   * row for the meta's (turn, step) — the partial writer calls this when a
+   * turn ends in `error` (the pinned "an error stores nothing" rule: a
+   * partial must not survive an error turn). OPTIONAL; only the DB history
+   * implements it.
+   */
+  clearPartial?(meta: Pick<HistoryAppendMeta, 'turnId' | 'step'>): void;
   replaceAll(messages: ChatMessage[]): void;
   clear(): void;
   get length(): number;

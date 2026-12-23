@@ -225,6 +225,23 @@ export {
 } from './store/migrations.js';
 export { isUuidv7, newUuidv7, type Uuidv7Options } from './store/ids.js';
 export {
+  RESTART_CANCELLED_NOTE,
+  RESTART_NOT_RUN_TEXT,
+  incompleteIndices,
+  recoverAllChats,
+  recoverChat,
+  recoveryNotice,
+  type RecoveryResult,
+  type RecoverChatOptions,
+} from './store/recovery.js';
+export {
+  DEFAULT_PARTIAL_INTERVAL_MS,
+  DEFAULT_PARTIAL_MIN_BYTES,
+  createPartialWriter,
+  type PartialWriter,
+  type PartialWriterOptions,
+} from './store/partial-writer.js';
+export {
   MESSAGE_PART_KINDS,
   isMessagePartKind,
   parseParts,

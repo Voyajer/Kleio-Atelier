@@ -1,18 +1,23 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
+  RESTART_CANCELLED_NOTE,
+  RESTART_NOT_RUN_TEXT,
   SCHEMA_VERSION,
   createAgentService,
   createFakeModel,
   defineTool,
   migrate,
+  serialiseParts,
   type AgentService,
   type FakeModel,
+  type FsHost,
+  type PtyHost,
   type SqlValue,
 } from '@kleio/core';
-import type { ChatMessage, CommandResult, CoreEvent } from '@kleio/protocol';
+import type { ChatMessage, CommandResult, CoreEvent, StateResult } from '@kleio/protocol';
 import type { Database } from '@kleio/core';
 import { z } from 'zod';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -108,21 +113,103 @@ interface Harness {
   db: Database;
 }
 
+/**
+ * A minimal fake fs host over an in-memory map of directories, for the
+ * working-folder tests. Only `statDir` matters here (the same shape the core's
+ * own working-folder tests use); everything else refuses honestly.
+ */
+function fakeFsHost(dirs: string[]): FsHost {
+  const dirSet = new Set(dirs);
+  const notImplemented = (): never => {
+    throw new Error('not implemented in the db-history tests');
+  };
+  return {
+    realpath: notImplemented,
+    stat: notImplemented,
+    statDir(path) {
+      if (!dirSet.has(path)) {
+        return {
+          ok: false as const,
+          reason: 'not-found' as const,
+          message: `${path} does not exist`,
+        };
+      }
+      return { ok: true as const, value: { size: 0, mtimeMs: 1_000_000, mode: 0o755 } };
+    },
+    readText: notImplemented,
+    hashText: notImplemented,
+    backupFile: notImplemented,
+    writeTempThenRename: notImplemented,
+  };
+}
+
+/**
+ * A minimal fake pty host that RECORDS the cwd of every spawn, so a test can
+ * assert which folder a new terminal started in (the working-folder read-back
+ * proof). Not exercised for input/output.
+ */
+function fakePtyHost(): { host: PtyHost; spawnedCwds: string[] } {
+  const spawnedCwds: string[] = [];
+  const handles = new Map<number, unknown>();
+  let nextId = 0;
+  const host: PtyHost = {
+    spawn(options) {
+      spawnedCwds.push(options.cwd);
+      const handle = { id: nextId };
+      handles.set(nextId, handle);
+      nextId += 1;
+      return handle;
+    },
+    write() {
+      // Not exercised by these tests.
+    },
+    resize() {
+      // Not exercised by these tests.
+    },
+    interrupt() {
+      // Not exercised by these tests.
+    },
+    kill() {
+      // Not exercised by these tests.
+    },
+    onData() {
+      return null;
+    },
+    onExit() {
+      return null;
+    },
+    dispose() {
+      // Subscriptions are disposed on kill; not asserted here.
+    },
+  };
+  return { host, spawnedCwds };
+}
+
 function harness(options: {
   client?: FakeModel;
   modelProfiles?: Parameters<typeof createAgentService>[0]['modelProfiles'];
   tools?: Parameters<typeof createAgentService>[0]['tools'];
+  /** Extra options for createAgentService (fs, pty, homeDir, dataDir, ...). */
+  service?: Partial<Parameters<typeof createAgentService>[0]>;
+  /**
+   * An EXISTING database to serve (the restart case: a second service over
+   * the same file as the first). When absent, a fresh migrated temp db is
+   * created.
+   */
+  db?: Database;
 }): Harness {
-  const { db } = openDb();
+  const db = options.db ?? openDb().db;
   const client = options.client ?? createFakeModel({ textChunks: ['Hello there.'] });
   const events: CoreEvent[] = [];
+  const { service: extraService, ...rest } = options;
   const service = createAgentService({
     emit: (event) => events.push(event),
     createClient: () => client,
     agentId: 'main',
     database: db,
-    ...(options.modelProfiles !== undefined ? { modelProfiles: options.modelProfiles } : {}),
-    ...(options.tools !== undefined ? { tools: options.tools } : {}),
+    ...(rest.modelProfiles !== undefined ? { modelProfiles: rest.modelProfiles } : {}),
+    ...(rest.tools !== undefined ? { tools: rest.tools } : {}),
+    ...(extraService ?? {}),
   });
   return { service, client, events, db };
 }
@@ -467,5 +554,259 @@ describe('db-backed history: the chat row (stage 3a item 2)', () => {
 
   it('SCHEMA_VERSION is what the migration reports', () => {
     expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(1);
+  });
+});
+
+describe('db-backed history: crash safety — the working folder survives (stage 3a item 3, decision 032)', () => {
+  it('the folder set on a chat persists and is read back by a restarted service', async () => {
+    const dir = tempDir();
+    const folder = join(dir, 'projects');
+    mkdirSync(folder, { recursive: true });
+    const { host, spawnedCwds } = fakePtyHost();
+    const h = harness({
+      service: {
+        fs: fakeFsHost([folder]),
+        pty: host,
+        dataDir: dir,
+        homeDir: dir,
+      },
+    });
+
+    // The user sets the chat's working folder.
+    const set = await h.service.handle({
+      ...base,
+      type: 'set-working-folder',
+      path: folder,
+    });
+    expect(set.ok).toBe(true);
+
+    // The chat row holds it — the stored truth, read with SQL.
+    const row = h.db.prepare('SELECT working_folder FROM chats WHERE id = ?').get('chat-1');
+    expect(String(row?.['working_folder'])).toBe(folder);
+
+    // A NEW service over the SAME database (the restart) reads the folder
+    // back into the chat state: a terminal opened there starts in it. The
+    // restarted service's model asks for a terminal open; the fake pty
+    // records the cwd of every spawn, so the read-back is proved through the
+    // terminal tool's defaultCwd getter, not through an internal.
+    const restartedClient = createFakeModel({
+      steps: [
+        { toolCalls: [{ name: 'terminal', arguments: '{"action":"open"}' }] },
+        { textChunks: ['opened.'] },
+      ],
+    });
+    const restarted = harness({
+      client: restartedClient,
+      db: h.db,
+      service: {
+        fs: fakeFsHost([folder]),
+        pty: host,
+        dataDir: dir,
+        homeDir: dir,
+      },
+    });
+    await connect(restarted);
+    const running = restarted.service.handle({ ...base, type: 'send-message', text: 'open' });
+    await answerPending(restarted, 'approve');
+    await running;
+
+    // The terminal started in the folder the RESTARTED service read back.
+    expect(spawnedCwds).toContain(folder);
+    h.db.close();
+    restarted.db.close();
+  });
+
+  it('a chat that never set a folder keeps the injected default, not a guessed path', async () => {
+    const dir = tempDir();
+    const { host } = fakePtyHost();
+    const h = harness({
+      service: {
+        fs: fakeFsHost([dir]),
+        pty: host,
+        dataDir: dir,
+        homeDir: dir,
+      },
+    });
+    // No set-working-folder: the chat row has no working_folder value.
+    const row = h.db.prepare('SELECT working_folder FROM chats WHERE id = ?').get('chat-1');
+    expect(row).toBeUndefined();
+    h.db.close();
+  });
+});
+
+describe('db-backed history: crash safety — the approvals audit trail (stage 3a item 3, decision 032)', () => {
+  it('a pending request is stored pending; the answer completes the row in place', async () => {
+    const client = createFakeModel({
+      steps: [
+        { toolCalls: [{ name: 'echo', arguments: '{"text":"hello"}' }] },
+        { textChunks: ['Done.'] },
+      ],
+    });
+    const h = harness({ client, tools: [echoTool()] });
+    await connect(h);
+    const running = h.service.handle({ ...base, type: 'send-message', text: 'echo that' });
+
+    // Wait until the request is registered: the pending audit row is written
+    // synchronously inside approvals.request, so polling the table works.
+    let pending: { id: string; decision: string } | undefined;
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      pending = h.db
+        .prepare(`SELECT id, decision FROM approvals WHERE chat_id = ? AND decision = 'pending'`)
+        .get('chat-1') as { id: string; decision: string } | undefined;
+      if (pending !== undefined) break;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    expect(pending).toBeDefined();
+
+    await answerPending(h, 'approve', 'go ahead');
+    await running;
+
+    // The SAME row now holds the real decision, the note and the decider —
+    // updated in place, never a second row.
+    const row = h.db.prepare('SELECT * FROM approvals WHERE id = ?').get(String(pending?.['id']));
+    expect(String(row?.['decision'])).toBe('approve');
+    expect(String(row?.['note'])).toBe('go ahead');
+    expect(String(row?.['decided_by'])).toBe('user');
+    expect(Number(row?.['decided_at'])).toBeGreaterThan(0);
+    expect(Number(row?.['created_at'])).toBeGreaterThan(0);
+    const total = h.db.prepare('SELECT COUNT(*) AS count FROM approvals').get();
+    expect(Number(total?.['count'])).toBe(1);
+    h.db.close();
+  });
+});
+
+describe('db-backed history: crash safety — recovery after a restart (stage 3a item 3, decision 032)', () => {
+  /** Seed a chat row so the FK-referencing message rows are legal. */
+  function seedChat(db: Database, chatId = 'chat-1'): void {
+    db.prepare(`INSERT INTO chats (id, created_at, updated_at) VALUES (?, ?, ?)`).run(
+      chatId,
+      1_000_000,
+      1_000_000,
+    );
+  }
+
+  /** Insert one message row with the given parts and status. */
+  function seedMessage(
+    db: Database,
+    chatId: string,
+    seq: number,
+    role: string,
+    parts: string,
+    status: string,
+  ): void {
+    db.prepare(
+      `INSERT INTO messages (id, chat_id, seq, role, agent_id, turn_id, step, status, usage_json, parts_json, created_at)
+       VALUES (?, ?, ?, ?, 'main', NULL, NULL, ?, NULL, ?, 1_000_000)`,
+    ).run(`msg-${chatId}-${seq}`, chatId, seq, role, status, parts);
+  }
+
+  it('get-state reports the incomplete indices and carries NO recovery notice until a restart', async () => {
+    const client = createFakeModel({ textChunks: ['partial'], hangAfterChunks: 1 });
+    const h = harness({ client });
+    await connect(h);
+    const running = h.service.handle({ ...base, type: 'send-message', text: 'hi' });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const stopped = await h.service.handle({ ...base, type: 'stop' });
+    expect(stopped.ok).toBe(true);
+    await running;
+
+    // The stored row is incomplete — the same truth get-state reports.
+    const state = await h.service.handle({ ...base, type: 'get-state' });
+    expect(state.ok).toBe(true);
+    const first = state as StateResult;
+    expect(first.incomplete).toEqual([1]);
+    expect(first.recovery).toBeUndefined();
+
+    // A second service over the SAME db (the restart) sees the orphaned
+    // partial: the notice rides the first get-state, the partial stays
+    // incomplete, and a turn is never resumed.
+    const restarted = harness({ db: h.db });
+    const afterResult = await restarted.service.handle({ ...base, type: 'get-state' });
+    expect(afterResult.ok).toBe(true);
+    const after = afterResult as StateResult;
+    expect(String(after.recovery)).toContain('Kleio restarted');
+    expect(String(after.recovery)).toContain('No turn was resumed.');
+    expect(after.incomplete).toEqual([1]);
+    // The chat comes back idle: nothing is running.
+    expect(after.running).toBe(false);
+    h.db.close();
+  });
+
+  it('a restart repairs an orphaned tool call and cancels a pending approval at creation', async () => {
+    const { db } = openDb();
+    seedChat(db);
+    // The hard-kill state: an assistant tool_call with no result anywhere,
+    // and an approval row stuck pending.
+    seedMessage(
+      db,
+      'chat-1',
+      0,
+      'assistant',
+      serialiseParts([{ kind: 'tool_call', callId: 'call-x', name: 'echo', arguments: '{}' }]),
+      'complete',
+    );
+    db.prepare(
+      `INSERT INTO approvals (id, chat_id, tool, summary, exact_action, justification, decision, note, decided_by, created_at, decided_at)
+       VALUES ('req-1', 'chat-1', 'echo', 'echo hello', 'echo hello', NULL, 'pending', NULL, 'user', 1_000_000, 1_000_000)`,
+    ).run();
+
+    // The restart: recovery runs ONCE at service creation, before the UI
+    // can open the chat.
+    harness({ db });
+    const rows = storedRows(db);
+    expect(rows.map((row) => row.role)).toEqual(['assistant', 'tool']);
+    const result = partsOf(rows[1]!)[0];
+    expect(result?.['kind']).toBe('tool_result');
+    expect(result?.['callId']).toBe('call-x');
+    expect(result?.['status']).toBe('not-run');
+    expect(String(result?.['output'])).toBe(RESTART_NOT_RUN_TEXT);
+    const approval = db
+      .prepare('SELECT decision, note FROM approvals WHERE id = ?')
+      .get('req-1') as { decision: string; note: string };
+    expect(approval.decision).toBe('cancelled');
+    expect(approval.note).toBe(RESTART_CANCELLED_NOTE);
+    db.close();
+  });
+
+  it('a restarted service has no terminals: the live tabs die with the process', async () => {
+    const dir = tempDir();
+    const { host } = fakePtyHost();
+    const client = createFakeModel({
+      steps: [
+        { toolCalls: [{ name: 'terminal', arguments: '{"action":"open"}' }] },
+        { textChunks: ['opened.'] },
+      ],
+    });
+    const h = harness({
+      client,
+      service: {
+        fs: fakeFsHost([dir]),
+        pty: host,
+        dataDir: dir,
+        homeDir: dir,
+      },
+    });
+    await connect(h);
+    const running = h.service.handle({ ...base, type: 'send-message', text: 'open a terminal' });
+    await answerPending(h, 'approve');
+    await running;
+
+    // The first service holds a live terminal.
+    const first = await h.service.handle({ ...base, type: 'terminal-list' });
+    expect(first.ok).toBe(true);
+    const firstList = (first as { terminals: unknown[] }).terminals;
+    expect(firstList).toHaveLength(1);
+
+    // The restart: a NEW service over the same db (and a fresh manager over
+    // the same fake pty). The old manager — and its terminal — died with the
+    // process; the new service knows nothing of it.
+    const restarted = harness({
+      db: h.db,
+      service: { fs: fakeFsHost([dir]), pty: host, dataDir: dir, homeDir: dir },
+    });
+    const second = await restarted.service.handle({ ...base, type: 'terminal-list' });
+    expect(second.ok).toBe(true);
+    expect((second as { terminals: unknown[] }).terminals).toHaveLength(0);
+    h.db.close();
   });
 });

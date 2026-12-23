@@ -42,6 +42,13 @@ import {
 import { createDbHistory } from '../store/chat-history.js';
 import type { Database } from '../store/database.js';
 import { preserveReasoningFor, type ModelProfiles } from '../store/model-profiles.js';
+import { createPartialWriter } from '../store/partial-writer.js';
+import {
+  incompleteIndices,
+  recoverAllChats,
+  recoveryNotice,
+  type RecoveryResult,
+} from '../store/recovery.js';
 import { ModelError, type ModelClient } from '../model/client.js';
 import { createOpenAiClient } from '../model/openai-client.js';
 import { toConnectionConfig } from '../settings/settings-store.js';
@@ -106,8 +113,21 @@ interface ChatState {
    * (decision 018(g): the DB is stage 3 and the global settings.json is not
    * per-chat). Created with the injected default home (decision 018(b)); the
    * default is never the real home in tests (the stage safety rule).
+   *
+   * Stage 3a item 3 (decision 032): when the host supplied a database, the
+   * folder is READ from `chats.working_folder` at state creation and WRITTEN
+   * by `set-working-folder`, so a chat survives a restart with its folder.
    */
   workingFolder: string;
+  /**
+   * Stage 3a item 3 (decision 032): the recovery notice for this chat, set
+   * once when the chat's state is first created after a restart that found
+   * something to repair (orphaned tool calls or an incomplete message).
+   * Reported through `get-state` and emitted as a `status` event with
+   * `detail` on the chat's sink when the chat is first opened. Undefined
+   * when the restart found nothing to say.
+   */
+  recoveryNotice?: string;
 }
 
 export interface AgentServiceOptions {
@@ -362,7 +382,84 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       clearTimeout(handle as ReturnType<typeof setTimeout>);
     },
     deadlineMs: approvalDeadlineMs,
+    // Stage 3a item 3 (decision 032): the audit hook. A request is persisted
+    // as a `pending` row; a resolution updates it to the real decision. A
+    // restart cancels every pending row (recovery.ts) because the turn
+    // waiting on it is gone. Item 4 completes the audit record (justification,
+    // who/when) — this is the crash-safety slice of it.
+    onAudit: (event) => {
+      recordApprovalAudit(event);
+    },
   });
+
+  /**
+   * Stage 3a item 3 (decision 032): persist the approval audit rows. A
+   * `request` event inserts a `pending` row (the request id is the row id, so
+   * a resolution updates it in place); a `resolved` event updates the row to
+   * the real decision, note and decider. Best-effort: a failure here never
+   * breaks the approval flow (the registry wraps the hook), and a chat with
+   * no database simply records nothing.
+   */
+  const recordApprovalAudit = (event: {
+    kind: 'request' | 'resolved';
+    requestId: string;
+    chatId: string;
+    tool: string;
+    summary: string;
+    exactAction: string;
+    justification?: string;
+    decidedBy?: string;
+    decision?: 'approve' | 'deny' | 'defer' | 'dismiss';
+    note?: string;
+  }): void => {
+    const db = options.database;
+    if (db === undefined) return;
+    const nowMs = Date.now();
+    if (event.kind === 'request') {
+      db.prepare(
+        `INSERT INTO approvals (id, chat_id, tool, summary, exact_action, justification, decision, note, decided_by, created_at, decided_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'pending', NULL, 'user', ?, ?)`,
+      ).run(
+        event.requestId,
+        event.chatId,
+        event.tool,
+        event.summary,
+        event.exactAction,
+        event.justification ?? null,
+        nowMs,
+        nowMs,
+      );
+      return;
+    }
+    db.prepare(
+      `UPDATE approvals SET decision = ?, note = ?, decided_by = ?, decided_at = ? WHERE id = ?`,
+    ).run(
+      event.decision ?? 'deny',
+      event.note ?? null,
+      event.decidedBy ?? 'user',
+      nowMs,
+      event.requestId,
+    );
+  };
+
+  /**
+   * Stage 3a item 3 (decision 032): the startup recovery. Runs ONCE at
+   * service creation when a database is present: every chat that holds
+   * messages is repaired (orphaned tool calls get the restart result,
+   * pending approvals are cancelled), and the chats that had something to
+   * repair keep their notice for the first `get-state`. Running turns are
+   * NOT resumed — the chat comes back idle, which is the honest state: the
+   * process that was running them is gone.
+   */
+  const startupRecovery = new Map<string, RecoveryResult>();
+  if (options.database !== undefined) {
+    for (const result of recoverAllChats(options.database, { agentId })) {
+      if (result.chatId === undefined) continue;
+      if (result.orphanedCalls.length > 0 || result.incompleteMessages > 0) {
+        startupRecovery.set(result.chatId, result);
+      }
+    }
+  }
   /**
    * The terminal manager (stage 2c item 1). Built only when the host supplied
    * a PTY host AND a data dir (decision 011: the core never imports node-pty,
@@ -482,6 +579,24 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
             preserveReasoning: () => preserveReasoningFor(options.modelProfiles, config.model),
           })
         : createInMemoryHistory();
+    // Stage 3a item 3 (decision 032): the working folder survives a restart.
+    // `chats.working_folder` is read when the database is present; a chat
+    // that never set one keeps the injected default (decision 018(b)).
+    let workingFolder = defaultWorkingFolder;
+    if (options.database !== undefined) {
+      const row = options.database
+        .prepare(`SELECT working_folder FROM chats WHERE id = ?`)
+        .get(chatId);
+      const stored = row?.['working_folder'];
+      if (typeof stored === 'string' && stored.length > 0) workingFolder = stored;
+    }
+    // Stage 3a item 3 (decision 032): the recovery notice. A chat whose turn
+    // was killed at the last restart carries the notice once: reported
+    // through `get-state` and announced as a `status` event with `detail`
+    // when the chat is first opened, so the user sees what happened without
+    // the turn being resumed (the honest idle state).
+    const recovered = startupRecovery.get(chatId);
+    const notice = recovered !== undefined ? recoveryNotice(recovered) : undefined;
     const created: ChatState = {
       history,
       controller: null,
@@ -495,9 +610,16 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       // Stage 2c item 6 (decision 018): every chat starts on the injected
       // default (the home, or the data dir when no home was supplied). Only
       // the `set-working-folder` handler writes this field (decision 018(f)).
-      workingFolder: defaultWorkingFolder,
+      workingFolder,
+      ...(notice !== undefined ? { recoveryNotice: notice } : {}),
     };
     chats.set(chatId, created);
+    if (notice !== undefined) {
+      // Announce the restart notice through the chat's ONE sink, stamped and
+      // validated there — the same path every event takes. The chat comes
+      // back idle; the notice says so in the user's terms.
+      sinks.sinkFor(chatId).emit({ type: 'status', status: 'idle', detail: notice });
+    }
     return created;
   };
 
@@ -842,6 +964,14 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     const messageId = `msg-${chat.turns}`;
     emitFor(chatId, { type: 'status', status: 'connecting' });
 
+    // Stage 3a item 3 (decision 032): the streaming partial writer, created
+    // per turn on the DB-backed path only. The loop feeds it every streamed
+    // chunk (throttled: first write, then the 2 s / 2 KB gate), adopts the
+    // tool_calls message before the tool phase, and finalises it at the end
+    // (error clears the partial; any other result promotes the row in place).
+    const partial =
+      options.database !== undefined ? createPartialWriter({ history: chat.history }) : undefined;
+
     const result = await runTurn({
       client: clientFor(config),
       history: chat.history,
@@ -866,6 +996,7 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       // queue stays empty and the hook returns none — the loop's step-boundary
       // behaviour is wired and proven at the loop level.
       takeGuidance: chat.guidance.takeGuidance,
+      ...(partial !== undefined ? { partial } : {}),
     });
 
     chat.controller = null;
@@ -1176,7 +1307,22 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     // Update the chat's folder (the ONLY writer of this field) and announce
     // it through the chat's ONE sink, stamped and validated there — the same
     // path every event takes.
-    chatState(command.chatId).workingFolder = command.path;
+    const chat = chatState(command.chatId);
+    chat.workingFolder = command.path;
+    // Stage 3a item 3 (decision 032): persist the folder so it survives a
+    // restart. The chat row is created lazily on the first write; the UPDATE
+    // is a no-op when the row does not exist yet, so the INSERT OR IGNORE
+    // runs first.
+    if (options.database !== undefined) {
+      options.database
+        .prepare(
+          `INSERT INTO chats (id, created_at, updated_at) VALUES (?, ?, ?) ON CONFLICT(id) DO NOTHING`,
+        )
+        .run(command.chatId, Date.now(), Date.now());
+      options.database
+        .prepare(`UPDATE chats SET working_folder = ?, updated_at = ? WHERE id = ?`)
+        .run(command.path, Date.now(), command.chatId);
+    }
     emitFor(command.chatId, {
       type: 'working-folder-changed',
       workingFolder: command.path,
@@ -1317,12 +1463,22 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
 
       case 'get-state': {
         const chat = chatState(chatId);
+        const history = chat.history.snapshot();
+        // Stage 3a item 3 (decision 032): the indices of the messages whose
+        // stored row is `incomplete` (read straight from the messages table —
+        // the stored truth), and the per-chat recovery notice. Both are
+        // optional result fields, so an older UI ignores them and the wire
+        // message shape is untouched.
+        const incomplete =
+          options.database !== undefined ? incompleteIndices(options.database, chatId) : [];
         return {
           ok: true,
-          history: chat.history.snapshot(),
+          history,
           running: chat.controller !== null,
           config,
           state,
+          ...(incomplete.length > 0 ? { incomplete } : {}),
+          ...(chat.recoveryNotice !== undefined ? { recovery: chat.recoveryNotice } : {}),
         };
       }
 

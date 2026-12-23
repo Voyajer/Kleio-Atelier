@@ -142,7 +142,13 @@ function restoredToolStatus(output: string): ToolCallUi['status'] {
   if (
     output.startsWith('Not run: the user dismissed') ||
     output.startsWith('Not run: stopped after repeated invalid arguments.') ||
-    output.startsWith("This action is still waiting for the user's decision")
+    output.startsWith("This action is still waiting for the user's decision") ||
+    // Stage 3a item 3 (decision 032): the recovery text a restarted Kleio
+    // writes for a tool call that was mid-flight when the process died.
+    // Mirrored from the core's RESTART_NOT_RUN_TEXT (recovery.ts), pinned by
+    // the test that reads the core's own constant — the same pattern as the
+    // note marker line above.
+    output === 'Not run: Kleio restarted.'
   ) {
     return 'not-run';
   }
@@ -176,6 +182,13 @@ export interface UiMessage {
    * copy — so the model's view still contains it exactly once.
    */
   failed?: MessageFailure;
+  /**
+   * Stage 3a item 3 (decision 032): true when the message's stored row is
+   * `incomplete` — a reply a hard kill cut short, kept as real content. Set
+   * from the `get-state` result's `incomplete` indices during hydration; the
+   * view marks the bubble so the user can see the reply was not finished.
+   */
+  incomplete?: boolean;
   /**
    * Stage 2g item 11: the model step this ASSISTANT message belongs to, from
    * the core's `message-completed` event (one assistant message per step).
@@ -442,6 +455,14 @@ export interface ChatStoreState {
    */
   workingFolder: string | undefined;
   /**
+   * Stage 3a item 3 (decision 032): the recovery notice for this chat, set
+   * once from the `get-state` result's `recovery` field after a restart that
+   * found something to repair (orphaned tool calls or an incomplete
+   * message). Undefined when there is nothing to say. The view renders it
+   * as a visible notice; the chat comes back idle (no turn is resumed).
+   */
+  recoveryNotice: string | undefined;
+  /**
    * Stage 2d item 2: the stored Always/Never rules, oldest first — the same
    * list `list-rules` answers with. Empty until the page loads them or the
    * user creates the first one. Rendered by the settings page; every mutation
@@ -480,6 +501,8 @@ export class ChatStore {
     // Stage 2c item 6: the working folder is not announced until the core
     // emits a `working-folder-changed` event — undefined, never a guess.
     workingFolder: undefined,
+    // Stage 3a item 3: no recovery notice until a restart says there is one.
+    recoveryNotice: undefined,
     // Stage 2d item 2: no rules loaded yet; the settings page loads them.
     rules: [],
   };
@@ -990,7 +1013,7 @@ export class ChatStore {
    * derived from it — not the live event's summary/note fields, which were
    * never persisted. The live path is unchanged.
    */
-  private hydrateFromHistory(history: ChatMessage[]): void {
+  private hydrateFromHistory(history: ChatMessage[], incompleteIndices: number[] = []): void {
     const messages: UiMessage[] = [];
     const toolCalls: ToolCallUi[] = [];
     const transcript: TranscriptEntry[] = [];
@@ -998,8 +1021,13 @@ export class ChatStore {
     // the lines, the `role: "tool"` result closes them. Keyed by call id; a
     // repeated id (a server that sends none) reuses the newest open line.
     const openByCallId = new Map<string, ToolCallUi>();
+    // Stage 3a item 3 (decision 032): the indices whose stored row is
+    // `incomplete` (from the get-state result). A message at one of these
+    // indices is a reply a hard kill cut short — kept as real content and
+    // marked, never dropped.
+    const incomplete = new Set(incompleteIndices);
 
-    for (const message of history) {
+    history.forEach((message, index) => {
       if (message.role === 'user') {
         if (message.content.startsWith(NOTE_MARKER_LINE)) {
           // An approval note: a note entry in the transcript, never a user
@@ -1011,7 +1039,7 @@ export class ChatStore {
             note,
             id: this.newId('note'),
           });
-          continue;
+          return;
         }
         const message_: UiMessage = {
           id: this.newId('user'),
@@ -1019,63 +1047,28 @@ export class ChatStore {
           content: message.content,
           reasoning: '',
           streaming: false,
+          ...(incomplete.has(index) ? { incomplete: true } : {}),
         };
         messages.push(message_);
         transcript.push({ kind: 'message', message: message_ });
-        continue;
+        return;
       }
       if (message.role === 'assistant') {
-        const message_: UiMessage = {
-          id: this.newId('assistant'),
-          role: 'assistant',
-          content: message.content,
-          reasoning: message.reasoning ?? '',
-          streaming: false,
-        };
-        messages.push(message_);
-        transcript.push({ kind: 'message', message: message_ });
-        for (const call of message.tool_calls ?? []) {
-          const line: ToolCallUi = {
-            key: toolCalls.length,
-            callId: call.id,
-            tool: call.function.name,
-            // The live summary was never stored; the restored line shows the
-            // raw arguments as its digest (honest: that IS what was sent).
-            summary: call.function.arguments,
-            arguments: call.function.arguments,
-            status: 'pending',
-            output: '',
-            note: undefined,
-            noteKind: 'none',
-            step: messages.length - 1,
-          };
-          toolCalls.push(line);
-          transcript.push({ kind: 'tool-call', call: line });
-          openByCallId.set(call.id, line);
-        }
-        continue;
+        this.hydrateAssistant(
+          message,
+          index,
+          incomplete,
+          messages,
+          toolCalls,
+          transcript,
+          openByCallId,
+        );
+        return;
       }
       if (message.role === 'tool') {
-        const callId = message.tool_call_id ?? '';
-        const line = openByCallId.get(callId);
-        if (line === undefined) continue;
-        const status = restoredToolStatus(message.content);
-        line.status = status;
-        line.output = message.content;
-        line.note = restoredToolNote(message.content);
-        // The same rule the live finished path uses (classifyNoteKind): a
-        // Never-rule refusal carries the blocked text in the OUTPUT and no
-        // note of its own, so it is the user's refusal; a note on any other
-        // non-ok line is the user's own decision made visible.
-        line.noteKind =
-          status === 'denied' && message.content.startsWith("Not run: blocked by the user's")
-            ? 'blocked'
-            : line.note !== undefined
-              ? 'user'
-              : 'none';
-        openByCallId.delete(callId);
+        this.hydrateTool(message, openByCallId);
       }
-    }
+    });
 
     this.set({
       messages,
@@ -1084,6 +1077,82 @@ export class ChatStore {
       running: false,
       status: 'idle',
     });
+  }
+
+  /**
+   * One assistant row of a stored history (stage 3a item 2): the message
+   * itself — marked incomplete when its index is in the set (stage 3a item 3,
+   * decision 032) — plus one open tool line per `tool_calls` entry, each
+   * registered in `openByCallId` so a later `role: "tool"` result can close
+   * it. Extracted from `hydrateFromHistory` (the per-role branches kept the
+   * whole function under the complexity cap).
+   */
+  private hydrateAssistant(
+    message: ChatMessage,
+    index: number,
+    incomplete: Set<number>,
+    messages: UiMessage[],
+    toolCalls: ToolCallUi[],
+    transcript: TranscriptEntry[],
+    openByCallId: Map<string, ToolCallUi>,
+  ): void {
+    const message_: UiMessage = {
+      id: this.newId('assistant'),
+      role: 'assistant',
+      content: message.content,
+      reasoning: message.reasoning ?? '',
+      streaming: false,
+      ...(incomplete.has(index) ? { incomplete: true } : {}),
+    };
+    messages.push(message_);
+    transcript.push({ kind: 'message', message: message_ });
+    for (const call of message.tool_calls ?? []) {
+      const line: ToolCallUi = {
+        key: toolCalls.length,
+        callId: call.id,
+        tool: call.function.name,
+        // The live summary was never stored; the restored line shows the
+        // raw arguments as its digest (honest: that IS what was sent).
+        summary: call.function.arguments,
+        arguments: call.function.arguments,
+        status: 'pending',
+        output: '',
+        note: undefined,
+        noteKind: 'none',
+        step: messages.length - 1,
+      };
+      toolCalls.push(line);
+      transcript.push({ kind: 'tool-call', call: line });
+      openByCallId.set(call.id, line);
+    }
+  }
+
+  /**
+   * One `role: "tool"` row of a stored history (stage 3a item 2): close the
+   * open line it answers, with the status derived from the stored output text
+   * (`restoredToolStatus` — the restart-repair text included, stage 3a item
+   * 3). An unmatched call id (a server that sent none) closes nothing — the
+   * honest nothing-to-close.
+   */
+  private hydrateTool(message: ChatMessage, openByCallId: Map<string, ToolCallUi>): void {
+    const callId = message.tool_call_id ?? '';
+    const line = openByCallId.get(callId);
+    if (line === undefined) return;
+    const status = restoredToolStatus(message.content);
+    line.status = status;
+    line.output = message.content;
+    line.note = restoredToolNote(message.content);
+    // The same rule the live finished path uses (classifyNoteKind): a
+    // Never-rule refusal carries the blocked text in the OUTPUT and no
+    // note of its own, so it is the user's refusal; a note on any other
+    // non-ok line is the user's own decision made visible.
+    line.noteKind =
+      status === 'denied' && message.content.startsWith("Not run: blocked by the user's")
+        ? 'blocked'
+        : line.note !== undefined
+          ? 'user'
+          : 'none';
+    openByCallId.delete(callId);
   }
 
   /**
@@ -1450,7 +1519,13 @@ export class ChatStore {
       // keeps its anchoring rebuild untouched. A chat that has never run a
       // turn stores an empty history, which hydrates to an empty transcript
       // — the honest "nothing yet" state.
-      this.hydrateFromHistory(result.history);
+      //
+      // Stage 3a item 3 (decision 032): the `incomplete` indices (stored
+      // rows a hard kill cut short) and the recovery notice travel on the
+      // same result; both are optional, so an older core's result simply
+      // marks nothing and says nothing.
+      this.hydrateFromHistory(result.history, 'incomplete' in result ? result.incomplete : []);
+      this.set({ recoveryNotice: 'recovery' in result ? result.recovery : undefined });
     } else if (!result.ok) {
       this.recordFailure(result);
     }

@@ -68,8 +68,9 @@ function MessageBubble({
 
   return (
     <div
-      className={`message message-${message.role}${failed ? ' message-failed' : ''}`}
+      className={`message message-${message.role}${failed ? ' message-failed' : ''}${message.incomplete ? ' message-incomplete' : ''}`}
       data-failed={failed ? 'true' : undefined}
+      data-incomplete={message.incomplete ? 'true' : undefined}
     >
       <div className="message-role">{message.role === 'user' ? 'You' : 'Kleio'}</div>
       {message.reasoning.length > 0 && (
@@ -115,6 +116,15 @@ function MessageBubble({
           <button type="button" className="retry" onClick={onRetry}>
             Retry
           </button>
+        </div>
+      )}
+      {message.incomplete && (
+        // Stage 3a item 3 (decision 032): the reply a hard kill cut short.
+        // The partial is real content the user saw being written, so it stays
+        // visible — this marker says honestly that it was not finished. A
+        // label, not an alert (same reasoning as the failed marker above).
+        <div className="message-incomplete-marker" data-testid="incomplete-marker">
+          Reply was incomplete — Kleio restarted before it finished.
         </div>
       )}
     </div>
@@ -349,6 +359,17 @@ export function ChatView({
       </header>
 
       {state.error && <ErrorBanner error={state.error} onDismiss={() => undefined} />}
+
+      {/* Stage 3a item 3 (decision 032): the restart recovery notice. Shown
+          once after a restart that found something to repair (orphaned tool
+          calls or an incomplete message); the chat comes back idle and the
+          notice says so in the user's terms. Renders nothing when there is
+          nothing to say. */}
+      {state.recoveryNotice !== undefined && (
+        <div className="recovery-notice" data-testid="recovery-notice" role="status">
+          {state.recoveryNotice}
+        </div>
+      )}
 
       {/* Stage 2e item 4: the transcript in CONVERSATION ORDER — user messages,
           assistant step messages (each with its own reasoning), and the tool

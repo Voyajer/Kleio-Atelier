@@ -21,19 +21,39 @@ import { NOTE_MARKER_LINE, noteMessageBody } from '../tools/note-marker.js';
  * issues are implemented; anything else throws, so a test can never pass
  * by accident.
  */
+/**
+ * A recorded message row with the fields the stage-3a item-3 statements
+ * need: the id, the turn/step/status identity and the parts.
+ */
+interface RecordedRow extends SqlRow {
+  id: string;
+  turn_id: SqlValue;
+  step: SqlValue;
+  status: SqlValue;
+}
+
 class RecordingDatabase implements Database {
   readonly inserts: SqlValue[][] = [];
-  private readonly rows: SqlRow[] = [];
+  /** Every statement the history issued, normalised — asserted on by tests. */
+  readonly statements: string[] = [];
+  private readonly rows: RecordedRow[] = [];
+  private nextId = 0;
 
   prepare(sql: string): SqlStatement {
     const normalised = sql.trim().replace(/\s+/g, ' ');
+    this.statements.push(normalised);
     if (normalised.startsWith('INSERT INTO messages')) {
       return {
         run: (...params: SqlValue[]) => {
           this.inserts.push(params);
+          this.nextId += 1;
           this.rows.push({
+            id: `row-${this.nextId}`,
             role: params[3] ?? '',
             parts_json: params[9] ?? '',
+            turn_id: params[5] ?? null,
+            step: params[6] ?? null,
+            status: params[7] ?? 'complete',
           });
           return { changes: 1, lastInsertRowid: this.rows.length };
         },
@@ -46,6 +66,70 @@ class RecordingDatabase implements Database {
         run: () => ({ changes: 0, lastInsertRowid: 0 }),
         get: () => undefined,
         all: () => [...this.rows],
+      };
+    }
+    if (
+      normalised.startsWith(
+        'SELECT id FROM messages WHERE chat_id = ? AND turn_id = ? AND step = ?',
+      )
+    ) {
+      return {
+        run: () => ({ changes: 0, lastInsertRowid: 0 }),
+        get: (...params: SqlValue[]) => {
+          const [, turnId, step] = params;
+          const match = this.rows.find(
+            (row) =>
+              row['role'] === 'assistant' &&
+              row['status'] === 'incomplete' &&
+              row['turn_id'] === turnId &&
+              row['step'] === step,
+          );
+          return match === undefined ? undefined : { id: match['id'] };
+        },
+        all: () => [],
+      };
+    }
+    if (normalised.startsWith('UPDATE messages SET parts_json')) {
+      return {
+        run: (...params: SqlValue[]) => {
+          this.inserts.push(params);
+          const [partsJson, status, usageJson, id] = params;
+          const row = this.rows.find((candidate) => candidate['id'] === id);
+          if (row !== undefined) {
+            row['parts_json'] = partsJson ?? '';
+            row['status'] = status ?? 'complete';
+            row['usage_json'] = usageJson ?? null;
+          }
+          return { changes: row === undefined ? 0 : 1, lastInsertRowid: 0 };
+        },
+        get: () => undefined,
+        all: () => [],
+      };
+    }
+    if (
+      normalised.startsWith('DELETE FROM messages WHERE chat_id = ? AND turn_id = ? AND step = ?')
+    ) {
+      return {
+        run: (...params: SqlValue[]) => {
+          this.inserts.push(params);
+          const [, turnId, step] = params;
+          const before = this.rows.length;
+          for (let index = this.rows.length - 1; index >= 0; index -= 1) {
+            const row = this.rows[index];
+            if (
+              row !== undefined &&
+              row['role'] === 'assistant' &&
+              row['status'] === 'incomplete' &&
+              row['turn_id'] === turnId &&
+              row['step'] === step
+            ) {
+              this.rows.splice(index, 1);
+            }
+          }
+          return { changes: before - this.rows.length, lastInsertRowid: 0 };
+        },
+        get: () => undefined,
+        all: () => [],
       };
     }
     if (normalised.startsWith('SELECT COALESCE(MAX(seq)')) {

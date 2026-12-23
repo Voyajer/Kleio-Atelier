@@ -3,6 +3,7 @@ import type { ChatMessage, ErrorCode } from '@kleio/protocol';
 import type { ModelClient, StreamChunk, StreamUsage, ToolSpec } from '../model/client.js';
 import { isAbortError, ModelError } from '../model/client.js';
 import type { History, HistoryAppendMeta } from '../history/in-memory-history.js';
+import type { PartialWriter } from '../store/partial-writer.js';
 import type { EventSeqSink } from './event-seq.js';
 import type { Guidance } from './guidance.js';
 import type { ToolCall, ToolCallResult, ToolRegistry } from '../tools/tools.js';
@@ -71,6 +72,14 @@ export interface RunTurnOptions {
   takeGuidance?: Guidance['takeGuidance'];
   /** Step limit. Defaults to DEFAULT_MAX_STEPS (50). */
   maxSteps?: number;
+  /**
+   * Stage 3a item 3 (decision 032): the streaming partial writer. When the
+   * service hands one in (the DB-backed path), the loop feeds it every
+   * streamed chunk, adopts the tool_calls message before the tool phase,
+   * and finalises it at the turn's end. Absent means no crash-safety
+   * partials — the in-memory path, unchanged.
+   */
+  partial?: PartialWriter;
 }
 
 /** The assistant message reported by `message-completed`. */
@@ -333,14 +342,20 @@ async function drainStream(
   stream: AsyncGenerator<StreamChunk, StreamUsage | undefined>,
   output: TurnOutput,
   events: TurnEvents,
+  partial: PartialWriter | undefined,
+  step: number,
 ): Promise<void> {
   for (;;) {
-    const step = await stream.next();
-    if (step.done) {
-      output.usage = step.value;
+    const next = await stream.next();
+    if (next.done) {
+      output.usage = next.value;
       return;
     }
-    applyChunk(step.value, output, events);
+    applyChunk(next.value, output, events);
+    // Stage 3a item 3: feed the throttled partial writer after every chunk.
+    // The writer decides whether THIS chunk writes (the first one always
+    // does; after that the 2 s / 2 KB gate) — never per delta.
+    partial?.feed(output.text, output.reasoning, step);
   }
 }
 
@@ -458,8 +473,9 @@ async function runModelStep(
   events: TurnEvents,
   messages: ChatMessage[],
   output: TurnOutput,
+  step: number,
 ): Promise<TurnResult | undefined> {
-  const { client, signal } = options;
+  const { client, signal, partial } = options;
   events.streaming();
   try {
     const stream = client.stream(
@@ -471,7 +487,7 @@ async function runModelStep(
       },
       signal,
     );
-    await drainStream(stream, output, events);
+    await drainStream(stream, output, events, partial, step);
   } catch (error) {
     return classifyFailure(error, signal, events);
   }
@@ -612,7 +628,7 @@ async function runToolPhase(
   step: number,
   brake: InvalidArgsBrake,
 ): Promise<{ messages: ChatMessage[]; result: TurnResult | undefined; ran: boolean }> {
-  const { tools, signal, history } = options;
+  const { tools, signal, history, partial } = options;
   const messages: ChatMessage[] = [];
   if (tools === undefined) return { messages, result: undefined, ran: false };
 
@@ -621,7 +637,15 @@ async function runToolPhase(
   // continued in. It is the FIRST message of the buffered phase (d) — a
   // throw in the phase drops the whole buffer, assistant message included,
   // matching the model phase's "an error stores nothing" rule.
-  messages.push(buildAssistantToolCallsMessage(output, step));
+  const assistantMessage = buildAssistantToolCallsMessage(output, step);
+  messages.push(assistantMessage);
+
+  // Stage 3a item 3 (decision 032): the tool_calls message becomes the
+  // in-progress row BEFORE the first tool runs, so a kill mid-tool leaves
+  // the calls in the database for recovery to pair. The phase end records
+  // the buffer MINUS this message (the final append promotes the row in
+  // place), so the row count is unchanged.
+  partial?.adopt(assistantMessage, step, options.turnId);
 
   // (d) History recording follows the turn's own rules: a phase that ends in
   // an error (a throw) records NOTHING for the phase (stage 1.6 item 6: an
@@ -886,7 +910,7 @@ export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
     output.reasoning = '';
     output.toolCalls = [];
 
-    const stepFailure = await runModelStep(options, events, messages, output);
+    const stepFailure = await runModelStep(options, events, messages, output, step);
     if (stepFailure !== undefined) {
       result = stepFailure;
       break;
@@ -928,6 +952,11 @@ export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
     result = 'stopped';
   }
 
+  // Stage 3a item 3 (decision 032): end the partial writer's ownership of
+  // the row. An error clears the partial (the pinned "an error stores
+  // nothing" rule); any other result leaves it for the final append below
+  // to promote in place.
+  options.partial?.finalise(result, options.turnId, lastStep);
   recordReply(history, output, events, messageId, result, toolPhaseRan, lastStep, options.turnId);
   closeTurn(result, output, events, brakeNotice);
   return result;

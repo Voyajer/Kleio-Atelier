@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import type { Command, CommandResult, CoreEvent } from '@kleio/protocol';
+import type { ChatMessage, Command, CommandResult, CoreEvent } from '@kleio/protocol';
 
 import { ChatStore } from '../../state/chat-store.js';
 import { createFakeConnection } from '../../connection/fake-connection.js';
@@ -2169,6 +2169,110 @@ describe('ChatView approvals pill and scroll (stage 2g item 3)', () => {
     const messages = document.querySelector('.messages');
     expect(messages?.querySelector('.tool-call-with-approval')).not.toBeNull();
     expect(document.querySelector('[data-testid="approval-banners"]')).toBeNull();
+    unsubscribe();
+  });
+});
+
+describe('ChatView crash safety (stage 3a item 3, decision 032)', () => {
+  afterEach(cleanup);
+
+  /** A store whose get-state answers with the given result fields. */
+  function storeWithState(state: {
+    history: ChatMessage[];
+    incomplete?: number[];
+    recovery?: string;
+  }) {
+    const listeners = new Set<(event: CoreEvent) => void>();
+    const connection = {
+      ready: true,
+      sent: [] as Command[],
+      send: async (command: Command): Promise<CommandResult> => {
+        if (command.type === 'get-state') {
+          return {
+            ok: true,
+            history: state.history,
+            running: false,
+            config: {
+              provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://x/v1' },
+              model: 'fake-model',
+            },
+            state: { reachable: true, models: ['fake-model'] },
+            ...(state.incomplete !== undefined ? { incomplete: state.incomplete } : {}),
+            ...(state.recovery !== undefined ? { recovery: state.recovery } : {}),
+          };
+        }
+        return { ok: true };
+      },
+      onEvent: (listener: (event: CoreEvent) => void): (() => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, { agentId: 'main', chatId: 'chat-1' });
+    store.attach();
+    return store;
+  }
+
+  it('a stored incomplete reply renders the incomplete marker on its bubble', async () => {
+    const store = storeWithState({
+      history: [
+        { role: 'user', content: 'hi' },
+        { role: 'assistant', content: 'Let me' },
+      ],
+      incomplete: [1],
+    });
+    await store.load();
+    const { unsubscribe } = renderChat(store);
+
+    const marker = screen.getByTestId('incomplete-marker');
+    expect(marker.textContent).toBe('Reply was incomplete — Kleio restarted before it finished.');
+    // The partial itself is still on screen — kept, never dropped.
+    expect(screen.getByText('Let me')).toBeTruthy();
+    unsubscribe();
+  });
+
+  it('a complete history renders NO incomplete marker', async () => {
+    const store = storeWithState({
+      history: [
+        { role: 'user', content: 'hi' },
+        { role: 'assistant', content: 'Hello there.' },
+      ],
+    });
+    await store.load();
+    const { unsubscribe } = renderChat(store);
+
+    expect(screen.queryByTestId('incomplete-marker')).toBeNull();
+    unsubscribe();
+  });
+
+  it('the recovery notice renders as a status region with the core text', async () => {
+    const store = storeWithState({
+      history: [
+        { role: 'user', content: 'hi' },
+        { role: 'assistant', content: 'Let me' },
+      ],
+      incomplete: [1],
+      recovery:
+        'Kleio restarted while a reply was being written — the partial reply is kept and marked incomplete. No turn was resumed.',
+    });
+    await store.load();
+    const { unsubscribe } = renderChat(store);
+
+    const notice = screen.getByTestId('recovery-notice');
+    expect(notice.getAttribute('role')).toBe('status');
+    expect(notice.textContent).toContain('Kleio restarted');
+    expect(notice.textContent).toContain('No turn was resumed.');
+    unsubscribe();
+  });
+
+  it('a chat with nothing to repair renders NO recovery notice', async () => {
+    const store = storeWithState({ history: [{ role: 'user', content: 'hi' }] });
+    await store.load();
+    const { unsubscribe } = renderChat(store);
+
+    expect(screen.queryByTestId('recovery-notice')).toBeNull();
     unsubscribe();
   });
 });
