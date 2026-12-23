@@ -1663,6 +1663,100 @@ describe('db-backed state: the title flow (stage 3a item 6, decision 035)', () =
   });
 });
 
+describe('db-backed state: the 30-day trash purge at startup (stage 3a item 8)', () => {
+  /** Seed a chat row trashed at `trashedAt` (null = never trashed). */
+  function seedTrashedChat(db: Database, chatId: string, trashedAt: number | null): void {
+    db.prepare(
+      `INSERT INTO chats (id, title, title_source, trashed_at, created_at, updated_at)
+       VALUES (?, ?, 'auto', ?, 1_000_000, 1_000_000)`,
+    ).run(chatId, chatId, trashedAt);
+  }
+
+  /** Insert one message row for a chat (the FK needs the chat row first). */
+  function seedMessageFor(db: Database, chatId: string, seq: number, role: string): void {
+    db.prepare(
+      `INSERT INTO messages (id, chat_id, seq, role, agent_id, turn_id, step, status, usage_json, parts_json, created_at)
+       VALUES (?, ?, ?, ?, 'main', NULL, NULL, 'complete', NULL, ?, 1_000_000)`,
+    ).run(`msg-${chatId}-${seq}`, chatId, seq, role, '[]');
+  }
+
+  const DAY_MS = 86_400_000;
+
+  it('purges chats trashed 31 days ago at startup, keeps the fresh ones', async () => {
+    const { db } = openDb();
+    const old = Date.parse('2026-01-01T00:00:00.000Z');
+    const fresh = Date.parse('2026-12-20T00:00:00.000Z');
+    seedTrashedChat(db, 'chat-old', old);
+    seedTrashedChat(db, 'chat-fresh', fresh);
+    seedMessageFor(db, 'chat-old', 0, 'user');
+    seedMessageFor(db, 'chat-fresh', 0, 'user');
+
+    // "Now" is 31 days after the old chat was trashed: the old chat is at or
+    // before the 30-day cutoff, the fresh chat is not. The fake clock drives
+    // the service's own startup purge.
+    const now = old + 31 * DAY_MS;
+    const restarted = harness({ db, service: { now: () => now } });
+
+    // The old chat is gone — row AND messages (FK cascade) — the fresh one stays.
+    expect(db.prepare('SELECT id FROM chats WHERE id = ?').get('chat-old')).toBeUndefined();
+    expect(db.prepare('SELECT id FROM messages WHERE chat_id = ?').all('chat-old')).toEqual([]);
+    expect(db.prepare('SELECT id FROM chats WHERE id = ?').get('chat-fresh')).toBeDefined();
+
+    // The list agrees: the old chat is not listed anywhere.
+    const listed = await restarted.service.handle({ ...base, type: 'list-chats' });
+    expect(listed.ok).toBe(true);
+    if (!listed.ok || !('chats' in listed)) throw new Error('expected a chat list result');
+    const ids = listed.chats.map((chat) => chat.id);
+    expect(ids).not.toContain('chat-old');
+    expect(ids).toContain('chat-fresh');
+    db.close();
+  });
+
+  it('a chat trashed exactly 30 days ago is purged at the boundary', async () => {
+    const { db } = openDb();
+    const trashed = Date.parse('2026-01-01T00:00:00.000Z');
+    seedTrashedChat(db, 'chat-edge', trashed);
+    // Now = trashed + exactly 30 days: the cutoff is `now - 30d` = trashed,
+    // and `trashed_at <= cutoff` includes the boundary itself.
+    const now = trashed + 30 * DAY_MS;
+    harness({ db, service: { now: () => now } });
+    expect(db.prepare('SELECT id FROM chats WHERE id = ?').get('chat-edge')).toBeUndefined();
+    db.close();
+  });
+
+  it('a chat trashed 29 days ago survives the startup purge', async () => {
+    const { db } = openDb();
+    const trashed = Date.parse('2026-01-01T00:00:00.000Z');
+    seedTrashedChat(db, 'chat-young', trashed);
+    const now = trashed + 29 * DAY_MS;
+    harness({ db, service: { now: () => now } });
+    expect(db.prepare('SELECT id FROM chats WHERE id = ?').get('chat-young')).toBeDefined();
+    db.close();
+  });
+
+  it('a restored chat (trashed_at null) is never purged, however old the row is', async () => {
+    const { db } = openDb();
+    seedTrashedChat(db, 'chat-restored', null);
+    seedMessageFor(db, 'chat-restored', 0, 'user');
+    // A clock far in the future: the purge must still leave this chat alone.
+    harness({ db, service: { now: () => Date.parse('2030-01-01T00:00:00.000Z') } });
+    expect(db.prepare('SELECT id FROM chats WHERE id = ?').get('chat-restored')).toBeDefined();
+    db.close();
+  });
+
+  it('no trashed chats: the startup purge is a no-op, every chat stays', async () => {
+    const { db } = openDb();
+    seedTrashedChat(db, 'chat-active', null);
+    const h = harness({ db, service: { now: () => Date.parse('2030-01-01T00:00:00.000Z') } });
+    const listed = await h.service.handle({ ...base, type: 'list-chats' });
+    expect(listed.ok).toBe(true);
+    if (!listed.ok || !('chats' in listed)) throw new Error('expected a chat list result');
+    const ids = listed.chats.map((chat) => chat.id);
+    expect(ids).toContain('chat-active');
+    db.close();
+  });
+});
+
 describe('db-backed state: search over the stored history (stage 3a item 7, decision 036)', () => {
   /** Run one turn to completion (the fake model answers immediately). */
   async function turn(h: Harness, chatId: string, text: string): Promise<void> {

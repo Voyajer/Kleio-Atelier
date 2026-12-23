@@ -123,6 +123,13 @@ export interface DbChatStore {
   setTrashed(chatId: string, trashed: boolean): boolean;
   /** Delete forever: the row goes; messages and approvals cascade. Returns whether it existed. */
   deleteForever(chatId: string): boolean;
+  /**
+   * Stage 3a item 8: the 30-day trash purge. Deletes every chat trashed at or
+   * before `before` (messages, approvals and the FTS5 index rows cascade).
+   * Returns how many chats were purged. Called at startup with `now - 30d`;
+   * the clock is injected in tests (the fake clock proves the boundary).
+   */
+  purgeTrashed(before: number): number;
   /** The unread count for a chat (assistant rows after the chat was last opened). */
   unreadFor(chatId: string): number;
   /** Record that the chat was opened now (clears its unread badge). */
@@ -236,6 +243,16 @@ export function createDbChatStore(db: Database, options: DbChatStoreOptions = {}
     return result.changes > 0;
   };
 
+  const purgeTrashed = (before: number): number => {
+    // The same cascade as deleteForever, applied to every chat that has been
+    // in the trash for at least 30 days. A chat restored before the purge ran
+    // has `trashed_at = null` and is never touched.
+    const result = db
+      .prepare(`DELETE FROM chats WHERE trashed_at IS NOT NULL AND trashed_at <= ?`)
+      .run(before);
+    return result.changes;
+  };
+
   const markOpened = (chatId: string): void => {
     db.prepare(
       `INSERT INTO app_meta (key, value) VALUES (?, ?)
@@ -266,6 +283,7 @@ export function createDbChatStore(db: Database, options: DbChatStoreOptions = {}
     setArchived,
     setTrashed,
     deleteForever,
+    purgeTrashed,
     unreadFor,
     markOpened,
     lastOpenChatId,

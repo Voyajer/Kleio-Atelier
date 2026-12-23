@@ -140,6 +140,26 @@ class FakeDatabase implements Database {
         all: () => [],
       };
     }
+    if (/^DELETE FROM chats WHERE trashed_at IS NOT NULL AND trashed_at <= \?/.test(normalised)) {
+      return {
+        run: (...params: SqlValue[]) => {
+          const [before] = params;
+          const cutoff = typeof before === 'number' ? before : 0;
+          let removed = 0;
+          for (let index = this.rows.length - 1; index >= 0; index -= 1) {
+            const row = this.rows[index];
+            const trashedAt = row?.['trashed_at'];
+            if (typeof trashedAt === 'number' && trashedAt <= cutoff) {
+              this.rows.splice(index, 1);
+              removed += 1;
+            }
+          }
+          return { changes: removed, lastInsertRowid: 0 };
+        },
+        get: () => undefined,
+        all: () => [],
+      };
+    }
     if (/^SELECT COUNT\(\*\) AS n FROM messages/.test(normalised)) {
       return {
         run: () => ({ changes: 0, lastInsertRowid: 0 }),
@@ -215,6 +235,48 @@ describe('store/db-chats: setAutoTitle (stage 3a item 6)', () => {
     // appears on the first stored write, so setAutoTitle finds no row.
     expect(chats.get('chat-fresh')).toBeUndefined();
     expect(chats.setAutoTitle('chat-fresh', 'Title')).toBe(false);
+    db.close();
+  });
+});
+
+describe('store/db-chats: purgeTrashed (stage 3a item 8)', () => {
+  it('deletes chats trashed at or before the cutoff, keeps the rest', () => {
+    const { db, chats } = store();
+    chats.ensureRow('chat-old');
+    chats.ensureRow('chat-fresh');
+    chats.ensureRow('chat-active');
+    // The fake's INSERT does not carry trashed_at; set it directly.
+    const old = db.rows.find((row) => row['id'] === 'chat-old');
+    const fresh = db.rows.find((row) => row['id'] === 'chat-fresh');
+    if (old !== undefined) old['trashed_at'] = 1000;
+    if (fresh !== undefined) fresh['trashed_at'] = 5000;
+
+    // Cutoff 3000: chat-old (1000) is purged; chat-fresh (5000) is not.
+    const purged = chats.purgeTrashed(3000);
+    expect(purged).toBe(1);
+    expect(chats.get('chat-old')).toBeUndefined();
+    expect(chats.get('chat-fresh')).toBeDefined();
+    expect(chats.get('chat-active')).toBeDefined();
+    db.close();
+  });
+
+  it('a restored chat (trashed_at null) is never purged', () => {
+    const { db, chats } = store();
+    chats.ensureRow('chat-restored');
+    const restored = db.rows.find((row) => row['id'] === 'chat-restored');
+    if (restored !== undefined) restored['trashed_at'] = null;
+    const purged = chats.purgeTrashed(Number.MAX_SAFE_INTEGER);
+    expect(purged).toBe(0);
+    expect(chats.get('chat-restored')).toBeDefined();
+    db.close();
+  });
+
+  it('nothing trashed: zero purged, nothing removed', () => {
+    const { db, chats } = store();
+    chats.ensureRow('chat-1');
+    const purged = chats.purgeTrashed(1000);
+    expect(purged).toBe(0);
+    expect(chats.get('chat-1')).toBeDefined();
     db.close();
   });
 });

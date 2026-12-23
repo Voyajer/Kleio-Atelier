@@ -245,6 +245,13 @@ export {
 } from './store/migrations.js';
 export { isUuidv7, newUuidv7, type Uuidv7Options } from './store/ids.js';
 export {
+  BACKUP_KEEP,
+  createBackupKeeper,
+  lastBackupAgeDays,
+  type BackupKeeper,
+  type BackupKeeperOptions,
+} from './store/backups.js';
+export {
   createDbRuleStore,
   type DbRuleStoreOptions,
 } from './store/db-rules.js';

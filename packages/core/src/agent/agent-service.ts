@@ -91,6 +91,9 @@ import {
   type ToolRegistry,
 } from '../tools/tools.js';
 
+/** The trash retention window (stage 3a item 8): 30 days in milliseconds. */
+const TRASH_RETENTION_MS = 30 * 86_400_000;
+
 /**
  * One chat's worth of state. Stage 1 keeps everything in memory.
  *
@@ -278,6 +281,13 @@ export interface AgentServiceOptions {
    * argument is the full snapshot after the change.
    */
   onRulesChange?: (rules: Rule[]) => void;
+  /**
+   * Stage 3a item 8: the clock for the startup trash purge. The purge runs at
+   * service creation when a database is present; this is the injected clock
+   * that proves the 30-day boundary in tests (the fake clock). Defaults to
+   * Date.now — the same shape as every other injected clock in the codebase.
+   */
+  now?: () => number;
 }
 
 export interface AgentService {
@@ -523,6 +533,13 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         startupRecovery.set(result.chatId, result);
       }
     }
+    // Stage 3a item 8: the 30-day trash purge. Chats that have been in the
+    // trash for at least 30 days are deleted here (messages, approvals and
+    // the FTS5 index rows cascade). The clock is injected so the boundary is
+    // proven with a fake clock in tests; restored chats (trashed_at null) are
+    // never touched.
+    const now = options.now ?? Date.now;
+    chatStore?.purgeTrashed(now() - TRASH_RETENTION_MS);
   }
   /**
    * The terminal manager (stage 2c item 1). Built only when the host supplied

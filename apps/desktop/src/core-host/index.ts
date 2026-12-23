@@ -10,6 +10,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 import { createAgentService, migrate } from '@kleio/core';
+import { createDatabaseBackupKeeper } from './database-backup.js';
 import { eventEnvelopeSchema, rpcRequestSchema } from '@kleio/protocol';
 import type { CommandResult, ConnectionConfig, CoreEvent } from '@kleio/protocol';
 
@@ -146,6 +147,28 @@ function openDatabase(): ReturnType<typeof createNodeSqliteDatabase> | undefined
 }
 
 const database = openDatabase();
+
+/**
+ * Stage 3a item 8: the daily database backup. One copy per day while Kleio
+ * runs (the keeper skips a second copy the same day), keeping the newest
+ * seven under `<dataDir>/backups`. A failure is logged and the app runs on
+ * (the backup is a safety net, not a startup gate); the migration backup is
+ * the one that must succeed before a schema change.
+ */
+if (database !== undefined) {
+  try {
+    const keeper = createDatabaseBackupKeeper({
+      databasePath: join(dataDir, 'kleio.db'),
+      backupDir: join(dataDir, 'backups'),
+    });
+    const taken = keeper.takeDailyBackup();
+    if (taken !== undefined) {
+      console.log(`[core] daily database backup taken: ${taken}`);
+    }
+  } catch (error) {
+    console.error('[core] daily database backup failed:', error);
+  }
+}
 
 /**
  * Stage 3a item 4 (decision 033): the one-time rules.json import. Runs
