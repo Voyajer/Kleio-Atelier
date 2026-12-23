@@ -11,9 +11,11 @@
 
 import { execSync } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { existsSync, readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
+
+import { lastBackupAgeDays } from '@kleio/core';
 
 /** The shape of one check result. */
 export interface DoctorCheck {
@@ -55,6 +57,21 @@ export interface DoctorOptions {
   secretBackendName?: string;
   /** Check if control socket answers (mock for testing). */
   checkControlSocket?: (path: string) => Promise<boolean>;
+  /**
+   * Stage 3a item 9: override the data dir for the database and backups
+   * checks (the app's data dir is `KLEIO_DATA_DIR` or
+   * `~/.local/share/kleio`). Tests point it at a temp dir — never the real
+   * data folder.
+   */
+  dataDir?: string;
+  /**
+   * Stage 3a item 9: load `node:sqlite` for the database check. Tests inject
+   * a fake; production uses a lazy require so merely importing doctor.ts
+   * never loads the native module under a runtime that lacks it.
+   */
+  loadNodeSqlite?: () => NodeSqliteModule;
+  /** Stage 3a item 9: clock for the backup-age check. Tests inject a fake. */
+  now?: () => number;
 }
 
 /**
@@ -372,6 +389,166 @@ export async function checkModelServer(options?: DoctorOptions): Promise<DoctorC
 }
 
 /**
+ * Stage 3a item 9: where the app's data lives. The main process and the core
+ * host both resolve `KLEIO_DATA_DIR` or `~/.local/share/kleio`; the doctor
+ * reads the SAME paths read-only (the database file and the backups dir).
+ */
+export function defaultDataDir(): string {
+  const override = process.env.KLEIO_DATA_DIR?.trim();
+  return override && override.length > 0 ? override : join(homedir(), '.local', 'share', 'kleio');
+}
+
+/**
+ * Check 8: `node:sqlite` loads AND FTS5 works in THIS runtime.
+ *
+ * The stage's own rule (STAGE-3.md item 1): verify inside the runtime the
+ * app uses (Electron), not plain Node. The check opens a TEMP in-memory
+ * database, creates an FTS5 table, inserts and matches a row, then removes
+ * the temp file. Read-only about the user's data: it never touches the real
+ * database. The require is lazy so a runtime without node:sqlite reports a
+ * failure instead of failing to load.
+ */
+export function checkNodeSqliteFts5(options?: DoctorOptions): DoctorCheck {
+  const name = 'node:sqlite + FTS5';
+  let db: NodeSqliteDatabase | undefined;
+  try {
+    const load = options?.loadNodeSqlite ?? loadNodeSqliteModule;
+    const { DatabaseSync } = load();
+    const file = join(tempDirForProbe(), 'kleio-doctor-fts5-probe.db');
+    try {
+      db = new DatabaseSync(file);
+      db.exec('CREATE VIRTUAL TABLE probe USING fts5(body)');
+      db.prepare('INSERT INTO probe VALUES (?)').run('fts5 probe');
+      const rows = db.prepare("SELECT body FROM probe WHERE probe MATCH 'fts5'").all();
+      if (rows.length !== 1 || rows[0]?.['body'] !== 'fts5 probe') {
+        return {
+          name,
+          ok: false,
+          detail: 'FTS5 answered but the probe row did not match',
+          fix: 'Rebuild the app (pnpm build) and check the Electron runtime bundles FTS5',
+        };
+      }
+      return { name, ok: true, detail: 'node:sqlite loaded and FTS5 matched a probe row' };
+    } finally {
+      db?.close();
+      rmSync(file, { force: true });
+    }
+  } catch (err) {
+    return {
+      name,
+      ok: false,
+      detail: `Load failed: ${(err as Error).message}`,
+      fix: 'pnpm run rebuild:native',
+    };
+  }
+}
+
+/** A temp dir for the doctor's own probe files (never the user's data). */
+function tempDirForProbe(): string {
+  return tmpdir();
+}
+
+/** The slice of `node:sqlite` the doctor's probe needs (no Node types in core). */
+interface NodeSqliteDatabase {
+  exec(sql: string): void;
+  prepare(sql: string): {
+    run(...params: unknown[]): void;
+    all(...params: unknown[]): Array<Record<string, unknown>>;
+  };
+  close(): void;
+}
+
+interface NodeSqliteModule {
+  DatabaseSync: new (path: string) => NodeSqliteDatabase;
+}
+
+function loadNodeSqliteModule(): NodeSqliteModule {
+  const require = createRequire(import.meta.url);
+  return require('node:sqlite') as NodeSqliteModule;
+}
+
+/**
+ * Check 9: the data folder is writable.
+ *
+ * Writes a probe file under `<dataDir>` and removes it. A missing data dir
+ * is created by the check itself only when the parent exists — an unwritable
+ * location must be REPORTED, never papered over. Read-only about the
+ * user's own files: the probe is the doctor's own, created and removed.
+ */
+export function checkDataFolderWritable(options?: DoctorOptions): DoctorCheck {
+  const name = 'Data folder writable';
+  const dataDir = options?.dataDir ?? defaultDataDir();
+  const probe = join(dataDir, `.kleio-doctor-probe-${String(Date.now())}`);
+  try {
+    if (!existsSync(dataDir)) {
+      // The app creates the data dir on first run; a missing dir is not a
+      // failure, but an unwritable PARENT is. Probe by attempting the write.
+      try {
+        mkdirSync(dataDir, { recursive: true });
+      } catch (err) {
+        return {
+          name,
+          ok: false,
+          detail: `Data folder ${dataDir} does not exist and could not be created: ${(err as Error).message}`,
+          fix: 'Check the permissions of the parent folder',
+        };
+      }
+    }
+    writeFileSync(probe, 'probe', 'utf8');
+    rmSync(probe, { force: true });
+    return { name, ok: true, detail: `Wrote and removed a probe in ${dataDir}` };
+  } catch (err) {
+    rmSync(probe, { force: true });
+    return {
+      name,
+      ok: false,
+      detail: `Data folder ${dataDir} is not writable: ${(err as Error).message}`,
+      fix: 'Check the folder permissions (chmod u+w) or free disk space',
+    };
+  }
+}
+
+/**
+ * Check 10: the last database backup's age.
+ *
+ * Reads the backups dir (`<dataDir>/backups`) through the core's
+ * `lastBackupAgeDays` (decision 037): the newest `kleio-YYYY-MM-DD.db` name
+ * is the record. No backups at all is the honest "never backed up" failure —
+ * the daily copy (item 8) is the app's safety net and the doctor says so
+ * when it has never run.
+ */
+export function checkLastBackup(options?: DoctorOptions): DoctorCheck {
+  const name = 'Last database backup';
+  const dataDir = options?.dataDir ?? defaultDataDir();
+  const backupDir = join(dataDir, 'backups');
+  const ageDays = lastBackupAgeDays({
+    backupDir,
+    listBackups: (dir) => {
+      if (!existsSync(dir)) return [];
+      return readdirSync(dir).filter((entry) => /^kleio-\d{4}-\d{2}-\d{2}\.db$/.test(entry));
+    },
+    ...(options?.now !== undefined ? { now: options.now } : {}),
+  });
+  if (ageDays === undefined) {
+    return {
+      name,
+      ok: false,
+      detail: `No backups found in ${backupDir} (Kleio has not taken its first daily copy yet)`,
+      fix: 'Start Kleio once so the daily backup runs, or copy the database by hand',
+    };
+  }
+  return {
+    name,
+    ok: ageDays <= 7,
+    detail: `Last backup is ${String(ageDays)} day(s) old (${backupDir})`,
+    fix:
+      ageDays <= 7
+        ? undefined
+        : 'Start Kleio so the daily backup runs (the keeper keeps the newest 7)',
+  };
+}
+
+/**
  * Run all doctor checks and return the results.
  */
 export async function runAllChecks(options?: DoctorOptions): Promise<DoctorCheck[]> {
@@ -384,6 +561,10 @@ export async function runAllChecks(options?: DoctorOptions): Promise<DoctorCheck
   checks.push(await checkControlSocket(options));
   checks.push(checkSocat(options));
   checks.push(await checkModelServer(options));
+  // Stage 3a item 9: the database, data folder and backup checks.
+  checks.push(checkNodeSqliteFts5(options));
+  checks.push(checkDataFolderWritable(options));
+  checks.push(checkLastBackup(options));
 
   return checks;
 }

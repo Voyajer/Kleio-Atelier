@@ -1,5 +1,13 @@
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,7 +15,16 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import { ensureCliBundle, cliBundlePath, repoRoot } from './build-cli.js';
-import { checkModelServer, checkNodePty, defaultSettingsPath, runAllChecks } from './doctor.js';
+import {
+  checkDataFolderWritable,
+  checkLastBackup,
+  checkModelServer,
+  checkNodePty,
+  checkNodeSqliteFts5,
+  defaultDataDir,
+  defaultSettingsPath,
+  runAllChecks,
+} from './doctor.js';
 
 /** The Electron binary, exactly like scripts/run-cli.mjs resolves it. */
 const require = createRequire(import.meta.url);
@@ -103,7 +120,8 @@ describe('doctor module', () => {
     });
   });
 
-  it('runs all seven checks with injected external dependencies', async () => {
+  it('runs all ten checks with injected external dependencies', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'kleio-doctor-data-'));
     const checks = await runAllChecks({
       nodeVersion: 'v22.0.0',
       secretBackendName: 'kwallet6',
@@ -116,7 +134,21 @@ describe('doctor module', () => {
       settingsPath: join(repoRoot, 'does-not-exist.json'),
       runtimeDir: '/tmp/kleio-doctor-test',
       checkControlSocket: async () => true,
+      // Stage 3a item 9: the new checks run against a TEMP data dir with a
+      // fake sqlite loader and a fake clock (never the real data folder).
+      dataDir,
+      loadNodeSqlite: () => ({
+        DatabaseSync: class {
+          exec(): void {}
+          prepare(): { run(): void; all(): Array<{ body: string }> } {
+            return { run: () => undefined, all: () => [{ body: 'fts5 probe' }] };
+          }
+          close(): void {}
+        },
+      }),
+      now: () => Date.parse('2026-06-01T10:00:00.000Z'),
     });
+    rmSync(dataDir, { recursive: true, force: true });
 
     expect(checks.map((check) => check.name)).toEqual([
       'Node.js version',
@@ -126,6 +158,9 @@ describe('doctor module', () => {
       'Control socket',
       'socat',
       'Model server',
+      'node:sqlite + FTS5',
+      'Data folder writable',
+      'Last database backup',
     ]);
     expect(checks.filter((check) => check.ok).map((check) => check.name)).toEqual([
       'Node.js version',
@@ -134,8 +169,115 @@ describe('doctor module', () => {
       'node-pty',
       'Control socket',
       'socat',
+      'node:sqlite + FTS5',
+      'Data folder writable',
     ]);
     expect(checks[6]?.ok).toBe(false);
+    expect(checks[9]?.ok).toBe(false);
+  });
+
+  it('the sqlite check reports a load failure through the injected loader', () => {
+    const check = checkNodeSqliteFts5({
+      loadNodeSqlite: () => {
+        throw new Error('NODE_MODULE_VERSION mismatch');
+      },
+    });
+    expect(check.name).toBe('node:sqlite + FTS5');
+    expect(check.ok).toBe(false);
+    expect(check.detail).toContain('NODE_MODULE_VERSION mismatch');
+    expect(check.fix).toBe('pnpm run rebuild:native');
+  });
+
+  it('the sqlite check fails when the probe row does not match', () => {
+    const check = checkNodeSqliteFts5({
+      loadNodeSqlite: () => ({
+        DatabaseSync: class {
+          exec(): void {}
+          prepare(): { run(): void; all(): Array<{ body: string }> } {
+            return { run: () => undefined, all: () => [] };
+          }
+          close(): void {}
+        },
+      }),
+    });
+    expect(check.ok).toBe(false);
+    expect(check.detail).toContain('probe row did not match');
+  });
+
+  it('the data folder check passes on a writable temp dir and creates a missing one', () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'kleio-doctor-data-'));
+    const check = checkDataFolderWritable({ dataDir });
+    expect(check.ok).toBe(true);
+    expect(check.detail).toContain(dataDir);
+    rmSync(dataDir, { recursive: true, force: true });
+
+    // A missing dir under an existing parent is created by the check.
+    const parent = mkdtempSync(join(tmpdir(), 'kleio-doctor-parent-'));
+    const nested = join(parent, 'kleio', 'data');
+    const created = checkDataFolderWritable({ dataDir: nested });
+    expect(created.ok).toBe(true);
+    expect(existsSync(nested)).toBe(true);
+    rmSync(parent, { recursive: true, force: true });
+  });
+
+  it('the data folder check fails when the folder cannot be created or written', () => {
+    // A file where a folder should be: the write cannot succeed (ENOTDIR).
+    const parent = mkdtempSync(join(tmpdir(), 'kleio-doctor-unwritable-'));
+    writeFileSync(join(parent, 'not-a-folder'), 'x', 'utf8');
+    const check = checkDataFolderWritable({ dataDir: join(parent, 'not-a-folder', 'sub') });
+    expect(check.ok).toBe(false);
+    expect(check.detail).toContain('could not be created');
+    rmSync(parent, { recursive: true, force: true });
+  });
+
+  it('the backup check reports the honest never-backed-up failure on an empty dir', () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'kleio-doctor-data-'));
+    const check = checkLastBackup({ dataDir, now: () => Date.parse('2026-06-01T10:00:00.000Z') });
+    expect(check.ok).toBe(false);
+    expect(check.detail).toContain('No backups found');
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it('the backup check passes on a fresh backup and fails on a stale one', () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'kleio-doctor-data-'));
+    const backupDir = join(dataDir, 'backups');
+    mkdirSync(backupDir, { recursive: true });
+
+    const fresh = checkLastBackup({
+      dataDir,
+      now: () => Date.parse('2026-06-01T10:00:00.000Z'),
+    });
+    expect(fresh.ok).toBe(false); // still no backups
+
+    writeFileSync(join(backupDir, 'kleio-2026-05-30.db'), 'x', 'utf8');
+    const twoDays = checkLastBackup({
+      dataDir,
+      now: () => Date.parse('2026-06-01T10:00:00.000Z'),
+    });
+    expect(twoDays.ok).toBe(true);
+    expect(twoDays.detail).toContain('2 day(s) old');
+
+    // A stale backup (8 days) fails with a fix.
+    rmSync(backupDir, { recursive: true, force: true });
+    mkdirSync(backupDir, { recursive: true });
+    writeFileSync(join(backupDir, 'kleio-2026-05-20.db'), 'x', 'utf8');
+    const stale = checkLastBackup({
+      dataDir,
+      now: () => Date.parse('2026-05-28T10:00:00.000Z'),
+    });
+    expect(stale.ok).toBe(false);
+    expect(stale.detail).toContain('8 day(s) old');
+    expect(stale.fix).toBeDefined();
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it('the data dir default is KLEIO_DATA_DIR or ~/.local/share/kleio', () => {
+    const previous = process.env.KLEIO_DATA_DIR;
+    process.env.KLEIO_DATA_DIR = '/tmp/kleio-override';
+    expect(defaultDataDir()).toBe('/tmp/kleio-override');
+    delete process.env.KLEIO_DATA_DIR;
+    expect(defaultDataDir()).toBe(join(homedir(), '.local', 'share', 'kleio'));
+    if (previous !== undefined) process.env.KLEIO_DATA_DIR = previous;
   });
 
   it('defaults the model-server check to the app settings file', () => {
@@ -177,6 +319,10 @@ describe('doctor module', () => {
 
 describe('built Kleio CLI (spawned)', () => {
   it('runs under Electron Node and reports the real node-pty availability', () => {
+    // The doctor gained three checks in stage 3a item 9; the spawned CLI must
+    // run the FRESH bundle, not a stale one from an earlier build. Remove the
+    // old bundle first so `ensureCliBundle` rebuilds from the current sources.
+    rmSync(cliBundlePath, { force: true });
     ensureCliBundle();
     expect(existsSync(cliBundlePath), 'run `pnpm build` before this integration test').toBe(true);
 
@@ -196,7 +342,7 @@ describe('built Kleio CLI (spawned)', () => {
     const doctor = runCli(['doctor']);
     expect(doctor.output).toContain('Kleio Doctor — System Checks');
     expect(doctor.output).toContain('✓ node-pty: node-pty loaded successfully');
-    expect(doctor.output.match(/[✓✗] /g)).toHaveLength(7);
+    expect(doctor.output.match(/[✓✗] /g)).toHaveLength(10);
   }, 45_000);
 
   it('reports a real missing native module as a failed node-pty check', () => {
