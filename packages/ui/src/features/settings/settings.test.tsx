@@ -27,6 +27,8 @@ function draft(overrides: Partial<Draft> = {}): Draft {
     contextSizeOverride: '',
     idleTimeoutSeconds: '',
     approvalTimeoutSeconds: '',
+    utilityBaseUrl: '',
+    utilityModel: '',
     ...overrides,
   };
 }
@@ -149,6 +151,32 @@ describe('draftToConfig', () => {
       draftToConfig(draft({ approvalTimeoutSeconds: String(APPROVAL_TIMEOUT_MIN_SECONDS - 1) }))
         .approvalTimeoutSeconds,
     ).toBeUndefined();
+  });
+});
+
+describe('utility model (stage 3a item 6, decision 035)', () => {
+  it('a blank utility model is dropped: background calls use the chat own model', () => {
+    const config = draftToConfig(draft({ model: 'qwen3' }));
+    expect(config.utilityModel).toBeUndefined();
+  });
+
+  it('a blank model id is dropped even when a base URL is set (it is the absence of one)', () => {
+    const config = draftToConfig(draft({ model: 'qwen3', utilityBaseUrl: 'http://u/v1' }));
+    expect(config.utilityModel).toBeUndefined();
+  });
+
+  it('a blank base URL is dropped even when a model id is set', () => {
+    const config = draftToConfig(draft({ model: 'qwen3', utilityModel: 'utility-model' }));
+    expect(config.utilityModel).toBeUndefined();
+  });
+
+  it('a typed utility model is carried as provider + model', () => {
+    const config = draftToConfig(
+      draft({ model: 'qwen3', utilityBaseUrl: ' http://u/v1 ', utilityModel: ' utility-model ' }),
+    );
+    expect(config.utilityModel?.model).toBe('utility-model');
+    expect(config.utilityModel?.provider.baseUrl).toBe('http://u/v1');
+    expect(config.utilityModel?.provider.type).toBe('openai-compatible');
   });
 });
 
@@ -293,7 +321,7 @@ describe('SettingsForm', () => {
         models={['qwen3', 'llama']}
       />,
     );
-    const select = screen.getByLabelText(/Model/i) as HTMLSelectElement;
+    const select = screen.getByTestId('model-select') as HTMLSelectElement;
     expect(select.value).toBe('mysterio');
     expect(
       screen.getByRole('option', { name: "mysterio (not in the server's list)" }),
@@ -312,7 +340,7 @@ describe('SettingsForm', () => {
         models={[]}
       />,
     );
-    const select = screen.getByLabelText(/Model/i) as HTMLSelectElement;
+    const select = screen.getByTestId('model-select') as HTMLSelectElement;
     expect(select.value).toBe('saved-model');
     expect(
       screen.getByRole('option', { name: "saved-model (not in the server's list)" }),
@@ -331,7 +359,7 @@ describe('SettingsForm', () => {
         models={['qwen3', 'llama']}
       />,
     );
-    const select = screen.getByLabelText(/Model/i) as HTMLSelectElement;
+    const select = screen.getByTestId('model-select') as HTMLSelectElement;
     expect(select.value).toBe('qwen3');
     expect(screen.queryByText("qwen3 (not in the server's list)")).toBeNull();
   });
@@ -346,10 +374,10 @@ describe('SettingsForm', () => {
     const onSave = vi.fn();
     render(<SettingsForm {...baseProps} onSave={onSave} />);
 
-    fireEvent.change(screen.getByLabelText(/Base URL/i), {
+    fireEvent.change(screen.getByTestId('base-url'), {
       target: { value: 'http://localhost:9999/v1' },
     });
-    fireEvent.change(screen.getByLabelText(/Model/i), { target: { value: 'llama' } });
+    fireEvent.change(screen.getByTestId('model-select'), { target: { value: 'llama' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
 
     expect(onSave).toHaveBeenCalledTimes(1);
@@ -363,7 +391,7 @@ describe('SettingsForm', () => {
     const onSave = vi.fn();
     render(<SettingsForm {...baseProps} onSave={onSave} />);
 
-    fireEvent.change(screen.getByLabelText(/Base URL/i), { target: { value: '   ' } });
+    fireEvent.change(screen.getByTestId('base-url'), { target: { value: '   ' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
 
     expect(onSave).not.toHaveBeenCalled();
@@ -397,10 +425,10 @@ describe('SettingsForm', () => {
 
     // Type settings that differ from the saved ones. The model picker is a
     // <select> of models the probe listed, so it is set to one of THOSE.
-    fireEvent.change(screen.getByLabelText(/Base URL/i), {
+    fireEvent.change(screen.getByTestId('base-url'), {
       target: { value: 'http://typed:9999/v1' },
     });
-    fireEvent.change(screen.getByLabelText(/Model/i), { target: { value: 'qwen3' } });
+    fireEvent.change(screen.getByTestId('model-select'), { target: { value: 'qwen3' } });
     fireEvent.change(screen.getByLabelText(/Temperature/i), { target: { value: '0.7' } });
     fireEvent.change(screen.getByLabelText(/Idle timeout/i), { target: { value: '45' } });
 
@@ -448,7 +476,7 @@ describe('SettingsForm', () => {
     const onTest = vi.fn();
     render(<SettingsForm {...baseProps} onTest={onTest} />);
 
-    fireEvent.change(screen.getByLabelText(/Base URL/i), { target: { value: '   ' } });
+    fireEvent.change(screen.getByTestId('base-url'), { target: { value: '   ' } });
     fireEvent.click(screen.getByRole('button', { name: 'Test connection' }));
 
     expect(onTest).not.toHaveBeenCalled();
@@ -987,7 +1015,7 @@ describe('base URL resolution presentation (item 3)', () => {
     );
 
     // The field now holds the address that answered…
-    expect((screen.getByLabelText(/Base URL/i) as HTMLInputElement).value).toBe(
+    expect((screen.getByTestId('base-url') as HTMLInputElement).value).toBe(
       'http://localhost:8888/v1',
     );
     expect(screen.getByText('Using http://localhost:8888/v1')).toBeTruthy();
@@ -1007,11 +1035,11 @@ describe('base URL resolution presentation (item 3)', () => {
     render(<SettingsForm {...baseProps} probeStatus="unchecked" config={config} />);
     fireEvent.click(screen.getByRole('button', { name: 'Test connection' }));
 
-    fireEvent.change(screen.getByLabelText(/Base URL/i), {
+    fireEvent.change(screen.getByTestId('base-url'), {
       target: { value: 'http://elsewhere:1234/v1' },
     });
 
-    expect((screen.getByLabelText(/Base URL/i) as HTMLInputElement).value).toBe(
+    expect((screen.getByTestId('base-url') as HTMLInputElement).value).toBe(
       'http://elsewhere:1234/v1',
     );
     // The "Using" line described the old address; it is gone with it.
@@ -1072,6 +1100,52 @@ describe('Rules section (stage 2d fix item 2)', () => {
     rules: [] as RuleUi[],
     onClose: vi.fn(),
   };
+
+  it('shows the utility model section with its fallback notice', () => {
+    render(<SettingsForm {...baseProps} />);
+    expect(screen.getByTestId('utility-model-section')).toBeTruthy();
+    // The notice says what happens when the field is left blank: the main model.
+    expect(screen.getByText(/use the chat's own model/i)).toBeTruthy();
+  });
+
+  it('the utility model fields carry a saved utility model', () => {
+    render(
+      <SettingsForm
+        {...baseProps}
+        config={{
+          provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://x/v1' },
+          model: 'qwen3',
+          utilityModel: {
+            provider: {
+              id: 'u',
+              name: 'u',
+              type: 'openai-compatible',
+              baseUrl: 'http://utility/v1',
+            },
+            model: 'utility-model',
+          },
+        }}
+      />,
+    );
+    const url = screen.getByTestId('utility-base-url') as HTMLInputElement;
+    const model = screen.getByTestId('utility-model') as HTMLInputElement;
+    expect(url.value).toBe('http://utility/v1');
+    expect(model.value).toBe('utility-model');
+  });
+
+  it('a blank utility model stays blank (never invented)', () => {
+    render(
+      <SettingsForm
+        {...baseProps}
+        config={{
+          provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://x/v1' },
+          model: 'qwen3',
+        }}
+      />,
+    );
+    expect((screen.getByTestId('utility-model') as HTMLInputElement).value).toBe('');
+    expect((screen.getByTestId('utility-base-url') as HTMLInputElement).value).toBe('');
+  });
 
   /** A stored rule as the core's `list-rules` would answer. */
   function rule(overrides: Partial<RuleUi> = {}): RuleUi {

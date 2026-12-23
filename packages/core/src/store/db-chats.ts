@@ -107,6 +107,14 @@ export interface DbChatStore {
   ensureRow(chatId: string, input?: { title?: string; parentId?: string }): void;
   /** Rename: sets the title and stamps `title_source = 'user'`. Returns whether a row existed. */
   rename(chatId: string, title: string): boolean;
+  /**
+   * Set an AUTO title (stage 3a item 6): the title flow's own writes. Unlike
+   * {@link rename} this never stamps `'user'` — the title stays overwritable
+   * by the next try and never blocks a later user rename. Refuses to touch a
+   * typed title (`title_source = 'user'`): a typed title wins, always.
+   * Returns whether the row existed AND was updated.
+   */
+  setAutoTitle(chatId: string, title: string): boolean;
   /** Pin / unpin. Returns whether a row existed. */
   setPinned(chatId: string, pinned: boolean): boolean;
   /** Archive / unarchive. Returns whether a row existed. */
@@ -191,6 +199,15 @@ export function createDbChatStore(db: Database, options: DbChatStoreOptions = {}
     return result.changes > 0;
   };
 
+  const setAutoTitle = (chatId: string, title: string): boolean => {
+    // The `title_source = 'auto'` guard IS the invariant: a typed title is
+    // never overwritten (DESIGN.md §11). No row or a typed title → 0 changes.
+    const result = db
+      .prepare(`UPDATE chats SET title = ?, updated_at = ? WHERE id = ? AND title_source = 'auto'`)
+      .run(title, now(), chatId);
+    return result.changes > 0;
+  };
+
   const setPinned = (chatId: string, pinned: boolean): boolean => {
     const result = db
       .prepare(`UPDATE chats SET pinned = ?, updated_at = ? WHERE id = ?`)
@@ -244,6 +261,7 @@ export function createDbChatStore(db: Database, options: DbChatStoreOptions = {}
     allocateChatId: makeId,
     ensureRow,
     rename,
+    setAutoTitle,
     setPinned,
     setArchived,
     setTrashed,

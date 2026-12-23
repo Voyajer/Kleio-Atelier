@@ -28,6 +28,26 @@ export {
 } from './agent/fake-model.js';
 export { createGuidance, type Guidance } from './agent/guidance.js';
 export {
+  FALLBACK_TITLE_MAX_CHARS,
+  TITLE_MAX_TRIES,
+  TITLE_TIMEOUT_MS,
+  classifyTitleAnswer,
+  fallbackTitle,
+  firstUserMessage,
+  foldTitleAnswer,
+  initialTitleState,
+  readTitleText,
+  requestTitle,
+  settleTitle,
+  shouldTryTitle,
+  titleStreamRequest,
+  titleSystemPrompt,
+  titleUserText,
+  type TitleAnswer,
+  type TitleRequest,
+  type TitleState,
+} from './agent/titles.js';
+export {
   serialiseSettings,
   toConnectionConfig,
   toPersistedConfig,

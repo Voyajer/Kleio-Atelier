@@ -305,6 +305,18 @@ export const deleteChatCommandSchema = commandBaseSchema.extend({
 });
 
 /**
+ * Stage 3a item 6: regenerate the title ON DEMAND (DESIGN.md §11: "regenerate
+ * on demand"). The base `chatId` IS the chat. A typed title (`title_source =
+ * 'user'`) is never overwritten — the command refuses with a readable message
+ * instead. Otherwise the title flow runs again: the utility model (or the
+ * chat's own model when none is set) answers with a short title or NONE, and
+ * NONE after three tries leaves the start of the first message standing.
+ */
+export const regenerateTitleCommandSchema = commandBaseSchema.extend({
+  type: z.literal('regenerate-title'),
+});
+
+/**
  * Out-of-band delivery of an API key to the core. The key never travels in a
  * command result, an event or the persisted config (DESIGN.md section 4; stage
  * 1.5 item 2; decision 001). Two kinds:
@@ -630,6 +642,7 @@ export const commandSchema = z.discriminatedUnion('type', [
   createChatCommandSchema,
   openChatCommandSchema,
   renameChatCommandSchema,
+  regenerateTitleCommandSchema,
   pinChatCommandSchema,
   archiveChatCommandSchema,
   trashChatCommandSchema,
@@ -689,6 +702,7 @@ export type ListChatsCommand = z.infer<typeof listChatsCommandSchema>;
 export type CreateChatCommand = z.infer<typeof createChatCommandSchema>;
 export type OpenChatCommand = z.infer<typeof openChatCommandSchema>;
 export type RenameChatCommand = z.infer<typeof renameChatCommandSchema>;
+export type RegenerateTitleCommand = z.infer<typeof regenerateTitleCommandSchema>;
 export type PinChatCommand = z.infer<typeof pinChatCommandSchema>;
 export type ArchiveChatCommand = z.infer<typeof archiveChatCommandSchema>;
 export type TrashChatCommand = z.infer<typeof trashChatCommandSchema>;

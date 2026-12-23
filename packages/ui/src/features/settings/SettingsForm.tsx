@@ -173,6 +173,17 @@ export interface Draft {
    * every model request. Undefined means no global system prompt is sent.
    */
   systemPrompt?: string;
+  /**
+   * Stage 3a item 6: the utility model's base URL. Blank means "no utility
+   * model": background calls (chat titles) fall back to the chat's own model.
+   */
+  utilityBaseUrl: string;
+  /**
+   * Stage 3a item 6: the utility model's model id. Blank means "no utility
+   * model" (the field is dropped by `draftToConfig` — an empty model id is the
+   * absence of one, never a utility model of its own).
+   */
+  utilityModel: string;
 }
 
 const EMPTY_DRAFT: Draft = {
@@ -182,6 +193,8 @@ const EMPTY_DRAFT: Draft = {
   contextSizeOverride: '',
   idleTimeoutSeconds: '',
   approvalTimeoutSeconds: '',
+  utilityBaseUrl: '',
+  utilityModel: '',
 };
 
 /**
@@ -227,6 +240,10 @@ function toDraft(config: ConnectionConfig | undefined): Draft {
       config.approvalTimeoutSeconds === undefined ? '' : String(config.approvalTimeoutSeconds),
     terminalTheme: config.terminalTheme,
     systemPrompt: config.systemPrompt,
+    // Stage 3a item 6: the utility model's own address and model id. Absent
+    // means "no utility model" — the two blank fields say so.
+    utilityBaseUrl: config.utilityModel?.provider.baseUrl ?? '',
+    utilityModel: config.utilityModel?.model ?? '',
   };
 }
 
@@ -433,6 +450,24 @@ export function draftToConfig(draft: Draft): ConnectionConfig {
   // Stage 2g item 3: the global system prompt. Empty means no system prompt.
   if (draft.systemPrompt !== undefined && draft.systemPrompt.trim().length > 0) {
     config.systemPrompt = draft.systemPrompt;
+  }
+
+  // Stage 3a item 6: the utility model. A utility model is provider + model,
+  // both required when present; a blank field is the ABSENCE of one, so it is
+  // dropped here (the same rule the schema enforces) and background calls
+  // fall back to the chat's own model.
+  const utilityModel = draft.utilityModel.trim();
+  const utilityBaseUrl = draft.utilityBaseUrl.trim();
+  if (utilityModel.length > 0 && utilityBaseUrl.length > 0) {
+    config.utilityModel = {
+      provider: {
+        id: 'utility',
+        name: 'Utility model',
+        type: 'openai-compatible',
+        baseUrl: utilityBaseUrl,
+      },
+      model: utilityModel,
+    };
   }
 
   // Stage 2g item 2: the terminal theme. Undefined means the default theme.
@@ -753,6 +788,7 @@ export function SettingsForm({
           <label>
             Base URL
             <input
+              data-testid="base-url"
               value={draft.baseUrl}
               onChange={(event) => set('baseUrl', event.target.value)}
               placeholder="http://localhost:8888/v1"
@@ -806,7 +842,11 @@ export function SettingsForm({
               when the server's list is empty or does not contain it. An option
               is added for it, marked "not in the server's list", so nothing the
               user saved is silently dropped from the dropdown. */}
-            <select value={draft.model} onChange={(event) => set('model', event.target.value)}>
+            <select
+              data-testid="model-select"
+              value={draft.model}
+              onChange={(event) => set('model', event.target.value)}
+            >
               <option value="">(pick a model)</option>
               {models.map((model) => (
                 <option key={model} value={model}>
@@ -1151,6 +1191,47 @@ export function SettingsForm({
               >
                 Reset to default
               </button>
+            </div>
+          </div>
+
+          {/* Stage 3a item 6: the utility model (small background calls: chat titles). */}
+          <div className="settings-section" data-testid="utility-model-section">
+            <h3>Utility model</h3>
+            <p className="settings-hint">
+              A small model for background calls like chat titles. Leave blank to use the chat's own
+              model — background calls then use the main model.
+            </p>
+            <div className="settings-field">
+              <label htmlFor="utility-base-url">Utility Base URL</label>
+              <input
+                id="utility-base-url"
+                data-testid="utility-base-url"
+                type="text"
+                value={draft.utilityBaseUrl}
+                onChange={(event) => {
+                  setDraft({
+                    ...draft,
+                    utilityBaseUrl: event.target.value,
+                  });
+                }}
+                placeholder="http://localhost:8888/v1"
+              />
+            </div>
+            <div className="settings-field">
+              <label htmlFor="utility-model">Utility Model</label>
+              <input
+                id="utility-model"
+                data-testid="utility-model"
+                type="text"
+                value={draft.utilityModel}
+                onChange={(event) => {
+                  setDraft({
+                    ...draft,
+                    utilityModel: event.target.value,
+                  });
+                }}
+                placeholder="utility-model"
+              />
             </div>
           </div>
         </div>

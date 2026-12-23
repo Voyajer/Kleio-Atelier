@@ -138,6 +138,12 @@ export function App({ store, doctor, konsoleImport }: AppProps): React.ReactNode
     },
     [store],
   );
+  const regenerateTitle = useCallback(
+    (chatId: string) => {
+      void store.regenerateTitle(chatId);
+    },
+    [store],
+  );
   const pinChat = useCallback(
     (chatId: string, pinned: boolean) => {
       void store.pinChat(chatId, pinned);
@@ -173,6 +179,7 @@ export function App({ store, doctor, konsoleImport }: AppProps): React.ReactNode
           onCreate={createChat}
           onOpen={openChat}
           onRename={renameChat}
+          onRegenerateTitle={regenerateTitle}
           onPin={pinChat}
           onArchive={archiveChat}
           onTrash={trashChat}

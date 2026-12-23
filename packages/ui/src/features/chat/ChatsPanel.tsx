@@ -15,6 +15,8 @@ export interface ChatsPanelProps {
   onOpen: (chatId: string) => void;
   /** Rename a chat in place (a typed title is never overwritten — item 6). */
   onRename: (chatId: string, title: string) => void;
+  /** Regenerate the auto title (stage 3a item 6, decision 035). */
+  onRegenerateTitle?: (chatId: string) => void;
   /** Pin / unpin. */
   onPin: (chatId: string, pinned: boolean) => void;
   /** Archive / unarchive. */
@@ -45,6 +47,7 @@ export function ChatsPanel({
   onCreate,
   onOpen,
   onRename,
+  onRegenerateTitle,
   onPin,
   onArchive,
   onTrash,
@@ -191,6 +194,19 @@ export function ChatsPanel({
             >
               Rename
             </button>
+            {chat.section === 'active' && onRegenerateTitle && (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onRegenerateTitle(chat.id);
+                  setMenuFor(undefined);
+                }}
+              >
+                Regenerate title
+              </button>
+            )}
             {chat.section === 'active' && (
               <button
                 type="button"

@@ -32,6 +32,15 @@ export interface FakeModelOptions {
    * so a turn that keeps asking for tools still gets an answer.
    */
   steps?: FakeModelStep[];
+  /**
+   * Stage 3a item 6: the scripted answers for UTILITY calls (the title flow),
+   * one per such call, in order. A utility call is one whose request carries
+   * the title system prompt (see titles.ts `titleSystemPrompt`); the fake
+   * routes it here instead of `steps`, so a test can script the reply and the
+   * chat turns independently. Falls back to `steps` when a utility call has
+   * no scripted answer left (the title flow then answers like the chat does).
+   */
+  utilitySteps?: FakeModelStep[];
   /** Text chunks to emit, in order. */
   textChunks?: string[];
   /** Reasoning chunks to emit before the text. */
@@ -82,6 +91,7 @@ export function createFakeModel(options: FakeModelOptions = {}): FakeModel {
   }> = [];
   let deliveredChunks = 0;
   let stepIndex = 0;
+  let utilityStepIndex = 0;
 
   /**
    * The scripted step for THIS `stream()` call: one step per call while the
@@ -93,6 +103,29 @@ export function createFakeModel(options: FakeModelOptions = {}): FakeModel {
     if (steps.length === 0) return {};
     const step = steps[Math.min(stepIndex, steps.length - 1)] ?? {};
     stepIndex += 1;
+    return step;
+  };
+
+  /**
+   * Stage 3a item 6: is this request a UTILITY call? The title flow is the
+   * only utility caller today; its system prompt is the marker (the fake must
+   * not need to know the prompt's wording — it recognises its OWN caller by
+   * the request shape the flow builds: a system message followed by exactly
+   * one user message and no tools).
+   */
+  const isUtilityRequest = (req: StreamRequest): boolean =>
+    req.messages.length === 2 &&
+    req.messages[0]?.role === 'system' &&
+    req.messages[1]?.role === 'user' &&
+    req.tools === undefined;
+
+  /** The step for THIS stream call: utility calls route to `utilitySteps`. */
+  const nextScriptedStep = (req: StreamRequest): FakeModelStep => {
+    if (!isUtilityRequest(req)) return nextStep();
+    const utility = options.utilitySteps;
+    if (utility === undefined || utility.length === 0) return nextStep();
+    const step = utility[Math.min(utilityStepIndex, utility.length - 1)] ?? {};
+    utilityStepIndex += 1;
     return step;
   };
 
@@ -168,8 +201,9 @@ export function createFakeModel(options: FakeModelOptions = {}): FakeModel {
       });
 
       // With a script, the STEP owns the content (and its own failure); the
-      // top-level failWith/hang knobs stay the single-step shape.
-      const step = nextStep();
+      // top-level failWith/hang knobs stay the single-step shape. Utility
+      // calls (the title flow) route to their own script (stage 3a item 6).
+      const step = nextScriptedStep(req);
       const chunks: StreamChunk[] = [
         ...(step.reasoningChunks ?? options.reasoningChunks ?? []).map((text) => ({
           kind: 'reasoning' as const,

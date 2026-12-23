@@ -30,6 +30,7 @@ import {
   type ListChatsCommand,
   type OpenChatCommand,
   type PinChatCommand,
+  type RegenerateTitleCommand,
   type RenameChatCommand,
   type TrashChatCommand,
 } from '@kleio/protocol';
@@ -61,6 +62,17 @@ import {
 } from '../store/recovery.js';
 import { ModelError, type ModelClient } from '../model/client.js';
 import { createOpenAiClient } from '../model/openai-client.js';
+import {
+  fallbackTitle,
+  firstUserMessage,
+  foldTitleAnswer,
+  initialTitleState,
+  requestTitle,
+  shouldTryTitle,
+  titleSystemPrompt,
+  titleUserText,
+  type TitleState,
+} from './titles.js';
 import { toConnectionConfig } from '../settings/settings-store.js';
 import { createTerminalManager, type TerminalManager } from '../terminal/manager.js';
 import type { PtyHost } from '../terminal/pty-host.js';
@@ -96,6 +108,13 @@ interface ChatState {
   controller: AbortController | null;
   sink: EventSeqSink;
   turns: number;
+  /**
+   * Stage 3a item 6 (decision 035): the title flow's per-chat state. The
+   * try count and whether the title is final; the title itself lives in the
+   * `chats` row (`title` / `title_source`), never here. Created lazily with
+   * the chat's state, like the sink.
+   */
+  titleState: TitleState;
   /**
    * The chat's tool registry (stage 2b carry-over 2: the REAL approvals
    * registry is the production path). Created lazily with the chat's state,
@@ -151,6 +170,12 @@ interface ChatState {
 export interface AgentServiceOptions {
   /** Where events go. The desktop host forwards them over IPC. */
   emit: (event: CoreEvent) => void;
+  /**
+   * Stage 3a item 6: where the title flow logs. Failures are SILENT in the
+   * UI by design (the spec), so they are logged here and nowhere else. The
+   * desktop host wires this to its own log; tests inject a collector.
+   */
+  onLog?: (line: string) => void;
   /** Injected in tests; defaults to a real OpenAI-compatible client. */
   createClient?: (config: ConnectionConfig) => ModelClient;
   agentId?: string;
@@ -643,6 +668,11 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       controller: null,
       sink: sinks.sinkFor(chatId),
       turns: 0,
+      // Stage 3a item 6: the title flow starts unset and untried. A chat that
+      // already has a STORED title (a restart) reads it from the row; the
+      // flow only settles through the model call, and a typed title is never
+      // touched here (the `setAutoTitle` guard owns that).
+      titleState: initialTitleState(),
       // The tool registry is created lazily (see toolsFor) so a chat that never
       // gets tools pays nothing for them; the guidance queue is created here,
       // per chat, so the loop's step-boundary hook is per chat by construction.
@@ -672,6 +702,141 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
    * behaviour, never an undefined.
    */
   const workingFolderFor = (chatId: string): string => chatState(chatId).workingFolder;
+
+  /**
+   * Stage 3a item 6 (decision 035): the title flow.
+   *
+   * One entry point, two callers: the turn loop (`runChat`, after a `done`
+   * turn) and the `regenerate-title` command. Both go through here so the
+   * rules live in exactly one place:
+   * - a TYPED title is never touched (the row's `title_source = 'user'`
+   *   guard; the command refuses outright);
+   * - the call goes through the utility model when one is set, else the
+   *   chat's own model (the fallback the UI notices about);
+   * - the call has its own short timeout and NEVER blocks the turn;
+   * - failures are silent in the UI and logged through `options.onLog`.
+   *
+   * The try count spans REPLIES (spec: "on NONE retry after the next
+   * reply"), so it lives on the chat's state, not in a local. Three tries
+   * with no title settle the flow with the START OF THE FIRST MESSAGE —
+   * written only when the row's title is still empty, so a title the user
+   * set in the meantime is never overwritten.
+   *
+   * The row is the source of truth: a chat with a stored title (auto or
+   * fallback, from an earlier run or a restart) is settled, and the flow
+   * only runs for a chat whose title is still empty. `regenerate-title`
+   * clears the stored title first so the flow runs again — the user asked
+   * for a NEW title, and the old one is what is being replaced.
+   */
+  const runTitleFlow = async (chatId: string): Promise<void> => {
+    try {
+      const chat = chatState(chatId);
+      if (chatStore === undefined) return;
+      const info = chatStore.get(chatId);
+      // No row yet (a chat that never wrote) or a typed title: nothing to do.
+      if (info === undefined || info.titleSource === 'user') return;
+      // A title already settled (auto or fallback): the flow is done. The
+      // stored row is the source of truth — a restart reads it, not memory.
+      if (info.title.trim().length > 0) return;
+      if (!shouldTryTitle(chat.titleState)) return;
+
+      const firstUser = firstUserMessage(chat.history.snapshot());
+      if (firstUser === undefined) return;
+
+      const utility = config.utilityModel;
+      const clientCfg: ConnectionConfig =
+        utility !== undefined ? { provider: utility.provider, model: utility.model } : config;
+      const model = utility?.model ?? config.model;
+      // A fresh controller per title call: the flow's own short timeout lives
+      // in `requestTitle`; this signal only lets an in-flight call be abandoned
+      // when the flow decides to stop (it never does today, but the seam is
+      // honest — the call is never tied to the chat's turn controller, which is
+      // already null by the time the flow runs).
+      const answer = await requestTitle(
+        clientFor(clientCfg),
+        {
+          system: titleSystemPrompt(),
+          userText: titleUserText(firstUser),
+          model,
+        },
+        new AbortController().signal,
+      );
+
+      chat.titleState = foldTitleAnswer(chat.titleState, answer);
+      if (answer.ok) {
+        // A real title: write it as an AUTO title (typed titles stay theirs).
+        if (chatStore.setAutoTitle(chatId, answer.title)) {
+          emitChatsChanged(chatId, 'renamed');
+        }
+        return;
+      }
+      if (!answer.none) {
+        // A failed call: silent in the UI, logged (the spec). The try count
+        // moved on; the next reply tries again.
+        options.onLog?.(`title call failed for chat ${chatId}`);
+        return;
+      }
+      // NONE (or the third try of any kind): give up after three and show the
+      // start of the first message — but only while the row is still untitled.
+      if (chat.titleState.settled && chatStore.get(chatId)?.title.trim().length === 0) {
+        const fallback = fallbackTitle(firstUser);
+        if (fallback.length > 0 && chatStore.setAutoTitle(chatId, fallback)) {
+          emitChatsChanged(chatId, 'renamed');
+        }
+      }
+    } catch (error) {
+      // The flow is fire-and-forget: a late database error (the process is
+      // shutting down, the row was deleted under it) must be LOGGED, never
+      // thrown into the void as an unhandled rejection. Silent in the UI by
+      // design; diagnosable in the log.
+      options.onLog?.(
+        `title flow failed for chat ${chatId}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  };
+
+  /**
+   * Stage 3a item 6: the `regenerate-title` command handler. Refuses a typed
+   * title (it is never overwritten, so "regenerate" cannot mean "replace"
+   * there); otherwise clears the stored title, resets the try count and runs
+   * the flow once. The flow writes the new title as an AUTO title, so a later
+   * NONE x3 still lands the fallback — the user asked for a fresh title, not
+   * for none.
+   */
+  const handleRegenerateTitle = async (command: RegenerateTitleCommand): Promise<CommandResult> => {
+    if (chatStore === undefined) return noDatabaseResult();
+    const info = chatStore.get(command.chatId);
+    if (info === undefined) {
+      return {
+        ok: false,
+        code: 'bad-request',
+        message: `No chat with id ${command.chatId} (it was never written)`,
+      };
+    }
+    if (info.titleSource === 'user') {
+      return {
+        ok: false,
+        code: 'bad-request',
+        message: 'This chat has a typed title; it is never overwritten',
+      };
+    }
+    const chat = chatState(command.chatId);
+    // A fresh budget AND a cleared title: the old title is what is being
+    // replaced, and the flow's "settled" gate reads the row, not memory.
+    chat.titleState = initialTitleState();
+    if (info.title.trim().length > 0) {
+      options.database?.prepare(`UPDATE chats SET title = '' WHERE id = ?`).run(command.chatId);
+    }
+    await runTitleFlow(command.chatId);
+    const after = chatStore.get(command.chatId);
+    // Report what the user got: the new title (or the honest nothing yet when
+    // the flow could not name the chat — the row stays empty, the fallback
+    // lands on the third try).
+    return {
+      ok: true,
+      ...(after !== undefined && after.title.length > 0 ? { title: after.title } : {}),
+    };
+  };
 
   /**
    * The chat's tool registry, created on first use (stage 2b carry-over 2: the
@@ -1051,6 +1216,12 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     } else {
       failedTurns.delete(chatId);
     }
+    // Stage 3a item 6: the title flow runs AFTER the turn finished (never
+    // during streaming — one GPU serves everything) and only for a successful
+    // turn. It never blocks the result: the title is a background concern.
+    if (result === 'done') {
+      void runTitleFlow(chatId);
+    }
     void result;
     return { ok: true };
   };
@@ -1095,6 +1266,12 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         // setting take effect without a restart.
         ...(loaded.settings.approvalTimeoutSeconds !== undefined
           ? { approvalTimeoutSeconds: loaded.settings.approvalTimeoutSeconds }
+          : {}),
+        // Stage 3a item 6: the utility model. Carried into the live config
+        // like every other preference, so a saved utility model takes effect
+        // on the next title call without a restart.
+        ...(loaded.settings.utilityModel !== undefined
+          ? { utilityModel: loaded.settings.utilityModel }
           : {}),
       }),
     );
@@ -1794,6 +1971,10 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       case 'delete-chat':
         // Stage 3a item 5: delete a chat forever (messages + approvals cascade).
         return handleDeleteChat(command);
+
+      case 'regenerate-title':
+        // Stage 3a item 6: regenerate the title on demand (never a typed title).
+        return await handleRegenerateTitle(command);
 
       default: {
         const exhaustive: never = command;

@@ -107,6 +107,30 @@ export const terminalThemeSchema = z.object({
  */
 export const LEGACY_CONTEXT_SIZE_KEY = 'contextSize';
 
+/**
+ * The subset of a connection config that is persisted to the settings file.
+ * Deliberately NO `apiKey` field: DESIGN.md section 4 puts keys in the system
+ * keyring, never in a config file. Stage 1.5 item 2 moves the key there, so the
+ * persisted shape must not carry one from the start.
+ */
+export const persistedProviderSchema = z.object({
+  id: providerIdSchema,
+  name: z.string(),
+  type: providerTypeSchema,
+  baseUrl: z.string(),
+});
+
+/**
+ * The optional utility model (stage 3a item 6). A provider and a model, both
+ * required when the field is present: a utility model with no model id is not
+ * a utility model, it is the absence of one. The base URL is required too —
+ * the utility call goes through its own client, never the chat's.
+ */
+export const utilityModelSchema = z.object({
+  provider: persistedProviderSchema,
+  model: z.string().min(1),
+});
+
 export const connectionConfigSchema = z.object({
   provider: providerSettingsSchema,
   /** Model identifier sent to the server. Empty until the user picks one. */
@@ -166,19 +190,14 @@ export const connectionConfigSchema = z.object({
    * inherit it. Omitted means no global system prompt is sent.
    */
   systemPrompt: z.string().optional(),
-});
-
-/**
- * The subset of a connection config that is persisted to the settings file.
- * Deliberately NO `apiKey` field: DESIGN.md section 4 puts keys in the system
- * keyring, never in a config file. Stage 1.5 item 2 moves the key there, so the
- * persisted shape must not carry one from the start.
- */
-export const persistedProviderSchema = z.object({
-  id: providerIdSchema,
-  name: z.string(),
-  type: providerTypeSchema,
-  baseUrl: z.string(),
+  /**
+   * Stage 3a item 6: the optional global UTILITY model (STAGE-3.md item 6,
+   * DESIGN.md §11). Small background calls — chat titles — go through it when
+   * it is set. Omitted (or a blank model field) means "no utility model":
+   * background calls fall back to the chat's own model and the UI says so
+   * with a notice that this uses the main model.
+   */
+  utilityModel: utilityModelSchema.optional(),
 });
 
 export const persistedConfigSchema = z.object({
@@ -204,6 +223,8 @@ export const persistedConfigSchema = z.object({
   terminalTheme: terminalThemeSchema.optional(),
   /** See `systemPrompt` on the live config. Persisted as typed. */
   systemPrompt: z.string().optional(),
+  /** See `utilityModel` on the live config. Persisted as typed. */
+  utilityModel: utilityModelSchema.optional(),
 });
 
 /**

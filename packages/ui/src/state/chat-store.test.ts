@@ -3021,4 +3021,20 @@ describe('ChatStore chat management (stage 3a item 5, decision 034)', () => {
     await store.renameChat('chat-3', 'nope');
     expect(store.getState().error?.message).toBe('the core refused that on purpose');
   });
+
+  it('regenerateTitle sends regenerate-title with the target chatId (stage 3a item 6)', async () => {
+    const { store, commandsSent } = setup();
+    await store.regenerateTitle('chat-3');
+
+    const command = commandsSent[0];
+    expect(command?.type).toBe('regenerate-title');
+    expect(command?.chatId).toBe('chat-3');
+    expect(command?.agentId).toBe('main');
+  });
+
+  it('a failed regenerate-title surfaces via state.error (stage 3a item 6)', async () => {
+    const { store } = setup({ failCommands: true });
+    await store.regenerateTitle('chat-3');
+    expect(store.getState().error?.message).toBe('the core refused that on purpose');
+  });
 });

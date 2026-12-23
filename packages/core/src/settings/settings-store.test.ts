@@ -522,3 +522,68 @@ describe('terminalTheme round trip', () => {
     expect(persisted.terminalTheme).toBeUndefined();
   });
 });
+
+describe('utilityModel round trip (stage 3a item 6)', () => {
+  const UTILITY = {
+    provider: {
+      id: 'utility',
+      name: 'Utility provider',
+      type: 'openai-compatible' as const,
+      baseUrl: 'http://utility/v1',
+    },
+    model: 'utility-model',
+  };
+
+  it('carries the utility model through toConnectionConfig', () => {
+    const result = toConnectionConfig({
+      provider: {
+        id: 'unsloth',
+        name: 'Unsloth Studio',
+        type: 'openai-compatible',
+        baseUrl: 'http://localhost:8888/v1',
+      },
+      model: 'qwen3',
+      utilityModel: UTILITY,
+    });
+    expect('settings' in result).toBe(true);
+    if ('settings' in result) {
+      expect(result.settings.utilityModel).toEqual(UTILITY);
+    }
+  });
+
+  it('writes the utility model to the persisted shape', () => {
+    const persisted = toPersistedConfig({
+      provider: {
+        id: 'unsloth',
+        name: 'Unsloth Studio',
+        type: 'openai-compatible',
+        baseUrl: 'http://localhost:8888/v1',
+      },
+      model: 'qwen3',
+      utilityModel: UTILITY,
+    });
+    expect(persisted.utilityModel).toEqual(UTILITY);
+  });
+
+  it('omits the utility model when not set', () => {
+    const persisted = toPersistedConfig({
+      provider: {
+        id: 'unsloth',
+        name: 'Unsloth Studio',
+        type: 'openai-compatible',
+        baseUrl: 'http://localhost:8888/v1',
+      },
+      model: 'qwen3',
+    });
+    expect(persisted.utilityModel).toBeUndefined();
+  });
+
+  it('round-trips: a saved utility model survives startup', () => {
+    const text = serialiseSettings(toPersistedConfig({ ...FULL_CONFIG, utilityModel: UTILITY }));
+    const reloaded = toConnectionConfig(text);
+    expect('settings' in reloaded).toBe(true);
+    if ('settings' in reloaded) {
+      expect(reloaded.settings.utilityModel).toEqual(UTILITY);
+    }
+  });
+});

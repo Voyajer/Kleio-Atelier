@@ -6,6 +6,7 @@ import {
   RESTART_CANCELLED_NOTE,
   RESTART_NOT_RUN_TEXT,
   SCHEMA_VERSION,
+  ModelError,
   createAgentService,
   createFakeModel,
   defineTool,
@@ -1342,12 +1343,16 @@ describe('db-backed state: chat management (stage 3a item 5, decision 034)', () 
     // step (no approval), the second turn (chat-2) consumes the tool call
     // (approval) and then the final text. The fake model's stepIndex is
     // per-stream, so the two turns get different steps.
+    // utilitySteps: the title flow (item 6) runs after each turn; a dedicated
+    // script keeps it OFF the main steps (which the approval turn consumes)
+    // and makes the flow's timing deterministic instead of racing the badge.
     const client = createFakeModel({
       steps: [
         { textChunks: ['ok'] },
         { toolCalls: [{ name: 'echo', arguments: '{"text":"hi"}' }] },
         { textChunks: ['done'] },
       ],
+      utilitySteps: [{ textChunks: ['NONE'] }],
     });
     const h = harness({ client, db, tools: [echoTool()] });
     await connect(h);
@@ -1416,5 +1421,238 @@ describe('db-backed state: chat management (stage 3a item 5, decision 034)', () 
     expect(listed.ok).toBe(false);
     if (listed.ok) throw new Error('unreachable');
     expect(listed.message).toContain('database');
+  });
+});
+
+describe('db-backed state: the title flow (stage 3a item 6, decision 035)', () => {
+  /** Run one turn to completion (the fake model answers immediately). */
+  async function turn(h: Harness, chatId: string, text: string): Promise<void> {
+    await h.service.handle({ ...base, chatId, type: 'send-message', text });
+  }
+
+  interface ChatRow {
+    title: string;
+    titleSource: string;
+  }
+
+  /** The chats row, read with SQL — the stored truth. */
+  function chatRow(db: Database, chatId: string): ChatRow | undefined {
+    const row = db.prepare('SELECT title, title_source FROM chats WHERE id = ?').get(chatId);
+    if (row === undefined) return undefined;
+    return { title: String(row['title']), titleSource: String(row['title_source']) };
+  }
+
+  /**
+   * Wait for the fire-and-forget title flow to finish. It runs AFTER the turn
+   * result (`void runTitleFlow`), so the stored row is polled like `answerPending`
+   * polls for an approval — with a hard timeout so a hung flow fails the test
+   * instead of hanging it.
+   */
+  async function awaitTitle(h: Harness, chatId: string, expected: string): Promise<ChatRow> {
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      const row = chatRow(h.db, chatId);
+      if (row !== undefined && row.title === expected) return row;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    throw new Error(
+      `title flow never stored "${expected}" (got ${JSON.stringify(chatRow(h.db, chatId))})`,
+    );
+  }
+
+  /** Wait until the flow has had its chance and produced NOTHING new. */
+  async function awaitTitleStays(h: Harness, chatId: string, expected: string): Promise<void> {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const row = chatRow(h.db, chatId);
+    expect(row?.title).toBe(expected);
+  }
+
+  it('a real title is stored as an AUTO title and announced as renamed', async () => {
+    const { db } = openDb();
+    const client = createFakeModel({
+      steps: [{ textChunks: ['reply'] }],
+      utilitySteps: [{ textChunks: ['Shopping list'] }],
+    });
+    const h = harness({ client, db });
+    await connect(h);
+    await turn(h, 'chat-1', 'buy groceries for the week');
+    const row = await awaitTitle(h, 'chat-1', 'Shopping list');
+    expect(row.titleSource).toBe('auto');
+    // The rename event carries the full list, on the chat sink.
+    const renamed = h.events.filter(
+      (event) => event.type === 'chats-changed' && event.reason === 'renamed',
+    );
+    expect(renamed.length).toBeGreaterThan(0);
+    db.close();
+  });
+
+  it('NONE on the first turn: no title yet, the row stays empty', async () => {
+    const { db } = openDb();
+    const client = createFakeModel({
+      steps: [{ textChunks: ['reply'] }],
+      utilitySteps: [{ textChunks: ['NONE'] }],
+    });
+    const h = harness({ client, db });
+    await connect(h);
+    await turn(h, 'chat-1', 'hi there');
+    // First NONE: the flow is still open, the row stays empty.
+    await awaitTitleStays(h, 'chat-1', '');
+    db.close();
+  });
+
+  it('NONE three times: the flow gives up and stores the start of the first message', async () => {
+    const { db } = openDb();
+    const client = createFakeModel({
+      steps: [{ textChunks: ['reply'] }],
+      utilitySteps: [{ textChunks: ['NONE'] }],
+    });
+    const h = harness({ client, db });
+    await connect(h);
+    await turn(h, 'chat-1', 'please help me with a very long first message');
+    await awaitTitleStays(h, 'chat-1', '');
+    // The fake model repeats its LAST utility step, so the retry after the
+    // next reply is also NONE; and again after the third turn. The fallback is
+    // the first line, capped at 40 characters + ellipsis (titles.ts).
+    await turn(h, 'chat-1', 'and again');
+    await awaitTitleStays(h, 'chat-1', '');
+    await turn(h, 'chat-1', 'third time');
+    const row = await awaitTitle(h, 'chat-1', 'please help me with a very long first me…');
+    expect(row.titleSource).toBe('auto');
+    db.close();
+  });
+
+  it('a typed title WINS: the flow never overwrites it, even with a real answer', async () => {
+    const { db } = openDb();
+    const client = createFakeModel({
+      steps: [{ textChunks: ['reply'] }],
+      utilitySteps: [{ textChunks: ['New Title'] }],
+    });
+    const h = harness({ client, db });
+    await connect(h);
+    await turn(h, 'chat-1', 'hello');
+    const renamed = await h.service.handle({
+      ...base,
+      type: 'rename-chat',
+      chatId: 'chat-1',
+      title: 'My typed title',
+    });
+    expect(renamed.ok).toBe(true);
+    // The flow ran after the turn (before the rename) and wrote nothing: the
+    // rename is the typed title and the invariant is that it is never touched.
+    await awaitTitleStays(h, 'chat-1', 'My typed title');
+    expect(chatRow(db, 'chat-1')?.titleSource).toBe('user');
+    db.close();
+  });
+
+  it('a failed title call is SILENT in the UI and logged through onLog', async () => {
+    const { db } = openDb();
+    const logged: string[] = [];
+    const client = createFakeModel({
+      steps: [{ textChunks: ['reply'] }],
+      utilitySteps: [{ failWith: new ModelError('server-unreachable', 'down', false) }],
+    });
+    const h = harness({ client, db, service: { onLog: (line) => logged.push(line) } });
+    await connect(h);
+    await turn(h, 'chat-1', 'hello');
+    // The failure is logged, never emitted: no error event for the title. The
+    // log lands asynchronously (the flow runs after the turn result), so wait
+    // for it like the stored row is polled.
+    for (let attempt = 0; attempt < 200 && logged.length === 0; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    expect(logged.some((line) => line.includes('title'))).toBe(true);
+    expect(h.events.some((event) => event.type === 'error')).toBe(false);
+    // The row stays empty: the try count moved on, the next reply tries again.
+    await awaitTitleStays(h, 'chat-1', '');
+    db.close();
+  });
+
+  it('regenerate-title yields a NEW title; a typed title refuses', async () => {
+    const { db } = openDb();
+    const client = createFakeModel({
+      steps: [{ textChunks: ['reply'] }],
+      utilitySteps: [{ textChunks: ['First title'] }, { textChunks: ['Second title'] }],
+    });
+    const h = harness({ client, db });
+    await connect(h);
+    await turn(h, 'chat-1', 'hello');
+    // The flow already stored the first title.
+    await awaitTitle(h, 'chat-1', 'First title');
+    const regenerated = await h.service.handle({
+      ...base,
+      type: 'regenerate-title',
+      chatId: 'chat-1',
+    });
+    expect(regenerated.ok).toBe(true);
+    if (!regenerated.ok || !('title' in regenerated)) throw new Error('unreachable');
+    expect(regenerated.title).toBe('Second title');
+    expect(chatRow(db, 'chat-1')?.title).toBe('Second title');
+    // A typed title refuses: it is never overwritten.
+    await h.service.handle({ ...base, type: 'rename-chat', chatId: 'chat-1', title: 'Typed' });
+    const refused = await h.service.handle({ ...base, type: 'regenerate-title', chatId: 'chat-1' });
+    expect(refused.ok).toBe(false);
+    if (refused.ok) throw new Error('unreachable');
+    expect(refused.message).toContain('typed title');
+    expect(chatRow(db, 'chat-1')?.title).toBe('Typed');
+    db.close();
+  });
+
+  it('the utility model routes the title call to its OWN provider and model', async () => {
+    const { db } = openDb();
+    const client = createFakeModel({
+      steps: [{ textChunks: ['reply'] }],
+      utilitySteps: [{ textChunks: ['Titled'] }],
+    });
+    const h = harness({ client, db });
+    // A config WITH a utility model: the title call must carry the utility
+    // model id, not the chat's own.
+    await h.service.handle({
+      ...base,
+      type: 'set-connection',
+      config: {
+        ...CONFIG,
+        utilityModel: {
+          provider: { id: 'u', name: 'u', type: 'openai-compatible', baseUrl: 'http://u/v1' },
+          model: 'utility-model',
+        },
+      },
+    });
+    await turn(h, 'chat-1', 'hello');
+    await awaitTitle(h, 'chat-1', 'Titled');
+    const utilityCall = client.requests.find(
+      (req) => req.messages.length === 2 && req.messages[0]?.role === 'system',
+    );
+    expect(utilityCall).toBeDefined();
+    expect(utilityCall?.model).toBe('utility-model');
+    db.close();
+  });
+
+  it('without a utility model the title call uses the chat own model', async () => {
+    const { db } = openDb();
+    const client = createFakeModel({
+      steps: [{ textChunks: ['reply'] }],
+      utilitySteps: [{ textChunks: ['Titled'] }],
+    });
+    const h = harness({ client, db });
+    await connect(h);
+    await turn(h, 'chat-1', 'hello');
+    await awaitTitle(h, 'chat-1', 'Titled');
+    const utilityCall = client.requests.find(
+      (req) => req.messages.length === 2 && req.messages[0]?.role === 'system',
+    );
+    expect(utilityCall).toBeDefined();
+    expect(utilityCall?.model).toBe('fake-model');
+    db.close();
+  });
+
+  it('regenerate-title without a database refuses with the readable message', async () => {
+    const noDb = createAgentService({
+      emit: () => {},
+      createClient: () => createFakeModel(),
+      agentId: 'main',
+    });
+    const result = await noDb.handle({ ...base, type: 'regenerate-title' });
+    expect(result.ok).toBe(false);
+    if (result.ok) throw new Error('unreachable');
+    expect(result.message).toContain('database');
   });
 });

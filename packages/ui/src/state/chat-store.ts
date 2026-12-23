@@ -2034,6 +2034,24 @@ export class ChatStore {
     return result;
   }
 
+  /**
+   * Regenerate the auto title (stage 3a item 6, decision 035). The core clears
+   * the stored title and re-runs the title flow; the new title arrives via the
+   * chats-changed event, so the store swaps chats wholesale. A typed title is
+   * refused by the core and recorded as a failure here.
+   */
+  async regenerateTitle(chatId: string): Promise<CommandResult> {
+    const result = await this.connection.send({
+      type: 'regenerate-title',
+      agentId: this.agentId,
+      chatId,
+    });
+    if (!result.ok) {
+      this.recordFailure(result);
+    }
+    return result;
+  }
+
   /** Pin / unpin a chat. */
   async pinChat(chatId: string, pinned: boolean): Promise<CommandResult> {
     const result = await this.connection.send({

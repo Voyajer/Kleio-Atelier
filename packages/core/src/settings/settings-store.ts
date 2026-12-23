@@ -111,6 +111,12 @@ export function toConnectionConfig(raw: unknown): SettingsLoadResult {
       // Stage 2g item 2: the terminal theme. Carried through so a saved theme
       // (possibly imported from Konsole) survives startup.
       ...(persisted.terminalTheme !== undefined ? { terminalTheme: persisted.terminalTheme } : {}),
+      // Stage 3a item 6: the utility model. Carried through so a saved utility
+      // model survives startup. Omitted means background calls use the chat's
+      // own model (with the UI's notice).
+      ...(persisted.utilityModel !== undefined
+        ? { utilityModel: { ...persisted.utilityModel } }
+        : {}),
     },
   };
 }
@@ -162,6 +168,20 @@ export function toPersistedConfig(config: ConnectionConfig): PersistedConnection
   // Stage 2g item 2: the terminal theme. Written only when one is set.
   if (config.terminalTheme !== undefined) {
     persisted.terminalTheme = config.terminalTheme;
+  }
+  // Stage 3a item 6: the utility model. Written only when one is set; the
+  // persisted shape carries the provider and model, never a key (the key stays
+  // in the keyring, DESIGN.md §4).
+  if (config.utilityModel !== undefined) {
+    persisted.utilityModel = {
+      provider: {
+        id: config.utilityModel.provider.id,
+        name: config.utilityModel.provider.name,
+        type: config.utilityModel.provider.type,
+        baseUrl: config.utilityModel.provider.baseUrl,
+      },
+      model: config.utilityModel.model,
+    };
   }
   return persisted;
 }

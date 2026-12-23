@@ -1717,3 +1717,67 @@ describe('chat management (stage 3a item 5, decision 034)', () => {
     expect(result.chats).toEqual([]);
   });
 });
+
+describe('utility model and titles (stage 3a item 6, decision 035)', () => {
+  it('parses a regenerate-title command through the discriminated union', () => {
+    const command = commandSchema.parse({ ...base, type: 'regenerate-title' });
+    if (command.type !== 'regenerate-title') throw new Error('unreachable');
+    // The chat-management commands address the chat through the BASE chatId
+    // (the protocol's one id per command) — no duplicate key.
+    expect(command.chatId).toBe('chat-1');
+    expect(command.agentId).toBe('main');
+  });
+
+  it('parses a utility model on the live and persisted configs', () => {
+    const utility = {
+      provider: { id: 'u', name: 'u', type: 'openai-compatible', baseUrl: 'http://u/v1' },
+      model: 'utility-model',
+    };
+    const live = connectionConfigSchema.parse({
+      provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://p/v1' },
+      model: 'qwen3',
+      utilityModel: utility,
+    });
+    expect(live.utilityModel?.model).toBe('utility-model');
+    const persisted = persistedConfigSchema.parse({
+      provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://p/v1' },
+      model: 'qwen3',
+      utilityModel: utility,
+    });
+    expect(persisted.utilityModel?.provider.baseUrl).toBe('http://u/v1');
+  });
+
+  it('the utility model is optional: absent means the chat own model', () => {
+    const config = connectionConfigSchema.parse({
+      provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://p/v1' },
+      model: 'qwen3',
+    });
+    expect(config.utilityModel).toBeUndefined();
+  });
+
+  it('refuses a utility model with an empty model id (it is the absence of one)', () => {
+    expect(() =>
+      connectionConfigSchema.parse({
+        provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://p/v1' },
+        model: 'qwen3',
+        utilityModel: {
+          provider: { id: 'u', name: 'u', type: 'openai-compatible', baseUrl: 'http://u/v1' },
+          model: '',
+        },
+      }),
+    ).toThrow();
+  });
+
+  it('the persisted config round-trips the utility model as typed', () => {
+    const utility = {
+      provider: { id: 'u', name: 'u', type: 'openai-compatible', baseUrl: 'http://u/v1' },
+      model: 'utility-model',
+    };
+    const parsed = persistedConfigSchema.parse({
+      provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://p/v1' },
+      model: 'qwen3',
+      utilityModel: utility,
+    });
+    expect(parsed.utilityModel).toEqual(utility);
+  });
+});

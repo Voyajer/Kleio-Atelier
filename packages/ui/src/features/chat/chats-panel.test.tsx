@@ -27,6 +27,7 @@ function renderPanel(
   handlers: {
     onOpen?: (chatId: string) => void;
     onRename?: (chatId: string, title: string) => void;
+    onRegenerateTitle?: (chatId: string) => void;
     onPin?: (chatId: string, pinned: boolean) => void;
     onArchive?: (chatId: string, archived: boolean) => void;
     onTrash?: (chatId: string, trashed: boolean) => void;
@@ -37,6 +38,7 @@ function renderPanel(
 ) {
   const onOpen = handlers.onOpen ?? (() => undefined);
   const onRename = handlers.onRename ?? (() => undefined);
+  const onRegenerateTitle = handlers.onRegenerateTitle;
   const onPin = handlers.onPin ?? (() => undefined);
   const onArchive = handlers.onArchive ?? (() => undefined);
   const onTrash = handlers.onTrash ?? (() => undefined);
@@ -71,6 +73,7 @@ function renderPanel(
       onCreate={onCreate}
       onOpen={onOpen}
       onRename={onRename}
+      onRegenerateTitle={onRegenerateTitle}
       onPin={onPin}
       onArchive={onArchive}
       onTrash={onTrash}
@@ -201,6 +204,14 @@ describe('ChatsPanel (stage 3a item 5, decision 034)', () => {
     fireEvent.click(screen.getByLabelText('Actions for Alpha'));
     fireEvent.click(screen.getByRole('menuitem', { name: 'Trash' }));
     expect(onTrash).toHaveBeenCalledWith('chat-1', true);
+  });
+
+  it('the context menu offers "Regenerate title" for an active chat (stage 3a item 6)', () => {
+    const onRegenerateTitle = vi.fn();
+    renderPanel([chatInfo({ id: 'chat-1', title: 'Alpha' })], { onRegenerateTitle });
+    fireEvent.click(screen.getByLabelText('Actions for Alpha'));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Regenerate title' }));
+    expect(onRegenerateTitle).toHaveBeenCalledWith('chat-1');
   });
 
   it('a pinned chat offers Unpin', () => {
