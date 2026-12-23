@@ -447,6 +447,11 @@ describe('runTurn event sequence (characterisation)', () => {
         // Stage 2c item 6 (decision 018): the chat's working folder changed.
         // Fingerprinted by the folder itself (it is the whole payload).
         return `working-folder-changed:${event.workingFolder}@${event.seq}`;
+      case 'chats-changed':
+        // Stage 3a item 5 (decision 034): the chat list changed. Fingerprinted
+        // by the reason and the chat the change is about (the list itself is
+        // derived state, not the event's identity).
+        return `chats-changed:${event.reason}:${event.changedChatId ?? '-'}@${event.seq}`;
       default: {
         // Exhaustive today; a new event type must be described here, not skipped.
         const never: never = event;

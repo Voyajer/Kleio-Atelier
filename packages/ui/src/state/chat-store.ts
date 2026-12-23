@@ -1,4 +1,5 @@
 import type {
+  ChatInfo,
   ChatMessage,
   CommandResult,
   ConnectionConfig,
@@ -470,6 +471,19 @@ export interface ChatStoreState {
    * flip (the core's store is the single holder).
    */
   rules: RuleUi[];
+  /**
+   * Stage 3a item 5 (decision 034): the chat list — the flat entries the
+   * chats panel renders, hierarchical by `parentId`. Empty until the panel
+   * loads it (`loadChats`) or a `chats-changed` event arrives; the event
+   * carries the FULL list after the change, so the store swaps it in without
+   * re-reading. The core is the single holder; every mutation is a command.
+   */
+  chats: ChatInfo[];
+  /**
+   * Stage 3a item 5: the chat the app reopens on the next start (persisted
+   * in `app_meta`, decision 034). Undefined until a chat was opened.
+   */
+  lastOpenChatId: string | undefined;
 }
 
 /**
@@ -505,6 +519,9 @@ export class ChatStore {
     recoveryNotice: undefined,
     // Stage 2d item 2: no rules loaded yet; the settings page loads them.
     rules: [],
+    // Stage 3a item 5: no chats loaded yet; the panel loads them.
+    chats: [],
+    lastOpenChatId: undefined,
   };
 
   private readonly listeners = new Set<(state: ChatStoreState) => void>();
@@ -889,6 +906,16 @@ export class ChatStore {
       case 'terminal-sudo-prompt':
         this.applyTerminalSudoPromptEvent(event);
         break;
+
+      case 'chats-changed': {
+        // Stage 3a item 5 (decision 034): the chat list changed. The event
+        // carries the FULL list after the change — the store swaps it in
+        // without re-reading (the core is the single holder). The last-open
+        // record is NOT carried by the event (it rides `list-chats`), so it
+        // is left alone here.
+        this.set({ chats: event.chats });
+        break;
+      }
 
       case 'working-folder-changed':
         // Stage 2c item 6 (decision 018(i)): the core announced the chat's
@@ -1920,6 +1947,142 @@ export class ChatStore {
       this.set({ rules: result.rules });
       return result;
     }
+    if (!result.ok) {
+      this.recordFailure(result);
+    }
+    return result;
+  }
+
+  // ---- Stage 3a item 5 (decision 034): chat management ----
+
+  /**
+   * Load the chat list. The result carries the flat entries (the panel
+   * groups by `parentId`) and the last-open chat id (the chat the app
+   * reopens on the next start). An empty list is the honest "no chats yet".
+   */
+  async loadChats(): Promise<CommandResult> {
+    const result = await this.connection.send({
+      type: 'list-chats',
+      agentId: this.agentId,
+      chatId: this.chatId,
+    });
+    if (result.ok && 'chats' in result) {
+      this.set({
+        chats: result.chats,
+        ...('lastOpenChatId' in result ? { lastOpenChatId: result.lastOpenChatId } : {}),
+      });
+      return result;
+    }
+    if (!result.ok) {
+      this.recordFailure(result);
+    }
+    return result;
+  }
+
+  /**
+   * Create a chat lazily: the core allocates an id and writes NOTHING (no
+   * empty chats saved — the row appears on the first stored write). The
+   * returned id is the chat's identity; the panel adds it to the list when
+   * the first `chats-changed` event arrives (or on the next `loadChats`).
+   */
+  async createChat(newChatId: string, parentId?: string, title?: string): Promise<CommandResult> {
+    const result = await this.connection.send({
+      type: 'create-chat',
+      agentId: this.agentId,
+      chatId: this.chatId,
+      newChatId,
+      ...(parentId !== undefined ? { parentId } : {}),
+      ...(title !== undefined ? { title } : {}),
+    });
+    if (!result.ok) {
+      this.recordFailure(result);
+    }
+    return result;
+  }
+
+  /**
+   * Open a chat: load its history (the get-state shape), record it as the
+   * last-open chat, and clear its unread badge. The base `chatId` IS the
+   * chat to open (the protocol's one id per command). The store's own
+   * transcript is NOT swapped here — the caller (the panel) decides when to
+   * switch the visible chat; this only records the open and returns the
+   * loaded state.
+   */
+  async openChat(chatId: string): Promise<CommandResult> {
+    const result = await this.connection.send({
+      type: 'open-chat',
+      agentId: this.agentId,
+      chatId,
+    });
+    if (!result.ok) {
+      this.recordFailure(result);
+    }
+    return result;
+  }
+
+  /** Rename a chat in place. A typed title is never overwritten (item 6). */
+  async renameChat(chatId: string, title: string): Promise<CommandResult> {
+    const result = await this.connection.send({
+      type: 'rename-chat',
+      agentId: this.agentId,
+      chatId,
+      title,
+    });
+    if (!result.ok) {
+      this.recordFailure(result);
+    }
+    return result;
+  }
+
+  /** Pin / unpin a chat. */
+  async pinChat(chatId: string, pinned: boolean): Promise<CommandResult> {
+    const result = await this.connection.send({
+      type: 'pin-chat',
+      agentId: this.agentId,
+      chatId,
+      pinned,
+    });
+    if (!result.ok) {
+      this.recordFailure(result);
+    }
+    return result;
+  }
+
+  /** Archive / unarchive a chat. */
+  async archiveChat(chatId: string, archived: boolean): Promise<CommandResult> {
+    const result = await this.connection.send({
+      type: 'archive-chat',
+      agentId: this.agentId,
+      chatId,
+      archived,
+    });
+    if (!result.ok) {
+      this.recordFailure(result);
+    }
+    return result;
+  }
+
+  /** Trash / restore a chat. Trash is restorable (the purge is item 8). */
+  async trashChat(chatId: string, trashed: boolean): Promise<CommandResult> {
+    const result = await this.connection.send({
+      type: 'trash-chat',
+      agentId: this.agentId,
+      chatId,
+      trashed,
+    });
+    if (!result.ok) {
+      this.recordFailure(result);
+    }
+    return result;
+  }
+
+  /** Delete a chat forever (messages and approvals cascade). No undo. */
+  async deleteChat(chatId: string): Promise<CommandResult> {
+    const result = await this.connection.send({
+      type: 'delete-chat',
+      agentId: this.agentId,
+      chatId,
+    });
     if (!result.ok) {
       this.recordFailure(result);
     }

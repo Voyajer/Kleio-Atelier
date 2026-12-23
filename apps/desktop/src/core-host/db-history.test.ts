@@ -1045,3 +1045,376 @@ describe('db-backed state: the rule commands round-trip over the database (stage
     db.close();
   });
 });
+
+describe('db-backed state: chat management (stage 3a item 5, decision 034)', () => {
+  /** Run one turn to completion (the fake model answers immediately). */
+  async function turn(h: Harness, chatId: string, text: string): Promise<void> {
+    await h.service.handle({ ...base, chatId, type: 'send-message', text });
+  }
+
+  interface ChatRow {
+    id: string;
+    parentId: string | null;
+    title: string;
+    titleSource: string;
+    pinned: number;
+    archivedAt: number | null;
+    trashedAt: number | null;
+  }
+
+  /** One chats row, read with SQL — the stored truth. */
+  function chatRow(db: Database, chatId: string): ChatRow | undefined {
+    const row = db.prepare('SELECT * FROM chats WHERE id = ?').get(chatId);
+    if (row === undefined) return undefined;
+    return {
+      id: String(row['id']),
+      parentId:
+        row['parent_id'] === null || row['parent_id'] === undefined
+          ? null
+          : String(row['parent_id']),
+      title: String(row['title']),
+      titleSource: String(row['title_source']),
+      pinned: Number(row['pinned']),
+      archivedAt:
+        row['archived_at'] === null || row['archived_at'] === undefined
+          ? null
+          : Number(row['archived_at']),
+      trashedAt:
+        row['trashed_at'] === null || row['trashed_at'] === undefined
+          ? null
+          : Number(row['trashed_at']),
+    };
+  }
+
+  interface ListedChat {
+    id: string;
+    parentId?: string;
+    title: string;
+    titleSource: string;
+    section: string;
+    pinned: boolean;
+    running: boolean;
+    waiting: boolean;
+    unread: number;
+    lastMessageAt?: number;
+    createdAt: number;
+    updatedAt: number;
+  }
+
+  function listedChats(result: CommandResult): ListedChat[] {
+    if (!result.ok || !('chats' in result)) {
+      throw new Error(`expected a chat list result, got ${JSON.stringify(result)}`);
+    }
+    return result.chats as unknown as ListedChat[];
+  }
+
+  it('create-chat allocates an id and writes NO row (lazy: no empty chats saved)', async () => {
+    const { db } = openDb();
+    const h = harness({ db });
+    const created = await h.service.handle({
+      ...base,
+      type: 'create-chat',
+      newChatId: 'chat-new',
+    });
+    expect(created.ok).toBe(true);
+    if (!created.ok || !('chatId' in created)) throw new Error('unreachable');
+    expect(created.chatId).toBe('chat-new');
+    // The lazy invariant: an allocated-but-unused chat has NO chats row.
+    const rows = db.prepare('SELECT COUNT(*) AS count FROM chats').get();
+    expect(Number(rows?.['count'])).toBe(0);
+    db.close();
+  });
+
+  it('list-chats reports the stored chats, pinned first then by last activity', async () => {
+    const { db } = openDb();
+    const h = harness({ db });
+    // Three chats with DISTINCT activity times (seeded directly so the
+    // ordering is deterministic — real turns in the same millisecond would
+    // tie), one pinned. The rows are the lazy path's own shape.
+    db.prepare(
+      `INSERT INTO chats (id, title, title_source, pinned, created_at, updated_at, last_message_at)
+       VALUES (?, ?, 'auto', ?, ?, ?, ?)`,
+    ).run('chat-a', 'a', 0, 1, 1, 100);
+    db.prepare(
+      `INSERT INTO chats (id, title, title_source, pinned, created_at, updated_at, last_message_at)
+       VALUES (?, ?, 'auto', ?, ?, ?, ?)`,
+    ).run('chat-b', 'b', 0, 2, 2, 200);
+    db.prepare(
+      `INSERT INTO chats (id, title, title_source, pinned, created_at, updated_at, last_message_at)
+       VALUES (?, ?, 'auto', ?, ?, ?, ?)`,
+    ).run('chat-c', 'c', 0, 3, 3, 300);
+    await h.service.handle({ ...base, chatId: 'chat-b', type: 'pin-chat', pinned: true });
+
+    const listed = await h.service.handle({ ...base, type: 'list-chats' });
+    const chats = listedChats(listed);
+    // Pinned first (chat-b), then by last activity descending (c=300, a=100).
+    expect(chats.map((chat) => chat.id)).toEqual(['chat-b', 'chat-c', 'chat-a']);
+    expect(chats[0]?.pinned).toBe(true);
+    expect(chats[0]?.section).toBe('active');
+    db.close();
+  });
+
+  it('the list is hierarchical by parent_id and nested chats carry their parent', async () => {
+    const { db } = openDb();
+    const h = harness({ db });
+    await turn(h, 'parent', 'root');
+    // A nested chat: the row is created with the parent id directly (the
+    // branching path is stage 3b — the column and the render path are what
+    // this item proves).
+    db.prepare(
+      `INSERT INTO chats (id, parent_id, title, title_source, created_at, updated_at)
+       VALUES (?, ?, ?, 'auto', ?, ?)`,
+    ).run('child', 'parent', 'nested', 1, 1);
+
+    const listed = await h.service.handle({ ...base, type: 'list-chats' });
+    const chats = listedChats(listed);
+    const child = chats.find((chat) => chat.id === 'child');
+    expect(child).toBeDefined();
+    expect(child?.parentId).toBe('parent');
+    const parent = chats.find((chat) => chat.id === 'parent');
+    expect(parent?.parentId).toBeUndefined();
+    db.close();
+  });
+
+  it('rename stamps title_source user and the row holds the new title', async () => {
+    const { db } = openDb();
+    const h = harness({ db });
+    await turn(h, 'chat-1', 'hello');
+    const renamed = await h.service.handle({
+      ...base,
+      type: 'rename-chat',
+      chatId: 'chat-1',
+      title: 'My chat',
+    });
+    expect(renamed.ok).toBe(true);
+    const row = chatRow(db, 'chat-1');
+    expect(row?.title).toBe('My chat');
+    expect(row?.titleSource).toBe('user');
+    // An empty title is refused, not stored.
+    const empty = await h.service.handle({
+      ...base,
+      type: 'rename-chat',
+      chatId: 'chat-1',
+      title: '   ',
+    });
+    expect(empty.ok).toBe(false);
+    db.close();
+  });
+
+  it('archive and unarchive move the chat between sections', async () => {
+    const { db } = openDb();
+    const h = harness({ db });
+    await turn(h, 'chat-1', 'hello');
+    await h.service.handle({ ...base, type: 'archive-chat', chatId: 'chat-1', archived: true });
+    let listed = await h.service.handle({ ...base, type: 'list-chats' });
+    expect(listedChats(listed)[0]?.section).toBe('archived');
+    await h.service.handle({ ...base, type: 'archive-chat', chatId: 'chat-1', archived: false });
+    listed = await h.service.handle({ ...base, type: 'list-chats' });
+    expect(listedChats(listed)[0]?.section).toBe('active');
+    db.close();
+  });
+
+  it('trash and restore: the chat stays restorable, messages intact', async () => {
+    const { db } = openDb();
+    const h = harness({ db });
+    await turn(h, 'chat-1', 'hello');
+    await h.service.handle({ ...base, type: 'trash-chat', chatId: 'chat-1', trashed: true });
+    let listed = await h.service.handle({ ...base, type: 'list-chats' });
+    expect(listedChats(listed)[0]?.section).toBe('trash');
+    // The messages are still there — trash is restorable, not a delete.
+    expect(storedRows(db, 'chat-1').length).toBeGreaterThan(0);
+    await h.service.handle({ ...base, type: 'trash-chat', chatId: 'chat-1', trashed: false });
+    listed = await h.service.handle({ ...base, type: 'list-chats' });
+    expect(listedChats(listed)[0]?.section).toBe('active');
+    db.close();
+  });
+
+  it('delete-forever removes the chat AND its messages and approvals (FK cascade)', async () => {
+    const { db } = openDb();
+    const h = harness({ db });
+    await turn(h, 'chat-1', 'hello');
+    // Seed an approval audit row for the chat (the audit path writes these).
+    db.prepare(
+      `INSERT INTO approvals (id, chat_id, tool, summary, exact_action, decision, decided_by, created_at, decided_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run('appr-1', 'chat-1', 'terminal', 'sum', 'act', 'approve', 'user', 1, 1);
+    expect(storedRows(db, 'chat-1').length).toBeGreaterThan(0);
+
+    const deleted = await h.service.handle({ ...base, type: 'delete-chat', chatId: 'chat-1' });
+    expect(deleted.ok).toBe(true);
+    // The cascade: no chats row, no messages, no approvals.
+    expect(chatRow(db, 'chat-1')).toBeUndefined();
+    expect(storedRows(db, 'chat-1')).toHaveLength(0);
+    const approvals = db.prepare('SELECT COUNT(*) AS count FROM approvals').get();
+    expect(Number(approvals?.['count'])).toBe(0);
+    db.close();
+  });
+
+  it('open-chat returns the full get-state shape and records the last-open chat', async () => {
+    const { db } = openDb();
+    const h = harness({ db });
+    await turn(h, 'chat-1', 'hello');
+    // The base `chatId` IS the chat to open (the protocol's one id).
+    const opened = await h.service.handle({ ...base, chatId: 'chat-1', type: 'open-chat' });
+    expect(opened.ok).toBe(true);
+    if (!opened.ok || !('history' in opened)) throw new Error('unreachable');
+    expect(opened.history).toHaveLength(2);
+    // The last-open record rides the list result (reopens on the next start).
+    const listed = await h.service.handle({ ...base, type: 'list-chats' });
+    if (!listed.ok || !('lastOpenChatId' in listed)) throw new Error('unreachable');
+    expect(listed.lastOpenChatId).toBe('chat-1');
+    db.close();
+  });
+
+  it('a restarted service reads the last-open chat back (reopen on start)', async () => {
+    const { db } = openDb();
+    const first = harness({ db });
+    await turn(first, 'chat-1', 'hello');
+    await first.service.handle({ ...base, chatId: 'chat-1', type: 'open-chat' });
+    // A NEW service over the SAME database: the last-open record is stored.
+    const restarted = harness({ db });
+    const listed = await restarted.service.handle({ ...base, type: 'list-chats' });
+    if (!listed.ok || !('lastOpenChatId' in listed)) throw new Error('unreachable');
+    expect(listed.lastOpenChatId).toBe('chat-1');
+    db.close();
+  });
+
+  it('chats-changed is emitted on the chat sink with the full list after the change', async () => {
+    const { db } = openDb();
+    const h = harness({ db });
+    await turn(h, 'chat-1', 'hello');
+    h.events.length = 0;
+    await h.service.handle({ ...base, type: 'rename-chat', chatId: 'chat-1', title: 'Renamed' });
+    const changed = h.events.find((event) => event.type === 'chats-changed');
+    expect(changed).toBeDefined();
+    if (changed?.type !== 'chats-changed') throw new Error('unreachable');
+    expect(changed.reason).toBe('renamed');
+    expect(changed.chats.map((chat) => chat.id)).toContain('chat-1');
+    db.close();
+  });
+  it('the unread badge counts assistant replies after the chat was last opened', async () => {
+    const { db } = openDb();
+    const h = harness({ db });
+    await turn(h, 'chat-1', 'hello');
+    // Open it: the badge clears. A tick separates the open mark from the
+    // next turn's rows (they are stamped in the same millisecond otherwise,
+    // and the badge counts rows STRICTLY newer than the mark).
+    await h.service.handle({ ...base, chatId: 'chat-1', type: 'open-chat' });
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    let listed = await h.service.handle({ ...base, type: 'list-chats' });
+    expect(listedChats(listed)[0]?.unread).toBe(0);
+    // A second turn in the SAME chat (still open): the assistant reply is
+    // newer than the open mark, so the badge counts it.
+    await turn(h, 'chat-1', 'again');
+    listed = await h.service.handle({ ...base, type: 'list-chats' });
+    expect(listedChats(listed)[0]?.unread).toBe(1);
+    db.close();
+  });
+
+  it('the running badge reflects a live turn in that chat only', async () => {
+    const { db } = openDb();
+    const client = createFakeModel({
+      steps: [{ textChunks: ['slow'] }],
+    });
+    const h = harness({ client, db });
+    await turn(h, 'chat-1', 'hello');
+    // Start a turn in chat-2 and list WHILE it runs: chat-2 is running,
+    // chat-1 is not.
+    const running = h.service.handle({
+      ...base,
+      chatId: 'chat-2',
+      type: 'send-message',
+      text: 'go',
+    });
+    const listed = await h.service.handle({ ...base, type: 'list-chats' });
+    const chats = listedChats(listed);
+    const chat2 = chats.find((chat) => chat.id === 'chat-2');
+    const chat1 = chats.find((chat) => chat.id === 'chat-1');
+    expect(chat2?.running).toBe(true);
+    expect(chat1?.running).toBe(false);
+    await running;
+    db.close();
+  });
+
+  it('the waiting badge reflects a pending approval in that chat only', async () => {
+    const { db } = openDb();
+    // One step per stream() call: the first turn (chat-1) consumes the text
+    // step (no approval), the second turn (chat-2) consumes the tool call
+    // (approval) and then the final text. The fake model's stepIndex is
+    // per-stream, so the two turns get different steps.
+    const client = createFakeModel({
+      steps: [
+        { textChunks: ['ok'] },
+        { toolCalls: [{ name: 'echo', arguments: '{"text":"hi"}' }] },
+        { textChunks: ['done'] },
+      ],
+    });
+    const h = harness({ client, db, tools: [echoTool()] });
+    await connect(h);
+    await turn(h, 'chat-1', 'hello');
+    // Start a turn whose tool call asks for approval; list WHILE it waits.
+    const running = h.service.handle({
+      ...base,
+      chatId: 'chat-2',
+      type: 'send-message',
+      text: 'go',
+    });
+    let listed: CommandResult | undefined;
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      listed = await h.service.handle({ ...base, type: 'list-chats' });
+      const chats = listedChats(listed);
+      const chat2 = chats.find((chat) => chat.id === 'chat-2');
+      if (chat2?.waiting) break;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    const chats = listedChats(listed!);
+    const chat2 = chats.find((chat) => chat.id === 'chat-2');
+    const chat1 = chats.find((chat) => chat.id === 'chat-1');
+    expect(chat2?.waiting).toBe(true);
+    expect(chat1?.waiting).toBe(false);
+    await answerPending(h, 'approve');
+    await running;
+    db.close();
+  });
+
+  it('moving between chats while a turn runs elsewhere keeps both correct', async () => {
+    const { db } = openDb();
+    const client = createFakeModel({
+      steps: [{ textChunks: ['slow reply'] }],
+    });
+    const h = harness({ client, db });
+    await turn(h, 'chat-1', 'hello');
+    // Start a turn in chat-1, then open chat-2 while it runs.
+    const running = h.service.handle({
+      ...base,
+      chatId: 'chat-1',
+      type: 'send-message',
+      text: 'go',
+    });
+    const opened = await h.service.handle({ ...base, chatId: 'chat-2', type: 'open-chat' });
+    expect(opened.ok).toBe(true);
+    // chat-1's turn is still running and its history is intact; chat-2 opens
+    // with its own (empty) history. The two chats keep their own state.
+    const state1 = await h.service.handle({ ...base, chatId: 'chat-1', type: 'get-state' });
+    expect(state1.ok && 'running' in state1 && state1.running).toBe(true);
+    const state2 = await h.service.handle({ ...base, chatId: 'chat-2', type: 'get-state' });
+    expect(state2.ok && 'history' in state2 && state2.history).toHaveLength(0);
+    await running;
+    // After the turn finishes, chat-1's history holds both messages.
+    const after = await h.service.handle({ ...base, chatId: 'chat-1', type: 'get-state' });
+    expect(after.ok && 'history' in after && after.history).toHaveLength(4);
+    db.close();
+  });
+
+  it('the chat commands refuse with a readable message when there is no database', async () => {
+    const noDb = createAgentService({
+      emit: () => {},
+      createClient: () => createFakeModel(),
+      agentId: 'main',
+    });
+    const listed = await noDb.handle({ ...base, type: 'list-chats' });
+    expect(listed.ok).toBe(false);
+    if (listed.ok) throw new Error('unreachable');
+    expect(listed.message).toContain('database');
+  });
+});

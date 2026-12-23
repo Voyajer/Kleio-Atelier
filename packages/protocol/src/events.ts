@@ -2,6 +2,7 @@ import './zod-env.js';
 
 import { z } from 'zod';
 
+import { chatInfoSchema, type ChatInfo } from './commands.js';
 import { settingsLoadProblemSchema } from './connection.js';
 import { agentIdSchema, chatIdSchema, messageIdSchema } from './ids.js';
 import { roleSchema } from './messages.js';
@@ -508,6 +509,42 @@ export const workingFolderChangedEventSchema = eventBaseSchema.extend({
   workingFolder: z.string().min(1),
 });
 
+/**
+ * Stage 3a item 5 (decision 034): the chat LIST changed — a chat was created
+ * (lazily, on its first stored write), renamed, pinned, archived, unarchived,
+ * trashed, restored, deleted forever, or a chat's badges (running / waiting /
+ * unread) or last-activity time changed.
+ *
+ * It carries the FULL flat list after the change, not a diff: the panel is
+ * small and one authoritative list is simpler and race-free (a diff would need
+ * per-item reconciliation). The base `chatId` is the chat the change is ABOUT
+ * (the event is emitted on that chat's sink, so its `seq` counter stays the
+ * one owner — event-seq.ts); for a list-wide change (a new chat's first write)
+ * the base is the new chat itself. The UI re-reads nothing: it swaps in the
+ * list it is handed.
+ */
+export const chatsChangedEventSchema = eventBaseSchema.extend({
+  type: z.literal('chats-changed'),
+  /** The full chat list after the change (the panel groups by parentId). */
+  chats: z.array(chatInfoSchema),
+  /** The chat the list change is about (may be absent for a pure metadata change). */
+  changedChatId: z.string().min(1).optional(),
+  /** What changed, so the UI can react (a badge flash, a section move). */
+  reason: z.enum([
+    'created',
+    'renamed',
+    'pinned',
+    'archived',
+    'unarchived',
+    'trashed',
+    'restored',
+    'deleted',
+    'badges',
+    'activity',
+    'opened',
+  ]),
+});
+
 export const coreEventSchema = z.discriminatedUnion('type', [
   textDeltaEventSchema,
   reasoningDeltaEventSchema,
@@ -527,6 +564,7 @@ export const coreEventSchema = z.discriminatedUnion('type', [
   terminalClosedEventSchema,
   terminalSudoPromptEventSchema,
   workingFolderChangedEventSchema,
+  chatsChangedEventSchema,
 ]);
 
 export type CoreEvent = z.infer<typeof coreEventSchema>;
@@ -548,3 +586,5 @@ export type TerminalCreatedEvent = z.infer<typeof terminalCreatedEventSchema>;
 export type TerminalClosedEvent = z.infer<typeof terminalClosedEventSchema>;
 export type TerminalSudoPromptEvent = z.infer<typeof terminalSudoPromptEventSchema>;
 export type WorkingFolderChangedEvent = z.infer<typeof workingFolderChangedEventSchema>;
+export type ChatsChangedEvent = z.infer<typeof chatsChangedEventSchema>;
+export type ChatInfoEvent = ChatInfo;

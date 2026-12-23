@@ -52,6 +52,198 @@ body {
   min-width: 0;
 }
 
+/*
+ * Stage 3a item 5 (decision 034): the chats panel — the left column of the
+ * main row. Fixed width; the list scrolls inside it.
+ *
+ * The panel rules are grouped here, BEFORE the generic `button` rules further
+ * down, so the specificity order stays ASCENDING: a bare `button` (0,0,1)
+ * later in the file must not outrank `.chat-context-menu button` (0,2,1)
+ * above it (biome noDescendingSpecificity). Every panel rule that touches a
+ * button is written with a compound selector (`button.chat-row`,
+ * `.chat-context-menu button`) so the order never descends.
+ */
+.chats-panel {
+  display: flex;
+  flex-direction: column;
+  width: 240px;
+  min-width: 200px;
+  max-width: 320px;
+  min-height: 0;
+  border-right: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.chats-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.chats-header-title {
+  font-weight: 600;
+  font-size: 14px;
+}
+
+.chats-new-button {
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text);
+  border-radius: 6px;
+  padding: 2px 8px;
+  cursor: pointer;
+}
+
+.chats-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 6px 0;
+}
+
+.chats-empty {
+  padding: 12px;
+  margin: 0;
+  opacity: 0.7;
+  font-size: 13px;
+}
+
+.chats-section {
+  border-top: 1px solid var(--border);
+  padding: 6px 0;
+}
+
+.chats-section-title {
+  font-size: 12px;
+  text-transform: uppercase;
+  opacity: 0.7;
+  margin: 0 0 4px 12px;
+}
+
+.chats-tree-node {
+  position: relative;
+}
+
+button.chat-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  cursor: pointer;
+  border-radius: 6px;
+  margin: 0 4px;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  width: 100%;
+}
+
+button.chat-row:hover {
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+}
+
+button.chat-row.chat-row-active {
+  background: color-mix(in srgb, var(--text) 14%, transparent);
+}
+
+button.chat-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  padding: 0;
+  cursor: pointer;
+}
+
+.chat-rename-input {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--text);
+  padding: 2px 4px;
+}
+
+.chat-badges {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.chat-badge {
+  font-size: 11px;
+  line-height: 1;
+}
+
+.chat-badge-unread {
+  background: var(--accent, #4a90d9);
+  color: #fff;
+  border-radius: 8px;
+  padding: 1px 6px;
+  font-weight: 600;
+}
+
+button.chat-menu-button {
+  border: none;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+  padding: 0 4px;
+  font-size: 14px;
+  opacity: 0.6;
+  flex-shrink: 0;
+}
+
+button.chat-menu-button:hover {
+  opacity: 1;
+}
+
+.chat-context-menu {
+  position: absolute;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 4px;
+  box-shadow: 0 4px 12px rgb(0 0 0 / 25%);
+  margin-left: 24px;
+}
+
+.chat-context-menu button {
+  border: none;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  padding: 6px 10px;
+  cursor: pointer;
+  border-radius: 4px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.chat-context-menu button:hover {
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+}
+
+.chat-menu-danger {
+  color: #d9534f;
+}
+
 /* Chat view */
 .chat-view {
   display: flex;

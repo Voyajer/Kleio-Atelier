@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 
 import type { ConnectionConfig } from '@kleio/protocol';
 
+import { ChatsPanel } from './features/chat/ChatsPanel.js';
 import { ChatView } from './features/chat/ChatView.js';
 import { SettingsForm } from './features/settings/SettingsForm.js';
 import { readSecretBackend, secretBackendWarning } from './features/settings/secret-backend.js';
@@ -65,6 +66,9 @@ export function App({ store, doctor, konsoleImport }: AppProps): React.ReactNode
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [hasApiKey, setHasApiKey] = useState(false);
   const [secretWarning, setSecretWarning] = useState<string | undefined>(undefined);
+  // Stage 3a item 5 (decision 034): the chat the view shows. The store's own
+  // chatId is the anchor; the panel opens other chats through the store.
+  const [activeChatId, setActiveChatId] = useState<string>('chat-1');
 
   useEffect(() => {
     store.attach();
@@ -110,9 +114,70 @@ export function App({ store, doctor, konsoleImport }: AppProps): React.ReactNode
     void store.clearApiKey().then(setHasApiKey);
   };
 
+  // Stage 3a item 5: the chats panel actions. Each one is a command through
+  // the store; the list itself arrives via `chats-changed` events (full list).
+  const loadChats = useCallback(() => void store.loadChats(), [store]);
+  const createChat = useCallback(() => {
+    void store
+      .createChat(`chat-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`)
+      .then((result) => {
+        if (result.ok && 'chatId' in result) {
+          setActiveChatId(result.chatId);
+        }
+      });
+  }, [store]);
+  const openChat = useCallback(
+    (chatId: string) => {
+      void store.openChat(chatId).then(() => setActiveChatId(chatId));
+    },
+    [store],
+  );
+  const renameChat = useCallback(
+    (chatId: string, title: string) => {
+      void store.renameChat(chatId, title);
+    },
+    [store],
+  );
+  const pinChat = useCallback(
+    (chatId: string, pinned: boolean) => {
+      void store.pinChat(chatId, pinned);
+    },
+    [store],
+  );
+  const archiveChat = useCallback(
+    (chatId: string, archived: boolean) => {
+      void store.archiveChat(chatId, archived);
+    },
+    [store],
+  );
+  const trashChat = useCallback(
+    (chatId: string, trashed: boolean) => {
+      void store.trashChat(chatId, trashed);
+    },
+    [store],
+  );
+  const deleteChat = useCallback(
+    (chatId: string) => {
+      void store.deleteChat(chatId);
+    },
+    [store],
+  );
+
   return (
     <main className="app">
       <div className="app-main-row">
+        <ChatsPanel
+          state={state}
+          activeChatId={activeChatId}
+          onLoad={loadChats}
+          onCreate={createChat}
+          onOpen={openChat}
+          onRename={renameChat}
+          onPin={pinChat}
+          onArchive={archiveChat}
+          onTrash={trashChat}
+          onDelete={deleteChat}
+        />
         <ChatView
           state={state}
           onSend={(text) => void store.send(text)}

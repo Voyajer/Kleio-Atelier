@@ -1,5 +1,6 @@
 export { App, type AppProps } from './App.js';
 export { ChatView, type ChatViewProps } from './features/chat/ChatView.js';
+export { ChatsPanel, type ChatsPanelProps } from './features/chat/ChatsPanel.js';
 export { TerminalView, type TerminalViewProps } from './features/terminal/TerminalView.js';
 export {
   applyTerminalCreated,

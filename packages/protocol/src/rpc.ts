@@ -3,7 +3,7 @@ import './zod-env.js';
 import { z } from 'zod';
 
 import { connectionConfigSchema, connectionStateSchema } from './connection.js';
-import { commandSchema, ruleSchema } from './commands.js';
+import { chatInfoSchema, commandSchema, ruleSchema } from './commands.js';
 import { coreEventSchema } from './events.js';
 import { chatMessageSchema } from './messages.js';
 
@@ -106,6 +106,48 @@ export const listRulesResultSchema = z.object({
   rules: z.array(ruleSchema),
 });
 
+/**
+ * Stage 3a item 5 (decision 034): the answer to `list-chats` — the flat chat
+ * list (the panel groups by `parentId` itself). An empty array is the honest
+ * answer for "no chats yet" (the same "empty is not an error" rule as
+ * `list-rules` and `terminal-list`). `lastOpenChatId` rides along: the chat
+ * the app reopens on the next start (persisted in `app_meta`, decision 034),
+ * or undefined when nothing was ever opened.
+ */
+export const chatListResultSchema = z.object({
+  ok: z.literal(true),
+  chats: z.array(chatInfoSchema),
+  lastOpenChatId: z.string().min(1).optional(),
+});
+
+/**
+ * Stage 3a item 5: the answer to `create-chat` — the allocated id, and
+ * nothing else. No row is written (lazy creation: no empty chats saved).
+ */
+export const createChatResultSchema = z.object({
+  ok: z.literal(true),
+  chatId: z.string().min(1),
+});
+
+/**
+ * Stage 3a item 5: the answer to `open-chat` — the FULL get-state shape for
+ * the opened chat (opening a chat IS loading it). Distinct from
+ * `stateResultSchema` only by name at the wire level; the discriminating
+ * `chatId` field tells them apart, and this one must precede it in the
+ * union (most-specific-first, the bugfix-5 lesson).
+ */
+export const openChatResultSchema = z.object({
+  ok: z.literal(true),
+  chatId: z.string().min(1),
+  history: z.array(chatMessageSchema),
+  running: z.boolean(),
+  config: connectionConfigSchema,
+  state: connectionStateSchema,
+  incomplete: z.array(z.number().int().min(0)).optional(),
+  recovery: z.string().optional(),
+  workingFolder: z.string().min(1).optional(),
+});
+
 export const stateResultSchema = z.object({
   ok: z.literal(true),
   history: z.array(chatMessageSchema),
@@ -160,8 +202,14 @@ export const failureResultSchema = z.object({
  * result shape still matches exactly one branch.
  */
 export const commandResultSchema = z.union([
+  openChatResultSchema,
   stateResultSchema,
   settingsResultSchema,
+  // Stage 3a item 5 (decision 034): the chat results carry discriminating
+  // keys (`chats` / `chatId`) that `okResult` would strip, so they must
+  // precede it (the bugfix-5 lesson).
+  chatListResultSchema,
+  createChatResultSchema,
   // Stage 2c item 4 (decision 016): most-specific-first — both terminal
   // results carry discriminating keys (`terminals` / `data`) that `okResult`
   // would strip, so they must precede it (the bugfix-5 lesson).
@@ -184,6 +232,9 @@ export type TerminalInfoResult = z.infer<typeof terminalInfoSchema>;
 export type TerminalListResult = z.infer<typeof terminalListResultSchema>;
 export type TerminalReadResult = z.infer<typeof terminalReadResultSchema>;
 export type ListRulesResult = z.infer<typeof listRulesResultSchema>;
+export type ChatListResult = z.infer<typeof chatListResultSchema>;
+export type CreateChatResult = z.infer<typeof createChatResultSchema>;
+export type OpenChatResult = z.infer<typeof openChatResultSchema>;
 
 /**
  * Wire format for one IPC round trip. Both sides validate with Zod, so a bad or

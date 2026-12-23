@@ -24,6 +24,14 @@ import {
   type TerminalListCommand,
   type TerminalReadCommand,
   type TerminalResizeCommand,
+  type ArchiveChatCommand,
+  type CreateChatCommand,
+  type DeleteChatCommand,
+  type ListChatsCommand,
+  type OpenChatCommand,
+  type PinChatCommand,
+  type RenameChatCommand,
+  type TrashChatCommand,
 } from '@kleio/protocol';
 
 import { createApprovals, type Approvals, type PendingApproval } from '../approvals/approvals.js';
@@ -41,6 +49,7 @@ import {
   type HistoryAppendMeta,
 } from '../history/in-memory-history.js';
 import { createDbHistory } from '../store/chat-history.js';
+import { createDbChatStore, type DbChatStore } from '../store/db-chats.js';
 import type { Database } from '../store/database.js';
 import { preserveReasoningFor, type ModelProfiles } from '../store/model-profiles.js';
 import { createPartialWriter } from '../store/partial-writer.js';
@@ -348,6 +357,13 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
   // emission order. The counter itself still lives in exactly one place
   // (createChatEventSink); this registry only guarantees one sink per chat.
   const sinks = createChatEventSinkRegistry({ agentId, forward: emit });
+  // Stage 3a item 5 (decision 034): the chat management store. Built only
+  // when the host supplied a database (the same fail-closed shape as the
+  // history): without one, the chat commands refuse with a readable message.
+  // The live-state lookup (running / waiting badges) is swapped in right
+  // after, once `chats` and `approvals` exist below.
+  const chatStore: DbChatStore | undefined =
+    options.database !== undefined ? createDbChatStore(options.database) : undefined;
   let config: ConnectionConfig = DEFAULT_CONFIG;
   let state: ConnectionState = { reachable: false, models: [] };
   // Stage 2a: the in-memory approval registry. Created with the service's own
@@ -400,6 +416,14 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       recordApprovalAudit(event);
     },
   });
+
+  // Stage 3a item 5 (decision 034): the live-state lookup for the chat list's
+  // badges. `chats` and `approvals` both exist by now, so the lookup can read
+  // the real per-chat controller and the real pending-approval registry.
+  chatStore?.setLiveStateFor((chatId) => ({
+    running: chats.get(chatId)?.controller != null,
+    waiting: approvals.pending().some((request) => request.chatId === chatId),
+  }));
 
   /**
    * Stage 3a item 3 (decision 032): persist the approval audit rows. A
@@ -1404,6 +1428,173 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     return { ok: true, rules };
   };
 
+  // ---- Stage 3a item 5 (decision 034): chat management ----
+
+  /** The refusal every chat command gives when the host supplied no database. */
+  const noDatabaseResult = (): CommandResult => ({
+    ok: false,
+    code: 'bad-request',
+    message: 'Chat management needs the database; this host has none',
+  });
+
+  /**
+   * Emit the `chats-changed` event on the chat the change is ABOUT, through
+   * that chat's ONE sink (the same path every event takes, stamped and
+   * validated). The event carries the FULL list after the change — the panel
+   * swaps it in without re-reading (decision 034).
+   */
+  type ChatsChangedReason =
+    | 'created'
+    | 'renamed'
+    | 'pinned'
+    | 'archived'
+    | 'unarchived'
+    | 'trashed'
+    | 'restored'
+    | 'deleted'
+    | 'badges'
+    | 'activity'
+    | 'opened';
+
+  const emitChatsChanged = (aboutChatId: string, reason: ChatsChangedReason): void => {
+    if (chatStore === undefined) return;
+    const chats = chatStore.list();
+    sinks.sinkFor(aboutChatId).emit({
+      type: 'chats-changed',
+      chats,
+      changedChatId: aboutChatId,
+      reason,
+    });
+  };
+
+  const handleListChats = (command: ListChatsCommand): CommandResult => {
+    if (chatStore === undefined) return noDatabaseResult();
+    const all = chatStore.list();
+    const chats =
+      command.section !== undefined ? all.filter((chat) => chat.section === command.section) : all;
+    const lastOpenChatId = chatStore.lastOpenChatId();
+    return {
+      ok: true,
+      chats,
+      ...(lastOpenChatId !== undefined ? { lastOpenChatId } : {}),
+    };
+  };
+
+  const handleCreateChat = (command: CreateChatCommand): CommandResult => {
+    if (chatStore === undefined) return noDatabaseResult();
+    // LAZY (STAGE-3.md item 5: "no empty chats saved"): allocate the id and
+    // write NOTHING. The row appears on the first stored write (the DB
+    // history's ensureChat). An optional starting title is remembered through
+    // the row when it is created; the id is the answer.
+    return { ok: true, chatId: command.newChatId };
+  };
+
+  const handleOpenChat = async (command: OpenChatCommand): Promise<CommandResult> => {
+    if (chatStore === undefined) return noDatabaseResult();
+    // Opening a chat IS loading it: the full get-state shape for the chat,
+    // plus the last-open record (reopens on the next start) and the cleared
+    // unread badge. The base `chatId` IS the chat to open. The chat's state
+    // is created on demand (chatState), so a chat that has never run a turn
+    // still answers with an empty history.
+    const chat = chatState(command.chatId);
+    chatStore.rememberLastOpen(command.chatId);
+    chatStore.markOpened(command.chatId);
+    emitChatsChanged(command.chatId, 'opened');
+    const history = chat.history.snapshot();
+    const incomplete =
+      options.database !== undefined ? incompleteIndices(options.database, command.chatId) : [];
+    return {
+      ok: true,
+      chatId: command.chatId,
+      history,
+      running: chat.controller !== null,
+      config,
+      state,
+      ...(incomplete.length > 0 ? { incomplete } : {}),
+      ...(chat.recoveryNotice !== undefined ? { recovery: chat.recoveryNotice } : {}),
+      ...(chat.persistedWorkingFolder !== undefined
+        ? { workingFolder: chat.persistedWorkingFolder }
+        : {}),
+    };
+  };
+
+  const handleRenameChat = (command: RenameChatCommand): CommandResult => {
+    if (chatStore === undefined) return noDatabaseResult();
+    const title = command.title.trim();
+    if (title.length === 0) {
+      return { ok: false, code: 'invalid-command', message: 'A title must not be empty' };
+    }
+    const existed = chatStore.rename(command.chatId, title);
+    if (!existed) {
+      return {
+        ok: false,
+        code: 'bad-request',
+        message: `No chat with id ${command.chatId} (it was never written)`,
+      };
+    }
+    emitChatsChanged(command.chatId, 'renamed');
+    return { ok: true };
+  };
+
+  const handlePinChat = (command: PinChatCommand): CommandResult => {
+    if (chatStore === undefined) return noDatabaseResult();
+    const existed = chatStore.setPinned(command.chatId, command.pinned);
+    if (!existed) {
+      return {
+        ok: false,
+        code: 'bad-request',
+        message: `No chat with id ${command.chatId} (it was never written)`,
+      };
+    }
+    emitChatsChanged(command.chatId, 'pinned');
+    return { ok: true };
+  };
+
+  const handleArchiveChat = (command: ArchiveChatCommand): CommandResult => {
+    if (chatStore === undefined) return noDatabaseResult();
+    const existed = chatStore.setArchived(command.chatId, command.archived);
+    if (!existed) {
+      return {
+        ok: false,
+        code: 'bad-request',
+        message: `No chat with id ${command.chatId} (it was never written)`,
+      };
+    }
+    emitChatsChanged(command.chatId, command.archived ? 'archived' : 'unarchived');
+    return { ok: true };
+  };
+
+  const handleTrashChat = (command: TrashChatCommand): CommandResult => {
+    if (chatStore === undefined) return noDatabaseResult();
+    const existed = chatStore.setTrashed(command.chatId, command.trashed);
+    if (!existed) {
+      return {
+        ok: false,
+        code: 'bad-request',
+        message: `No chat with id ${command.chatId} (it was never written)`,
+      };
+    }
+    emitChatsChanged(command.chatId, command.trashed ? 'trashed' : 'restored');
+    return { ok: true };
+  };
+
+  const handleDeleteChat = (command: DeleteChatCommand): CommandResult => {
+    if (chatStore === undefined) return noDatabaseResult();
+    // Delete forever: the row goes; messages and approvals cascade (FK). The
+    // event goes on the chat's sink BEFORE the row is gone — the sink is
+    // memoised per chat, so the event still carries the chat's identity.
+    const existed = chatStore.deleteForever(command.chatId);
+    if (!existed) {
+      return {
+        ok: false,
+        code: 'bad-request',
+        message: `No chat with id ${command.chatId}`,
+      };
+    }
+    emitChatsChanged(command.chatId, 'deleted');
+    return { ok: true };
+  };
+
   const handle = async (raw: unknown): Promise<CommandResult> => {
     const parsed = commandSchema.safeParse(raw);
     if (!parsed.success) {
@@ -1571,6 +1762,38 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       case 'list-rules':
         // Stage 2d item 2: list the stored rules for the UI.
         return handleListRules(command);
+
+      case 'list-chats':
+        // Stage 3a item 5 (decision 034): the chat list for the panel.
+        return handleListChats(command);
+
+      case 'create-chat':
+        // Stage 3a item 5: allocate a chat id lazily (no row written).
+        return handleCreateChat(command);
+
+      case 'open-chat':
+        // Stage 3a item 5: open a chat (load it, record last-open, clear unread).
+        return handleOpenChat(command);
+
+      case 'rename-chat':
+        // Stage 3a item 5: rename a chat (stamps title_source 'user').
+        return handleRenameChat(command);
+
+      case 'pin-chat':
+        // Stage 3a item 5: pin / unpin a chat.
+        return handlePinChat(command);
+
+      case 'archive-chat':
+        // Stage 3a item 5: archive / unarchive a chat.
+        return handleArchiveChat(command);
+
+      case 'trash-chat':
+        // Stage 3a item 5: trash / restore a chat.
+        return handleTrashChat(command);
+
+      case 'delete-chat':
+        // Stage 3a item 5: delete a chat forever (messages + approvals cascade).
+        return handleDeleteChat(command);
 
       default: {
         const exhaustive: never = command;

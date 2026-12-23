@@ -1587,3 +1587,133 @@ describe('rules protocol (stage 2d item 2)', () => {
     expect(isBroadPrefixRule([])).toBe(false);
   });
 });
+
+describe('chat management (stage 3a item 5, decision 034)', () => {
+  it('parses the chat commands', () => {
+    const list = commandSchema.parse({ ...base, type: 'list-chats' });
+    expect(list.type).toBe('list-chats');
+    const filtered = commandSchema.parse({ ...base, type: 'list-chats', section: 'trash' });
+    if (filtered.type !== 'list-chats') throw new Error('unreachable');
+    expect(filtered.section).toBe('trash');
+    const create = commandSchema.parse({ ...base, type: 'create-chat', newChatId: 'chat-new' });
+    if (create.type !== 'create-chat') throw new Error('unreachable');
+    expect(create.newChatId).toBe('chat-new');
+    // The chat-management commands address the chat through the BASE chatId
+    // (the protocol's one id per command) — no duplicate key.
+    const open = commandSchema.parse({ ...base, type: 'open-chat' });
+    if (open.type !== 'open-chat') throw new Error('unreachable');
+    expect(open.chatId).toBe('chat-1');
+    const rename = commandSchema.parse({ ...base, type: 'rename-chat', title: 'New' });
+    if (rename.type !== 'rename-chat') throw new Error('unreachable');
+    expect(rename.title).toBe('New');
+    const pin = commandSchema.parse({ ...base, type: 'pin-chat', pinned: true });
+    if (pin.type !== 'pin-chat') throw new Error('unreachable');
+    expect(pin.pinned).toBe(true);
+    const archive = commandSchema.parse({ ...base, type: 'archive-chat', archived: true });
+    if (archive.type !== 'archive-chat') throw new Error('unreachable');
+    expect(archive.archived).toBe(true);
+    const trash = commandSchema.parse({ ...base, type: 'trash-chat', trashed: true });
+    if (trash.type !== 'trash-chat') throw new Error('unreachable');
+    expect(trash.trashed).toBe(true);
+    const del = commandSchema.parse({ ...base, type: 'delete-chat' });
+    expect(del.type).toBe('delete-chat');
+  });
+
+  it('refuses a rename with an empty title (the schema requires min 1)', () => {
+    expect(() => commandSchema.parse({ ...base, type: 'rename-chat', title: '' })).toThrow();
+  });
+
+  it('parses the chat list result with the flat chat entries', () => {
+    const result = commandResultSchema.parse({
+      ok: true,
+      chats: [
+        {
+          id: 'chat-1',
+          title: 'First',
+          titleSource: 'auto',
+          section: 'active',
+          pinned: false,
+          running: false,
+          waiting: false,
+          unread: 0,
+          createdAt: 1,
+          updatedAt: 2,
+        },
+      ],
+      lastOpenChatId: 'chat-1',
+    });
+    if (!result.ok || !('chats' in result)) throw new Error('unreachable');
+    expect(result.chats).toHaveLength(1);
+    expect(result.chats[0]?.id).toBe('chat-1');
+    expect(result.chats[0]?.section).toBe('active');
+    if (!('lastOpenChatId' in result)) throw new Error('unreachable');
+    expect(result.lastOpenChatId).toBe('chat-1');
+  });
+
+  it('parses the create-chat result (the allocated id, nothing else)', () => {
+    const result = commandResultSchema.parse({ ok: true, chatId: 'chat-new' });
+    if (!result.ok || !('chatId' in result)) throw new Error('unreachable');
+    expect(result.chatId).toBe('chat-new');
+  });
+
+  it('parses the open-chat result (the full get-state shape)', () => {
+    const result = commandResultSchema.parse({
+      ok: true,
+      chatId: 'chat-1',
+      history: [{ role: 'user', content: 'hi' }],
+      running: false,
+      config: {
+        provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://x/v1' },
+        model: 'm',
+      },
+      state: { reachable: true, models: ['m'] },
+    });
+    // The open-chat result is distinguished from get-state by its `chatId`
+    // key (most-specific-first in the union, so it is not stripped).
+    if (!result.ok || !('chatId' in result) || !('history' in result)) {
+      throw new Error('unreachable');
+    }
+    expect(result.chatId).toBe('chat-1');
+    expect(result.history).toHaveLength(1);
+  });
+
+  it('the chats-changed event carries the full list and the reason', () => {
+    const event = coreEventSchema.parse({
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 0,
+      type: 'chats-changed',
+      chats: [
+        {
+          id: 'chat-1',
+          title: '',
+          titleSource: 'auto',
+          section: 'active',
+          pinned: false,
+          running: false,
+          waiting: false,
+          unread: 0,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+      changedChatId: 'chat-1',
+      reason: 'renamed',
+    });
+    if (event.type !== 'chats-changed') throw new Error('unreachable');
+    expect(event.reason).toBe('renamed');
+    expect(event.chats).toHaveLength(1);
+  });
+
+  it('the chat result schemas precede okResult in the union (no stripped keys)', () => {
+    // The bugfix-5 lesson: a result with a `chats` key must NOT be squeezed
+    // into okResult (which would strip the payload). Prove the discriminating
+    // key survives the union parse.
+    const result = commandResultSchema.parse({
+      ok: true,
+      chats: [],
+    });
+    if (!result.ok || !('chats' in result)) throw new Error('chats key was stripped by the union');
+    expect(result.chats).toEqual([]);
+  });
+});

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi } from 'vitest';
-import type { ChatMessage, Command, CommandResult, CoreEvent } from '@kleio/protocol';
+import type { ChatInfo, ChatMessage, Command, CommandResult, CoreEvent } from '@kleio/protocol';
 
 import { createFakeConnection } from '../connection/fake-connection.js';
 import { ChatStore, type TranscriptEntry } from './chat-store.js';
@@ -2811,5 +2811,214 @@ describe('ChatStore crash safety hydration (stage 3a item 3, decision 032)', () 
     // A chat that never set a folder: absent means absent — never a guessed
     // default (decision 018(b), decision 033).
     expect(store.getState().workingFolder).toBeUndefined();
+  });
+});
+
+// ---- Stage 3a item 5 (decision 034): chat management ----
+
+describe('ChatStore chat management (stage 3a item 5, decision 034)', () => {
+  interface SentChatCommand {
+    type: string;
+    agentId?: string;
+    chatId?: string;
+    newChatId?: string;
+    title?: string;
+    pinned?: boolean;
+    archived?: boolean;
+    trashed?: boolean;
+    section?: string;
+    parentId?: string;
+  }
+
+  function chatInfo(overrides: Partial<ChatInfo> = {}): ChatInfo {
+    return {
+      id: 'chat-1',
+      title: 'New chat',
+      titleSource: 'auto',
+      section: 'active',
+      pinned: false,
+      running: false,
+      waiting: false,
+      unread: 0,
+      createdAt: 1000,
+      updatedAt: 2000,
+      ...overrides,
+    };
+  }
+
+  function setup(options: { failCommands?: boolean } = {}) {
+    const listeners = new Set<(event: CoreEvent) => void>();
+    const commandsSent: SentChatCommand[] = [];
+    const connection = {
+      ready: true,
+      sent: [] as unknown[],
+      send: async (command: Command): Promise<CommandResult> => {
+        commandsSent.push(command as SentChatCommand);
+        if (options.failCommands) {
+          return {
+            ok: false,
+            code: 'invalid-command',
+            message: 'the core refused that on purpose',
+          };
+        }
+        if (command.type === 'list-chats') {
+          return { ok: true, chats: [chatInfo()], lastOpenChatId: 'chat-1' };
+        }
+        if (command.type === 'create-chat') {
+          return { ok: true, chatId: (command as { newChatId: string }).newChatId };
+        }
+        if (command.type === 'open-chat') {
+          return {
+            ok: true,
+            chatId: command.chatId,
+            history: [],
+            running: false,
+            config: {
+              provider: {
+                id: 'test-provider',
+                name: 'Test provider',
+                type: 'openai-compatible',
+                baseUrl: 'https://api.example.com',
+              },
+              model: 'test-model',
+            },
+            state: { reachable: true, models: ['test-model'] },
+          };
+        }
+        return { ok: true };
+      },
+      onEvent: (listener: (event: CoreEvent) => void): (() => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, { agentId: 'main', chatId: 'chat-1' });
+    store.attach();
+    const emit = (event: CoreEvent): void => {
+      for (const listener of listeners) listener(event);
+    };
+    return { store, emit, commandsSent };
+  }
+
+  it('a chats-changed event swaps the list wholesale (badges included)', () => {
+    const { store, emit } = setup();
+    emit({
+      type: 'chats-changed',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 0,
+      chats: [
+        chatInfo({ id: 'chat-1', unread: 2, running: true }),
+        chatInfo({ id: 'chat-2', title: 'Second', waiting: true }),
+      ],
+      changedChatId: 'chat-1',
+      reason: 'badges',
+    });
+    const chats = store.getState().chats;
+    expect(chats.length).toBe(2);
+    expect(chats[0]?.unread).toBe(2);
+    expect(chats[0]?.running).toBe(true);
+    expect(chats[1]?.waiting).toBe(true);
+  });
+
+  it('loadChats sends list-chats and records the list and lastOpenChatId', async () => {
+    const { store, commandsSent } = setup();
+    await store.loadChats();
+
+    const command = commandsSent[0];
+    expect(command?.type).toBe('list-chats');
+    expect(command?.agentId).toBe('main');
+    expect(command?.chatId).toBe('chat-1');
+
+    const state = store.getState();
+    expect(state.chats.length).toBe(1);
+    expect(state.chats[0]?.id).toBe('chat-1');
+    expect(state.lastOpenChatId).toBe('chat-1');
+  });
+
+  it('createChat sends create-chat with newChatId (the base chatId stays the anchor)', async () => {
+    const { store, commandsSent } = setup();
+    const result = await store.createChat('chat-2', 'chat-1', 'Typed title');
+
+    expect(result.ok).toBe(true);
+    const command = commandsSent[0];
+    expect(command?.type).toBe('create-chat');
+    expect(command?.chatId).toBe('chat-1');
+    expect(command?.newChatId).toBe('chat-2');
+    expect(command?.parentId).toBe('chat-1');
+    expect(command?.title).toBe('Typed title');
+  });
+
+  it('openChat sends open-chat with the target as the base chatId', async () => {
+    const { store, commandsSent } = setup();
+    await store.openChat('chat-9');
+
+    const command = commandsSent[0];
+    expect(command?.type).toBe('open-chat');
+    expect(command?.chatId).toBe('chat-9');
+    expect(command?.agentId).toBe('main');
+  });
+
+  it('renameChat sends rename-chat with the title and the target chatId', async () => {
+    const { store, commandsSent } = setup();
+    await store.renameChat('chat-3', 'My typed title');
+
+    const command = commandsSent[0];
+    expect(command?.type).toBe('rename-chat');
+    expect(command?.chatId).toBe('chat-3');
+    expect(command?.title).toBe('My typed title');
+  });
+
+  it('pinChat sends pin-chat with the flag and the target chatId', async () => {
+    const { store, commandsSent } = setup();
+    await store.pinChat('chat-4', true);
+
+    const command = commandsSent[0];
+    expect(command?.type).toBe('pin-chat');
+    expect(command?.chatId).toBe('chat-4');
+    expect(command?.pinned).toBe(true);
+  });
+
+  it('archiveChat sends archive-chat with the flag and the target chatId', async () => {
+    const { store, commandsSent } = setup();
+    await store.archiveChat('chat-5', true);
+
+    const command = commandsSent[0];
+    expect(command?.type).toBe('archive-chat');
+    expect(command?.chatId).toBe('chat-5');
+    expect(command?.archived).toBe(true);
+  });
+
+  it('trashChat sends trash-chat with the flag and the target chatId', async () => {
+    const { store, commandsSent } = setup();
+    await store.trashChat('chat-6', true);
+
+    const command = commandsSent[0];
+    expect(command?.type).toBe('trash-chat');
+    expect(command?.chatId).toBe('chat-6');
+    expect(command?.trashed).toBe(true);
+  });
+
+  it('deleteChat sends delete-chat with the target chatId', async () => {
+    const { store, commandsSent } = setup();
+    await store.deleteChat('chat-7');
+
+    const command = commandsSent[0];
+    expect(command?.type).toBe('delete-chat');
+    expect(command?.chatId).toBe('chat-7');
+  });
+
+  it('a failed command surfaces via state.error (loadChats)', async () => {
+    const { store } = setup({ failCommands: true });
+    await store.loadChats();
+    expect(store.getState().error?.message).toBe('the core refused that on purpose');
+  });
+
+  it('a failed command surfaces via state.error (renameChat)', async () => {
+    const { store } = setup({ failCommands: true });
+    await store.renameChat('chat-3', 'nope');
+    expect(store.getState().error?.message).toBe('the core refused that on purpose');
   });
 });

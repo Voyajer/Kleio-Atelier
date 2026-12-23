@@ -156,6 +156,155 @@ export const applyRulesCommandSchema = commandBaseSchema.extend({
 });
 
 /**
+ * Stage 3a item 5 (decision 034): one chat, as the chats panel sees it.
+ *
+ * A flat entry — the panel builds the hierarchy itself from `parentId`
+ * (DESIGN.md §11 / STAGE-3.md item 5: "hierarchical by parent_id … it renders
+ * and tests nested chats"). `section` says where the chat lives: the active
+ * list, the archived section or the trash. `running` / `waiting` / `unread`
+ * are the three badges (DESIGN.md §11); the core computes them at list time
+ * and again in the `chats-changed` event.
+ *
+ * Lives here (not rpc.ts) because the result schemas in rpc.ts import this
+ * module — importing back would be a cycle (the ruleSchema precedent).
+ */
+export const chatInfoSchema = z.object({
+  /** The chat's id (the `chatId` every command carries). */
+  id: z.string().min(1),
+  /** The parent chat's id, or undefined for a top-level chat. */
+  parentId: z.string().min(1).optional(),
+  /** The chat's title (empty until item 6's title flow fills it). */
+  title: z.string(),
+  /** Whether the title was typed by the user (never overwritten — item 6). */
+  titleSource: z.enum(['auto', 'user']),
+  /** Where the chat lives. The panel renders one section per value. */
+  section: z.enum(['active', 'archived', 'trash']),
+  /** True while the chat is pinned (pinned first in its section). */
+  pinned: z.boolean(),
+  /** True while a turn is running in this chat (badge). */
+  running: z.boolean(),
+  /** True while an approval waits for the user in this chat (badge). */
+  waiting: z.boolean(),
+  /** Unread assistant replies since the chat was last opened (badge). */
+  unread: z.number().int().nonnegative(),
+  /** The last stored message time (ms), or undefined when the chat is empty. */
+  lastMessageAt: z.number().int().nonnegative().optional(),
+  /** When the chat row was created (ms). */
+  createdAt: z.number().int().nonnegative(),
+  /** When the chat row was last updated (ms). */
+  updatedAt: z.number().int().nonnegative(),
+});
+
+export type ChatInfoWire = z.infer<typeof chatInfoSchema>;
+
+/**
+ * Stage 3a item 5: list every chat the core knows. The result carries the
+ * flat list (see `chatListResultSchema` in rpc.ts); the panel groups by
+ * `parentId`. `section` filters to one section, absent means all.
+ */
+export const listChatsCommandSchema = commandBaseSchema.extend({
+  type: z.literal('list-chats'),
+  /** Filter to one section (active / archived / trash); absent lists all. */
+  section: z.enum(['active', 'archived', 'trash']).optional(),
+});
+
+/**
+ * Stage 3a item 5: create a chat. LAZY BY DESIGN (STAGE-3.md item 5: "a new
+ * chat is created lazily (no empty chats saved)"): this does NOT write a row.
+ * It allocates an id and returns it; the `chats` row appears on the first
+ * stored write (the DB history's `ensureChat`, stage 3a item 2). A chat the
+ * user creates but never sends anything in therefore costs nothing and shows
+ * up nowhere until it has content. `title` is an optional starting title
+ * (item 6's typed-title path); `parentId` nests the chat under an existing one.
+ */
+export const createChatCommandSchema = commandBaseSchema.extend({
+  type: z.literal('create-chat'),
+  /**
+   * The NEW chat's id (UUIDv7, allocated by the caller and echoed back by the
+   * core). Distinct from the base `chatId` (the chat the command belongs to)
+   * so the two ids never collide: creating a chat from within a chat is the
+   * normal case. The core writes NO row (lazy creation) — it validates the id
+   * and returns it.
+   */
+  newChatId: z.string().min(1),
+  /** Nest the new chat under this chat (hierarchical panel). */
+  parentId: z.string().min(1).optional(),
+  /** An optional starting title. */
+  title: z.string().min(1).optional(),
+});
+
+/**
+ * Stage 3a item 5: open a chat. The result is the full `get-state` shape
+ * (history, running, config, state, incomplete, recovery, workingFolder) for
+ * the chat being opened — opening a chat IS loading it. The base `chatId` IS
+ * the chat to open (the protocol's one id per command). Also records the chat
+ * as the LAST OPEN CHAT (persisted in `app_meta`, decision 034) so the next
+ * start reopens it, and clears the chat's unread badge (item 5: the user is
+ * now looking at it).
+ */
+export const openChatCommandSchema = commandBaseSchema.extend({
+  type: z.literal('open-chat'),
+});
+
+/**
+ * Stage 3a item 5: rename a chat. The base `chatId` IS the chat to rename.
+ * A non-empty title sets `title_source` to `'user'` (a typed title is never
+ * overwritten — item 6, DESIGN.md §11). An empty title is refused
+ * (invalid-command), not stored.
+ */
+export const renameChatCommandSchema = commandBaseSchema.extend({
+  type: z.literal('rename-chat'),
+  /** The new title. Must be non-empty after trimming. */
+  title: z.string().min(1),
+});
+
+/**
+ * Stage 3a item 5: pin / unpin a chat. The base `chatId` IS the chat. Pinned
+ * chats come first in their section (STAGE-3.md item 5).
+ */
+export const pinChatCommandSchema = commandBaseSchema.extend({
+  type: z.literal('pin-chat'),
+  /** True pins, false unpins. */
+  pinned: z.boolean(),
+});
+
+/**
+ * Stage 3a item 5: archive / unarchive a chat. The base `chatId` IS the
+ * chat. Archiving moves it out of the active list into the archived section
+ * (a chat is restorable while archived; the purge is item 8's). Unarchiving
+ * brings it back.
+ */
+export const archiveChatCommandSchema = commandBaseSchema.extend({
+  type: z.literal('archive-chat'),
+  /** True archives, false unarchives. */
+  archived: z.boolean(),
+});
+
+/**
+ * Stage 3a item 5: trash / restore a chat. The base `chatId` IS the chat.
+ * Trashing is RESTORABLE (the chat and its messages stay in the database;
+ * the 30-day purge is item 8). Restoring brings the chat back from the trash
+ * section.
+ */
+export const trashChatCommandSchema = commandBaseSchema.extend({
+  type: z.literal('trash-chat'),
+  /** True trashes, false restores. */
+  trashed: z.boolean(),
+});
+
+/**
+ * Stage 3a item 5: delete a chat FOREVER. The base `chatId` IS the chat.
+ * This is the only destructive chat command: the chat row goes, and with it
+ * (FK cascade) its messages and its approval rows. There is no undo — the UI
+ * confirms first (the stage's own safety rule: never delete without a
+ * verified backup; item 8 adds the daily backup that makes "forever"
+ * survivable in practice).
+ */
+export const deleteChatCommandSchema = commandBaseSchema.extend({
+  type: z.literal('delete-chat'),
+});
+
+/**
  * Out-of-band delivery of an API key to the core. The key never travels in a
  * command result, an event or the persisted config (DESIGN.md section 4; stage
  * 1.5 item 2; decision 001). Two kinds:
@@ -477,6 +626,14 @@ export const listRulesCommandSchema = commandBaseSchema.extend({
 
 export const commandSchema = z.discriminatedUnion('type', [
   sendMessageCommandSchema,
+  listChatsCommandSchema,
+  createChatCommandSchema,
+  openChatCommandSchema,
+  renameChatCommandSchema,
+  pinChatCommandSchema,
+  archiveChatCommandSchema,
+  trashChatCommandSchema,
+  deleteChatCommandSchema,
   stopCommandSchema,
   stopAllCommandSchema,
   getSettingsCommandSchema,
@@ -527,3 +684,12 @@ export type CreateRuleCommand = z.infer<typeof createRuleCommandSchema>;
 export type EditRuleCommand = z.infer<typeof editRuleCommandSchema>;
 export type DeleteRuleCommand = z.infer<typeof deleteRuleCommandSchema>;
 export type ListRulesCommand = z.infer<typeof listRulesCommandSchema>;
+export type ChatInfo = z.infer<typeof chatInfoSchema>;
+export type ListChatsCommand = z.infer<typeof listChatsCommandSchema>;
+export type CreateChatCommand = z.infer<typeof createChatCommandSchema>;
+export type OpenChatCommand = z.infer<typeof openChatCommandSchema>;
+export type RenameChatCommand = z.infer<typeof renameChatCommandSchema>;
+export type PinChatCommand = z.infer<typeof pinChatCommandSchema>;
+export type ArchiveChatCommand = z.infer<typeof archiveChatCommandSchema>;
+export type TrashChatCommand = z.infer<typeof trashChatCommandSchema>;
+export type DeleteChatCommand = z.infer<typeof deleteChatCommandSchema>;

@@ -1,0 +1,258 @@
+import type { ChatInfo } from '@kleio/protocol';
+
+import type { Database, SqlRow, SqlValue } from './database.js';
+import { newUuidv7, type Uuidv7Options } from './ids.js';
+
+/**
+ * Chat management over the `chats` table (stage 3a item 5, decision 034).
+ *
+ * The `chats` table is created LAZILY by the DB history (chat-history.ts
+ * `ensureChat`, stage 3a item 2): a chat row appears on the first stored
+ * write, so "a new chat is created lazily (no empty chats saved)" holds by
+ * construction — `create-chat` allocates an id and writes NOTHING. These
+ * functions read and update rows that exist; they never insert a chat.
+ *
+ * `title_source` is `'auto' | 'user'`: a rename by the user stamps `'user'`
+ * and the title is then NEVER overwritten (item 6's title flow honours it;
+ * DESIGN.md §11 "never overwrite a title the user typed").
+ *
+ * Section semantics (STAGE-3.md item 5): a chat lives in exactly one section
+ * — `trashed_at` set → trash (wins over archived), else `archived_at` set →
+ * archived, else active. Trash is RESTORABLE (the 30-day purge is item 8);
+ * archive is reversible; delete forever removes the row and, through the FK
+ * cascade (migrations.ts: messages/approvals carry `ON DELETE CASCADE`),
+ * every message and approval row that pointed at it.
+ */
+
+/** Options for {@link createDbChatStore}. */
+export interface DbChatStoreOptions {
+  /** Clock for `updated_at` stamps. Injected in tests. */
+  now?: () => number;
+  /** Id generator (UUIDv7) for `allocateChatId`. Injected in tests. */
+  newId?: Uuidv7Options;
+}
+
+/** The live-state seam the list uses for its badges (the agent service fills it). */
+export interface ChatLiveState {
+  /** True while a turn is running in the chat (badge). */
+  running: boolean;
+  /** True while an approval waits for the user in the chat (badge). */
+  waiting: boolean;
+}
+
+/** The one SQL statement that reads chat rows for the list. */
+const SELECT_CHATS = `
+  SELECT id, parent_id, title, title_source, pinned, archived_at, trashed_at,
+         working_folder, created_at, updated_at, last_message_at
+  FROM chats
+`;
+
+function boolOf(value: SqlValue | undefined): boolean {
+  return value === 1 || value === '1';
+}
+
+function numberOrUndefined(value: SqlValue | undefined): number | undefined {
+  return typeof value === 'number' ? value : undefined;
+}
+
+function stringOrUndefined(value: SqlValue | undefined): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+/** Map one `chats` row to the wire {@link ChatInfo}. Badges come from the caller. */
+function chatInfoFromRow(
+  row: SqlRow | undefined,
+  live: { running: boolean; waiting: boolean },
+  unread: number,
+): ChatInfo | undefined {
+  if (row === undefined) return undefined;
+  const id = row['id'];
+  if (typeof id !== 'string') return undefined;
+  const trashed = row['trashed_at'];
+  const archived = row['archived_at'];
+  const section =
+    typeof trashed === 'number' ? 'trash' : typeof archived === 'number' ? 'archived' : 'active';
+  const titleSource = row['title_source'] === 'user' ? 'user' : 'auto';
+  const pinned = boolOf(row['pinned']);
+  const lastMessageAt = numberOrUndefined(row['last_message_at']);
+  const createdAt = numberOrUndefined(row['created_at']);
+  const updatedAt = numberOrUndefined(row['updated_at']);
+  const parentId = stringOrUndefined(row['parent_id']);
+  return {
+    id,
+    ...(parentId !== undefined ? { parentId } : {}),
+    title: typeof row['title'] === 'string' ? row['title'] : '',
+    titleSource,
+    section,
+    pinned,
+    running: live.running,
+    waiting: live.waiting,
+    unread,
+    ...(lastMessageAt !== undefined ? { lastMessageAt } : {}),
+    createdAt: createdAt ?? 0,
+    updatedAt: updatedAt ?? 0,
+  };
+}
+
+export interface DbChatStore {
+  /** Swap in the caller's live-state lookup (the agent service supplies it). */
+  setLiveStateFor(fn: (chatId: string) => ChatLiveState): void;
+  /** Every chat row, in list order: pinned first, then last activity. */
+  list(): ChatInfo[];
+  /** One chat row, or undefined when the chat has no row (lazy: never written yet). */
+  get(chatId: string): ChatInfo | undefined;
+  /** Allocate a fresh chat id WITHOUT writing a row (lazy creation). */
+  allocateChatId(): string;
+  /** Record a chat's first write: set title/parent, stamp times. Idempotent. */
+  ensureRow(chatId: string, input?: { title?: string; parentId?: string }): void;
+  /** Rename: sets the title and stamps `title_source = 'user'`. Returns whether a row existed. */
+  rename(chatId: string, title: string): boolean;
+  /** Pin / unpin. Returns whether a row existed. */
+  setPinned(chatId: string, pinned: boolean): boolean;
+  /** Archive / unarchive. Returns whether a row existed. */
+  setArchived(chatId: string, archived: boolean): boolean;
+  /** Trash / restore. Returns whether a row existed. */
+  setTrashed(chatId: string, trashed: boolean): boolean;
+  /** Delete forever: the row goes; messages and approvals cascade. Returns whether it existed. */
+  deleteForever(chatId: string): boolean;
+  /** The unread count for a chat (assistant rows after the chat was last opened). */
+  unreadFor(chatId: string): number;
+  /** Record that the chat was opened now (clears its unread badge). */
+  markOpened(chatId: string): void;
+  /** The last-open chat id, or undefined when nothing was ever opened. */
+  lastOpenChatId(): string | undefined;
+  /** Record the chat opened now as the last-open chat (reopens on the next start). */
+  rememberLastOpen(chatId: string): void;
+}
+
+/**
+ * Create the chat store over a migrated database. Every function reads the
+ * STORED rows — there is no cache — so two services over one file see each
+ * other's changes (the restart tests rely on this).
+ */
+export function createDbChatStore(db: Database, options: DbChatStoreOptions = {}): DbChatStore {
+  const now = options.now ?? Date.now;
+  const makeId = (): string => newUuidv7(options.newId ?? {});
+
+  /** The live-state lookup the caller (agent-service) supplies. */
+  let liveStateFor: (chatId: string) => ChatLiveState = () => ({ running: false, waiting: false });
+  const setLiveStateFor = (fn: (chatId: string) => ChatLiveState): void => {
+    liveStateFor = fn;
+  };
+
+  /** Unread = assistant rows newer than the chat's last-open mark. */
+  const unreadFor = (chatId: string): number => {
+    // The mark is stored as TEXT (app_meta.value); parse it back to a number.
+    const raw = db
+      .prepare(`SELECT value FROM app_meta WHERE key = ?`)
+      .get(`chat-opened:${chatId}`)?.['value'];
+    const openedAt = typeof raw === 'string' ? Number(raw) : undefined;
+    const row = db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM messages
+         WHERE chat_id = ? AND role = 'assistant' AND created_at > ?`,
+      )
+      .get(chatId, openedAt ?? 0);
+    const count = row?.['n'];
+    return typeof count === 'number' ? count : 0;
+  };
+
+  const list = (): ChatInfo[] => {
+    const rows = db.prepare(`${SELECT_CHATS} ORDER BY pinned DESC, last_message_at DESC`).all();
+    const infos: ChatInfo[] = [];
+    for (const row of rows) {
+      const id = row['id'];
+      if (typeof id !== 'string') continue;
+      const info = chatInfoFromRow(row, liveStateFor(id), unreadFor(id));
+      if (info !== undefined) infos.push(info);
+    }
+    return infos;
+  };
+
+  const get = (chatId: string): ChatInfo | undefined => {
+    const row = db.prepare(`${SELECT_CHATS} WHERE id = ?`).get(chatId);
+    return chatInfoFromRow(row, liveStateFor(chatId), unreadFor(chatId));
+  };
+
+  const ensureRow = (chatId: string, input: { title?: string; parentId?: string } = {}): void => {
+    const title = input.title ?? '';
+    const parentId = input.parentId ?? null;
+    db.prepare(
+      `INSERT INTO chats (id, parent_id, title, title_source, created_at, updated_at)
+       VALUES (?, ?, ?, 'auto', ?, ?)
+       ON CONFLICT(id) DO NOTHING`,
+    ).run(chatId, parentId, title, now(), now());
+  };
+
+  const rename = (chatId: string, title: string): boolean => {
+    const result = db
+      .prepare(`UPDATE chats SET title = ?, title_source = 'user', updated_at = ? WHERE id = ?`)
+      .run(title, now(), chatId);
+    return result.changes > 0;
+  };
+
+  const setPinned = (chatId: string, pinned: boolean): boolean => {
+    const result = db
+      .prepare(`UPDATE chats SET pinned = ?, updated_at = ? WHERE id = ?`)
+      .run(pinned ? 1 : 0, now(), chatId);
+    return result.changes > 0;
+  };
+
+  const setArchived = (chatId: string, archived: boolean): boolean => {
+    const result = db
+      .prepare(`UPDATE chats SET archived_at = ?, updated_at = ? WHERE id = ?`)
+      .run(archived ? now() : null, now(), chatId);
+    return result.changes > 0;
+  };
+
+  const setTrashed = (chatId: string, trashed: boolean): boolean => {
+    const result = db
+      .prepare(`UPDATE chats SET trashed_at = ?, updated_at = ? WHERE id = ?`)
+      .run(trashed ? now() : null, now(), chatId);
+    return result.changes > 0;
+  };
+
+  const deleteForever = (chatId: string): boolean => {
+    // messages and approvals carry ON DELETE CASCADE (migrations.ts), so the
+    // cascade removes every row that pointed at this chat.
+    const result = db.prepare(`DELETE FROM chats WHERE id = ?`).run(chatId);
+    return result.changes > 0;
+  };
+
+  const markOpened = (chatId: string): void => {
+    db.prepare(
+      `INSERT INTO app_meta (key, value) VALUES (?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    ).run(`chat-opened:${chatId}`, now());
+  };
+
+  const lastOpenChatId = (): string | undefined =>
+    stringOrUndefined(
+      db.prepare(`SELECT value FROM app_meta WHERE key = ?`).get('last-open-chat')?.['value'],
+    );
+
+  const rememberLastOpen = (chatId: string): void => {
+    db.prepare(
+      `INSERT INTO app_meta (key, value) VALUES (?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    ).run('last-open-chat', chatId);
+  };
+
+  return {
+    list,
+    get,
+    allocateChatId: makeId,
+    ensureRow,
+    rename,
+    setPinned,
+    setArchived,
+    setTrashed,
+    deleteForever,
+    unreadFor,
+    markOpened,
+    lastOpenChatId,
+    rememberLastOpen,
+    // The agent service swaps in its own live-state lookup after construction.
+    setLiveStateFor,
+  };
+}

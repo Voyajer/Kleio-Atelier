@@ -229,6 +229,12 @@ export {
   type DbRuleStoreOptions,
 } from './store/db-rules.js';
 export {
+  createDbChatStore,
+  type ChatLiveState,
+  type DbChatStore,
+  type DbChatStoreOptions,
+} from './store/db-chats.js';
+export {
   RESTART_CANCELLED_NOTE,
   RESTART_NOT_RUN_TEXT,
   incompleteIndices,

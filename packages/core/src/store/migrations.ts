@@ -15,7 +15,7 @@
 import type { Database } from './database.js';
 
 /** The schema version this build of Kleio writes. Bump it with a new migration. */
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
 /**
  * Why opening a database failed. The codes are distinct on purpose: a
@@ -139,6 +139,22 @@ export const MIGRATIONS: Migration[] = [
           body,
           content='messages',
           content_rowid='rowid'
+        );
+      `);
+    },
+  },
+  {
+    version: 2,
+    up(db) {
+      // Stage 3a item 5 (decision 034): the app-level key/value store.
+      // `last-open-chat` (the chat the app reopens on the next start) and
+      // `chat-opened:<id>` (when a chat was last opened — the unread badge
+      // counts assistant rows newer than it). A plain meta table, not the
+      // schema version (that is `schema_meta`, above).
+      db.exec(`
+        CREATE TABLE app_meta (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL
         );
       `);
     },
