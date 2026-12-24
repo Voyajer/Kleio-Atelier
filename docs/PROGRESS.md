@@ -3,10 +3,16 @@
 Stages 1, 1.5, 1.6, 2a–2h are complete (the last: the 2h fix pass of 2026-12-22), and stage 3a (storage
 and chat management) is COMPLETE as of 2026-12-24 (commits `3964c44` → `741eada`; report
 `docs/STAGE-3A-REPORT.md`). The stage 2i settings/prompt fix pass is COMPLETE as of 2026-12-24
-(six commits `5b02737` → this line's docs commit; report `docs/STAGE-2I-REPORT.md`). Parts 3b, 3c and
-3d of stage 3 are NOT started. Keep this file updated after every working step so work can resume
-after a context condense. Rule reminder: read `AGENTS.md`, `docs/DESIGN.md`, the current
-`docs/STAGE-3.md` part and this file before continuing.
+(six commits `5b02737` → this line's docs commit; report `docs/STAGE-2I-REPORT.md`). Stage 3b
+(rendering and message editing) is COMPLETE as of 2026-12-24 (commits `9e91542` → `0739fec`;
+report `docs/STAGE-3B-REPORT.md`): markdown rendering with a persisted raw toggle, streaming-safe
+blocks, lazy-Shiki code blocks with copy/collapse, KaTeX math, DOM-sanitizing security, position-
+addressed edit/delete/regenerate/branch over the DB history (decision 039), main-process export
+(decision 040), core-handled slash commands with the unknown-command confirmation (decision 041),
+and a 9-check real-window harness — all 9 checks PASS against the built app, with two integration
+bugs found and fixed along the way. Parts 3c and 3d of stage 3 are NOT started. Keep this file
+updated after every working step so work can resume after a context condense. Rule reminder: read
+`AGENTS.md`, `docs/DESIGN.md`, the current `docs/STAGE-3.md` part and this file before continuing.
 
 ## Remote
 
@@ -3183,6 +3189,64 @@ None. Stage 2e fix pass is complete.
 3. The real-Studio end-to-end remains user-run by hand.
 
 **Full report:** `docs/STAGE-3A-REPORT.md`
+
+## Stage 3b: rendering and message editing (2026-12-24)
+
+**Status:** COMPLETE. All 11 items implemented, tested, committed and verified against the built app. The 9-check real-window suite passes end to end (screenshots + server logs in `/tmp/kleio-3b-shots/`). `pnpm check`: typecheck clean, lint 0 errors (47 warnings, 92 infos — all pre-existing), **1670+ tests in 67 files pass**.
+
+**Commits:** `9e91542` → `0739fec` (20 commits: the earlier protocol/renderer line, the rework line, the item-10 harness line, and the report)
+
+### The 11 items
+
+1. **Markdown for assistant messages** (`e2da499`, `9e91542`): GFM via `marked` (tables, task lists, strikethrough, autolinks, headings, lists, quotes) through a DOM-sanitizing path; reasoning/tool output stay plain monospace; user messages plain except code; per-message raw/markdown toggle persisted in `localStorage` across remount. Tests: markdown-renderer.test.tsx + the ChatView toggle block.
+
+2. **Streaming-safe rendering** (`e2da499`): completed blocks render once; an unclosed fence/table stays plain until it closes; auto-scroll only from the bottom. Proven by the real-window streaming-safe check (24-char fragments, DOM sampled mid-stream, grew + complete).
+
+3. **Code blocks** (`f48448a`, `4841f9a`): lazy Shiki (dynamic import), sensible language set, plain fallback, copy button, collapse. Real-window code-blocks check: clipboard read back `const x = 1;`.
+
+4. **Math** (`e2da499`): `$$…$$`, `\(…\)`, `\[…\]` via KaTeX offline; single `$` never math; no inline Mermaid. Real-window math-rendering check: 2 `.katex` nodes. (The fake server's inline sample was changed from `$x^2$` — correctly not math — to `\(x^2\)` so the check proves the inline path.)
+
+5. **Security** (`e2da499`, `611305f`): no raw HTML interpreted; remote images are click-to-load placeholders; links `http`/`https`/`mailto` only; `file://` inert. Hostile-sample tests + the real-window security check (scripts: 0, onAttrs: 0, badHref: 0).
+
+6. **Edit, delete, regenerate** (`93daa27`, `6db329b`, `4b8ac1e`, decision 039): position-addressed operations over the DB history; delete removes whole tool-call groups; regenerate warns that rewinding undoes nothing on the computer; UI action bar with inline confirms. **Swipes are OUT OF SCOPE per decision 039** (recorded, not omitted). Tests: message-operations.test.ts (real sqlite), chat-store, chat-view; real-window edit-delete-regenerate check.
+
+7. **Branch** (`93daa27`, `6db329b`, `116247b`): copies rows up to the addressed message into a new top-level chat with a "branched from" note; no approvals/terminals carry over. Real-window branch check: the `branch-2` row appears.
+
+8. **Export** (`e8ac041`, `c3ac321`, decision 040): core formatters (readable Markdown, full JSON without secrets) + main-process `dialog.showSaveDialog` + file write; header buttons. 9 export tests. **Honest limitation:** the native save dialog is NOT OBSERVED by the CDP driver (documented in the check's note).
+
+9. **Slash commands** (`821d355`, `112fc48`, `522ec36`, decision 041): core-handled (`/help`, `/title`, `/model`, `/context` implemented; the rest answer "not available yet" with their stage); the model is never called for a known command (proven by the server's request log); typed `/` autocomplete; unknown `/…` asks for a one-line confirmation. 6 agent-service + 6 chat-view + 3 chat-store tests; real-window slash-commands check.
+
+10. **Real-window verification** (`c32d1ef`, `49bf75a`, `0f9d679`): `verify-3b-window.mjs` (CDP, raw input events, temp dirs) + the fake server's `markdown` scenario (50 server tests). All 9 checks PASS. **Two real bugs found and fixed** (`49bf75a`, tests in `0739fec`): (a) the store dropped a `message-completed` whose id was never streamed, so `/help` never showed; (b) the core's slash reply emitted no `turn-finished`, leaving the UI stuck in "running".
+
+11. **Documentation**: `docs/STAGE-3B-REPORT.md` (rewritten honestly — the previous version cited wrong commits and a wrong test count) and this entry.
+
+### What was verified
+
+- **Unit tests**: 1670+ tests in 67 files pass. Item proof: chat-view 96+, markdown-renderer, chat-store 131, chat-export 9, message-operations 6, agent-service 95, fake tools server 50.
+- **Typecheck**: clean. **Lint**: 0 errors, 47 warnings, 92 infos (pre-existing).
+- **Real window**: all 9 checks PASS end to end. Screenshots `kleio-3b-*.png` and per-check server logs in `/tmp/kleio-3b-shots/`.
+- **Safety rules**: temp data folders everywhere; fake model only; the "model never called" claim is proven by the server's own request log.
+
+### What could NOT be verified
+
+1. A real model end-to-end: the fake model was used everywhere (the stage's rule).
+2. The native export save dialog interaction: CDP cannot drive a native OS dialog (the write path is proven by unit tests + the main-process handler).
+3. Swipes (`‹ n/m ›`): out of scope per decision 039.
+4. The stage-2/3a window suites were not re-run in this pass; their unit suites all still pass.
+
+### Choices made
+
+1. Position (not DB id) addresses the message operations (decision 039); swipes deferred to their own storage shape.
+2. Export runs in the main process (decision 040): the renderer never writes files.
+3. The unknown-slash confirmation lives in the UI before sending (decision 041); the core refuses an unconfirmed unknown command.
+4. Single `$` is never math — prices and shell variables stay literal (the spec's rule, documented in the renderer).
+
+### Open problems
+
+1. The two slash-reply integration bugs were invisible to jsdom — the real-window harness caught them; future event-path changes need a real-window re-verification.
+2. The export dialog remains user-verified by hand.
+
+**Full report:** `docs/STAGE-3B-REPORT.md`
 
 ## Stage 2h: file_read approval, cwd handling, per-step assistant messages (2026-12-22)
 
