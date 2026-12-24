@@ -171,7 +171,7 @@ function restoredToolNote(output: string): string | undefined {
 /** One message as the chat view shows it. */
 export interface UiMessage {
   id: string;
-  role: 'user' | 'assistant';
+  role: 'user' | 'assistant' | 'local_note';
   content: string;
   /** Reasoning text, shown collapsed. Empty when the model sent none. */
   reasoning: string;

@@ -97,7 +97,10 @@ export function createInMemoryHistory(initial: ChatMessage[] = []): History {
 
   return {
     snapshot(): ChatMessage[] {
-      return messages.map((message) => ({ ...message }));
+      // Filter out local_note messages - they are shown in the UI but never sent to the model
+      return messages
+        .filter((message) => message.role !== 'local_note')
+        .map((message) => ({ ...message }));
     },
     append(message: ChatMessage): void {
       messages = [...messages, { ...message }];

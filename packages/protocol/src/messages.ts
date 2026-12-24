@@ -5,8 +5,10 @@ import { z } from 'zod';
 /**
  * Message roles. Only `system`, `user` and `assistant` are needed for stage 1;
  * `tool` is listed so later stages do not need a breaking change.
+ * `local_note` is for slash command replies and other local-only messages
+ * that should be shown in the UI but NEVER sent to the model.
  */
-export const roleSchema = z.enum(['system', 'user', 'assistant', 'tool']);
+export const roleSchema = z.enum(['system', 'user', 'assistant', 'tool', 'local_note']);
 
 /**
  * One tool call an assistant message asked for, in the OpenAI wire shape:

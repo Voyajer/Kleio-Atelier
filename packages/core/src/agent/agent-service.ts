@@ -1389,13 +1389,13 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
           result.kind === 'reply'
             ? result.text
             : `/${result.name} is not available yet — it arrives in stage ${result.stage}.`;
-        // Emit as an assistant message so it shows in the transcript, and store
-        // it so the history is honest. Never sent to the model.
+        // Store as a local_note so it shows in the UI but is NEVER sent to the model.
+        // This ensures the history never has an assistant message without a user turn before it.
         const messageId = slashMessageId();
-        chatState(chatId).history.append({ role: 'assistant', content: text });
+        chatState(chatId).history.append({ role: 'local_note', content: text });
         emitFor(chatId, {
           type: 'message-completed',
-          message: { id: messageId, role: 'assistant', content: text },
+          message: { id: messageId, role: 'local_note', content: text },
         });
         // The turn is over: emit turn-finished so the UI clears its running
         // flag (the UI's send() set running: true before the command).

@@ -170,7 +170,9 @@ function MessageBubble({
       data-failed={failed ? 'true' : undefined}
       data-incomplete={message.incomplete ? 'true' : undefined}
     >
-      <div className="message-role">{message.role === 'user' ? 'You' : 'Kleio'}</div>
+      <div className="message-role">
+        {message.role === 'user' ? 'You' : message.role === 'local_note' ? 'Note' : 'Kleio'}
+      </div>
       {message.reasoning.length > 0 && (
         <div className="reasoning">
           <button

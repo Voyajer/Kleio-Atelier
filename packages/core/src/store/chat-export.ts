@@ -31,7 +31,14 @@ export function formatChatMarkdown(messages: readonly ExportMessage[], title?: s
     lines.push(`# ${title}`, '');
   }
   for (const message of messages) {
-    const role = message.role === 'user' ? 'You' : message.role === 'assistant' ? 'Kleio' : 'Tool';
+    const role =
+      message.role === 'user'
+        ? 'You'
+        : message.role === 'assistant'
+          ? 'Kleio'
+          : message.role === 'local_note'
+            ? 'Note (local only)'
+            : 'Tool';
     lines.push(`## ${role}`, '');
     if (message.content.length > 0) {
       lines.push(message.content, '');

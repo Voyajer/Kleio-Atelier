@@ -173,6 +173,8 @@ export function createDbHistory(
       const messages: ChatMessage[] = [];
       for (const row of rows) {
         const role = row.role;
+        // Filter out local_note messages - they are shown in the UI but never sent to the model
+        if (role === 'local_note') continue;
         const partsJson = row.parts_json;
         if (typeof role !== 'string' || typeof partsJson !== 'string') continue;
         const parts = parseParts(partsJson);
@@ -511,6 +513,11 @@ function messageFromParts(
   if (role === 'system') {
     const text = parts.find((part) => part.kind === 'text');
     return { role: 'system', content: text !== undefined ? text.text : '' };
+  }
+
+  if (role === 'local_note') {
+    const text = parts.find((part) => part.kind === 'text');
+    return { role: 'local_note', content: text !== undefined ? text.text : '' };
   }
 
   return undefined;

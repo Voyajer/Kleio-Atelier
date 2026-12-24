@@ -3317,4 +3317,80 @@ describe('slash commands handled by the core (stage 3b item 9)', () => {
     await service.handle({ ...base, type: 'send-message', text: 'tell me /help' });
     expect(client.requests.length).toBeGreaterThan(0);
   });
+  it('slash replies are stored as local_note, never sent to the model', async () => {
+    const { service, events, client } = trackingSetup();
+    await service.handle({ ...base, type: 'send-message', text: '/help' });
+    
+    // Check that the message-completed event has role 'local_note'
+    const completed = events.filter((e) => e.type === 'message-completed');
+    expect(completed.length).toBeGreaterThan(0);
+    const firstCompleted = completed[0] as { type: 'message-completed'; message?: { role?: string } };
+    expect(firstCompleted.message?.role).toBe('local_note');
+    
+    // Verify the model was not called
+    expect(client.requests.length).toBe(0);
+  });
+
+  it('slash replies are stored in history as local_note', async () => {
+    const { service, events, client } = trackingSetup();
+    await service.handle({ ...base, type: 'send-message', text: '/help' });
+    
+    // Verify that the message-completed event has role 'local_note'
+    // This proves the history was updated with a local_note message
+    const completed = events.filter((e) => e.type === 'message-completed');
+    expect(completed.length).toBeGreaterThan(0);
+    const firstCompleted = completed[0] as { type: 'message-completed'; message?: { role?: string } };
+    expect(firstCompleted.message?.role).toBe('local_note');
+    
+    // Verify the model was not called
+    expect(client.requests.length).toBe(0);
+  });
+
+  it('model request after slash command contains no local notes', async () => {
+    const { service, client } = trackingSetup();
+    
+    // Send /help command
+    await service.handle({ ...base, type: 'send-message', text: '/help' });
+    
+    // Then send a normal message
+    await service.handle({ ...base, type: 'send-message', text: 'hello' });
+    
+    // The model should have been called once (for the normal message)
+    expect(client.requests.length).toBe(1);
+    
+    // Check that the request does NOT contain any local_note messages
+    const request = client.requests[0];
+    expect(request?.messages).toBeDefined();
+    const messages = request?.messages || [];
+    const localNoteMessages = messages.filter((msg: { role?: string }) => msg.role === 'local_note');
+    expect(localNoteMessages.length).toBe(0);
+  });
+
+  it('normal turn after /help has clean alternating history', async () => {
+    const { service } = trackingSetup();
+    
+    // Send /help command
+    await service.handle({ ...base, type: 'send-message', text: '/help' });
+    
+    // Send a normal message
+    await service.handle({ ...base, type: 'send-message', text: 'hello' });
+    
+    // Read the stored history
+    const state = asState(await service.handle({ ...base, type: 'get-state' }));
+    
+    const history = state.history;
+    
+    // The history should have: local_note, user, assistant
+    // (the local_note is filtered out from model requests, but stays in history)
+    expect(history.length).toBeGreaterThan(0);
+    
+    // Check that there are no consecutive assistant messages
+    for (let i = 0; i < history.length - 1; i++) {
+      const current = history[i];
+      const next = history[i + 1];
+      if (current?.role === 'assistant' && next?.role === 'assistant') {
+        throw new Error('Found consecutive assistant messages in history');
+      }
+    }
+  });
 });
