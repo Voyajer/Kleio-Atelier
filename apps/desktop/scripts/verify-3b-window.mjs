@@ -51,7 +51,6 @@
 import { spawn } from 'node:child_process';
 import {
   createWriteStream,
-  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -144,10 +143,11 @@ async function connect(port) {
 // ---------------------------------------------------------------------------
 
 /** Evaluate an expression in the page and return its value. */
-async function evaluate(send, expression) {
+async function evaluate(send, expression, { awaitPromise = false } = {}) {
   const result = await send('Runtime.evaluate', {
     expression,
     returnByValue: true,
+    awaitPromise,
   });
   if (result.exceptionDetails) {
     throw new Error(
@@ -224,6 +224,7 @@ const STATE_EXPRESSION = `JSON.stringify({
     var el = document.querySelector('.error-banner');
     return el ? el.textContent : null;
   })(),
+  overlay: document.querySelectorAll('.settings-overlay').length,
 })`;
 
 /** Read the state above as an object. */
@@ -311,10 +312,35 @@ const KEY_CODES = {
   ',': { code: 'Comma', key: ',', vk: 188 },
   '.': { code: 'Period', key: '.', vk: 190 },
   ':': { code: 'Semicolon', key: ':', vk: 186 },
+  ';': { code: 'Semicolon', key: ';', vk: 186 },
   '/': { code: 'Slash', key: '/', vk: 191 },
   '-': { code: 'Minus', key: '-', vk: 189 },
   _: { code: 'Minus', key: '_', vk: 189, shift: true },
   '?': { code: 'Slash', key: '?', vk: 191, shift: true },
+  '=': { code: 'Equal', key: '=', vk: 187 },
+  '+': { code: 'Equal', key: '+', vk: 187, shift: true },
+  '(': { code: 'Digit9', key: '(', vk: 57, shift: true },
+  ')': { code: 'Digit0', key: ')', vk: 48, shift: true },
+  '[': { code: 'BracketLeft', key: '[', vk: 219 },
+  ']': { code: 'BracketRight', key: ']', vk: 221 },
+  '{': { code: 'BracketLeft', key: '{', vk: 219, shift: true },
+  '}': { code: 'BracketRight', key: '}', vk: 221, shift: true },
+  '<': { code: 'Comma', key: '<', vk: 188, shift: true },
+  '>': { code: 'Period', key: '>', vk: 190, shift: true },
+  '!': { code: 'Digit1', key: '!', vk: 49, shift: true },
+  '@': { code: 'Digit2', key: '@', vk: 50, shift: true },
+  '#': { code: 'Digit3', key: '#', vk: 51, shift: true },
+  $: { code: 'Digit4', key: '$', vk: 52, shift: true },
+  '%': { code: 'Digit5', key: '%', vk: 53, shift: true },
+  '^': { code: 'Digit6', key: '^', vk: 54, shift: true },
+  '&': { code: 'Digit7', key: '&', vk: 55, shift: true },
+  '*': { code: 'Digit8', key: '*', vk: 56, shift: true },
+  '"': { code: 'Quote', key: '"', vk: 222, shift: true },
+  "'": { code: 'Quote', key: "'", vk: 222 },
+  '`': { code: 'Backquote', key: '`', vk: 192 },
+  '~': { code: 'Backquote', key: '~', vk: 192, shift: true },
+  '\\': { code: 'Backslash', key: '\\', vk: 220 },
+  '|': { code: 'Backslash', key: '|', vk: 220, shift: true },
 };
 
 function keyFor(character) {
@@ -648,10 +674,7 @@ function record(name, verdict, detail) {
  * fresh Electron app pointed at them, connects over CDP, runs `drive`, then
  * kills both and removes the temp folder.
  */
-async function runScenario(
-  name,
-  { scenario, serverArgs = [], appEnv: extraAppEnv = {}, drive },
-) {
+async function runScenario(name, { scenario, serverArgs = [], appEnv: extraAppEnv = {}, drive }) {
   const base = mkdtempSync(join(tmpdir(), `kleio-3b-${name}-`));
   const home = join(base, 'home');
   const runtime = join(base, 'runtime');
@@ -735,8 +758,7 @@ async function checkMarkdownRendering(ctx) {
     code: markdown?.code ?? null,
     links: markdown?.links ?? null,
     screenshots: [shot],
-    note:
-      'PASS requires the rendered reply to carry headings, a list, a table, code and a link.',
+    note: 'PASS requires the rendered reply to carry headings, a list, a table, code and a link.',
   });
 }
 
@@ -752,12 +774,15 @@ async function checkStreamingSafe(ctx) {
   await pressEnter(send);
 
   // Sample mid-stream: the reply must be growing (more content over time)
-  // and the page must not have thrown.
+  // and the page must not have thrown. Track only the assistant message length.
   const samples = [];
   for (let attempt = 0; attempt < 6; attempt += 1) {
     await sleep(200);
     const current = await state(send).catch(() => null);
-    if (current !== null) samples.push(current.messages.map((m) => m.content.length));
+    if (current !== null) {
+      const assistant = current.messages.find((m) => m.role === 'assistant');
+      samples.push(assistant ? assistant.content.length : 0);
+    }
   }
   const grew = samples.length >= 2 && samples.at(-1) > samples[0];
   const final = await waitFor(send, (s) => !s.hasStop && s.status === 'Ready', 30000);
@@ -799,6 +824,7 @@ async function checkCodeBlocks(ctx) {
     send,
     '(async function(){ try { return await navigator.clipboard.readText(); }' +
       ' catch (e) { return "unreadable"; } })()',
+    { awaitPromise: true },
   );
   const hasCopy = markdown !== null && markdown.copyButtons > 0;
   const codeCopied = clipboard === 'const x = 1;';
@@ -807,8 +833,7 @@ async function checkCodeBlocks(ctx) {
     copyClick: copied,
     clipboard,
     screenshots: [shot],
-    note:
-      'PASS requires a copy button on the code block and the clipboard to carry the code.',
+    note: 'PASS requires a copy button on the code block and the clipboard to carry the code.',
   });
 }
 
@@ -823,7 +848,7 @@ async function checkMathRendering(ctx) {
   const at = await waitFor(send, (s) => s.markdown !== null, 30000);
   const shot = await screenshot(send, 'math-rendering');
   const markdown = at.markdown;
-  // The sample carries one block ($$E = mc^2$$) and one inline ($x^2$) math.
+  // The sample carries one block ($$E = mc^2$$) and one inline (\(x^2\)) math.
   const passed = markdown !== null && markdown.katex >= 2;
   record('math-rendering', passed ? 'PASS' : 'FAIL', {
     katex: markdown?.katex ?? null,
@@ -852,17 +877,13 @@ async function checkSecurity(ctx) {
   const shot = await screenshot(send, 'security');
   const markdown = at.markdown;
   const passed =
-    markdown !== null &&
-    markdown.scripts === 0 &&
-    markdown.onAttrs === 0 &&
-    markdown.badHref === 0;
+    markdown !== null && markdown.scripts === 0 && markdown.onAttrs === 0 && markdown.badHref === 0;
   record('security', passed ? 'PASS' : 'FAIL', {
     scripts: markdown?.scripts ?? null,
     onAttrs: markdown?.onAttrs ?? null,
     badHref: markdown?.badHref ?? null,
     screenshots: [shot],
-    note:
-      'PASS requires no script element, no event-handler attribute and no non-http(s)/mailto href.',
+    note: 'PASS requires no script element, no event-handler attribute and no non-http(s)/mailto href.',
   });
 }
 
@@ -979,7 +1000,7 @@ async function checkBranch(ctx) {
   const { send, baseUrl } = ctx;
   await configureFakeServer(send, baseUrl);
   await sendAndWait(send, 'branch me');
-  const at = await waitFor(
+  await waitFor(
     send,
     (s) => s.messages.filter((m) => m.role === 'user').length === 1 && !s.hasStop,
     30000,
@@ -989,7 +1010,6 @@ async function checkBranch(ctx) {
   // Branch from the user message (position 1).
   await rawClick(send, '[data-testid="branch-message-1"]', null);
   await sleep(1200);
-  const after = await state(send);
   const shotAfter = await screenshot(send, 'branch-2-after');
 
   // The new chat appears in the panel (the core emits chats-changed). The
@@ -1053,7 +1073,9 @@ async function checkSlashCommands(ctx) {
   const shotMenu = await screenshot(send, 'slash-1-menu');
 
   // --- /help: the core answers it, the model is never called. ---
-  await typeInto(send, 'textarea', null, '/help');
+  // Type "/help " (with the trailing space) so the autocomplete menu closes
+  // (a draft containing a space is not a command prefix), then Enter submits.
+  await typeInto(send, 'textarea', null, '/help ');
   await pressEnter(send);
   await sleep(1500);
   const atHelp = await state(send);

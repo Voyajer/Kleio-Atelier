@@ -666,7 +666,7 @@ function buildMarkdownReplyFrames(): string[] {
     'const x = 1;',
     '```',
     '',
-    'Inline math $x^2$ and block math:',
+    'Inline math \\(x^2\\) and block math:',
     '',
     '$$E = mc^2$$',
     '',

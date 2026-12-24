@@ -1269,6 +1269,27 @@ export class ChatStore {
   }
 
   private finishMessage(event: MessageCompletedEvent): void {
+    const existing = this.state.messages.some((message) => message.id === event.message.id);
+    if (!existing && (event.message.role === 'user' || event.message.role === 'assistant')) {
+      // A completion for a message the UI never streamed (a slash-command
+      // reply: the core answers it with one `message-completed`, no deltas).
+      // Append it so the reply shows in the transcript. A tool/system role is
+      // never appended here (the UI list only carries user and assistant).
+      const appended: UiMessage = {
+        id: event.message.id,
+        role: event.message.role,
+        content: event.message.content,
+        reasoning: event.message.reasoning ?? '',
+        streaming: false,
+        ...(event.message.step !== undefined ? { step: event.message.step } : {}),
+      };
+      const messages = [...this.state.messages, appended];
+      this.set({
+        messages,
+        transcript: this.rebuildTranscriptFrom(this.state.toolCalls, messages),
+      });
+      return;
+    }
     const messages = this.state.messages.map((message) =>
       message.id === event.message.id
         ? {

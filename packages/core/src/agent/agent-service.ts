@@ -1391,11 +1391,15 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
             : `/${result.name} is not available yet — it arrives in stage ${result.stage}.`;
         // Emit as an assistant message so it shows in the transcript, and store
         // it so the history is honest. Never sent to the model.
+        const messageId = slashMessageId();
         chatState(chatId).history.append({ role: 'assistant', content: text });
         emitFor(chatId, {
           type: 'message-completed',
-          message: { id: slashMessageId(), role: 'assistant', content: text },
+          message: { id: messageId, role: 'assistant', content: text },
         });
+        // The turn is over: emit turn-finished so the UI clears its running
+        // flag (the UI's send() set running: true before the command).
+        emitFor(chatId, { type: 'turn-finished', messageId, reason: 'done' });
         emitFor(chatId, { type: 'status', status: 'idle' });
         return { ok: true };
       }
