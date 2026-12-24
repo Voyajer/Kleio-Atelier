@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 
 import type { ChatStoreState, UiMessage } from '../../state/chat-store.js';
 import { ApprovalBanner } from './ApprovalBanner.js';
+import { MarkdownRenderer, hasMarkdown } from './MarkdownRenderer.js';
 import { ToolCallLine } from './ToolCallLine.js';
 
 export interface ChatViewProps {
@@ -64,7 +65,12 @@ function MessageBubble({
   onRetry: () => void;
 }): React.ReactNode {
   const [open, setOpen] = useState(false);
+  const [showRaw, setShowRaw] = useState(false);
   const failed = message.failed;
+  
+  // Stage 3b item 1: Determine if this is an assistant message with markdown content
+  const isAssistant = message.role === 'assistant';
+  const shouldRenderMarkdown = isAssistant && hasMarkdown(message.content) && !message.streaming && !showRaw;
 
   return (
     <div
@@ -87,16 +93,35 @@ function MessageBubble({
             // The reasoning body is its own scrolling box: a long line wraps
             // inside the bubble and a long block scrolls inside this max-height
             // instead of pushing the conversation out of view (item 5).
+            // Stage 3b item 1: Reasoning stays plain monospace
             <pre className="reasoning-text">{message.reasoning}</pre>
           )}
         </div>
       )}
       <div className="message-content">
-        {message.content}
-        {message.streaming && (
-          <span className="cursor" aria-hidden="true">
-            ▍
-          </span>
+        {shouldRenderMarkdown ? (
+          <MarkdownRenderer content={message.content} isStreaming={message.streaming} />
+        ) : (
+          <>
+            {message.content}
+            {message.streaming && (
+              <span className="cursor" aria-hidden="true">
+                ▍
+              </span>
+            )}
+          </>
+        )}
+        {/* Stage 3b item 1: Per-message "render as markdown / show raw" toggle for assistant messages */}
+        {isAssistant && !message.streaming && (
+          <button
+            type="button"
+            className="markdown-toggle"
+            onClick={() => setShowRaw((prev) => !prev)}
+            aria-label={showRaw ? 'Show rendered markdown' : 'Show raw markdown'}
+            title={showRaw ? 'Show rendered markdown' : 'Show raw markdown'}
+          >
+            {showRaw ? 'Rendered' : 'Raw'}
+          </button>
         )}
       </div>
       {failed && (
