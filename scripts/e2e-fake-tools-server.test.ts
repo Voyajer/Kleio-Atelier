@@ -24,6 +24,7 @@ function options(overrides: Partial<Options> = {}): Options {
     echoText: 'hello from the fake model',
     routes: 'both',
     quiet: true,
+    fullLogContent: false,
     command: 'echo hello-from-terminal',
     longCommand: 'sleep 30',
     secondCommand: 'echo after-interrupt',
@@ -378,6 +379,44 @@ describe('the approve/deny scenario', () => {
     const joined = logged.join('\n');
     expect(joined).toContain('message[0] user: "FIRST-TURN-MARKER"');
     expect(joined).toContain('message[1] assistant: "the final answer text"');
+  });
+
+  it('truncates a long content by default and logs it whole with --full-log-content', async () => {
+    // The truncation is why the 2i fresh-profile check could only ever compare
+    // the default prompt's FIRST 197 characters: the constant is 1051 long, so
+    // its tail never reached the log. Both halves are pinned here — the default
+    // (truncated, which keeps a tool envelope on one line) and the flag the
+    // driver starts the server with (whole content, quotable verbatim).
+    const long = `HEAD ${'x'.repeat(300)} TAIL-MARKER`;
+    expect(long.length).toBeGreaterThan(200);
+    const loggedFor = async (fullLogContent: boolean): Promise<string> => {
+      const logged: string[] = [];
+      const spy = vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+        logged.push(args.map((arg) => String(arg)).join(' '));
+      });
+      try {
+        const base = await start({ scenario: 'approve', delayMs: 0, quiet: false, fullLogContent });
+        await ssePayloads(base, {
+          model: 'm',
+          messages: [{ role: 'system', content: long }],
+          stream: true,
+        });
+      } finally {
+        spy.mockRestore();
+      }
+      return logged.join('\n');
+    };
+
+    // The DEFAULT still truncates: 197 characters of the content plus "...".
+    const truncated = await loggedFor(false);
+    expect(truncated).toContain(`message[0] system: "${long.slice(0, 197)}..."`);
+    expect(truncated).not.toContain('TAIL-MARKER');
+
+    // With the flag, the WHOLE content is on the line — no ellipsis, tail included.
+    const whole = await loggedFor(true);
+    expect(whole).toContain(`message[0] system: "${long}"`);
+    expect(whole).toContain('TAIL-MARKER');
+    expect(whole).not.toContain('...');
   });
 
   it('acknowledges the refusal in the follow-up when the history carries it', async () => {

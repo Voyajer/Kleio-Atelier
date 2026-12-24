@@ -164,6 +164,8 @@
  *                         route aliases, same meaning as the sibling server.
  *                         KLEIO_E2E_TOOLS_ROUTES (default both)
  *   --quiet               do not log requests.               KLEIO_E2E_TOOLS_QUIET=1
+ *   --full-log-content    log a message's whole content, untruncated.
+ *                         KLEIO_E2E_TOOLS_FULL_LOG_CONTENT=1
  *
  * Run it with `node --experimental-strip-types scripts/e2e-fake-tools-server.ts`
  * and point the app's Base URL at `http://127.0.0.1:<port>/v1` through the
@@ -221,6 +223,14 @@ interface Options {
   /** Which of `/…` and `/v1/…` this server answers. */
   routes: RouteMode;
   quiet: boolean;
+  /**
+   * Log a request message's WHOLE content instead of the first 197 characters
+   * plus an ellipsis. The truncation keeps a long tool envelope on one line,
+   * but it also makes a long system prompt unquotable from the log — the 2i
+   * driver's fresh-profile check needs the DEFAULT prompt's tail, so it starts
+   * the server with this on (fix pass item 5, item 2).
+   */
+  fullLogContent: boolean;
   /** The command the term-open-run scenario runs (turn 2). */
   command: string;
   /** The long command the timeout/interrupt/stop scenarios run. */
@@ -425,6 +435,8 @@ function parseOptions(argv: string[]): Options {
     echoText: flag(argv, '--text', 'KLEIO_E2E_TOOLS_TEXT') ?? DEFAULT_ECHO_TEXT,
     routes: parseRoutes(argv, 'KLEIO_E2E_TOOLS_ROUTES'),
     quiet: argv.includes('--quiet') || process.env.KLEIO_E2E_TOOLS_QUIET === '1',
+    fullLogContent:
+      argv.includes('--full-log-content') || process.env.KLEIO_E2E_TOOLS_FULL_LOG_CONTENT === '1',
     command: flag(argv, '--command', 'KLEIO_E2E_TOOLS_COMMAND') ?? 'echo hello-from-terminal',
     longCommand: flag(argv, '--long-command', 'KLEIO_E2E_TOOLS_LONG_COMMAND') ?? 'sleep 30',
     secondCommand:
@@ -819,8 +831,14 @@ function recordToolMessageProblem(message: WireMessage, scan: HistoryScan): void
  * the second turn's request includes the first turn's final assistant answer
  * (stage 2b fix pass 3). The log is dev-only output of a dev-only fake
  * server; the traffic is scripted and local, so there are no secrets to hide.
+ *
+ * `fullLogContent` drops the truncation: a long SYSTEM prompt (the default one
+ * is 1051 characters) would otherwise be cut at 197 characters, and a check
+ * that asserts the whole text on the wire could not read its tail from the log
+ * at all. Truncation stays the DEFAULT because that is what keeps a tool
+ * envelope — which can run to thousands of characters — on one line.
  */
-function describeHistory(raw: string): string[] {
+function describeHistory(raw: string, fullLogContent = false): string[] {
   let body: { messages?: WireMessage[] };
   try {
     body = JSON.parse(raw) as { messages?: WireMessage[] };
@@ -830,7 +848,7 @@ function describeHistory(raw: string): string[] {
   return (body.messages ?? []).map((message) => {
     const role = message.role ?? '?';
     const content = (message.content ?? '').replace(/\s+/g, ' ').trim();
-    const shown = content.length > 200 ? `${content.slice(0, 197)}...` : content;
+    const shown = fullLogContent || content.length <= 200 ? content : `${content.slice(0, 197)}...`;
     const calls =
       message.tool_calls !== undefined && message.tool_calls.length > 0
         ? ` tool_calls=[${message.tool_calls.map((call) => call.id ?? '?').join(', ')}]`
@@ -1700,7 +1718,7 @@ export function createFakeToolsServer(options: Options) {
           // Logged before the validation so even a rejected request shows its
           // contents. Dev-only output of a dev-only fake server; the traffic
           // is scripted and local, so there are no secrets to hide.
-          const history = describeHistory(raw);
+          const history = describeHistory(raw, options.fullLogContent);
           for (const [index, line] of history.entries()) {
             log(`chat request #${chatRequests} message[${index}] ${line}`);
           }
