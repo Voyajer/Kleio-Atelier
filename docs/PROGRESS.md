@@ -2,9 +2,11 @@
 
 Stages 1, 1.5, 1.6, 2a–2h are complete (the last: the 2h fix pass of 2026-12-22), and stage 3a (storage
 and chat management) is COMPLETE as of 2026-12-24 (commits `3964c44` → `741eada`; report
-`docs/STAGE-3A-REPORT.md`). Parts 3b, 3c and 3d of stage 3 are NOT started. Keep this file updated
-after every working step so work can resume after a context condense. Rule reminder: read `AGENTS.md`,
-`docs/DESIGN.md`, the current `docs/STAGE-3.md` part and this file before continuing.
+`docs/STAGE-3A-REPORT.md`). The stage 2i settings/prompt fix pass is COMPLETE as of 2026-12-24
+(six commits `5b02737` → this line's docs commit; report `docs/STAGE-2I-REPORT.md`). Parts 3b, 3c and
+3d of stage 3 are NOT started. Keep this file updated after every working step so work can resume
+after a context condense. Rule reminder: read `AGENTS.md`, `docs/DESIGN.md`, the current
+`docs/STAGE-3.md` part and this file before continuing.
 
 ## Remote
 
@@ -3224,3 +3226,35 @@ None. Stage 2e fix pass is complete.
 3. The real-Studio end-to-end is user-run by hand.
 
 **Full report:** `docs/STAGE-2H-REPORT.md`
+
+## Stage 2i: settings and prompt fix pass (2026-12-24)
+
+**Status:** COMPLETE. All 6 items implemented, tested and committed. Items 1–4 verified with unit/wire tests; item 5 verified in the real window — all 7 checks PASS (screenshots + server logs in `/tmp/kleio-2i-shots/`, overridable with `KLEIO_2I_SHOT_DIR`). `pnpm check`: typecheck clean, **1589 tests in 64 files pass**.
+
+**Commits:** `5b02737` → this entry's docs commit (6 commits: the 5 item commits + the report)
+
+### The 6 items
+
+1. **Settings wide two-pane layout** (`5b0273723a40afbbada5b218ec58e8baae68a2e1`): the overlay became a wide two-pane panel — left nav (`settings-nav`, six sections in order: Connection, Models, Terminal, System Prompt, Rules, System Checks) + right content pane (`settings-content`, the only scroller); card `min(1100px, 94vw)`, `max-height: 86vh` and footer kept; sections extracted into components for the complexity budget. `settings-layout.test.ts` 4→7 (contracts extended, not deleted; two-way class↔CSS check), `settings.test.tsx` 74→81.
+2. **Large system-prompt box + default-when-never-saved** (`8e8bb2060c84896be9050c5e6536af9dabf6574a`): `rows=12` textarea, `.settings-system-prompt` min-height 240px / `resize: vertical` (declaration-pinned); `DEFAULT_SYSTEM_PROMPT` exported from `@kleio/protocol` (shared by ui+core within the import boundaries). Semantics: never-saved → default text sent; saved empty → NO global layer; saved non-empty → verbatim. Two real gaps fixed: `startupSettingsCommand` and core `applySettings` previously dropped `systemPrompt`. Real `node:http` recording-server wire tests prove (a)/(b)/(c).
+3. **Two-layer system prompt** (`2c2adb06ee8683b6b983a264d827cb1736b31662`): built-in `DEFAULT_AGENT_SYSTEM_PROMPT = "You are Kleio, the user's main assistant."` (not configurable; moves into the Kleio character card in stage 5); `systemPromptLayersFor(config)` is the single layering seam; wire order global → agent → tools field → messages. Decision 028 amended with two sections (the item-2 semantics superseding "empty sends nothing"; the two-layer rule + order). Wire tests (a)–(d) incl. layer isolation and the agent-role check.
+4. **Readable rules row** (`ec4d5462091d866bf0e478cac768d8244ab7740b`): CSS-only — `.rule-row` 10px gaps, `.rule-tool` chip, `.rule-words` monospace (new `:root --font-mono`) with ellipsis, `.rule-decision` pill (Always→`--ok`, Never→`--danger`), broad-warning/buttons/editor styled. Declaration test + unit test assert separate elements; all driver testids preserved.
+5. **Real-window verification** (`67813a0448dc87de1d669f95959ee57abcfde134`): new driver `apps/desktop/scripts/verify-2i-window.mjs` (decision-019 discipline: fresh temp HOME/XDG_RUNTIME_DIR/KLEIO_DATA_DIR per scenario, fake tools server only, real input events only, `Runtime.evaluate` for state, screenshots + server.log copies; added to `tsconfig.tools.json`). Run: `pnpm run build && node apps/desktop/scripts/verify-2i-window.mjs all`. ALL 7 CHECKS PASS: `settings-wide`, `settings-scrolls` (real wheel scrollTop 0→364.7, surrounding rects unchanged), `prompt-box-large` (240px vertical-resize vs 28px connection input), `fresh-profile-default-prompt` (no `systemPrompt` key persisted; wire msg0 = default prompt, msg1 = agent constant, msg2 = user), `saved-custom-prompt-verbatim` (msg0 exact), `saved-empty-no-global` (msg0 IS the agent constant), `rules-row-readable` (chip/monospace/label geometry, gaps ≥ 4px). 10 screenshots `kleio-2i-01…10` + server logs.
+6. **Documentation**: `docs/STAGE-2I-REPORT.md` and this entry (this commit; the hash is the commit that adds these files).
+
+### What was verified
+
+- **Test counts progressed 1564 → 1574 → 1582 → 1587 → 1589** across the item commits (64 files every time, `pnpm check` green at each); the final run at the docs commit: 1589/64.
+- **Real window:** all 7 checks PASS end to end (exit 0), observed in the built app; screenshots + per-scenario server logs in `/tmp/kleio-2i-shots/`.
+- **Safety rules:** temp data folders everywhere (`mkdtemp`); fake model only — no real model server contacted; no real user settings/database touched; nothing pushed.
+
+### What could NOT be verified
+
+1. Check 4's default-prompt assertion is a LOG-TRUNCATED match (the fake server truncates logged content at 200 chars; the driver asserts the constant's first 197 chars + "..."); exact character-for-character equality is pinned by the unit/wire tests, not the window log. Checks 5 and 6 ARE exact (short strings).
+2. The background title call is excluded from the wire assertions (the driver parses the LAST turn request and reports `titleRequestCount` separately).
+3. jsdom has no layout engine: geometry/pixels are proven only by the driver's `Runtime.evaluate` measurements + screenshots; the declaration tests prove the CSS declarations exist.
+4. No real model server was contacted; the real-Studio end-to-end (stage 2d item 3) remains user-run by hand.
+5. `startupSettingsCommand` has no direct unit test (no `index.test.ts` exists); covered indirectly via the core apply-settings test, the main settings-store file test, and the window check.
+6. Cleanup note: six temp dirs from the first failed driver run remain in `/tmp` (`/tmp/kleio-2i-*-…`, fake-server data only).
+
+**Full report:** `docs/STAGE-2I-REPORT.md`
