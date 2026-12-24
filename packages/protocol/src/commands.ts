@@ -676,6 +676,38 @@ export const listRulesCommandSchema = commandBaseSchema.extend({
   tool: z.string().min(1).optional(),
 });
 
+/**
+ * Stage 3b item 6: Edit a user message in place.
+ * The core replaces the message content and any subsequent messages are discarded.
+ */
+export const editMessageCommandSchema = commandBaseSchema.extend({
+  type: z.literal('edit-message'),
+  /** The message id to edit. */
+  messageId: z.string().min(1),
+  /** The new content for the message. */
+  content: z.string().min(1, 'Message content must not be empty'),
+});
+
+/**
+ * Stage 3b item 6: Delete a message.
+ * The core removes the message and any subsequent messages.
+ */
+export const deleteMessageCommandSchema = commandBaseSchema.extend({
+  type: z.literal('delete-message'),
+  /** The message id to delete. */
+  messageId: z.string().min(1),
+});
+
+/**
+ * Stage 3b item 6: Regenerate from a specific message.
+ * Discards all messages after the specified message and regenerates the assistant response.
+ */
+export const regenerateFromCommandSchema = commandBaseSchema.extend({
+  type: z.literal('regenerate-from'),
+  /** The message id to regenerate from. All messages after this are discarded. */
+  messageId: z.string().min(1),
+});
+
 export const commandSchema = z.discriminatedUnion('type', [
   sendMessageCommandSchema,
   listChatsCommandSchema,
@@ -711,6 +743,9 @@ export const commandSchema = z.discriminatedUnion('type', [
   editRuleCommandSchema,
   deleteRuleCommandSchema,
   listRulesCommandSchema,
+  editMessageCommandSchema,
+  deleteMessageCommandSchema,
+  regenerateFromCommandSchema,
 ]);
 
 export type Command = z.infer<typeof commandSchema>;
@@ -738,6 +773,9 @@ export type CreateRuleCommand = z.infer<typeof createRuleCommandSchema>;
 export type EditRuleCommand = z.infer<typeof editRuleCommandSchema>;
 export type DeleteRuleCommand = z.infer<typeof deleteRuleCommandSchema>;
 export type ListRulesCommand = z.infer<typeof listRulesCommandSchema>;
+export type EditMessageCommand = z.infer<typeof editMessageCommandSchema>;
+export type DeleteMessageCommand = z.infer<typeof deleteMessageCommandSchema>;
+export type RegenerateFromCommand = z.infer<typeof regenerateFromCommandSchema>;
 export type ChatInfo = z.infer<typeof chatInfoSchema>;
 export type ListChatsCommand = z.infer<typeof listChatsCommandSchema>;
 export type CreateChatCommand = z.infer<typeof createChatCommandSchema>;
