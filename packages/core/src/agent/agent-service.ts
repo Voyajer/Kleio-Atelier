@@ -56,6 +56,7 @@ import {
   type History,
   type HistoryAppendMeta,
 } from '../history/in-memory-history.js';
+import { dispatchSlashCommand, type SlashCommandResult } from './slash-commands.js';
 import { createDbHistory } from '../store/chat-history.js';
 import { createDbChatStore, type DbChatStore } from '../store/db-chats.js';
 import type { Database } from '../store/database.js';
@@ -389,6 +390,36 @@ function globalSystemPromptFor(config: ConnectionConfig): string | undefined {
   if (config.systemPrompt === undefined) return DEFAULT_SYSTEM_PROMPT;
   if (config.systemPrompt.length === 0) return undefined;
   return config.systemPrompt;
+}
+
+/**
+ * Stage 3b item 9 (`/context`): the usage text from the server's LAST report
+ * for a chat. Reads the most recent message row that carries a `usage_json`
+ * (the assistant reply of the last turn). With no database or no report yet,
+ * it says so honestly — "unknown is shown as unknown, not zero" (DESIGN.md §4).
+ */
+function contextUsageText(database: Database | undefined, chatId: string): string {
+  if (database === undefined) {
+    return 'Context usage is unavailable without a database.';
+  }
+  const row = database
+    .prepare(
+      `SELECT usage_json FROM messages WHERE chat_id = ? AND usage_json IS NOT NULL
+       ORDER BY seq DESC LIMIT 1`,
+    )
+    .get(chatId);
+  const raw = row?.usage_json;
+  if (typeof raw !== 'string') {
+    return 'No usage reported yet for this chat.';
+  }
+  try {
+    const usage = JSON.parse(raw) as { inputTokens?: number; outputTokens?: number };
+    const input = typeof usage.inputTokens === 'number' ? usage.inputTokens : '?';
+    const output = typeof usage.outputTokens === 'number' ? usage.outputTokens : '?';
+    return `Last report: ${input} in / ${output} out tokens.`;
+  } catch {
+    return 'The last usage report could not be read.';
+  }
 }
 
 /**
@@ -1330,6 +1361,82 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
   };
 
   /**
+   * Stage 3b item 9: handle the text of a `send-message` that is a slash
+   * command. A known command is handled by the CORE and never sent to the
+   * model. An UNKNOWN `/…` is NOT run — the caller reports it with a marker the
+   * UI recognises so it can ask for the one-line confirmation before sending
+   * the text as normal. Returns a `bad-request` carrying the marker; the text
+   * is never stored or sent here.
+   */
+  const handleSlashText = (chatId: string, text: string): CommandResult => {
+    const dispatch = dispatchSlashCommand(text);
+    if (dispatch.kind === 'not-a-command') {
+      return { ok: false, code: 'bad-request', message: '__NOT_A_SLASH_COMMAND__' };
+    }
+    if (dispatch.kind === 'unknown') {
+      return { ok: false, code: 'bad-request', message: '__UNKNOWN_SLASH_COMMAND__' };
+    }
+    return applySlashResult(chatId, dispatch.result);
+  };
+
+  /** Carry out one resolved slash-command result. */
+  const applySlashResult = (chatId: string, result: SlashCommandResult): CommandResult => {
+    const slashMessageId = (): string => `slash-${chatId}-${Date.now()}`;
+    switch (result.kind) {
+      case 'reply':
+      case 'not-available': {
+        const text =
+          result.kind === 'reply'
+            ? result.text
+            : `/${result.name} is not available yet — it arrives in stage ${result.stage}.`;
+        // Emit as an assistant message so it shows in the transcript, and store
+        // it so the history is honest. Never sent to the model.
+        chatState(chatId).history.append({ role: 'assistant', content: text });
+        emitFor(chatId, {
+          type: 'message-completed',
+          message: { id: slashMessageId(), role: 'assistant', content: text },
+        });
+        emitFor(chatId, { type: 'status', status: 'idle' });
+        return { ok: true };
+      }
+      case 'set-title': {
+        if (chatStore === undefined) return noDatabaseResult();
+        const renamed = chatStore.rename(chatId, result.title);
+        if (!renamed) {
+          return { ok: false, code: 'bad-request', message: 'Could not set the title' };
+        }
+        emitChatsChanged(chatId, 'renamed');
+        return { ok: true };
+      }
+      case 'set-model': {
+        if (config === undefined) {
+          return { ok: false, code: 'bad-request', message: 'No connection configured' };
+        }
+        const next = { ...config, model: result.model };
+        applyConfig(next);
+        options.onConfigChange?.(next);
+        emitFor(chatId, {
+          type: 'message-completed',
+          message: {
+            id: slashMessageId(),
+            role: 'assistant',
+            content: `Model switched to ${result.model}.`,
+          },
+        });
+        return { ok: true };
+      }
+      case 'show-context': {
+        const text = contextUsageText(options.database, chatId);
+        emitFor(chatId, {
+          type: 'message-completed',
+          message: { id: slashMessageId(), role: 'assistant', content: text },
+        });
+        return { ok: true };
+      }
+    }
+  };
+
+  /**
    * Apply the result of reading the persisted settings file (see
    * applySettingsCommandSchema). A valid payload replaces the defaults; a
    * corrupt or unreadable one keeps them and raises a notice instead of
@@ -1916,8 +2023,21 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     const chatId = command.chatId;
 
     switch (command.type) {
-      case 'send-message':
+      case 'send-message': {
+        // Stage 3b item 9: a slash command is handled by the core, never sent
+        // to the model. `handleSlashText` returns a marker bad-request for the
+        // "not a command" / "unknown command" cases so the UI can decide; a
+        // known command is handled here and the model is never called.
+        const dispatch = dispatchSlashCommand(command.text);
+        if (dispatch.kind === 'handled') {
+          return handleSlashText(chatId, command.text);
+        }
+        if (dispatch.kind === 'unknown') {
+          // The UI must confirm before an unknown `/…` is sent as text.
+          return { ok: false, code: 'bad-request', message: '__UNKNOWN_SLASH_COMMAND__' };
+        }
         return runChat(chatId, command.text);
+      }
 
       case 'stop': {
         const chat = chatState(chatId);

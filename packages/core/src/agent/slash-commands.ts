@@ -14,6 +14,20 @@
  *   only after a one-line confirmation
  */
 
+/**
+ * The result of handling a slash command. A command either replies with text
+ * (shown as an assistant message, never sent to the model), performs an action
+ * the agent-service carries out (set a title, switch the model, show context),
+ * or is "not available yet". This replaces the earlier magic-string markers
+ * (`__SET_TITLE__:` etc.), which were fragile and untyped.
+ */
+export type SlashCommandResult =
+  | { kind: 'reply'; text: string }
+  | { kind: 'set-title'; title: string }
+  | { kind: 'set-model'; model: string }
+  | { kind: 'show-context' }
+  | { kind: 'not-available'; name: string; stage: string };
+
 export interface SlashCommand {
   /** The command name (without the leading slash). */
   name: string;
@@ -23,8 +37,8 @@ export interface SlashCommand {
   stage: string;
   /** Whether this command is implemented. */
   implemented: boolean;
-  /** Handler for implemented commands. Returns a response string or undefined to send to model. */
-  handler?: (args: string) => string | undefined;
+  /** Handler for implemented commands. Returns the structured result. */
+  handler?: (args: string) => SlashCommandResult;
 }
 
 /**
@@ -54,7 +68,7 @@ export const slashCommands: SlashCommand[] = [
         }
       }
 
-      return response;
+      return { kind: 'reply', text: response };
     },
   },
   {
@@ -65,10 +79,9 @@ export const slashCommands: SlashCommand[] = [
     handler: (args: string) => {
       const title = args.trim();
       if (title.length === 0) {
-        return 'Usage: /title <text>';
+        return { kind: 'reply', text: 'Usage: /title <text>' };
       }
-      // Return a special marker that the agent-service will interpret
-      return `__SET_TITLE__:${title}`;
+      return { kind: 'set-title', title };
     },
   },
   {
@@ -79,10 +92,12 @@ export const slashCommands: SlashCommand[] = [
     handler: (args: string) => {
       const modelName = args.trim();
       if (modelName.length === 0) {
-        return 'Usage: /model <model-name> (or /model with no args to show current)';
+        return {
+          kind: 'reply',
+          text: 'Usage: /model <model-name> (or /model with no args to show current)',
+        };
       }
-      // Return a special marker that the agent-service will interpret
-      return `__SET_MODEL__:${modelName}`;
+      return { kind: 'set-model', model: modelName };
     },
   },
   {
@@ -91,8 +106,8 @@ export const slashCommands: SlashCommand[] = [
     stage: '3b',
     implemented: true,
     handler: () => {
-      // This will be handled by agent-service with actual usage data
-      return '__SHOW_CONTEXT__';
+      // The agent-service fills in the actual usage from the last report.
+      return { kind: 'show-context' };
     },
   },
   {
@@ -185,4 +200,37 @@ export function needsConfirmation(text: string): boolean {
     return false;
   }
   return findSlashCommand(parsed.name) === undefined;
+}
+
+/**
+ * The outcome of resolving a slash command, for the agent-service to act on.
+ * `unknown` means the text starts with `/` but is not a known command — the
+ * UI must confirm before it is sent as normal text (the spec's one-line
+ * confirmation), so the core does NOT run it.
+ */
+export type SlashCommandDispatch =
+  { kind: 'unknown' } | { kind: 'not-a-command' } | { kind: 'handled'; result: SlashCommandResult };
+
+/**
+ * Resolve the text of a `send-message` against the slash-command registry.
+ * The agent-service calls this BEFORE the model sees the text: a known command
+ * is handled by the core and never sent to the model; an unknown `/…` is
+ * reported as `unknown` so the UI can confirm; anything else is normal text.
+ */
+export function dispatchSlashCommand(text: string): SlashCommandDispatch {
+  const parsed = parseSlashCommand(text);
+  if (parsed === null) {
+    return { kind: 'not-a-command' };
+  }
+  const command = findSlashCommand(parsed.name);
+  if (command === undefined) {
+    return { kind: 'unknown' };
+  }
+  if (!command.implemented || command.handler === undefined) {
+    return {
+      kind: 'handled',
+      result: { kind: 'not-available', name: command.name, stage: command.stage },
+    };
+  }
+  return { kind: 'handled', result: command.handler(parsed.args) };
 }

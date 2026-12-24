@@ -3246,3 +3246,66 @@ describe('the two-layer system prompt on the wire (fix pass item 3)', () => {
     expect(neverConfig?.systemPrompt).toBeUndefined();
   });
 });
+
+describe('slash commands handled by the core (stage 3b item 9)', () => {
+  /**
+   * A setup whose fake model RECORDS every request, so a test can assert the
+   * model was (or was not) called. The fake exposes `requests`; a slash command
+   * handled by the core must leave it empty.
+   */
+  function trackingSetup() {
+    const events: CoreEvent[] = [];
+    const client = createFakeModel({ textChunks: ['model reply'] });
+    const service = createAgentService({
+      emit: (event) => events.push(event),
+      createClient: () => client,
+    });
+    return { service, events, client };
+  }
+
+  it('/help is answered by the core and never reaches the model', async () => {
+    const { service, events, client } = trackingSetup();
+    const result = await service.handle({ ...base, type: 'send-message', text: '/help' });
+    expect(result.ok).toBe(true);
+    expect(client.requests.length).toBe(0);
+    const completed = events.filter((e) => e.type === 'message-completed');
+    expect(completed.length).toBeGreaterThan(0);
+    expect(JSON.stringify(completed)).toContain('/help');
+  });
+
+  it('a not-yet-implemented command answers with its stage', async () => {
+    const { service, events, client } = trackingSetup();
+    const result = await service.handle({ ...base, type: 'send-message', text: '/recap' });
+    expect(result.ok).toBe(true);
+    expect(client.requests.length).toBe(0);
+    const text = JSON.stringify(events.filter((e) => e.type === 'message-completed'));
+    expect(text).toContain('not available yet');
+    expect(text).toContain('stage 4');
+  });
+
+  it('an unknown /command is NOT sent — it asks for confirmation', async () => {
+    const { service, client } = trackingSetup();
+    const result = await service.handle({
+      ...base,
+      type: 'send-message',
+      text: '/totally-unknown',
+    });
+    expect(result.ok).toBe(false);
+    expect(client.requests.length).toBe(0);
+    if (!result.ok) {
+      expect(result.message).toBe('__UNKNOWN_SLASH_COMMAND__');
+    }
+  });
+
+  it('plain text is still sent to the model', async () => {
+    const { service, client } = trackingSetup();
+    await service.handle({ ...base, type: 'send-message', text: 'hello there' });
+    expect(client.requests.length).toBeGreaterThan(0);
+  });
+
+  it('a slash command not at the start is plain text', async () => {
+    const { service, client } = trackingSetup();
+    await service.handle({ ...base, type: 'send-message', text: 'tell me /help' });
+    expect(client.requests.length).toBeGreaterThan(0);
+  });
+});
