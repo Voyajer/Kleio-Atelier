@@ -14,6 +14,7 @@
     "apps/desktop/electron.vite.config.ts",
     "apps/desktop/scripts/verify-window.mjs",
     "apps/desktop/scripts/verify-2b-window.mjs",
+    "apps/desktop/scripts/verify-2i-window.mjs",
     "apps/desktop/src/main/cli.ts",
     "scripts/e2e-fake-server.ts",
     "scripts/e2e-fake-tools-server.ts",
