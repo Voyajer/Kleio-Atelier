@@ -18,8 +18,10 @@ follow-up `827ceed`), and again on 2026-12-22 for the stage-2 live-testing fix p
 repeated-failure brake), and again on 2026-12-22 on the user's explicit "upload to github" request
 (`git push origin main`, `10d700f..f3317e1`: the whole stage-2e fix pass — schema fix, echo double
 lock, invalid-arguments brake, transcript ordering, banners above composer, inline notes, the
-real-window transcript-order check, and the stage-2e report). Future pushes still require an
-explicit instruction.
+real-window transcript-order check, and the stage-2e report), and again on 2026-12-24 on the user's
+explicit "commit to github" request (`git push origin main`, `132ba45..3d0343e`: the whole stage-3a
+line — items 1–11, the four item-10 bug fixes and the stage-3a report). Future pushes still require
+an explicit instruction.
 
 ## Plan (stage 1)
 
