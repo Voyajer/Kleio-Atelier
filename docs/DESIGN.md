@@ -374,11 +374,11 @@ The core detects short-string repeats, repeated blocks and repeated tool calls (
 
 Characters, chat state and skills answer different questions:
 
-| | Answers | Lives on | Can it change permissions? |
-|---|---|---|---|
-| Character | Who is acting? | The speaker (persistent) | Sets its own baseline, up to the user's rules |
-| Chat state | What is allowed here right now? | The chat | Only lowers, never raises |
-| Skill | How do I do this kind of task? | Loaded on demand | No, instructions only |
+|            | Answers                         | Lives on                 | Can it change permissions?                    |
+| ---------- | ------------------------------- | ------------------------ | --------------------------------------------- |
+| Character  | Who is acting?                  | The speaker (persistent) | Sets its own baseline, up to the user's rules |
+| Chat state | What is allowed here right now? | The chat                 | Only lowers, never raises                     |
+| Skill      | How do I do this kind of task?  | Loaded on demand         | No, instructions only                         |
 
 Only characters and chat state can limit what an agent may do; a skill (including one the agent writes) never restricts or loosens anything. Research and similar specialised behaviour is a character or a skill, not a mode.
 
