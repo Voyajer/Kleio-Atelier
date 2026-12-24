@@ -25,6 +25,7 @@ import {
   type DeleteMessageCommand,
   type RegenerateFromCommand,
   type BranchFromCommand,
+  type ExportChatCommand,
   type TerminalInputCommand,
   type TerminalListCommand,
   type TerminalReadCommand,
@@ -2119,6 +2120,10 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         // Stage 3b item 7: branch from a specific message to create a new chat.
         return handleBranchFrom(command);
 
+      case 'export-chat':
+        // Stage 3b item 8: export chat history in markdown or JSON format.
+        return handleExportChat(command);
+
       default: {
         const exhaustive: never = command;
         return {
@@ -2226,6 +2231,14 @@ const handleBranchFrom = (_command: BranchFromCommand): CommandResult => {
     ok: false,
     code: 'bad-request',
     message: 'Branch from is not yet implemented',
+  };
+};
+
+const handleExportChat = (_command: ExportChatCommand): CommandResult => {
+  return {
+    ok: false,
+    code: 'bad-request',
+    message: 'Export chat is not yet implemented',
   };
 };
 

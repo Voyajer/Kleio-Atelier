@@ -720,6 +720,18 @@ export const branchFromCommandSchema = commandBaseSchema.extend({
   newChatId: z.string().min(1),
 });
 
+/**
+ * Stage 3b item 8: Export chat history.
+ * Exports the chat history in a specified format (markdown or JSON).
+ */
+export const exportChatCommandSchema = commandBaseSchema.extend({
+  type: z.literal('export-chat'),
+  /** The format to export: 'markdown' or 'json'. */
+  format: z.enum(['markdown', 'json']),
+  /** Optional: export only messages up to this message id. */
+  upToMessageId: z.string().min(1).optional(),
+});
+
 export const commandSchema = z.discriminatedUnion('type', [
   sendMessageCommandSchema,
   listChatsCommandSchema,
@@ -759,6 +771,7 @@ export const commandSchema = z.discriminatedUnion('type', [
   deleteMessageCommandSchema,
   regenerateFromCommandSchema,
   branchFromCommandSchema,
+  exportChatCommandSchema,
 ]);
 
 export type Command = z.infer<typeof commandSchema>;
@@ -790,6 +803,7 @@ export type EditMessageCommand = z.infer<typeof editMessageCommandSchema>;
 export type DeleteMessageCommand = z.infer<typeof deleteMessageCommandSchema>;
 export type RegenerateFromCommand = z.infer<typeof regenerateFromCommandSchema>;
 export type BranchFromCommand = z.infer<typeof branchFromCommandSchema>;
+export type ExportChatCommand = z.infer<typeof exportChatCommandSchema>;
 export type ChatInfo = z.infer<typeof chatInfoSchema>;
 export type ListChatsCommand = z.infer<typeof listChatsCommandSchema>;
 export type CreateChatCommand = z.infer<typeof createChatCommandSchema>;
