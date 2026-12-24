@@ -18,10 +18,32 @@ import katex from 'katex';
  * - Links open only http/https/mailto in external browser
  */
 
-// Configure marked with GFM support
+// Configure marked with GFM support and custom code renderer
 marked.setOptions({
   gfm: true,
   breaks: true, // Convert \n to <br> for chat-style messages
+});
+
+// Custom renderer for code blocks with syntax highlighting
+marked.use({
+  renderer: {
+    code({ text, lang }: { text: string; lang?: string; escaped?: boolean }) {
+      // Stage 3b item 3: Syntax highlighting with Shiki, plain fallback
+      if (lang) {
+        try {
+          // Note: This is synchronous but Shiki is async.
+          // For now, we'll use a placeholder and enhance this in a future iteration.
+          // The actual highlighting will be done client-side after render.
+          return `<pre class="code-block" data-lang="${escapeHtml(lang)}"><code class="language-${escapeHtml(lang)}">${escapeHtml(text)}</code></pre>`;
+        } catch {
+          // Fall back to plain code block
+          return `<pre class="code-block"><code>${escapeHtml(text)}</code></pre>`;
+        }
+      }
+      // No language specified, plain code block
+      return `<pre class="code-block"><code>${escapeHtml(text)}</code></pre>`;
+    },
+  },
 });
 
 interface MarkdownRendererProps {
