@@ -5,7 +5,7 @@ import type { ChatMessage, Command, CommandResult, CoreEvent } from '@kleio/prot
 
 import { ChatStore } from '../../state/chat-store.js';
 import { createFakeConnection } from '../../connection/fake-connection.js';
-import { ChatView } from './ChatView.js';
+import { ChatView, __resetRawTogglesForTests } from './ChatView.js';
 
 function setup(options: Parameters<typeof createFakeConnection>[0] = {}) {
   const connection = createFakeConnection(options);
@@ -2280,6 +2280,125 @@ describe('ChatView crash safety (stage 3a item 3, decision 032)', () => {
     const { unsubscribe } = renderChat(store);
 
     expect(screen.queryByTestId('recovery-notice')).toBeNull();
+    unsubscribe();
+  });
+});
+
+describe('ChatView markdown rendering and toggle (stage 3b items 1, 2, 5)', () => {
+  afterEach(() => {
+    cleanup();
+    // Clear the persisted toggle preference AND the module cache between tests.
+    // The fake connection reuses message ids, so a leaked toggle would flip
+    // later cases that expect markdown rendering.
+    __resetRawTogglesForTests();
+  });
+
+  it('renders markdown in assistant messages by default', async () => {
+    const { store } = setup({ replyChunks: ['# Hello\n\n- one\n- two'] });
+    const { unsubscribe } = renderChat(store);
+
+    await store.send('hi');
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { level: 1, name: 'Hello' })).toBeTruthy();
+    });
+    // The list rendered as real list items, not raw "- one" text
+    expect(document.querySelectorAll('.message-content li').length).toBe(2);
+    unsubscribe();
+  });
+
+  it('user messages stay plain text except code', async () => {
+    const { store } = setup();
+    const { unsubscribe } = renderChat(store);
+
+    await store.send('# not a heading **bold**');
+    await waitFor(() => {
+      // The user bubble shows the literal text, not rendered markdown
+      expect(screen.getByText('# not a heading **bold**')).toBeTruthy();
+    });
+    // No heading element inside the user message
+    expect(document.querySelector('.message-user h1')).toBeNull();
+    unsubscribe();
+  });
+
+  it('the raw/markdown toggle flips rendering and persists across remount', async () => {
+    const { store } = setup({ replyChunks: ['**bold text**'] });
+    const { unsubscribe } = renderChat(store);
+
+    await store.send('hi');
+    await waitFor(() => {
+      expect(document.querySelector('.message-content strong')).toBeTruthy();
+    });
+
+    // Toggle to raw: the markdown source shows as literal text
+    const toggle = screen.getByRole('button', { name: 'Show raw markdown' });
+    fireEvent.click(toggle);
+    await waitFor(() => {
+      // Use getAllByText because the raw text and the toggle button text both
+      // contain "**bold text**" — the button label is "Rendered" when raw
+      const rawTextElements = screen.getAllByText('**bold text**');
+      expect(rawTextElements.length).toBeGreaterThan(0);
+      expect(document.querySelector('.message-content strong')).toBeNull();
+    });
+
+    // The preference persisted: a fresh render of the same store starts raw.
+    // Clean up the first render first so we don't have duplicate DOM.
+    unsubscribe();
+    cleanup();
+    const { unsubscribe: unsubscribe2 } = renderChat(store);
+    const rawTextAfterRemount = screen.getAllByText('**bold text**');
+    expect(rawTextAfterRemount.length).toBeGreaterThan(0);
+    unsubscribe2();
+  });
+
+  it('remote images render as click-to-load placeholders, never as img', async () => {
+    // The fake connection's replyChunks are plain text chunks; to test image
+    // rendering we need the assistant message to contain markdown image syntax.
+    // Instead of relying on replyChunks, we'll append the message directly via
+    // the store's event pipeline using a custom event. But ChatStore has no
+    // public append method, so the honest path is to use the fake connection
+    // with a replyChunk that IS the markdown. However, the fake connection
+    // emits text-delta events that append to the message, so a single chunk
+    // containing the full markdown works.
+    const { store } = setup({ replyChunks: ['![pic](https://example.com/a.png)'] });
+    const { unsubscribe } = renderChat(store);
+
+    await store.send('hi');
+    await waitFor(() => {
+      // The image placeholder appears (it's a span, not an img element)
+      const placeholders = screen.queryAllByText('[Image not loaded]');
+      expect(placeholders.length).toBeGreaterThan(0);
+    });
+    // No actual img element in the message content
+    expect(document.querySelector('.message-content img')).toBeNull();
+    unsubscribe();
+  });
+
+  it('hostile markdown never produces script, event handlers or javascript: links', async () => {
+    const { store } = setup({
+      replyChunks: ['<script>alert(1)</script> [x](javascript:alert(2))'],
+    });
+    const { unsubscribe } = renderChat(store);
+
+    await store.send('hi');
+    // Wait for the assistant message to finish (the toggle button appears once
+    // streaming is done, which only happens after the reply is complete).
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /raw markdown|rendered markdown/i })).toBeTruthy();
+    });
+    // Item 5 security properties:
+    // 1. No script element ever exists in the rendered output.
+    expect(document.querySelector('.message-content script')).toBeNull();
+    // 2. No event-handler attributes anywhere in the message.
+    const withOnAttrs = Array.from(document.querySelectorAll('.message-content *')).filter((el) =>
+      Array.from(el.attributes).some((attr) => attr.name.startsWith('on')),
+    );
+    expect(withOnAttrs.length).toBe(0);
+    // 3. No anchor with a javascript: (or any non-http/https/mailto) href.
+    const links = Array.from(document.querySelectorAll('.message-content a'));
+    for (const link of links) {
+      const href = link.getAttribute('href') ?? '';
+      expect(href).toMatch(/^(https?:|mailto:)/);
+    }
     unsubscribe();
   });
 });

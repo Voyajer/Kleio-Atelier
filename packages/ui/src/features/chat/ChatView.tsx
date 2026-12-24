@@ -57,6 +57,71 @@ export interface ChatViewProps {
  * because they are the ones the tests and the DOM already assert; the stylesheet
  * was brought in line and the stale aliases are gone.
  */
+/**
+ * Stage 3b item 1: per-message "render as markdown / show raw" preference.
+ * The toggle OVERRIDES the default for that message and PERSISTS: it is keyed
+ * by message id in localStorage, so it survives remounts and reloads. A
+ * message with markdown renders by default; the toggle flips it either way.
+ * Storage failures (private mode, quota) degrade to session-only state.
+ */
+const RAW_TOGGLE_STORAGE_KEY = 'kleio:markdown-raw-toggles';
+
+function readRawToggles(): Record<string, boolean> {
+  try {
+    const raw = globalThis.localStorage?.getItem(RAW_TOGGLE_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const result: Record<string, boolean> = {};
+      for (const [key, value] of Object.entries(parsed)) {
+        if (typeof value === 'boolean') result[key] = value;
+      }
+      return result;
+    }
+    return {};
+  } catch {
+    return {};
+  }
+}
+
+function writeRawToggles(toggles: Record<string, boolean>): void {
+  try {
+    globalThis.localStorage?.setItem(RAW_TOGGLE_STORAGE_KEY, JSON.stringify(toggles));
+  } catch {
+    // Storage unavailable or full: the toggle still works for this session.
+  }
+}
+
+/** All bubbles share one view of the persisted toggle state. */
+let rawTogglesCache: Record<string, boolean> | null = null;
+const rawTogglesListeners = new Set<() => void>();
+
+function getRawToggles(): Record<string, boolean> {
+  if (rawTogglesCache === null) rawTogglesCache = readRawToggles();
+  return rawTogglesCache;
+}
+
+function setRawToggle(messageId: string, showRaw: boolean): void {
+  const next = { ...getRawToggles(), [messageId]: showRaw };
+  rawTogglesCache = next;
+  writeRawToggles(next);
+  for (const listener of rawTogglesListeners) listener();
+}
+
+/**
+ * Test-only: reset the persisted toggle cache and storage. Exported so unit
+ * tests can start each case from a clean slate (the fake connection reuses
+ * message ids across tests, so a leaked toggle would flip later cases).
+ */
+export function __resetRawTogglesForTests(): void {
+  rawTogglesCache = null;
+  try {
+    globalThis.localStorage?.removeItem(RAW_TOGGLE_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+}
+
 function MessageBubble({
   message,
   onRetry,
@@ -65,12 +130,22 @@ function MessageBubble({
   onRetry: () => void;
 }): React.ReactNode {
   const [open, setOpen] = useState(false);
-  const [showRaw, setShowRaw] = useState(false);
+  // Stage 3b item 1: the raw/markdown preference persists per message id.
+  const [, bumpToggles] = useState(0);
+  useEffect(() => {
+    const listener = (): void => bumpToggles((n) => n + 1);
+    rawTogglesListeners.add(listener);
+    return () => {
+      rawTogglesListeners.delete(listener);
+    };
+  }, []);
+  const showRaw = getRawToggles()[message.id] ?? false;
   const failed = message.failed;
-  
+
   // Stage 3b item 1: Determine if this is an assistant message with markdown content
   const isAssistant = message.role === 'assistant';
-  const shouldRenderMarkdown = isAssistant && hasMarkdown(message.content) && !message.streaming && !showRaw;
+  const shouldRenderMarkdown =
+    isAssistant && hasMarkdown(message.content) && !message.streaming && !showRaw;
 
   return (
     <div
@@ -116,9 +191,10 @@ function MessageBubble({
           <button
             type="button"
             className="markdown-toggle"
-            onClick={() => setShowRaw((prev) => !prev)}
+            onClick={() => setRawToggle(message.id, !showRaw)}
             aria-label={showRaw ? 'Show rendered markdown' : 'Show raw markdown'}
             title={showRaw ? 'Show rendered markdown' : 'Show raw markdown'}
+            aria-pressed={showRaw}
           >
             {showRaw ? 'Rendered' : 'Raw'}
           </button>
