@@ -59,6 +59,12 @@ import {
 import { createDbHistory } from '../store/chat-history.js';
 import { createDbChatStore, type DbChatStore } from '../store/db-chats.js';
 import type { Database } from '../store/database.js';
+import {
+  branchChatAtPosition,
+  deleteMessageAtPosition,
+  editMessageAtPosition,
+  truncateAfterPosition,
+} from '../store/message-operations.js';
 import { createDbSearchStore, type DbSearchStore } from '../store/db-search.js';
 import { preserveReasoningFor, type ModelProfiles } from '../store/model-profiles.js';
 import { createPartialWriter } from '../store/partial-writer.js';
@@ -2200,45 +2206,96 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     });
     return { ok: true };
   };
-  // Stage 3b item 6: stub implementations for message editing commands.
-  // These will be implemented in subsequent commits with full history integration.
-  const handleEditMessage = (_command: EditMessageCommand): CommandResult => {
-    return {
-      ok: false,
-      code: 'bad-request',
-      message: 'Message editing is not yet implemented',
-    };
+  // Stage 3b items 6 and 7: message editing, deletion, regenerate-truncate and
+  // branch, over the DB history (decision 039: messages are addressed by their
+  // transcript POSITION, carried here as the `messageId` string — the UI sends
+  // the index of the bubble it is pointing at, because the renderer's message
+  // ids are ephemeral and never meet the core's row ids).
+  //
+  // Every handler requires a database (the fail-closed shape of the pty/fs
+  // conditions) and emits `chats-changed` after a mutation so the UI reloads
+  // the stored history it just changed.
+
+  /** Parse a position from the `messageId` field; undefined when not a number. */
+  const positionFromMessageId = (messageId: string): number | undefined => {
+    const n = Number.parseInt(messageId, 10);
+    return Number.isFinite(n) && n >= 1 ? n : undefined;
   };
 
-  const handleDeleteMessage = (_command: DeleteMessageCommand): CommandResult => {
-    return {
-      ok: false,
-      code: 'bad-request',
-      message: 'Message deletion is not yet implemented',
-    };
+  const handleEditMessage = (command: EditMessageCommand): CommandResult => {
+    if (options.database === undefined) return noDatabaseResult();
+    const position = positionFromMessageId(command.messageId);
+    if (position === undefined) {
+      return { ok: false, code: 'bad-request', message: 'messageId must be a message position' };
+    }
+    const ok = editMessageAtPosition(options.database, command.chatId, position, command.content);
+    if (!ok) {
+      return { ok: false, code: 'bad-request', message: 'No message at that position' };
+    }
+    emitChatsChanged(command.chatId, 'activity');
+    return { ok: true };
   };
 
-  const handleRegenerateFrom = (_command: RegenerateFromCommand): CommandResult => {
-    return {
-      ok: false,
-      code: 'bad-request',
-      message: 'Regenerate from is not yet implemented',
-    };
+  const handleDeleteMessage = (command: DeleteMessageCommand): CommandResult => {
+    if (options.database === undefined) return noDatabaseResult();
+    const position = positionFromMessageId(command.messageId);
+    if (position === undefined) {
+      return { ok: false, code: 'bad-request', message: 'messageId must be a message position' };
+    }
+    const ok = deleteMessageAtPosition(options.database, command.chatId, position);
+    if (!ok) {
+      return { ok: false, code: 'bad-request', message: 'No message at that position' };
+    }
+    emitChatsChanged(command.chatId, 'activity');
+    return { ok: true };
   };
 
-  const handleBranchFrom = (_command: BranchFromCommand): CommandResult => {
-    return {
-      ok: false,
-      code: 'bad-request',
-      message: 'Branch from is not yet implemented',
-    };
+  const handleRegenerateFrom = (command: RegenerateFromCommand): CommandResult => {
+    if (options.database === undefined) return noDatabaseResult();
+    const position = positionFromMessageId(command.messageId);
+    if (position === undefined) {
+      return { ok: false, code: 'bad-request', message: 'messageId must be a message position' };
+    }
+    // Truncate everything after the addressed message so the turn can be re-run
+    // from it. Re-running the turn itself is the caller's next `send`; this only
+    // rewinds the stored history (rewinding never undoes actions on the computer).
+    const ok = truncateAfterPosition(options.database, command.chatId, position);
+    if (!ok) {
+      return { ok: false, code: 'bad-request', message: 'No message at that position' };
+    }
+    emitChatsChanged(command.chatId, 'activity');
+    return { ok: true };
+  };
+
+  const handleBranchFrom = (command: BranchFromCommand): CommandResult => {
+    if (options.database === undefined) return noDatabaseResult();
+    const position = positionFromMessageId(command.messageId);
+    if (position === undefined) {
+      return { ok: false, code: 'bad-request', message: 'messageId must be a message position' };
+    }
+    const copied = branchChatAtPosition(
+      options.database,
+      command.chatId,
+      command.newChatId,
+      position,
+      options.now ?? Date.now,
+    );
+    if (copied < 0) {
+      return { ok: false, code: 'bad-request', message: 'No message at that position' };
+    }
+    emitChatsChanged(command.chatId, 'created');
+    return { ok: true };
   };
 
   const handleExportChat = (_command: ExportChatCommand): CommandResult => {
+    // Stage 3b item 8: export runs through a save dialog in the MAIN process
+    // (a new IPC channel), not through the core command channel — the core has
+    // no filesystem (decision 008). This command is refused here so the export
+    // is never silently written anywhere by the core; the desktop host owns it.
     return {
       ok: false,
       code: 'bad-request',
-      message: 'Export chat is not yet implemented',
+      message: 'Export runs through the main process save dialog, not a core command',
     };
   };
 

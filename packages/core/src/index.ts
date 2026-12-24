@@ -67,6 +67,12 @@ export {
   type ToolOutputClassification,
 } from './store/chat-history.js';
 export {
+  branchChatAtPosition,
+  deleteMessageAtPosition,
+  editMessageAtPosition,
+  truncateAfterPosition,
+} from './store/message-operations.js';
+export {
   preserveReasoningFor,
   type ModelProfile,
   type ModelProfiles,
