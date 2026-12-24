@@ -708,6 +708,18 @@ export const regenerateFromCommandSchema = commandBaseSchema.extend({
   messageId: z.string().min(1),
 });
 
+/**
+ * Stage 3b item 7: Branch from a specific message.
+ * Creates a new chat with the messages up to and including the specified message.
+ */
+export const branchFromCommandSchema = commandBaseSchema.extend({
+  type: z.literal('branch-from'),
+  /** The message id to branch from. Messages up to and including this are copied. */
+  messageId: z.string().min(1),
+  /** The new chat id to create. */
+  newChatId: z.string().min(1),
+});
+
 export const commandSchema = z.discriminatedUnion('type', [
   sendMessageCommandSchema,
   listChatsCommandSchema,
@@ -746,6 +758,7 @@ export const commandSchema = z.discriminatedUnion('type', [
   editMessageCommandSchema,
   deleteMessageCommandSchema,
   regenerateFromCommandSchema,
+  branchFromCommandSchema,
 ]);
 
 export type Command = z.infer<typeof commandSchema>;
@@ -776,6 +789,7 @@ export type ListRulesCommand = z.infer<typeof listRulesCommandSchema>;
 export type EditMessageCommand = z.infer<typeof editMessageCommandSchema>;
 export type DeleteMessageCommand = z.infer<typeof deleteMessageCommandSchema>;
 export type RegenerateFromCommand = z.infer<typeof regenerateFromCommandSchema>;
+export type BranchFromCommand = z.infer<typeof branchFromCommandSchema>;
 export type ChatInfo = z.infer<typeof chatInfoSchema>;
 export type ListChatsCommand = z.infer<typeof listChatsCommandSchema>;
 export type CreateChatCommand = z.infer<typeof createChatCommandSchema>;

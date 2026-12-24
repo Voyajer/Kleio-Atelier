@@ -24,6 +24,7 @@ import {
   type EditMessageCommand,
   type DeleteMessageCommand,
   type RegenerateFromCommand,
+  type BranchFromCommand,
   type TerminalInputCommand,
   type TerminalListCommand,
   type TerminalReadCommand,
@@ -2114,6 +2115,10 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         // Stage 3b item 6: regenerate from a specific message.
         return handleRegenerateFrom(command);
 
+      case 'branch-from':
+        // Stage 3b item 7: branch from a specific message to create a new chat.
+        return handleBranchFrom(command);
+
       default: {
         const exhaustive: never = command;
         return {
@@ -2213,6 +2218,14 @@ const handleRegenerateFrom = (_command: RegenerateFromCommand): CommandResult =>
     ok: false,
     code: 'bad-request',
     message: 'Regenerate from is not yet implemented',
+  };
+};
+
+const handleBranchFrom = (_command: BranchFromCommand): CommandResult => {
+  return {
+    ok: false,
+    code: 'bad-request',
+    message: 'Branch from is not yet implemented',
   };
 };
 
