@@ -139,7 +139,12 @@ describe('ChatView', () => {
    * the real store, so the whole button -> store -> emergency path is proven.
    */
   it('Stop triggers the emergency stop-all path when the shell supplies one', async () => {
-    const connection = createFakeConnection({ replyChunks: ['a', 'b'], chunkDelayMs: 20 });
+    // A slow fake (200 ms per chunk): the turn is DEFINITELY still running
+    // when Stop is clicked, and the fake's trailing events land long after the
+    // assertions — no timing race under a loaded CI box (stage 3a item 10:
+    // this test flaked once in a full-suite run; the assertion race was the
+    // store's local set landing one microtask after `await emergencyStop()`).
+    const connection = createFakeConnection({ replyChunks: ['a', 'b'], chunkDelayMs: 200 });
     const emergency = { emergencyStop: vi.fn(async () => true) };
     const store = new ChatStore(
       connection,
@@ -156,15 +161,17 @@ describe('ChatView', () => {
     await new Promise((resolve) => setTimeout(resolve, 5));
     expect(screen.getByRole('button', { name: 'Stop' })).toBeTruthy();
 
-    // Click the real button: it must reach the emergency path.
+    // Click the real button: it must reach the emergency path AND the store
+    // must reflect the stop locally (the local set settles with the emergency
+    // promise, so both are waited for together — not one then the other).
     fireEvent.click(screen.getByRole('button', { name: 'Stop' }));
     await waitFor(() => {
       expect(emergency.emergencyStop).toHaveBeenCalledOnce();
+      expect(store.getState().running).toBe(false);
     });
 
     // And it must NOT have sent the narrower per-chat stop command.
     expect(connection.sent.some((command) => command.type === 'stop')).toBe(false);
-    expect(store.getState().running).toBe(false);
     expect(store.getState().status).toBe('stopped');
     unsubscribe();
   });
