@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { MarkdownRenderer, hasMarkdown } from './MarkdownRenderer.js';
-import { render } from '@testing-library/react';
+import { render, waitFor } from '@testing-library/react';
+import { fireEvent } from '@testing-library/react';
+import { sensibleLanguages } from './code-highlighter.js';
 
 describe('MarkdownRenderer - GFM and basic markdown', () => {
   it('renders basic markdown with headings and lists', () => {
@@ -244,5 +246,72 @@ describe('MarkdownRenderer - streaming (item 2)', () => {
 
     const { container: unclosed } = render(<MarkdownRenderer content="before $$x^2" isStreaming />);
     expect(unclosed.querySelector('.katex')).toBeFalsy();
+  });
+});
+
+describe('MarkdownRenderer - code blocks (item 3)', () => {
+  it('tags a fenced code block with its language', () => {
+    const md = '```ts\nconst x = 1;\n```';
+    const { container } = render(<MarkdownRenderer content={md} />);
+    const pre = container.querySelector('pre.code-block');
+    expect(pre).toBeTruthy();
+    expect(pre?.getAttribute('data-lang')).toBe('ts');
+  });
+
+  it('adds a copy button to a code block', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.assign(navigator, { clipboard: { writeText } });
+    const md = '```ts\nconst x = 1;\n```';
+    const { container } = render(<MarkdownRenderer content={md} />);
+
+    await waitFor(() => {
+      expect(container.querySelector('.code-block-copy')).toBeTruthy();
+    });
+    const copyBtn = container.querySelector<HTMLButtonElement>('.code-block-copy');
+    fireEvent.click(copyBtn!);
+    // marked strips the trailing newline of the fence body, so the copied text
+    // is the code without it.
+    expect(writeText).toHaveBeenCalledWith('const x = 1;');
+  });
+
+  it('collapses a long code block (over 20 lines) and toggles it', async () => {
+    const longCode = Array.from({ length: 30 }, (_, i) => `line ${i}`).join('\n');
+    const md = `\`\`\`\n${longCode}\n\`\`\``;
+    const { container } = render(<MarkdownRenderer content={md} />);
+
+    await waitFor(() => {
+      expect(container.querySelector('.code-block-collapse')).toBeTruthy();
+    });
+    const pre = container.querySelector('pre.code-block');
+    expect(pre?.classList.contains('code-block-collapsed')).toBe(true);
+
+    const collapseBtn = container.querySelector<HTMLButtonElement>('.code-block-collapse');
+    fireEvent.click(collapseBtn!);
+    expect(pre?.classList.contains('code-block-collapsed')).toBe(false);
+  });
+
+  it('does not add a collapse control to a short block', async () => {
+    const md = '```\nshort\n```';
+    const { container } = render(<MarkdownRenderer content={md} />);
+    await waitFor(() => {
+      expect(container.querySelector('.code-block-copy')).toBeTruthy();
+    });
+    expect(container.querySelector('.code-block-collapse')).toBeFalsy();
+  });
+
+  it('falls back to plain text when the language is unknown', async () => {
+    const md = '```notorealang\nsome code\n```';
+    const { container } = render(<MarkdownRenderer content={md} />);
+    await waitFor(() => {
+      expect(container.querySelector('.code-block-copy')).toBeTruthy();
+    });
+    expect(container.querySelector('pre code')?.textContent).toContain('some code');
+  });
+
+  it('exposes a sensible language set', () => {
+    const langs = sensibleLanguages();
+    expect(langs).toContain('typescript');
+    expect(langs).toContain('python');
+    expect(langs.length).toBeGreaterThan(5);
   });
 });
