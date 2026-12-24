@@ -42,6 +42,11 @@ export interface ChatViewProps {
   onPauseApprovalTimer: (requestId: string) => void;
   /** Stage 2a gap fix: ask the CORE to resume a paused countdown. */
   onResumeApprovalTimer: (requestId: string) => void;
+  /**
+   * Stage 3b item 8: export this chat. Absent when the shell has no export
+   * surface — the header then shows no export buttons at all.
+   */
+  onExport?: (format: 'markdown' | 'json') => void;
 }
 
 /**
@@ -314,6 +319,7 @@ export function ChatView({
   onUpdateApprovalNote,
   onPauseApprovalTimer,
   onResumeApprovalTimer,
+  onExport,
 }: ChatViewProps): React.ReactNode {
   const [draft, setDraft] = useState('');
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -457,6 +463,28 @@ export function ChatView({
         <button type="button" onClick={onOpenTerminal}>
           Terminal
         </button>
+        {/* Stage 3b item 8: export through the shell's save dialog. The UI only
+            asks; the main process owns the dialog and the file. */}
+        {onExport !== undefined && (
+          <button
+            type="button"
+            data-testid="export-md"
+            title="Export this chat as Markdown"
+            onClick={() => onExport('markdown')}
+          >
+            Export .md
+          </button>
+        )}
+        {onExport !== undefined && (
+          <button
+            type="button"
+            data-testid="export-json"
+            title="Export this chat as JSON"
+            onClick={() => onExport('json')}
+          >
+            Export .json
+          </button>
+        )}
       </header>
 
       {state.error && <ErrorBanner error={state.error} onDismiss={() => undefined} />}

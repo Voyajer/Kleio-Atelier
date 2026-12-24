@@ -73,6 +73,12 @@ export {
   truncateAfterPosition,
 } from './store/message-operations.js';
 export {
+  formatChatExport,
+  formatChatJson,
+  formatChatMarkdown,
+  type ExportMessage,
+} from './store/chat-export.js';
+export {
   preserveReasoningFor,
   type ModelProfile,
   type ModelProfiles,

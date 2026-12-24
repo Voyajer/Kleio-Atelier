@@ -54,13 +54,19 @@ export interface AppProps {
     };
     message?: string;
   }>;
+  /**
+   * Stage 3b item 8: export the ACTIVE chat through the shell. The shell
+   * (desktop main process) owns the save dialog and the filesystem; the UI
+   * only asks. Optional so a shell without an export surface still works.
+   */
+  exportChat?: (chatId: string, format: 'markdown' | 'json') => Promise<{ ok: boolean }>;
 }
 
 /**
  * Wires the store to the views. Stage 1 has one chat and a settings panel; the
  * docked workspace and chat list arrive in later stages.
  */
-export function App({ store, doctor, konsoleImport }: AppProps): React.ReactNode {
+export function App({ store, doctor, konsoleImport, exportChat }: AppProps): React.ReactNode {
   const [state, setState] = useState<ChatStoreState>(() => store.getState());
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [terminalOpen, setTerminalOpen] = useState(false);
@@ -201,6 +207,11 @@ export function App({ store, doctor, konsoleImport }: AppProps): React.ReactNode
         <ChatView
           state={state}
           onSend={(text) => void store.send(text)}
+          onExport={
+            exportChat === undefined
+              ? undefined
+              : (format) => void exportChat(activeChatId, format)
+          }
           onRetry={() => void store.retry()}
           onStop={() => void store.stop()}
           onOpenSettings={() => setSettingsOpen(true)}

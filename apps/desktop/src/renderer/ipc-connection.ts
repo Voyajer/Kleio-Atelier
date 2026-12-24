@@ -148,6 +148,20 @@ export function createKonsoleImportBridge(api: KleioApi): {
   };
 }
 
+/**
+ * Stage 3b item 8: the renderer's export surface. It goes through the preload
+ * bridge to the main process, which reads the history from the core, formats
+ * it, shows the native save dialog and writes the file. The renderer never
+ * touches the filesystem; the result carries only the path.
+ */
+export function createExportBridge(api: KleioApi): {
+  exportChat(chatId: string, format: 'markdown' | 'json'): Promise<{ ok: boolean; path?: string }>;
+} {
+  return {
+    exportChat: (chatId, format) => api.exportChat(chatId, format),
+  };
+}
+
 /** The API the preload script exposes. Typed here so a missing bridge is caught. */
 export function requireKleioApi(): KleioApi {
   const candidate = (globalThis as { kleio?: Partial<KleioApi> }).kleio;

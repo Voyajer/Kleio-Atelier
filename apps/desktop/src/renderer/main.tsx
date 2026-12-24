@@ -6,6 +6,7 @@ import { App, ChatStore } from '@kleio/ui';
 import {
   createDoctorBridge,
   createEmergencyStopBridge,
+  createExportBridge,
   createIpcConnection,
   createKonsoleImportBridge,
   createSecretsBridge,
@@ -26,11 +27,17 @@ function main(): void {
   const emergency = createEmergencyStopBridge(api);
   const doctor = createDoctorBridge(api);
   const konsole = createKonsoleImportBridge(api);
+  const exporter = createExportBridge(api);
   const store = new ChatStore(connection, { agentId: 'main', chatId: 'main' }, secrets, emergency);
 
   createRoot(container).render(
     <StrictMode>
-      <App store={store} doctor={doctor} konsoleImport={konsole.konsoleImport} />
+      <App
+        store={store}
+        doctor={doctor}
+        konsoleImport={konsole.konsoleImport}
+        exportChat={(chatId, format) => exporter.exportChat(chatId, format)}
+      />
     </StrictMode>,
   );
 }

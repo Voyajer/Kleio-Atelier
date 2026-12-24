@@ -1,14 +1,16 @@
-import { app, BrowserWindow, ipcMain, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
+import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import {
   findKonsoleProfiles,
   findKonsoleColorScheme,
+  formatChatExport,
   readKonsoleColorScheme,
   konsoleSchemeToTheme,
   parseKonsoleProfile,
 } from '@kleio/core';
-import type { Command, ConnectionConfig } from '@kleio/protocol';
+import type { Command, CommandResult, ConnectionConfig } from '@kleio/protocol';
 
 import { runAllChecks } from './doctor.js';
 import { CoreProcess } from './core-process.js';
@@ -279,6 +281,23 @@ function registerIpc(): void {
    * Reads the user's Konsole profile and colorscheme files, parses them,
    * and returns the theme in xterm format. Read-only, never writes to Konsole's files.
    */
+  /**
+   * Stage 3b item 8: export one chat through a save dialog. See exportChat().
+   */
+  ipcMain.handle(
+    IPC.exportChat,
+    async (_event, chatId: unknown, format: unknown): Promise<{ ok: boolean; path?: string }> => {
+      if (typeof chatId !== 'string' || chatId.length === 0) return { ok: false };
+      if (format !== 'markdown' && format !== 'json') return { ok: false };
+      try {
+        return await exportChat(chatId, format);
+      } catch (error) {
+        console.error('[main] export failed:', error);
+        return { ok: false };
+      }
+    },
+  );
+
   ipcMain.handle(IPC.konsoleImport, async () => {
     const profiles = findKonsoleProfiles();
     if (profiles.length === 0) {
@@ -346,6 +365,58 @@ async function pushApiKeyToCore(): Promise<void> {
     chatId: 'main',
     value: value ?? '',
   });
+}
+
+/** Ids for the `get-state` requests the export path sends. */
+let nextExportId = 1_000_000;
+
+/**
+ * Stage 3b item 8: export one chat to Markdown or JSON through a native save
+ * dialog. The main process owns this because the core has no filesystem
+ * (decision 008): the main process reads the history from the core with
+ * `get-state`, formats it with the core's PURE formatter (the same code the
+ * CLI would use, so both export identically), shows the save dialog and writes
+ * the file. The renderer never touches the filesystem, and the result carries
+ * only the path — never the content.
+ */
+async function exportChat(
+  chatId: string,
+  format: 'markdown' | 'json',
+): Promise<{ ok: boolean; path?: string }> {
+  if (core === null) {
+    return { ok: false };
+  }
+  const state = (await core.send({
+    id: nextExportId++,
+    command: { type: 'get-state', agentId: 'main', chatId },
+  })) as CommandResult & { history?: unknown };
+  if (!('history' in state) || !Array.isArray(state.history)) {
+    return { ok: false };
+  }
+
+  const stamp = new Date().toISOString().slice(0, 10);
+  const safeId = chatId.replace(/[^a-zA-Z0-9_-]/g, '-');
+  const options: Electron.SaveDialogOptions = {
+    title: 'Export chat',
+    defaultPath: `kleio-${safeId}-${stamp}.${format === 'markdown' ? 'md' : 'json'}`,
+    filters:
+      format === 'markdown'
+        ? [{ name: 'Markdown', extensions: ['md'] }]
+        : [{ name: 'JSON', extensions: ['json'] }],
+  };
+  const { canceled, filePath } =
+    mainWindow === null
+      ? await dialog.showSaveDialog(options)
+      : await dialog.showSaveDialog(mainWindow, options);
+  if (canceled || filePath === undefined) {
+    return { ok: false };
+  }
+  const content = formatChatExport(
+    state.history as Parameters<typeof formatChatExport>[0],
+    format,
+  );
+  await writeFile(filePath, content, 'utf-8');
+  return { ok: true, path: filePath };
 }
 
 function requestId(request: unknown): number {

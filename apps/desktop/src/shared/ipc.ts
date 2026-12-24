@@ -40,4 +40,12 @@ export const IPC = {
    * and returns the theme in xterm format. Read-only, never writes to Konsole's files.
    */
   konsoleImport: 'kleio:konsole-import',
+  /**
+   * Renderer -> main: export one chat to a file (stage 3b item 8).
+   * The main process reads the history from the core, formats it with the
+   * core's pure formatter, shows a native save dialog and writes the file.
+   * The renderer never touches the filesystem. Returns `{ok, path?}` — never
+   * the content, so nothing sensitive can leak through the channel result.
+   */
+  exportChat: 'kleio:export-chat',
 } as const;

@@ -41,6 +41,8 @@ function renderChat(
       decision: 'always' | 'never';
       tool: string;
     }) => void;
+    /** Stage 3b item 8: export the chat. */
+    onExport?: (format: 'markdown' | 'json') => void;
   } = {},
 ) {
   const onSend = handlers.onSend ?? (() => undefined);
@@ -66,6 +68,7 @@ function renderChat(
       onResumeApprovalTimer={onResumeApprovalTimer}
       onAlwaysRule={onAlwaysRule}
       onAlwaysSegment={onAlwaysSegment}
+      onExport={handlers.onExport}
     />,
   );
   const unsubscribe = store.subscribe((state) =>
@@ -83,6 +86,7 @@ function renderChat(
         onResumeApprovalTimer={onResumeApprovalTimer}
         onAlwaysRule={onAlwaysRule}
         onAlwaysSegment={onAlwaysSegment}
+        onExport={handlers.onExport}
       />,
     ),
   );
@@ -227,6 +231,23 @@ describe('ChatView', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
     expect(onOpenSettings).toHaveBeenCalledOnce();
+  });
+
+  it('shows no export buttons when the shell has no export surface (stage 3b item 8)', () => {
+    const { store } = setup();
+    renderChat(store);
+    expect(screen.queryByTestId('export-md')).toBeNull();
+    expect(screen.queryByTestId('export-json')).toBeNull();
+  });
+
+  it('export buttons ask the shell to export, with the chosen format (stage 3b item 8)', () => {
+    const { store } = setup();
+    const onExport = vi.fn();
+    renderChat(store, { onExport });
+    fireEvent.click(screen.getByTestId('export-md'));
+    expect(onExport).toHaveBeenCalledExactlyOnceWith('markdown');
+    fireEvent.click(screen.getByTestId('export-json'));
+    expect(onExport).toHaveBeenCalledWith('json');
   });
 });
 

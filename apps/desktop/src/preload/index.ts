@@ -49,6 +49,13 @@ export interface KleioApi {
    * and returns the theme in xterm format. Read-only, never writes to Konsole's files.
    */
   konsoleImport(): Promise<unknown>;
+  /**
+   * Export one chat to a file (stage 3b item 8). The main process reads the
+   * history from the core, formats it, shows the native save dialog and writes
+   * the file there — the renderer never touches the filesystem. Returns the
+   * path written, or undefined when the user cancelled or it failed.
+   */
+  exportChat(chatId: string, format: 'markdown' | 'json'): Promise<{ ok: boolean; path?: string }>;
 }
 
 let nextId = 0;
@@ -111,6 +118,16 @@ const api: KleioApi = {
 
   async konsoleImport(): Promise<unknown> {
     return ipcRenderer.invoke(IPC.konsoleImport);
+  },
+
+  async exportChat(
+    chatId: string,
+    format: 'markdown' | 'json',
+  ): Promise<{ ok: boolean; path?: string }> {
+    return ipcRenderer.invoke(IPC.exportChat, chatId, format) as Promise<{
+      ok: boolean;
+      path?: string;
+    }>;
   },
 };
 
