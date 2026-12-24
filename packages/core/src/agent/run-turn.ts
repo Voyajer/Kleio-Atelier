@@ -46,6 +46,15 @@ export interface RunTurnOptions {
   temperature?: number;
   /** System instructions prepended to the history for this request only. */
   instructions?: string;
+  /**
+   * Fix pass item 3: the ORDERED system prompt layers for this request
+   * (decision 028's amendment): the global prompt (Settings, when present)
+   * FIRST, then the built-in agent layer. Unshifted onto the history in the
+   * given order, so messages[0] is the first layer and the conversation
+   * follows. Takes precedence over `instructions` when both are present —
+   * `instructions` is the legacy single-layer shape kept for direct callers.
+   */
+  systemLayers?: string[];
   messageId: string;
   /**
    * The ONE place that stamps this chat's identity and `seq` (stage 1.6 item 7,
@@ -222,12 +231,24 @@ function createTurnEvents(options: RunTurnOptions): TurnEvents {
 
 /**
  * The messages for this request: the history plus the per-request system
- * instruction when there is one. The history itself is never modified — the
- * instruction belongs to this request only.
+ * layers when there are any. The history itself is never modified — the
+ * layers belong to this request only.
+ *
+ * Fix pass item 3: `layers` is the ordered system prompt stack (global first,
+ * agent second — decision 028's amendment). Each non-empty layer becomes one
+ * `system` message, unshifted in order so the FIRST layer ends up at
+ * messages[0]. `instructions` is the legacy single-layer shape: when layers
+ * are present they win, otherwise it behaves exactly as before.
  */
-function initialMessages(history: History, instructions?: string): ChatMessage[] {
+function initialMessages(history: History, layers: string[], instructions?: string): ChatMessage[] {
   const messages: ChatMessage[] = history.snapshot();
-  if (instructions !== undefined && instructions.length > 0) {
+  // Unshift in reverse so the first layer lands at index 0.
+  for (const layer of [...layers].reverse()) {
+    if (layer.length > 0) {
+      messages.unshift({ role: 'system', content: layer });
+    }
+  }
+  if (layers.length === 0 && instructions !== undefined && instructions.length > 0) {
     messages.unshift({ role: 'system', content: instructions });
   }
   return messages;
@@ -850,7 +871,7 @@ export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
 
   // Same order as before the extraction: the request is built first, so a
   // failure while snapshotting the history cannot emit a streaming status.
-  let messages = initialMessages(history, options.instructions);
+  let messages = initialMessages(history, options.systemLayers ?? [], options.instructions);
   const output: TurnOutput = { text: '', reasoning: '', toolCalls: [], usage: undefined };
   let result: TurnResult = 'done';
   // Stage 2g item 11: the step index the turn ENDED on, for the completion

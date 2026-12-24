@@ -13,7 +13,11 @@ import {
   type CoreEvent,
 } from '@kleio/protocol';
 
-import { createAgentService } from './agent-service.js';
+import {
+  createAgentService,
+  DEFAULT_AGENT_SYSTEM_PROMPT,
+  systemPromptLayersFor,
+} from './agent-service.js';
 import { createFakeModel, type FakeModelOptions } from './fake-model.js';
 import { ModelError } from '../model/client.js';
 import { createApprovals } from '../approvals/approvals.js';
@@ -21,6 +25,8 @@ import { NOTE_MARKER_LINE } from '../tools/note-marker.js';
 import { toConnectionConfig, toPersistedConfig } from '../settings/settings-store.js';
 import type { PtyHost } from '../terminal/pty-host.js';
 import type { FsHost } from '../tools/fs-host.js';
+import { defineTool, type ToolDefinition } from '../tools/tools.js';
+import { z } from 'zod';
 
 const base = { agentId: 'main', chatId: 'chat-1' };
 
@@ -2956,24 +2962,34 @@ describe('Always/Never rules (stage 2d item 2)', () => {
 });
 
 /**
- * Fix pass item 2: the global system prompt's three-way semantics, proven on
- * the EXACT request the model server receives. The service's `createClient`
- * seam is left UNSET so the real `clientFor()` path builds an OpenAI client
- * from the config, pointed at a REAL local HTTP server (the pattern
- * openai-client.test.ts uses); every assertion is on the parsed request body
- * that went over the wire — not on an internal.
+ * Fix pass item 2 (extended by item 3): the two-layer system prompt's exact
+ * shape on the EXACT request the model server receives. The service's
+ * `createClient` seam is left UNSET so the real `clientFor()` path builds an
+ * OpenAI client from the config, pointed at a REAL local HTTP server (the
+ * pattern openai-client.test.ts uses); every assertion is on the parsed
+ * request body that went over the wire — not on an internal.
  *
- * The three cases, verbatim from the item:
+ * Item 3's two layers, in request order (decision 028's amendment):
+ * messages[0] is the GLOBAL prompt (Settings, when present) — the bottom
+ * layer that never names the agent; messages[1] is the BUILT-IN AGENT prompt
+ * (`DEFAULT_AGENT_SYSTEM_PROMPT`), the character layer, always present; then
+ * the conversation. Tools ride in the request's `tools` field.
  *
- * (a) never saved (the persisted setting is absent) → the request's FIRST
- *     system message content EQUALS `DEFAULT_SYSTEM_PROMPT`, character for
- *     character;
- * (b) saved custom ("You are a pirate. Arr.") → the request's system message
- *     content equals exactly that string;
- * (c) saved empty ("") → the request contains NO system message at all, and
- *     the history/messages are unaffected.
+ * The four cases:
+ *
+ * (a) never saved → messages[0] EQUALS `DEFAULT_SYSTEM_PROMPT` character for
+ *     character, messages[1] EQUALS the agent constant, then the user message;
+ *     the tools field is present with the expected tool names;
+ * (b) saved custom ("You are a pirate. Arr.") → messages[0] is exactly that
+ *     string and messages[1] is the agent constant: a changed global prompt
+ *     changes ONLY the first layer;
+ * (c) saved empty ("") → NO global layer: messages[0] is the agent constant
+ *     (the agent layer is still the first and only system layer), and the
+ *     history is otherwise unchanged;
+ * (d) the global layer never contains the agent name: a neutral custom global
+ *     (and the default text) contain no "Kleio".
  */
-describe('the global system prompt on the wire (fix pass item 2)', () => {
+describe('the two-layer system prompt on the wire (fix pass item 3)', () => {
   /** A persisted payload carrying only the given system prompt (if any). */
   function settingsWithPrompt(systemPrompt?: string) {
     return {
@@ -2987,6 +3003,20 @@ describe('the global system prompt on the wire (fix pass item 2)', () => {
       ...(systemPrompt !== undefined ? { systemPrompt } : {}),
     };
   }
+
+  /**
+   * A harmless tool injected through the service's real `tools` option, so the
+   * wire test can assert the tools field is present with the expected name
+   * without depending on the dev-tools gate or the host's PTY/fs setup.
+   */
+  const WIRE_TEST_TOOL = defineTool({
+    name: 'wire_probe',
+    description: 'A probe tool for the wire-order test',
+    input: z.object({}),
+    async run() {
+      return 'ok';
+    },
+  });
 
   /** One chat request as it arrived on the wire. */
   interface WireMessage {
@@ -3041,14 +3071,28 @@ describe('the global system prompt on the wire (fix pass item 2)', () => {
     }
   }
 
-  /** Drive one real turn against the recording server; return its bodies. */
-  async function turnWithPrompt(systemPrompt: string | undefined): Promise<WireMessage[][]> {
-    const bodies: WireMessage[][] = [];
+  /** One chat request as it arrived on the wire, tools field included. */
+  interface WireBody {
+    messages: WireMessage[];
+    /** The OpenAI wire shape: `{ type: 'function', function: { name, ... } }`. */
+    tools?: Array<{ type: string; function: { name: string } }>;
+  }
+
+  /**
+   * Drive one real turn against the recording server; return the recorded
+   * request BODIES (messages plus the tools field), not just the messages.
+   */
+  async function turnWithPrompt(
+    systemPrompt: string | undefined,
+    options: { tools?: ToolDefinition[] } = {},
+  ): Promise<WireBody[]> {
+    const bodies: WireBody[] = [];
     await withRecordingServer(async (baseUrl, recorded) => {
       const service = createAgentService({
         emit: () => undefined,
         // NO createClient: the real clientFor() path builds the OpenAI client
         // from the config, so the request below is the production wire path.
+        ...(options.tools !== undefined ? { tools: options.tools } : {}),
       });
       await service.handle({
         ...base,
@@ -3061,42 +3105,104 @@ describe('the global system prompt on the wire (fix pass item 2)', () => {
       });
       await service.handle({ ...base, type: 'send-message', text: 'hi' });
       for (const body of recorded) {
-        bodies.push(body.messages as WireMessage[]);
+        bodies.push({
+          messages: body.messages as WireMessage[],
+          ...(body.tools !== undefined ? { tools: body.tools as WireBody['tools'] } : {}),
+        });
       }
     });
     return bodies;
   }
 
-  it('(a) never-saved sends the DEFAULT system prompt, character for character', async () => {
+  it('(a) never-saved: global default at [0], agent prompt at [1], tools present', async () => {
     // No systemPrompt on the config at all: the never-saved case. The request
-    // the server receives must carry the shared default as its first message.
-    const messagesList = await turnWithPrompt(undefined);
-    expect(messagesList).toHaveLength(1);
-    const messages = messagesList[0] ?? [];
+    // the server receives must carry the shared default as messages[0] and
+    // the built-in agent prompt as messages[1], then the user message.
+    const bodies = await turnWithPrompt(undefined, { tools: [WIRE_TEST_TOOL] });
+    expect(bodies).toHaveLength(1);
+    const { messages, tools } = bodies[0] ?? { messages: [], tools: undefined };
     expect(messages[0]?.role).toBe('system');
     // THE assertion: character-for-character equality with the shared constant.
     expect(messages[0]?.content).toBe(DEFAULT_SYSTEM_PROMPT);
-    // The user message follows, unaffected.
-    expect(messages[1]).toEqual({ role: 'user', content: 'hi' });
+    // Item 3: the agent layer is the SECOND system message, always.
+    expect(messages[1]?.role).toBe('system');
+    expect(messages[1]?.content).toBe("You are Kleio, the user's main assistant.");
+    expect(messages[1]?.content).toBe(DEFAULT_AGENT_SYSTEM_PROMPT);
+    // The user message follows the two layers, unaffected.
+    expect(messages[2]).toEqual({ role: 'user', content: 'hi' });
+    // The tools ride in the request's tools field (unchanged mechanism), in
+    // the OpenAI wire shape `{ type: 'function', function: { name, ... } }`.
+    expect(tools).toBeDefined();
+    expect(tools?.map((tool) => tool.function.name)).toEqual(['wire_probe']);
   });
 
-  it('(b) saved custom sends exactly the saved string, verbatim', async () => {
-    const messagesList = await turnWithPrompt('You are a pirate. Arr.');
-    expect(messagesList).toHaveLength(1);
-    const messages = messagesList[0] ?? [];
+  it('(b) saved custom changes ONLY the first layer; the agent layer is untouched', async () => {
+    const bodies = await turnWithPrompt('You are a pirate. Arr.');
+    expect(bodies).toHaveLength(1);
+    const { messages } = bodies[0] ?? { messages: [] };
     expect(messages[0]?.role).toBe('system');
     expect(messages[0]?.content).toBe('You are a pirate. Arr.');
-    expect(messages[1]).toEqual({ role: 'user', content: 'hi' });
+    // THE assertion: a changed global prompt changes ONLY the first layer —
+    // messages[1] is still exactly the built-in agent constant.
+    expect(messages[1]?.role).toBe('system');
+    expect(messages[1]?.content).toBe(DEFAULT_AGENT_SYSTEM_PROMPT);
+    expect(messages[2]).toEqual({ role: 'user', content: 'hi' });
   });
 
-  it('(c) saved empty sends NO system message and leaves the history alone', async () => {
-    const messagesList = await turnWithPrompt('');
-    expect(messagesList).toHaveLength(1);
-    const messages = messagesList[0] ?? [];
-    // THE assertion: no system message anywhere in the request.
-    expect(messages.some((message) => message.role === 'system')).toBe(false);
-    // The history is unaffected: just the user message.
-    expect(messages).toEqual([{ role: 'user', content: 'hi' }]);
+  it('(c) saved empty: no global layer, the agent layer is the first system message', async () => {
+    const bodies = await turnWithPrompt('');
+    expect(bodies).toHaveLength(1);
+    const { messages } = bodies[0] ?? { messages: [] };
+    // THE assertion: NO global layer — messages[0] is the agent constant, the
+    // first (and only) system message. The item-2 "no system message" rule is
+    // superseded: the agent layer is always present (decision 028 amendment).
+    expect(messages[0]?.role).toBe('system');
+    expect(messages[0]?.content).toBe(DEFAULT_AGENT_SYSTEM_PROMPT);
+    // The history is otherwise unchanged: just the user message after it.
+    expect(messages).toEqual([
+      { role: 'system', content: DEFAULT_AGENT_SYSTEM_PROMPT },
+      { role: 'user', content: 'hi' },
+    ]);
+  });
+  it('(d) the global layer never names the agent (neutral custom and default)', async () => {
+    // A neutral custom global prompt: messages[0] must not contain the agent
+    // name. (The default text names the PROGRAM "Kleio Atelier", not the
+    // agent — it says the agent's name "come[s] from your character" — so
+    // this assertion is about the agent identity, not the program name.)
+    const customBodies = await turnWithPrompt('Be concise and helpful.');
+    const customMessages = customBodies[0]?.messages ?? [];
+    expect(customMessages[0]?.content).not.toContain('Kleio');
+    // The agent layer DOES name the agent (it is the character layer).
+    expect(DEFAULT_AGENT_SYSTEM_PROMPT).toContain('Kleio');
+    const defaultBodies = await turnWithPrompt(undefined);
+    const defaultMessages = defaultBodies[0]?.messages ?? [];
+    // The default global text names the program, not the agent: the agent's
+    // identity is delegated to the character layer (the next message).
+    expect(defaultMessages[0]?.content).toContain('Kleio Atelier');
+    expect(defaultMessages[0]?.content).not.toContain('main assistant');
+    expect(defaultMessages[1]?.content).toBe(DEFAULT_AGENT_SYSTEM_PROMPT);
+  });
+
+  it('systemPromptLayersFor is the one place the order lives: [global?] then agent', () => {
+    const provider = {
+      id: 'p',
+      name: 'p',
+      type: 'openai-compatible' as const,
+      baseUrl: 'http://x/v1',
+    };
+    // Never-saved: global default first, agent second.
+    expect(systemPromptLayersFor({ provider, model: 'm' })).toEqual([
+      DEFAULT_SYSTEM_PROMPT,
+      DEFAULT_AGENT_SYSTEM_PROMPT,
+    ]);
+    // Saved custom: verbatim first, agent second.
+    expect(
+      systemPromptLayersFor({ provider, model: 'm', systemPrompt: 'You are a pirate. Arr.' }),
+    ).toEqual(['You are a pirate. Arr.', DEFAULT_AGENT_SYSTEM_PROMPT]);
+    // Saved empty: NO global layer, agent alone.
+    expect(systemPromptLayersFor({ provider, model: 'm', systemPrompt: '' })).toEqual([
+      DEFAULT_AGENT_SYSTEM_PROMPT,
+    ]);
   });
 
   /**

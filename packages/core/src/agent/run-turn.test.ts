@@ -668,6 +668,87 @@ describe('runTurn event sequence (characterisation)', () => {
     expect(client.requests[0]?.messages).toEqual([{ role: 'user', content: 'q' }]);
   });
 
+  it('systemLayers unshift in order: first layer at messages[0], history untouched', async () => {
+    // Fix pass item 3: the ordered layers (global first, agent second) become
+    // the first system messages of the request, in the given order.
+    const client = createFakeModel({ textChunks: ['ok'] });
+    const history = createInMemoryHistory([{ role: 'user', content: 'q' }]);
+
+    await runTurn({
+      client,
+      history,
+      model: 'fake-model',
+      systemLayers: ['global layer', 'agent layer'],
+      ...base,
+      sink: silentSink(),
+      signal: new AbortController().signal,
+    });
+
+    expect(client.requests[0]?.messages).toEqual([
+      { role: 'system', content: 'global layer' },
+      { role: 'system', content: 'agent layer' },
+      { role: 'user', content: 'q' },
+    ]);
+    // The history itself is untouched by the layers.
+    expect(history.snapshot()).toEqual([
+      { role: 'user', content: 'q' },
+      { role: 'assistant', content: 'ok' },
+    ]);
+  });
+
+  it('systemLayers with an empty layer skips it; empty layers add nothing', async () => {
+    // An empty layer (the saved-empty global shape) is not sent; the agent
+    // layer still is, at messages[0].
+    const client = createFakeModel({ textChunks: ['ok'] });
+    await runTurn({
+      client,
+      history: createInMemoryHistory([{ role: 'user', content: 'q' }]),
+      model: 'fake-model',
+      systemLayers: ['', 'agent layer'],
+      ...base,
+      sink: silentSink(),
+      signal: new AbortController().signal,
+    });
+    expect(client.requests[0]?.messages).toEqual([
+      { role: 'system', content: 'agent layer' },
+      { role: 'user', content: 'q' },
+    ]);
+
+    // An empty layer list changes nothing.
+    const emptyClient = createFakeModel({ textChunks: ['ok'] });
+    await runTurn({
+      client: emptyClient,
+      history: createInMemoryHistory([{ role: 'user', content: 'q' }]),
+      model: 'fake-model',
+      systemLayers: [],
+      ...base,
+      sink: silentSink(),
+      signal: new AbortController().signal,
+    });
+    expect(emptyClient.requests[0]?.messages).toEqual([{ role: 'user', content: 'q' }]);
+  });
+
+  it('systemLayers win over the legacy instructions when both are present', async () => {
+    // The two-layer path supersedes the single-layer `instructions` shape;
+    // passing both must not double the system messages.
+    const client = createFakeModel({ textChunks: ['ok'] });
+    await runTurn({
+      client,
+      history: createInMemoryHistory([{ role: 'user', content: 'q' }]),
+      model: 'fake-model',
+      instructions: 'legacy single layer',
+      systemLayers: ['global layer', 'agent layer'],
+      ...base,
+      sink: silentSink(),
+      signal: new AbortController().signal,
+    });
+    expect(client.requests[0]?.messages).toEqual([
+      { role: 'system', content: 'global layer' },
+      { role: 'system', content: 'agent layer' },
+      { role: 'user', content: 'q' },
+    ]);
+  });
+
   it('abort mid-reply: stopped status, the partial reply is kept, then a stopped status', async () => {
     // Aborting BEFORE the first chunk makes the outcome deterministic: the
     // generator's first `sleep` rejects, so nothing was delivered and nothing

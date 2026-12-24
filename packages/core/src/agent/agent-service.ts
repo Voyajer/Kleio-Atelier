@@ -348,6 +348,18 @@ const DEFAULT_CONFIG: ConnectionConfig = {
 };
 
 /**
+ * Fix pass item 3: the BUILT-IN default agent prompt, the character layer of
+ * the two-layer system prompt. It is a constant, NOT a Settings field: no
+ * configuration, no UI, no storage. It moves into the Kleio character card in
+ * stage 5 (docs/decisions/028 amendment).
+ *
+ * It is the layer that names the agent — the global prompt (Settings) is the
+ * bottom layer for every agent and never names the agent, so this constant
+ * carries the agent's identity, appended after the global layer.
+ */
+export const DEFAULT_AGENT_SYSTEM_PROMPT = "You are Kleio, the user's main assistant.";
+
+/**
  * Fix pass item 2: the global prompt layer for a chat, in ONE place, so the
  * next item (two-layer prompts) can insert a second layer right after it.
  *
@@ -366,6 +378,28 @@ function globalSystemPromptFor(config: ConnectionConfig): string | undefined {
   if (config.systemPrompt === undefined) return DEFAULT_SYSTEM_PROMPT;
   if (config.systemPrompt.length === 0) return undefined;
   return config.systemPrompt;
+}
+
+/**
+ * Fix pass item 3: the ordered system prompt layers for a request, in ONE
+ * place (decision 028's amendment). The order on the wire is:
+ *
+ * 1. the GLOBAL prompt (Settings), when present — the bottom layer, for every
+ *    agent; it NEVER names the agent;
+ * 2. the BUILT-IN AGENT prompt ({@link DEFAULT_AGENT_SYSTEM_PROMPT}) — the
+ *    character layer, immediately after the global one; always sent.
+ *
+ * So a saved-empty global (item 2 semantics: no global layer) still leaves the
+ * agent layer as the first — and only — system message. Tools ride in the
+ * request's `tools` field, unchanged; memory/summaries and the conversation
+ * follow the layers (DESIGN.md "Prompts and models").
+ */
+export function systemPromptLayersFor(config: ConnectionConfig): string[] {
+  const layers: string[] = [];
+  const global = globalSystemPromptFor(config);
+  if (global !== undefined) layers.push(global);
+  layers.push(DEFAULT_AGENT_SYSTEM_PROMPT);
+  return layers;
 }
 
 /**
@@ -1230,14 +1264,12 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       turnId,
       model: config.model,
       ...(config.temperature !== undefined ? { temperature: config.temperature } : {}),
-      // Fix pass item 2: the global prompt layer (see `globalSystemPromptFor`).
-      // Sent as the first message of every request, before anything else, so
-      // prefix caching works. Character prompts (the next item) add on top;
-      // subagents inherit this. Never-saved sends the default; saved empty
-      // sends no layer; saved non-empty is sent verbatim.
-      ...(globalSystemPromptFor(config) !== undefined
-        ? { instructions: globalSystemPromptFor(config) }
-        : {}),
+      // Fix pass item 3: the two-layer system prompt (see
+      // `systemPromptLayersFor`) — the global layer (Settings, when present)
+      // FIRST, then the built-in agent layer. Sent as the first messages of
+      // every request, before the conversation, so prefix caching works.
+      // Character cards (stage 5) add on top; subagents inherit this.
+      systemLayers: systemPromptLayersFor(config),
       messageId,
       // The chat's ONE sink, not a fresh emitter: the turn's events and the
       // service's events share a single per-chat counter (item 7).

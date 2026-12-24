@@ -58,3 +58,44 @@ When subagents are implemented (later stage), they will inherit the global syste
 - Subagents (later) will inherit the global prompt, so the user's global instructions apply everywhere.
 - The `instructions` parameter in `RunTurnOptions` is still the mechanism for character cards, but the global prompt is unshifted before it, so the final order is: global, character, user.
 - Tests will verify that the first message is the global prompt, that an empty prompt sends no system message, and that history and approvals are unaffected.
+
+## Amendment (fix pass item 2, 2026-12-24): the empty-prompt rule is superseded
+
+The "empty sends nothing" rule from Decision (a) and the Consequences above is
+superseded by explicit user order (fix pass item 2). The three-way semantics of
+the persisted `systemPrompt` setting are now:
+
+- never saved (`systemPrompt` absent) → the built-in DEFAULT text
+  (`DEFAULT_SYSTEM_PROMPT` in `packages/protocol/src/connection.ts`) is sent;
+- saved empty (`systemPrompt` === '') → NO global/system layer is sent;
+- saved non-empty → the saved value, verbatim.
+
+The default-when-never-saved text lives in the protocol so the settings form
+(ui) and the core share the same string character-for-character.
+
+## Amendment (fix pass item 3, 2026-12-24): the two-layer system prompt
+
+A built-in default AGENT prompt now sits in the request as the character layer,
+immediately AFTER the global prompt:
+
+- The constant is `DEFAULT_AGENT_SYSTEM_PROMPT`
+  (`packages/core/src/agent/agent-service.ts`), exported from core. Its value is
+  exactly `You are Kleio, the user's main assistant.`
+- It is NOT user-configurable: no Settings field, no UI, no storage. It moves
+  into the Kleio character card in stage 5.
+- The GLOBAL prompt (Settings) remains the bottom layer for every agent and
+  NEVER names the agent; the built-in default text does not name it either.
+  Nothing in the code path injects an agent name into the global layer — the
+  agent name lives only in the agent layer.
+- Request order (decision 028's original ordering, now concrete): messages[0]
+  is the global prompt (when present), messages[1] is the agent prompt, then
+  the conversation. Tools are advertised in the request's `tools` field, as
+  before — the two system layers precede the conversation messages and the
+  tools field sits alongside.
+- Layering lives in ONE place: `systemPromptLayersFor(config)` in
+  `packages/core/src/agent/agent-service.ts` returns the ordered list
+  `[global?] then [agent]`; `runTurn`'s `systemLayers` option unshifts them in
+  order. Saved-empty global semantics (item 2) are preserved: when the user
+  saved an empty prompt there is no global layer, and the agent layer is sent
+  as the first — and only — system layer.
+- Subagents (later) inherit both layers, like the global prompt.
