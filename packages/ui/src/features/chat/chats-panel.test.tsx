@@ -214,6 +214,34 @@ describe('ChatsPanel (stage 3a item 5, decision 034)', () => {
     expect(onTrash).toHaveBeenCalledWith('chat-1', true);
   });
 
+  it('a menu-item click still runs the action when a document capture listener is present (stage 3a item 10 regression)', () => {
+    // The real browser dispatched a click that BOTH the document capture-phase
+    // close listener and the menu item's React onClick saw. The old close
+    // listener fired on EVERY click, scheduling a competing unmount re-render
+    // in the capture phase; React then skipped the item's onClick during the
+    // bubble dispatch, so Archive/Pin/Trash never ran (jsdom's fireEvent
+    // masked it). The fix: the close listener ignores clicks inside the menu.
+    // This test mounts the panel, adds a capture listener of its own (mimic
+    // the document-level one the component installs) and asserts the item
+    // handler STILL runs — i.e. the component's own close listener no longer
+    // races the item's action.
+    const onArchive = vi.fn();
+    renderPanel([chatInfo({ id: 'chat-1', title: 'Alpha' })], { onArchive });
+    fireEvent.click(screen.getByLabelText('Actions for Alpha'));
+    const item = screen.getByRole('menuitem', { name: 'Archive' });
+    // A second capture-phase listener on document, added AFTER the component's,
+    // sees the same click the real browser's listener saw.
+    const seen: string[] = [];
+    const spy = (): void => {
+      seen.push('capture');
+    };
+    document.addEventListener('click', spy, true);
+    fireEvent.click(item);
+    document.removeEventListener('click', spy, true);
+    expect(seen).toEqual(['capture']);
+    expect(onArchive).toHaveBeenCalledWith('chat-1', true);
+  });
+
   it('the context menu offers "Regenerate title" for an active chat (stage 3a item 6)', () => {
     const onRegenerateTitle = vi.fn();
     renderPanel([chatInfo({ id: 'chat-1', title: 'Alpha' })], { onRegenerateTitle });
@@ -248,11 +276,14 @@ describe('ChatsPanel (stage 3a item 5, decision 034)', () => {
     fireEvent.click(screen.getByLabelText('Actions for Doomed'));
     fireEvent.click(screen.getByRole('menuitem', { name: 'Restore' }));
     expect(onTrash).toHaveBeenCalledWith('chat-3', false);
-    // Two-step delete: first click arms, second deletes.
+    // Two-step delete: the FIRST click arms the confirm. With the stage 3a
+    // item 10 fix the menu STAYS OPEN after the arm click (the close listener
+    // ignores in-menu clicks and the arm handler does not close the menu), so
+    // the armed item is reachable without re-opening — the second click on
+    // the SAME item deletes.
     fireEvent.click(screen.getByLabelText('Actions for Doomed'));
     fireEvent.click(screen.getByRole('menuitem', { name: 'Delete forever' }));
     expect(onDelete).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByLabelText('Actions for Doomed'));
     const armed = screen.getByRole('menuitem', { name: 'Delete forever?' });
     expect(armed).toBeDefined();
     fireEvent.click(armed);

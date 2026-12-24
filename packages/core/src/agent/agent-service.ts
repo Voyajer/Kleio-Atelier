@@ -1239,6 +1239,17 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     } else {
       failedTurns.delete(chatId);
     }
+    // Stage 3a item 5 (decision 034): the turn's first append may have created
+    // the chat's row LAZILY (a chat that never wrote has no row), and the
+    // running/unread badges just changed. The panel only repaints on a
+    // `chats-changed` event, so announce the activity — otherwise a fresh
+    // chat's row never appears until the next command. Best-effort: a store
+    // failure here must never break the turn's result.
+    try {
+      emitChatsChanged(chatId, 'activity');
+    } catch {
+      /* the list is a view; the turn's result is the truth */
+    }
     // Stage 3a item 6: the title flow runs AFTER the turn finished (never
     // during streaming — one GPU serves everything) and only for a successful
     // turn. It never blocks the result: the title is a background concern.

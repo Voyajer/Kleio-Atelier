@@ -2954,6 +2954,25 @@ describe('ChatStore chat management (stage 3a item 5, decision 034)', () => {
     expect(command?.title).toBe('Typed title');
   });
 
+  it('createChat SWITCHES the store to the new chat (stage 3a item 10 bug fix)', async () => {
+    const { store, commandsSent } = setup();
+    await store.createChat('chat-2', 'chat-1', 'Typed title');
+    // The next message must go to the NEW chat — the created chat is the
+    // caller's intent, and without the switch the new chat never receives a
+    // message (its row stays lazy and never appears in the panel).
+    await store.send('hello in the new chat');
+    const sendCommand = commandsSent.find((command) => command?.type === 'send-message');
+    expect(sendCommand?.chatId).toBe('chat-2');
+  });
+
+  it('a FAILED createChat does not switch the store (the old chat stays)', async () => {
+    const { store, commandsSent } = setup({ failCommands: true });
+    await store.createChat('chat-2', 'chat-1', 'Typed title');
+    await store.send('hello');
+    const sendCommand = commandsSent.find((command) => command?.type === 'send-message');
+    expect(sendCommand?.chatId).toBe('chat-1');
+  });
+
   it('openChat sends open-chat with the target as the base chatId', async () => {
     const { store, commandsSent } = setup();
     await store.openChat('chat-9');
@@ -2962,6 +2981,16 @@ describe('ChatStore chat management (stage 3a item 5, decision 034)', () => {
     expect(command?.type).toBe('open-chat');
     expect(command?.chatId).toBe('chat-9');
     expect(command?.agentId).toBe('main');
+  });
+
+  it('openChat SWITCHES the store to the opened chat (stage 3a item 10 bug fix)', async () => {
+    const { store, commandsSent } = setup();
+    await store.openChat('chat-9');
+    // The next message must go to the OPENED chat — the store's anchor is the
+    // chat the user is looking at (same bug createChat had, same fix).
+    await store.send('hello in the opened chat');
+    const sendCommand = commandsSent.find((command) => command?.type === 'send-message');
+    expect(sendCommand?.chatId).toBe('chat-9');
   });
 
   it('renameChat sends rename-chat with the title and the target chatId', async () => {

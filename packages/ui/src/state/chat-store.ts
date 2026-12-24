@@ -2005,6 +2005,15 @@ export class ChatStore {
     });
     if (!result.ok) {
       this.recordFailure(result);
+      return result;
+    }
+    // Stage 3a item 10 (bug fix): creating a chat SWITCHES to it. The core
+    // allocates the id and writes nothing (lazy), but the caller's intent is
+    // unambiguous — a chat was just created, and the next message belongs to
+    // it. Without this the store keeps sending to the OLD chatId and the new
+    // chat never receives a message (the row stays lazy and never appears).
+    if (result.ok && 'chatId' in result && typeof result.chatId === 'string') {
+      this.chatId = result.chatId;
     }
     return result;
   }
@@ -2025,7 +2034,14 @@ export class ChatStore {
     });
     if (!result.ok) {
       this.recordFailure(result);
+      return result;
     }
+    // Stage 3a item 10 (bug fix): opening a chat SWITCHES the store's anchor
+    // to it. The caller (App.openChat) sets the visible chat, but the store's
+    // own `chatId` anchors every subsequent command — without this the next
+    // message, stop, approval answer and terminal command would still go to
+    // the OLD chat (the same bug createChat had, the same fix).
+    this.chatId = chatId;
     return result;
   }
 

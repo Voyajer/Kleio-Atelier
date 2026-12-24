@@ -1299,6 +1299,22 @@ describe('db-backed state: chat management (stage 3a item 5, decision 034)', () 
     expect(changed.chats.map((chat) => chat.id)).toContain('chat-1');
     db.close();
   });
+
+  it('a finished turn emits chats-changed so the lazily created row appears (stage 3a item 10 bug fix)', async () => {
+    const { db } = openDb();
+    const h = harness({ db });
+    // A chat that never wrote has NO row (lazy). The turn's first append
+    // creates it; the turn-end announcement is what the panel repaints on.
+    await turn(h, 'chat-lazy', 'hello');
+    const changed = h.events.find(
+      (event) => event.type === 'chats-changed' && event.reason === 'activity',
+    );
+    expect(changed).toBeDefined();
+    if (changed?.type !== 'chats-changed') throw new Error('unreachable');
+    expect(changed.changedChatId).toBe('chat-lazy');
+    expect(changed.chats.map((chat) => chat.id)).toContain('chat-lazy');
+    db.close();
+  });
   it('the unread badge counts assistant replies after the chat was last opened', async () => {
     const { db } = openDb();
     const h = harness({ db });

@@ -199,7 +199,15 @@ export type Scenario =
   | 'term-failed-start'
   | 'term-implicit-run'
   | 'term-justification'
-  | 'term-read-no-ask';
+  | 'term-read-no-ask'
+  // Stage 3a item 10: the title-flow check. The request's FIRST message
+  // carries the title system prompt ('You name chats.'), so the server can
+  // tell a title call from a chat call by shape alone.
+  | 'title'
+  // Stage 3a item 10: a plain text reply for every request — the turn
+  // completes with NO tool call, so the checks that only need a completed
+  // turn run with the dev gate closed (the production shape).
+  | 'plain';
 
 /** The knobs, all settable from the command line or the environment. */
 interface Options {
@@ -238,6 +246,19 @@ interface Options {
    * spawn throws and the manager's item-6 refusal path is the one under test.
    */
   badCwd: string;
+  /**
+   * The title answer the `title` scenario streams when the app sends a
+   * title-shaped request (stage 3a item 10). The app's title flow stores
+   * whatever text arrives, so the check asserts on this exact string.
+   */
+  titleAnswer: string;
+  /**
+   * Stage 3a item 10: stream the chat-shaped reply of the `title` scenario
+   * SLOWLY (many small frames at the chunk delay) instead of the short
+   * follow-up, so a real-window check can kill the app mid-stream. Title
+   * calls are unaffected — they stay the one-frame answer.
+   */
+  slow: boolean;
 }
 
 /** The routes this mode answers, as bare path suffixes. */
@@ -340,6 +361,8 @@ const SCENARIOS: Scenario[] = [
   'term-implicit-run',
   'term-justification',
   'term-read-no-ask',
+  'title',
+  'plain',
 ];
 const ROUTE_MODES: RouteMode[] = ['both', 'v1', 'root'];
 
@@ -414,6 +437,8 @@ function parseOptions(argv: string[]): Options {
       flag(argv, '--justification', 'KLEIO_E2E_TOOLS_JUSTIFICATION') ??
       'I need to check what is in this folder before changing anything.',
     badCwd: flag(argv, '--bad-cwd', 'KLEIO_E2E_TOOLS_BAD_CWD') ?? '/nonexistent-kleio-e2e-cwd',
+    titleAnswer: flag(argv, '--title-answer', 'KLEIO_E2E_TOOLS_TITLE_ANSWER') ?? 'Kleio Fake Title',
+    slow: argv.includes('--slow') || process.env.KLEIO_E2E_TOOLS_SLOW === '1',
   };
 }
 
@@ -546,6 +571,55 @@ function buildToolFollowUpFrames(lead: string): string[] {
       model: MODELS[0],
       choices: [],
       usage: { prompt_tokens: 30, completion_tokens: 12 },
+    })}`,
+  );
+  frames.push('data: [DONE]');
+  return frames;
+}
+
+/**
+ * The frames of the title flow's answer (stage 3a item 10): the configured
+ * title text in one content delta, then `finish_reason: 'stop'`, a usage
+ * chunk and `[DONE]` — the same wire shape as the other text replies, so
+ * the core's title reader (`readTitleText`) sees exactly one text chunk.
+ */
+function buildTitleAnswerFrames(title: string): string[] {
+  const frames: string[] = [
+    frame({ role: 'assistant', content: null }),
+    frame({ content: title }),
+    frame({}, 'stop'),
+  ];
+  frames.push(
+    `data: ${JSON.stringify({
+      id: 'chatcmpl-e2e-tools',
+      object: 'chat.completion.chunk',
+      model: MODELS[0],
+      choices: [],
+      usage: { prompt_tokens: 20, completion_tokens: 4 },
+    })}`,
+  );
+  frames.push('data: [DONE]');
+  return frames;
+}
+
+/**
+ * The frames of a SLOW text reply (stage 3a item 10): many one-word content
+ * frames so a real-window check can kill the app mid-stream and still see a
+ * partial reply on screen. Same wire shape as `buildFollowUpFrames`.
+ */
+function buildSlowFollowUpFrames(): string[] {
+  const frames: string[] = [frame({ role: 'assistant', content: null })];
+  for (let index = 1; index <= 40; index += 1) {
+    frames.push(frame({ content: `word${index} ` }));
+  }
+  frames.push(frame({}, 'stop'));
+  frames.push(
+    `data: ${JSON.stringify({
+      id: 'chatcmpl-e2e-tools',
+      object: 'chat.completion.chunk',
+      model: MODELS[0],
+      choices: [],
+      usage: { prompt_tokens: 30, completion_tokens: 40 },
     })}`,
   );
   frames.push('data: [DONE]');
@@ -780,6 +854,24 @@ function describeAdvertisedTools(raw: string): string[] {
     return [];
   }
   return (body.tools ?? []).map((tool) => tool.function?.name ?? '?');
+}
+
+/**
+ * Stage 3a item 10: is this request a TITLE call? The app's title flow
+ * (`packages/core/src/agent/titles.ts`) sends a two-message request whose
+ * FIRST message is the system prompt starting with 'You name chats.' — a
+ * shape no chat turn ever has, so the request itself carries the answer
+ * (decision 035(e): the fake model routes utility calls by request shape).
+ */
+function isTitleRequest(raw: string): boolean {
+  let body: { messages?: WireMessage[] };
+  try {
+    body = JSON.parse(raw) as { messages?: WireMessage[] };
+  } catch {
+    return false;
+  }
+  const first = body.messages?.[0];
+  return first?.role === 'system' && (first.content ?? '').startsWith('You name chats.');
 }
 
 function inspectHistory(raw: string): {
@@ -1556,6 +1648,8 @@ export function createFakeToolsServer(options: Options) {
   // not make. History-based detection is stateless, so every run behaves the
   // same whether it is the first or the tenth.
   let chatRequests = 0;
+  // Stage 3a item 10: unique echo call ids per fresh turn under `title`.
+  let echoCallSequence = 1;
 
   return createServer((request, response) => {
     const url = request.url ?? '/';
@@ -1701,12 +1795,62 @@ export function createFakeToolsServer(options: Options) {
             return;
           }
 
-          // A FRESH turn: stream the echo tool call.
+          // Stage 3a item 10: the `title` scenario answers a TITLE-shaped
+          // request (system 'You name chats.') with the configured answer,
+          // so the real-window run can prove the title flow end to end. A
+          // chat-shaped request under this scenario behaves exactly like the
+          // approve scenario (the turn must complete for the flow to run).
+          if (isTitleRequest(raw)) {
+            log(
+              `chat request #${chatRequests}: title call answered with ${JSON.stringify(options.titleAnswer)}`,
+            );
+            const outcome = await streamFrames(
+              response,
+              buildTitleAnswerFrames(options.titleAnswer),
+              options.delayMs,
+            );
+            log(
+              `title stream finished: sent=${outcome.sent} disconnected=${String(outcome.disconnected)}`,
+            );
+            return;
+          }
+
+          // Stage 3a item 10: the `plain` scenario answers EVERY request
+          // with a short text reply — no tool call at all. The turn
+          // completes on the first model call, so a check that only needs a
+          // completed turn (chat rows, search hits, titles) runs with the
+          // dev gate closed, exactly as production behaves.
+          if (options.scenario === 'plain') {
+            const outcome = await streamFrames(
+              response,
+              buildToolFollowUpFrames('Plain reply. '),
+              options.delayMs,
+            );
+            log(
+              `plain stream finished: sent=${outcome.sent} disconnected=${String(outcome.disconnected)}`,
+            );
+            return;
+          }
+
+          // A FRESH turn: stream the echo tool call. Under the `title`
+          // scenario (stage 3a item 10) the call id is UNIQUE per fresh turn
+          // (call-e2e-echo-1, -2, -3, ...): a restart-recovery check kills the
+          // app mid-approval, so a SECOND fresh turn's orphaned call must NOT
+          // share an id with the FIRST turn's answered call — otherwise the
+          // stored history would carry the same call id twice and recovery's
+          // answered-call match (packages/core/src/store/recovery.ts
+          // orphanedCalls) would treat the orphan as answered. The first fresh
+          // turn keeps the original id so existing pinned tests still pass.
           if (freshTurn && options.scenario !== 'stop') {
+            const callId =
+              options.scenario === 'title'
+                ? `call-e2e-echo-${echoCallSequence}`
+                : 'call-e2e-echo-1';
+            if (options.scenario === 'title') echoCallSequence += 1;
             const argsPayload = JSON.stringify({ text: options.echoText });
             const outcome = await streamFrames(
               response,
-              buildToolCallFrames('call-e2e-echo-1', argsPayload),
+              buildToolCallFrames(callId, argsPayload),
               options.delayMs,
             );
             log(
@@ -1730,11 +1874,14 @@ export function createFakeToolsServer(options: Options) {
 
           // A LATER request: the loop came back with the tool result (or the
           // refusal). Answer with a short text reply so the turn can finish.
-          const outcome = await streamFrames(
-            response,
-            buildFollowUpFrames(options.echoText, sawRefusal),
-            options.delayMs,
-          );
+          // Under the `title` scenario with --slow, the chat-shaped reply is
+          // the SLOW one (many frames) so a real-window check can kill the app
+          // mid-stream (stage 3a item 10).
+          const frames =
+            options.scenario === 'title' && options.slow
+              ? buildSlowFollowUpFrames()
+              : buildFollowUpFrames(options.echoText, sawRefusal);
+          const outcome = await streamFrames(response, frames, options.delayMs);
           log(
             `follow-up stream finished: sent=${outcome.sent} disconnected=${String(outcome.disconnected)}`,
           );

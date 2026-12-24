@@ -77,14 +77,32 @@ export function ChatsPanel({
   const [includeArchived, setIncludeArchived] = useState(false);
   const [searched, setSearched] = useState(false);
 
-  // Close the context menu on a click anywhere else.
+  // Close the context menu on a click anywhere ELSE.
+  //
+  // Stage 3a item 10 bug fix: the listener must NOT close the menu when the
+  // click lands inside it. Closing on a menu-item click scheduled a competing
+  // re-render (the menu unmounting) in the SAME click's capture phase; React
+  // then skipped the item's own onClick during the bubble dispatch, so Archive
+  // / Pin / Trash never ran in the real browser (jsdom's fireEvent masked it —
+  // no competing update flushed mid-dispatch there). The item handlers already
+  // close the menu themselves after their action, so ignoring in-menu clicks
+  // keeps every flow working: item click -> action -> item closes the menu;
+  // outside click -> document closes the menu.
   useEffect(() => {
     if (menuFor === undefined) return undefined;
-    const close = (): void => setMenuFor(undefined);
-    // Capture phase so the menu's own buttons (which stopPropagation on the
-    // bubble phase) still let the document close the menu — the arm-then-
-    // confirm flow in the trash section re-opens the menu on the SECOND click,
-    // which only works if the first click did not close it before the handler.
+    const close = (event: MouseEvent): void => {
+      const target = event.target;
+      if (target instanceof Element) {
+        // Clicks on the menu button itself TOGGLE the menu (the row handler
+        // does that), so the close listener must not fight it: skip the
+        // button and anything inside this chat's menu (data-chat-id).
+        const insideMenu = target.closest(
+          `.chat-context-menu[data-chat-id=${JSON.stringify(menuFor)}]`,
+        );
+        if (target.closest('.chat-menu-button') !== null || insideMenu !== null) return;
+      }
+      setMenuFor(undefined);
+    };
     document.addEventListener('click', close, true);
     return () => document.removeEventListener('click', close, true);
   }, [menuFor]);
@@ -187,7 +205,7 @@ export function ChatsPanel({
           </button>
         </button>
         {menuFor === chat.id && (
-          <div className="chat-context-menu" role="menu">
+          <div className="chat-context-menu" role="menu" data-chat-id={chat.id}>
             <button
               type="button"
               role="menuitem"

@@ -33,6 +33,7 @@ function options(overrides: Partial<Options> = {}): Options {
     denyCommand: 'echo deny-me',
     justification: 'I need to check what is in this folder before changing anything.',
     badCwd: '/nonexistent-kleio-e2e-cwd',
+    titleAnswer: 'Kleio Fake Title',
     ...overrides,
   };
 }
@@ -1781,5 +1782,115 @@ describe('the stage 2d scenarios (rules)', () => {
       expect(known).toContain(name);
     }
     expect(known).not.toContain('always-rule');
+  });
+});
+
+describe('the plain scenario (stage 3a item 10)', () => {
+  it('a chat-shaped request gets a plain text reply — no tool call', async () => {
+    const baseUrl = await start({ scenario: 'plain' });
+    const payloads = await ssePayloads(baseUrl, {
+      messages: [
+        { role: 'system', content: 'You are Kleio, a coding agent.' },
+        { role: 'user', content: 'hello' },
+      ],
+    });
+    expect(payloads.some((payload) => payload.includes('tool_calls'))).toBe(false);
+    const text = jsonPayloads(payloads)
+      .flatMap((chunk) => {
+        const choices = (chunk.choices ?? []) as Array<{ delta?: { content?: string } }>;
+        return choices.map((choice) => choice.delta?.content ?? '');
+      })
+      .join('');
+    expect(text).toContain('Plain reply. ');
+  });
+});
+
+describe('the title scenario (stage 3a item 10)', () => {
+  /** One request body the shape the app's title flow sends (titles.ts). */
+  function titleBody(text = 'hello there'): Record<string, unknown> {
+    return {
+      messages: [
+        {
+          role: 'system',
+          content:
+            'You name chats. From the first user message, write a short title: at most 6 words, no quotes, no trailing punctuation. If the message gives nothing nameable, reply with exactly NONE.',
+        },
+        { role: 'user', content: text },
+      ],
+    };
+  }
+
+  it('a title-shaped request is answered with the configured title answer', async () => {
+    const baseUrl = await start({ scenario: 'title', titleAnswer: 'Zebra Nights' });
+    const payloads = await ssePayloads(baseUrl, titleBody());
+    const text = jsonPayloads(payloads)
+      .flatMap((chunk) => {
+        const choices = (chunk.choices ?? []) as Array<{ delta?: { content?: string } }>;
+        return choices.map((choice) => choice.delta?.content ?? '');
+      })
+      .join('');
+    // The whole streamed text is exactly the configured answer (one delta).
+    expect(text).toBe('Zebra Nights');
+  });
+
+  it('a chat-shaped request is NOT answered as a title (the turn still completes)', async () => {
+    const baseUrl = await start({ scenario: 'title' });
+    // A chat turn: the global system prompt first, then the user message.
+    const payloads = await ssePayloads(baseUrl, {
+      messages: [
+        { role: 'system', content: 'You are Kleio, a coding agent.' },
+        { role: 'user', content: 'hello' },
+      ],
+    });
+    // The approve shape: a fresh turn streams the echo tool call, not a title.
+    expect(
+      payloads.some((payload) => payload.startsWith('{') && payload.includes('tool_calls')),
+    ).toBe(true);
+  });
+
+  it('a SECOND fresh turn under `title` asks a UNIQUE call id (stage 3a item 10)', async () => {
+    // The restart-recovery check kills the app mid-approval on a second fresh
+    // turn: the stored history must NOT carry the same call id twice, or
+    // recovery would treat the orphan as answered by the first turn.
+    const baseUrl = await start({ scenario: 'title' });
+    const first = await ssePayloads(baseUrl, {
+      messages: [
+        { role: 'system', content: 'You are Kleio, a coding agent.' },
+        { role: 'user', content: 'first turn' },
+      ],
+    });
+    const second = await ssePayloads(baseUrl, {
+      messages: [
+        { role: 'system', content: 'You are Kleio, a coding agent.' },
+        { role: 'user', content: 'first turn' },
+        {
+          role: 'assistant',
+          content: null,
+          tool_calls: [
+            {
+              id: 'call-e2e-echo-1',
+              type: 'function',
+              function: { name: 'echo', arguments: '{}' },
+            },
+          ],
+        },
+        { role: 'tool', tool_call_id: 'call-e2e-echo-1', name: 'echo', content: 'ok' },
+        { role: 'user', content: 'second turn' },
+      ],
+    });
+    const idOf = (payloads: string[]): string | undefined => {
+      const ids = jsonPayloads(payloads)
+        .flatMap((chunk) => {
+          const choices = (chunk.choices ?? []) as Array<{
+            delta?: { tool_calls?: Array<{ id?: string }> };
+          }>;
+          return choices.flatMap((choice) => choice.delta?.tool_calls ?? []);
+        })
+        .map((call) => call.id)
+        .filter((id) => id !== undefined);
+      return ids[0];
+    };
+    expect(idOf(first)).toBe('call-e2e-echo-1');
+    expect(idOf(second)).toBe('call-e2e-echo-2');
   });
 });
