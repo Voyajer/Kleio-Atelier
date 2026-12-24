@@ -1,0 +1,188 @@
+/**
+ * Stage 3b item 9: Slash commands framework.
+ *
+ * Per DESIGN.md section 3 and STAGE-3.md part 3b:
+ * - Slash commands handled by core, not sent to the model
+ * - Framework (typed `/` shows matching commands) plus:
+ *   - `/help` - show available commands
+ *   - `/title <text>` - sets a typed title
+ *   - `/model` - show or switch the chat's model
+ *   - `/context` - usage from the server's last report and the context size
+ * - Other planned commands (`/recap`, `/compact`, `/agents`, `/add`, `/remove`,
+ *   `/tasks`, `/timers`) answer "not available yet" with the stage they arrive in
+ * - Anything starting with `/` that is not a known command is sent as normal text
+ *   only after a one-line confirmation
+ */
+
+export interface SlashCommand {
+  /** The command name (without the leading slash). */
+  name: string;
+  /** Short description shown in the autocomplete. */
+  description: string;
+  /** The stage this command will be implemented in (for "not available yet" messages). */
+  stage: string;
+  /** Whether this command is implemented. */
+  implemented: boolean;
+  /** Handler for implemented commands. Returns a response string or undefined to send to model. */
+  handler?: (args: string) => string | undefined;
+}
+
+/**
+ * The registry of slash commands.
+ * Implemented commands have handlers; unimplemented ones return "not available yet".
+ */
+export const slashCommands: SlashCommand[] = [
+  {
+    name: 'help',
+    description: 'Show available commands',
+    stage: '3b',
+    implemented: true,
+    handler: () => {
+      const implemented = slashCommands.filter((c) => c.implemented);
+      const unimplemented = slashCommands.filter((c) => !c.implemented);
+      
+      let response = 'Available commands:\n\n';
+      response += 'Implemented:\n';
+      for (const cmd of implemented) {
+        response += `  /${cmd.name} - ${cmd.description}\n`;
+      }
+      
+      if (unimplemented.length > 0) {
+        response += '\nNot available yet:\n';
+        for (const cmd of unimplemented) {
+          response += `  /${cmd.name} - ${cmd.description} (coming in stage ${cmd.stage})\n`;
+        }
+      }
+      
+      return response;
+    },
+  },
+  {
+    name: 'title',
+    description: 'Set a typed title for the chat',
+    stage: '3b',
+    implemented: true,
+    handler: (args: string) => {
+      const title = args.trim();
+      if (title.length === 0) {
+        return 'Usage: /title <text>';
+      }
+      // Return a special marker that the agent-service will interpret
+      return `__SET_TITLE__:${title}`;
+    },
+  },
+  {
+    name: 'model',
+    description: 'Show or switch the chat model',
+    stage: '3b',
+    implemented: true,
+    handler: (args: string) => {
+      const modelName = args.trim();
+      if (modelName.length === 0) {
+        return 'Usage: /model <model-name> (or /model with no args to show current)';
+      }
+      // Return a special marker that the agent-service will interpret
+      return `__SET_MODEL__:${modelName}`;
+    },
+  },
+  {
+    name: 'context',
+    description: 'Show context usage and size',
+    stage: '3b',
+    implemented: true,
+    handler: () => {
+      // This will be handled by agent-service with actual usage data
+      return '__SHOW_CONTEXT__';
+    },
+  },
+  {
+    name: 'recap',
+    description: 'Summarize the conversation so far',
+    stage: '4',
+    implemented: false,
+  },
+  {
+    name: 'compact',
+    description: 'Compact the conversation context',
+    stage: '4',
+    implemented: false,
+  },
+  {
+    name: 'agents',
+    description: 'List or manage agents',
+    stage: '5',
+    implemented: false,
+  },
+  {
+    name: 'add',
+    description: 'Add an agent to the chat',
+    stage: '5',
+    implemented: false,
+  },
+  {
+    name: 'remove',
+    description: 'Remove an agent from the chat',
+    stage: '5',
+    implemented: false,
+  },
+  {
+    name: 'tasks',
+    description: 'Show or manage tasks',
+    stage: '3e',
+    implemented: false,
+  },
+  {
+    name: 'timers',
+    description: 'Show or manage timers',
+    stage: '3e',
+    implemented: false,
+  },
+];
+
+/**
+ * Parse a slash command from text.
+ * Returns the command name and arguments, or null if not a slash command.
+ */
+export function parseSlashCommand(text: string): { name: string; args: string } | null {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith('/')) {
+    return null;
+  }
+  
+  const spaceIndex = trimmed.indexOf(' ');
+  if (spaceIndex === -1) {
+    return { name: trimmed.slice(1), args: '' };
+  }
+  
+  return {
+    name: trimmed.slice(1, spaceIndex),
+    args: trimmed.slice(spaceIndex + 1),
+  };
+}
+
+/**
+ * Find a slash command by name.
+ */
+export function findSlashCommand(name: string): SlashCommand | undefined {
+  return slashCommands.find((c) => c.name === name);
+}
+
+/**
+ * Get matching commands for autocomplete (typed `/` shows matching commands).
+ */
+export function getMatchingCommands(prefix: string): SlashCommand[] {
+  const lower = prefix.toLowerCase();
+  return slashCommands.filter((c) => c.name.toLowerCase().startsWith(lower));
+}
+
+/**
+ * Check if text is a slash command that needs confirmation.
+ * Returns true if the text starts with `/` but is not a known command.
+ */
+export function needsConfirmation(text: string): boolean {
+  const parsed = parseSlashCommand(text);
+  if (parsed === null) {
+    return false;
+  }
+  return findSlashCommand(parsed.name) === undefined;
+}
