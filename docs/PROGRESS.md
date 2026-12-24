@@ -1,11 +1,10 @@
 # Progress log
 
-Stages 1, 1.5, 1.6, 2a, 2b, 2c and 2d are complete (2d finished its fix pass: commits `40d49ef` → `2ab3af6`,
-plus the doctor CLI follow-up of 2026-12-22; the only remaining 2d item is the real-Studio e2e, pending:
-user runs it by hand). The 2d stage report is `docs/STAGE-2D-REPORT.md` (updated in place for the fix pass
-and the follow-up). Keep this file updated after every working step so work can resume after a context
-condense. Rule reminder: read `AGENTS.md`, `docs/DESIGN.md`, the current `docs/STAGE-2.md` part and this
-file before continuing.
+Stages 1, 1.5, 1.6, 2a–2h are complete (the last: the 2h fix pass of 2026-12-22), and stage 3a (storage
+and chat management) is COMPLETE as of 2026-12-24 (commits `3964c44` → `741eada`; report
+`docs/STAGE-3A-REPORT.md`). Parts 3b, 3c and 3d of stage 3 are NOT started. Keep this file updated
+after every working step so work can resume after a context condense. Rule reminder: read `AGENTS.md`,
+`docs/DESIGN.md`, the current `docs/STAGE-3.md` part and this file before continuing.
 
 ## Remote
 
@@ -3120,6 +3119,66 @@ None. Stage 2e fix pass is complete.
 3. The real-Studio end-to-end is user-run by hand.
 
 **Full reports:** `docs/STAGE-2G-REPORT.md` (the 16-item record), `docs/STAGE-2F-REPORT.md` (the items 6–14 fix pass)
+
+## Stage 3a: storage and chat management (2026-12-23 → 2026-12-24)
+
+**Status:** COMPLETE. All 11 items implemented, tested, committed and verified. The 6-check real-window suite passes end to end (exit 0, screenshots + server logs in `/tmp/kleio-3a-shots/`). `pnpm check`: typecheck clean, lint 0 errors (38 warnings, 234 infos — all pre-existing), **1564 tests in 64 files pass**.
+
+**Commits:** `3964c44` → `741eada` (11 commits: the 10 item commits + the report)
+
+### The 11 items
+
+1. **Database seam, schema and migrations** (`3964c44`, decision 030): `node:sqlite` + FTS5 verified in the ELECTRON runtime first (sqlite 3.54.1); the injected `Database` interface (no Node types in core), versioned forward-only migrations with `PRAGMA user_version` + `schema_meta`, backup-before-migrate, refuse-newer; UUIDv7 ids; typed message parts; the real `node:sqlite` host binding (WAL + foreign keys). 9 migration + 9 real-sqlite tests against temp files.
+
+2. **Typed parts; the database is the history** (`f3f33bd`, decision 031): `chat-history.ts` implements the existing `History` interface over `messages` (run-turn unchanged); `snapshot()` reconstructs the exact wire message from typed parts (lossless round-trip pinned); every step is its own assistant message (the 2e anchoring workaround is gone); the approval-note marked message stores and hydrates as a note; the preserve-reasoning setting (default off) decides whether stored reasoning goes back to the model. Tests read the STORED history for a plain turn, a multi-step tool turn, a denied call with note, a stopped turn, a brake turn.
+
+3. **Crash safety** (`bd921e7`, decision 032): the user message saves before the model is called; the streaming reply saves periodically as `incomplete` (throttled, never per delta); startup recovery repairs orphaned calls ("Not run: Kleio restarted."), keeps incomplete messages marked, cancels pending approvals ("Kleio restarted."), never resumes a turn. 12 partial-writer + 10 recovery tests; proven in the real window by a SIGKILL mid-stream + restart (item 10).
+
+4. **State into the database** (`2ea6542`, decision 033): the per-chat working folder persists; `rules.json` is imported once into the `rules` table and retired to `rules.json.migrated`; approval decisions are recorded for audit; settings.json and the keyring stay as they are (no secrets in the DB).
+
+5. **Chat list and management** (`0adb4b7`, decision 034): 8 chat commands + the `chats-changed` event; `db-chats.ts` store with badges (running/waiting/unread); the ChatsPanel (hierarchy, pinned first, archived/trash sections, rename in place, context menu, two-step delete); the last open chat reopens on start; lazy chat creation. 48 tests across protocol/core/store/panel.
+
+6. **Utility model and titles** (`b5ee37d`, decision 035): the optional global utility model (fallback = the chat's own model, with a notice); the title flow per DESIGN.md §11 (after the first turn, NONE retry ×3, typed title never overwritten, regenerate on demand, silent failures logged). 29 titles tests cover every branch.
+
+7. **Search** (`3d08150`, decision 036): FTS5 over titles + message text parts, kept in step by six triggers (the store only reads); tool output excluded by default with a toggle, reasoning never indexed; the search box with `<mark>` snippets, jump-to-chat, and the archived/trash toggle.
+
+8. **Trash purge and daily backups** (`86b3413`, decision 037): 30-day trash purge at startup (fake-clock tests), delete-forever removes messages + approvals; a daily database copy keeping 7, all on the temp database.
+
+9. **Doctor** (`3ff9fc2`, decision 038): three new shared read-only checks — `node:sqlite` + FTS5 in the Electron runtime (own temp file), data folder writable, last backup age. 14 doctor tests.
+
+10. **Real-window verification** (`e23a824` + `741eada`): the new `apps/desktop/scripts/verify-3a-window.mjs` drives the built app against the extended fake tools server (`plain` + `title` scenarios, unique call ids, `--slow` replies) with temp data folders. All 6 checks PASS: `chat-management`, `search-finds-message`, `kill-midstream-restart` (partial kept + marked incomplete + the recovery notice), `restored-followup-history` (the server's own request log proves the follow-up request carried the earlier turns, the tool calls with ids, the results — including the recovery-repaired "Not run: Kleio restarted." row), `title-flow` (the auto title appears with no user action; the title call carried the "You name chats." system prompt), `rules-import` (imported at startup, file retired, the Always rule covers the run). **Four bugs found and fixed, all with regression tests:** (a) a finished turn never emitted `chats-changed` (the lazily created row never appeared); (b) `createChat` did not switch the store; (c) `openChat` did not switch the store; (d) THE BIG ONE — the document capture-phase close listener made React skip every context-menu item's `onClick` in the real browser (jsdom masked it): no menu action ever ran in Electron. Fixed by making the close listener skip the menu button and the open menu. Plus two harness fixes (unique echo call ids per fresh turn under `title` — pinned by a server test; the follow-up check approves its fresh approval) and one flaky-test fix (`741eada`: the stage-2a emergency-stop test now waits for the local stop settle together with the emergency promise).
+
+11. **Documentation** (this commit): `docs/STAGE-3A-REPORT.md` and this entry.
+
+### What was verified
+
+- **Unit tests**: 1564 tests in 64 files pass (baseline before the stage: 1276/50). Item proof: db-history 59, chat-store 123, chat-view 78, chats-panel 23, titles 29, doctor 14, fake tools server 48.
+- **Typecheck**: clean. **Lint**: 0 errors, 38 warnings, 234 infos (pre-existing style/complexity notes; the two new errors in the touched files were fixed in `e23a824`).
+- **Real window**: all 6 checks PASS end to end, exit 0. Screenshots `kleio-3a-01…62` and per-check server logs in `/tmp/kleio-3a-shots/`.
+- **Safety rules**: temp data folders everywhere; no secrets in the DB/logs; fake model only; the "recorded in history" claims are proven by tests reading stored rows / the server's own request log.
+
+### What could NOT be verified
+
+1. A real model end-to-end: the fake model was used everywhere (the stage's rule); the real Studio server was not up.
+2. The stage-2 window suites (2b–2g drivers) were not re-run in this pass; their unit suites all still pass.
+3. The real-Studio end-to-end (stage 2d item 3) is still pending, user-run by hand.
+4. Nested-chat rendering is proven by tests only (nothing spawns children yet, per the stage file).
+
+### Choices made
+
+1. The DB is the history, not a cache (decision 031); the in-memory history stays as the fail-closed fallback.
+2. Recovery matches by call id against answered results (decision 032) — correct per the design; the item-10 failure it exposed was a TEST artifact (the fake server reusing one call id), fixed in the fake server with a pinned test.
+3. The context-menu fix lives in the close listener (skip the button and the open menu), not the item handlers.
+4. The title flow runs after the first turn finishes; failures are silent in the UI, logged only (decision 035).
+5. The search index is trigger-written, store-read (decision 036); the purge and the daily copy run at startup (decision 037).
+
+### Open problems
+
+1. The context-menu bug was invisible to jsdom — future capture-phase/React-event interactions need a real-window re-verification.
+2. `Kleio.code-workspace` is untracked and was deliberately NOT committed (stage rule).
+3. The real-Studio end-to-end remains user-run by hand.
+
+**Full report:** `docs/STAGE-3A-REPORT.md`
 
 ## Stage 2h: file_read approval, cwd handling, per-step assistant messages (2026-12-22)
 
