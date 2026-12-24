@@ -269,7 +269,7 @@ const META_TABLE = 'schema_meta';
 export function readUserVersion(db: Database): number {
   try {
     const row = db.prepare(`SELECT value FROM ${META_TABLE} WHERE key = 'user_version'`).get();
-    const value = row?.['value'];
+    const value = row?.value;
     return typeof value === 'number' ? value : 0;
   } catch {
     // The meta table does not exist yet: a brand-new database.

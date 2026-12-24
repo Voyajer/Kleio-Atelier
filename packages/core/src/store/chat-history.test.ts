@@ -79,12 +79,12 @@ class RecordingDatabase implements Database {
           const [, turnId, step] = params;
           const match = this.rows.find(
             (row) =>
-              row['role'] === 'assistant' &&
-              row['status'] === 'incomplete' &&
-              row['turn_id'] === turnId &&
-              row['step'] === step,
+              row.role === 'assistant' &&
+              row.status === 'incomplete' &&
+              row.turn_id === turnId &&
+              row.step === step,
           );
-          return match === undefined ? undefined : { id: match['id'] };
+          return match === undefined ? undefined : { id: match.id };
         },
         all: () => [],
       };
@@ -94,11 +94,11 @@ class RecordingDatabase implements Database {
         run: (...params: SqlValue[]) => {
           this.inserts.push(params);
           const [partsJson, status, usageJson, id] = params;
-          const row = this.rows.find((candidate) => candidate['id'] === id);
+          const row = this.rows.find((candidate) => candidate.id === id);
           if (row !== undefined) {
-            row['parts_json'] = partsJson ?? '';
-            row['status'] = status ?? 'complete';
-            row['usage_json'] = usageJson ?? null;
+            row.parts_json = partsJson ?? '';
+            row.status = status ?? 'complete';
+            row.usage_json = usageJson ?? null;
           }
           return { changes: row === undefined ? 0 : 1, lastInsertRowid: 0 };
         },
@@ -118,10 +118,10 @@ class RecordingDatabase implements Database {
             const row = this.rows[index];
             if (
               row !== undefined &&
-              row['role'] === 'assistant' &&
-              row['status'] === 'incomplete' &&
-              row['turn_id'] === turnId &&
-              row['step'] === step
+              row.role === 'assistant' &&
+              row.status === 'incomplete' &&
+              row.turn_id === turnId &&
+              row.step === step
             ) {
               this.rows.splice(index, 1);
             }

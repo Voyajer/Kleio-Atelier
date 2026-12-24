@@ -66,22 +66,22 @@ function chatInfoFromRow(
   unread: number,
 ): ChatInfo | undefined {
   if (row === undefined) return undefined;
-  const id = row['id'];
+  const id = row.id;
   if (typeof id !== 'string') return undefined;
-  const trashed = row['trashed_at'];
-  const archived = row['archived_at'];
+  const trashed = row.trashed_at;
+  const archived = row.archived_at;
   const section =
     typeof trashed === 'number' ? 'trash' : typeof archived === 'number' ? 'archived' : 'active';
-  const titleSource = row['title_source'] === 'user' ? 'user' : 'auto';
-  const pinned = boolOf(row['pinned']);
-  const lastMessageAt = numberOrUndefined(row['last_message_at']);
-  const createdAt = numberOrUndefined(row['created_at']);
-  const updatedAt = numberOrUndefined(row['updated_at']);
-  const parentId = stringOrUndefined(row['parent_id']);
+  const titleSource = row.title_source === 'user' ? 'user' : 'auto';
+  const pinned = boolOf(row.pinned);
+  const lastMessageAt = numberOrUndefined(row.last_message_at);
+  const createdAt = numberOrUndefined(row.created_at);
+  const updatedAt = numberOrUndefined(row.updated_at);
+  const parentId = stringOrUndefined(row.parent_id);
   return {
     id,
     ...(parentId !== undefined ? { parentId } : {}),
-    title: typeof row['title'] === 'string' ? row['title'] : '',
+    title: typeof row.title === 'string' ? row.title : '',
     titleSource,
     section,
     pinned,
@@ -160,7 +160,7 @@ export function createDbChatStore(db: Database, options: DbChatStoreOptions = {}
     // The mark is stored as TEXT (app_meta.value); parse it back to a number.
     const raw = db
       .prepare(`SELECT value FROM app_meta WHERE key = ?`)
-      .get(`chat-opened:${chatId}`)?.['value'];
+      .get(`chat-opened:${chatId}`)?.value;
     const openedAt = typeof raw === 'string' ? Number(raw) : undefined;
     const row = db
       .prepare(
@@ -168,7 +168,7 @@ export function createDbChatStore(db: Database, options: DbChatStoreOptions = {}
          WHERE chat_id = ? AND role = 'assistant' AND created_at > ?`,
       )
       .get(chatId, openedAt ?? 0);
-    const count = row?.['n'];
+    const count = row?.n;
     return typeof count === 'number' ? count : 0;
   };
 
@@ -176,7 +176,7 @@ export function createDbChatStore(db: Database, options: DbChatStoreOptions = {}
     const rows = db.prepare(`${SELECT_CHATS} ORDER BY pinned DESC, last_message_at DESC`).all();
     const infos: ChatInfo[] = [];
     for (const row of rows) {
-      const id = row['id'];
+      const id = row.id;
       if (typeof id !== 'string') continue;
       const info = chatInfoFromRow(row, liveStateFor(id), unreadFor(id));
       if (info !== undefined) infos.push(info);
@@ -262,7 +262,7 @@ export function createDbChatStore(db: Database, options: DbChatStoreOptions = {}
 
   const lastOpenChatId = (): string | undefined =>
     stringOrUndefined(
-      db.prepare(`SELECT value FROM app_meta WHERE key = ?`).get('last-open-chat')?.['value'],
+      db.prepare(`SELECT value FROM app_meta WHERE key = ?`).get('last-open-chat')?.value,
     );
 
   const rememberLastOpen = (chatId: string): void => {

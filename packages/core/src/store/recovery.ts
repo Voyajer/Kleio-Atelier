@@ -84,7 +84,7 @@ function answeredCallIds(db: Database, chatId: string): Set<string> {
     .prepare(`SELECT parts_json FROM messages WHERE chat_id = ? AND role = 'tool' ORDER BY seq`)
     .all(chatId);
   for (const row of rows) {
-    const json = row['parts_json'];
+    const json = row.parts_json;
     if (typeof json !== 'string') continue;
     const parts = parseParts(json);
     if (parts === undefined) continue;
@@ -106,7 +106,7 @@ function orphanedCalls(db: Database, chatId: string): OrphanCall[] {
     )
     .all(chatId);
   for (const row of rows) {
-    const json = row['parts_json'];
+    const json = row.parts_json;
     if (typeof json !== 'string') continue;
     const parts = parseParts(json);
     if (parts === undefined) continue;
@@ -126,7 +126,7 @@ function incompleteCount(db: Database, chatId: string): number {
       `SELECT COUNT(*) AS count FROM messages WHERE chat_id = ? AND role = 'assistant' AND status = 'incomplete'`,
     )
     .get(chatId);
-  const count = row?.['count'];
+  const count = row?.count;
   return typeof count === 'number' ? count : 0;
 }
 
@@ -135,7 +135,7 @@ function pendingApprovals(db: Database, chatId: string): string[] {
   const rows = db
     .prepare(`SELECT id FROM approvals WHERE chat_id = ? AND decision = 'pending' ORDER BY rowid`)
     .all(chatId);
-  return rows.map((row) => row['id']).filter((id): id is string => typeof id === 'string');
+  return rows.map((row) => row.id).filter((id): id is string => typeof id === 'string');
 }
 
 /**
@@ -156,7 +156,7 @@ export function recoverChat(
   const seqRow = db
     .prepare(`SELECT COALESCE(MAX(seq), -1) AS seq FROM messages WHERE chat_id = ?`)
     .get(chatId);
-  let nextSeq = typeof seqRow?.['seq'] === 'number' ? (seqRow['seq'] as number) + 1 : 0;
+  let nextSeq = typeof seqRow?.seq === 'number' ? (seqRow.seq as number) + 1 : 0;
 
   for (const orphan of orphans) {
     const part: ToolResultPart = {
@@ -190,7 +190,7 @@ export function recoverChat(
 /** The chat ids that hold any messages (the chats a restart can repair). */
 function chatsWithMessages(db: Database): string[] {
   const rows = db.prepare(`SELECT DISTINCT chat_id FROM messages ORDER BY chat_id`).all();
-  return rows.map((row) => row['chat_id']).filter((id): id is string => typeof id === 'string');
+  return rows.map((row) => row.chat_id).filter((id): id is string => typeof id === 'string');
 }
 
 /**
@@ -218,7 +218,7 @@ export function incompleteIndices(db: Database, chatId: string): number[] {
   const indices: number[] = [];
   const rows = db.prepare(`SELECT status FROM messages WHERE chat_id = ? ORDER BY seq`).all(chatId);
   rows.forEach((row, index) => {
-    if (row['status'] === 'incomplete') indices.push(index);
+    if (row.status === 'incomplete') indices.push(index);
   });
   return indices;
 }

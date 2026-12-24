@@ -93,7 +93,7 @@ export function konsoleColorToHex(color: string): string | undefined {
 
   const [r, g, b] = parts.map((p) => {
     const num = parseInt(p, 10);
-    return isNaN(num) ? 0 : Math.max(0, Math.min(255, num));
+    return Number.isNaN(num) ? 0 : Math.max(0, Math.min(255, num));
   }) as [number, number, number];
 
   const toHex = (n: number) => n.toString(16).padStart(2, '0');
@@ -139,14 +139,14 @@ export function parseKonsoleProfile(content: string): KonsoleProfile {
 
   // The profile stores ColorScheme and Font at the top level or in a section.
   // Check both the top level and common section prefixes.
-  if (ini['ColorScheme']) {
-    profile.colorScheme = ini['ColorScheme'];
+  if (ini.ColorScheme) {
+    profile.colorScheme = ini.ColorScheme;
   } else if (ini['Desktop Entry.ColorScheme']) {
     profile.colorScheme = ini['Desktop Entry.ColorScheme'];
   }
 
-  if (ini['Font']) {
-    profile.font = ini['Font'];
+  if (ini.Font) {
+    profile.font = ini.Font;
   } else if (ini['Desktop Entry.Font']) {
     profile.font = ini['Desktop Entry.Font'];
   }

@@ -734,7 +734,7 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       const row = options.database
         .prepare(`SELECT working_folder FROM chats WHERE id = ?`)
         .get(chatId);
-      const stored = row?.['working_folder'];
+      const stored = row?.working_folder;
       if (typeof stored === 'string' && stored.length > 0) {
         workingFolder = stored;
         persistedWorkingFolder = stored;
@@ -2200,49 +2200,49 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     });
     return { ok: true };
   };
-// Stage 3b item 6: stub implementations for message editing commands.
-// These will be implemented in subsequent commits with full history integration.
-const handleEditMessage = (_command: EditMessageCommand): CommandResult => {
-  return {
-    ok: false,
-    code: 'bad-request',
-    message: 'Message editing is not yet implemented',
+  // Stage 3b item 6: stub implementations for message editing commands.
+  // These will be implemented in subsequent commits with full history integration.
+  const handleEditMessage = (_command: EditMessageCommand): CommandResult => {
+    return {
+      ok: false,
+      code: 'bad-request',
+      message: 'Message editing is not yet implemented',
+    };
   };
-};
 
-const handleDeleteMessage = (_command: DeleteMessageCommand): CommandResult => {
-  return {
-    ok: false,
-    code: 'bad-request',
-    message: 'Message deletion is not yet implemented',
+  const handleDeleteMessage = (_command: DeleteMessageCommand): CommandResult => {
+    return {
+      ok: false,
+      code: 'bad-request',
+      message: 'Message deletion is not yet implemented',
+    };
   };
-};
 
-const handleRegenerateFrom = (_command: RegenerateFromCommand): CommandResult => {
-  return {
-    ok: false,
-    code: 'bad-request',
-    message: 'Regenerate from is not yet implemented',
+  const handleRegenerateFrom = (_command: RegenerateFromCommand): CommandResult => {
+    return {
+      ok: false,
+      code: 'bad-request',
+      message: 'Regenerate from is not yet implemented',
+    };
   };
-};
 
-const handleBranchFrom = (_command: BranchFromCommand): CommandResult => {
-  return {
-    ok: false,
-    code: 'bad-request',
-    message: 'Branch from is not yet implemented',
+  const handleBranchFrom = (_command: BranchFromCommand): CommandResult => {
+    return {
+      ok: false,
+      code: 'bad-request',
+      message: 'Branch from is not yet implemented',
+    };
   };
-};
 
-const handleExportChat = (_command: ExportChatCommand): CommandResult => {
-  return {
-    ok: false,
-    code: 'bad-request',
-    message: 'Export chat is not yet implemented',
+  const handleExportChat = (_command: ExportChatCommand): CommandResult => {
+    return {
+      ok: false,
+      code: 'bad-request',
+      message: 'Export chat is not yet implemented',
+    };
   };
-};
 
-return {
+  return {
     handle,
     getConfig: (): ConnectionConfig | undefined => config,
     setApiKey(value: string | undefined): void {

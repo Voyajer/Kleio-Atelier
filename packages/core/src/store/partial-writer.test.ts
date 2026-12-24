@@ -77,8 +77,8 @@ describe('createPartialWriter throttle (stage 3a item 3, decision 032)', () => {
     writer.feed('Hello', '', 0);
     expect(rec.upserts).toHaveLength(1);
     expect(rec.upserts[0]?.message.content).toBe('Hello');
-    expect(rec.upserts[0]?.meta['status']).toBe('incomplete');
-    expect(rec.upserts[0]?.meta['step']).toBe(0);
+    expect(rec.upserts[0]?.meta.status).toBe('incomplete');
+    expect(rec.upserts[0]?.meta.step).toBe(0);
   });
 
   it('never writes per delta: the second feed inside the window writes nothing', () => {
@@ -130,7 +130,7 @@ describe('createPartialWriter throttle (stage 3a item 3, decision 032)', () => {
     const writer = createPartialWriter({ history: rec.history, now: clock.now });
     writer.feed('Hello', 'thinking hard', 0);
     expect(rec.upserts[0]?.message).toEqual({ role: 'assistant', content: 'Hello' });
-    expect(rec.upserts[0]?.meta['reasoning']).toBe('thinking hard');
+    expect(rec.upserts[0]?.meta.reasoning).toBe('thinking hard');
   });
 
   it('a step boundary restarts the accumulation and the throttle', () => {
@@ -142,7 +142,7 @@ describe('createPartialWriter throttle (stage 3a item 3, decision 032)', () => {
     // A new step: the first feed of it always writes, with the new step.
     writer.feed('step one', '', 1);
     expect(rec.upserts).toHaveLength(2);
-    expect(rec.upserts[1]?.meta['step']).toBe(1);
+    expect(rec.upserts[1]?.meta.step).toBe(1);
     expect(rec.upserts[1]?.message.content).toBe('step one');
   });
 
@@ -171,9 +171,9 @@ describe('createPartialWriter adopt / finalise (stage 3a item 3, decision 032)',
     writer.adopt(message, 0, 'turn-1');
     expect(rec.upserts).toHaveLength(1);
     expect(rec.upserts[0]?.message).toEqual(message);
-    expect(rec.upserts[0]?.meta['status']).toBe('incomplete');
-    expect(rec.upserts[0]?.meta['turnId']).toBe('turn-1');
-    expect(rec.upserts[0]?.meta['step']).toBe(0);
+    expect(rec.upserts[0]?.meta.status).toBe('incomplete');
+    expect(rec.upserts[0]?.meta.turnId).toBe('turn-1');
+    expect(rec.upserts[0]?.meta.step).toBe(0);
   });
 
   it('finalise on an error clears the partial row', () => {

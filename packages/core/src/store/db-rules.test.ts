@@ -47,7 +47,7 @@ class FakeDatabase implements Database {
         run: () => ({ changes: 0, lastInsertRowid: 0 }),
         get: (...params: SqlValue[]) => {
           const [id] = params;
-          return this.rows.find((row) => row['id'] === id);
+          return this.rows.find((row) => row.id === id);
         },
         all: () => [],
       };
@@ -67,8 +67,8 @@ class FakeDatabase implements Database {
       return {
         run: (...params: SqlValue[]) => {
           const [wordsJson, id] = params;
-          const row = this.rows.find((candidate) => candidate['id'] === id);
-          if (row !== undefined) row['words_json'] = wordsJson ?? '';
+          const row = this.rows.find((candidate) => candidate.id === id);
+          if (row !== undefined) row.words_json = wordsJson ?? '';
           return { changes: row === undefined ? 0 : 1, lastInsertRowid: 0 };
         },
         get: () => undefined,
@@ -79,8 +79,8 @@ class FakeDatabase implements Database {
       return {
         run: (...params: SqlValue[]) => {
           const [decision, id] = params;
-          const row = this.rows.find((candidate) => candidate['id'] === id);
-          if (row !== undefined) row['decision'] = decision ?? '';
+          const row = this.rows.find((candidate) => candidate.id === id);
+          if (row !== undefined) row.decision = decision ?? '';
           return { changes: row === undefined ? 0 : 1, lastInsertRowid: 0 };
         },
         get: () => undefined,
@@ -91,7 +91,7 @@ class FakeDatabase implements Database {
       return {
         run: (...params: SqlValue[]) => {
           const [id] = params;
-          const index = this.rows.findIndex((row) => row['id'] === id);
+          const index = this.rows.findIndex((row) => row.id === id);
           if (index === -1) return { changes: 0, lastInsertRowid: 0 };
           this.rows.splice(index, 1);
           return { changes: 1, lastInsertRowid: 0 };
@@ -172,8 +172,8 @@ describe('the DB rule store (stage 3a item 4)', () => {
     expect(created?.decision).toBe('always');
     // The ROW is the truth: one row, the words as JSON, the id assigned.
     expect(db.rows).toHaveLength(1);
-    expect(String(db.rows[0]?.['words_json'])).toBe('["pacman","-Syu"]');
-    expect(db.rows[0]?.['id']).toBe(created?.id);
+    expect(String(db.rows[0]?.words_json)).toBe('["pacman","-Syu"]');
+    expect(db.rows[0]?.id).toBe(created?.id);
     expect(rules.list()).toHaveLength(1);
   });
 
@@ -188,18 +188,18 @@ describe('the DB rule store (stage 3a item 4)', () => {
   it('edits a rule in place and refuses an empty edit', () => {
     const { db, rules } = store();
     const created = rules.create({ words: ['ls'], decision: 'always', tool: 'terminal' });
-    const edited = rules.edit(String(created?.['id']), { decision: 'never' });
+    const edited = rules.edit(String(created?.id), { decision: 'never' });
     expect(edited?.decision).toBe('never');
-    expect(String(db.rows[0]?.['decision'])).toBe('never');
-    expect(rules.edit(String(created?.['id']), { words: [] })).toBeUndefined();
+    expect(String(db.rows[0]?.decision)).toBe('never');
+    expect(rules.edit(String(created?.id), { words: [] })).toBeUndefined();
     expect(rules.edit('nope', { decision: 'never' })).toBeUndefined();
   });
 
   it('deletes a rule and reports whether it existed', () => {
     const { db, rules } = store();
     const created = rules.create({ words: ['ls'], decision: 'always', tool: 'terminal' });
-    expect(rules.remove(String(created?.['id']))).toBe(true);
-    expect(rules.remove(String(created?.['id']))).toBe(false);
+    expect(rules.remove(String(created?.id))).toBe(true);
+    expect(rules.remove(String(created?.id))).toBe(false);
     expect(db.rows).toHaveLength(0);
   });
 

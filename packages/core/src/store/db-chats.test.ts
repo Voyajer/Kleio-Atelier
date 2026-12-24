@@ -24,7 +24,7 @@ class FakeDatabase implements Database {
         run: (...params: SqlValue[]) => {
           const [id, parentId, title] = params;
           // ensureRow uses ON CONFLICT DO NOTHING: an existing row is untouched.
-          const existing = this.rows.find((row) => row['id'] === id);
+          const existing = this.rows.find((row) => row.id === id);
           if (existing !== undefined) return { changes: 0, lastInsertRowid: 0 };
           this.rows.push({
             id: id ?? '',
@@ -43,10 +43,10 @@ class FakeDatabase implements Database {
       return {
         run: (...params: SqlValue[]) => {
           const [title, , id] = params;
-          const row = this.rows.find((candidate) => candidate['id'] === id);
+          const row = this.rows.find((candidate) => candidate.id === id);
           if (row === undefined) return { changes: 0, lastInsertRowid: 0 };
-          row['title'] = title ?? '';
-          row['title_source'] = 'user';
+          row.title = title ?? '';
+          row.title_source = 'user';
           return { changes: 1, lastInsertRowid: 0 };
         },
         get: () => undefined,
@@ -61,12 +61,12 @@ class FakeDatabase implements Database {
       return {
         run: (...params: SqlValue[]) => {
           const [title, , id] = params;
-          const row = this.rows.find((candidate) => candidate['id'] === id);
+          const row = this.rows.find((candidate) => candidate.id === id);
           // The guard IS the invariant: a typed title is never overwritten.
-          if (row === undefined || row['title_source'] === 'user') {
+          if (row === undefined || row.title_source === 'user') {
             return { changes: 0, lastInsertRowid: 0 };
           }
-          row['title'] = title ?? '';
+          row.title = title ?? '';
           return { changes: 1, lastInsertRowid: 0 };
         },
         get: () => undefined,
@@ -77,9 +77,9 @@ class FakeDatabase implements Database {
       return {
         run: (...params: SqlValue[]) => {
           const [pinned, , id] = params;
-          const row = this.rows.find((candidate) => candidate['id'] === id);
+          const row = this.rows.find((candidate) => candidate.id === id);
           if (row === undefined) return { changes: 0, lastInsertRowid: 0 };
-          row['pinned'] = pinned ?? 0;
+          row.pinned = pinned ?? 0;
           return { changes: 1, lastInsertRowid: 0 };
         },
         get: () => undefined,
@@ -90,9 +90,9 @@ class FakeDatabase implements Database {
       return {
         run: (...params: SqlValue[]) => {
           const [archivedAt, , id] = params;
-          const row = this.rows.find((candidate) => candidate['id'] === id);
+          const row = this.rows.find((candidate) => candidate.id === id);
           if (row === undefined) return { changes: 0, lastInsertRowid: 0 };
-          row['archived_at'] = archivedAt ?? null;
+          row.archived_at = archivedAt ?? null;
           return { changes: 1, lastInsertRowid: 0 };
         },
         get: () => undefined,
@@ -103,9 +103,9 @@ class FakeDatabase implements Database {
       return {
         run: (...params: SqlValue[]) => {
           const [trashedAt, , id] = params;
-          const row = this.rows.find((candidate) => candidate['id'] === id);
+          const row = this.rows.find((candidate) => candidate.id === id);
           if (row === undefined) return { changes: 0, lastInsertRowid: 0 };
-          row['trashed_at'] = trashedAt ?? null;
+          row.trashed_at = trashedAt ?? null;
           return { changes: 1, lastInsertRowid: 0 };
         },
         get: () => undefined,
@@ -122,7 +122,7 @@ class FakeDatabase implements Database {
         run: () => ({ changes: 0, lastInsertRowid: 0 }),
         get: (...params: SqlValue[]) => {
           const [id] = params;
-          return this.rows.find((row) => row['id'] === id);
+          return this.rows.find((row) => row.id === id);
         },
         all: () => (whereId ? [] : [...this.rows]),
       };
@@ -131,7 +131,7 @@ class FakeDatabase implements Database {
       return {
         run: (...params: SqlValue[]) => {
           const [id] = params;
-          const index = this.rows.findIndex((row) => row['id'] === id);
+          const index = this.rows.findIndex((row) => row.id === id);
           if (index === -1) return { changes: 0, lastInsertRowid: 0 };
           this.rows.splice(index, 1);
           return { changes: 1, lastInsertRowid: 0 };
@@ -148,7 +148,7 @@ class FakeDatabase implements Database {
           let removed = 0;
           for (let index = this.rows.length - 1; index >= 0; index -= 1) {
             const row = this.rows[index];
-            const trashedAt = row?.['trashed_at'];
+            const trashedAt = row?.trashed_at;
             if (typeof trashedAt === 'number' && trashedAt <= cutoff) {
               this.rows.splice(index, 1);
               removed += 1;
@@ -246,10 +246,10 @@ describe('store/db-chats: purgeTrashed (stage 3a item 8)', () => {
     chats.ensureRow('chat-fresh');
     chats.ensureRow('chat-active');
     // The fake's INSERT does not carry trashed_at; set it directly.
-    const old = db.rows.find((row) => row['id'] === 'chat-old');
-    const fresh = db.rows.find((row) => row['id'] === 'chat-fresh');
-    if (old !== undefined) old['trashed_at'] = 1000;
-    if (fresh !== undefined) fresh['trashed_at'] = 5000;
+    const old = db.rows.find((row) => row.id === 'chat-old');
+    const fresh = db.rows.find((row) => row.id === 'chat-fresh');
+    if (old !== undefined) old.trashed_at = 1000;
+    if (fresh !== undefined) fresh.trashed_at = 5000;
 
     // Cutoff 3000: chat-old (1000) is purged; chat-fresh (5000) is not.
     const purged = chats.purgeTrashed(3000);
@@ -263,8 +263,8 @@ describe('store/db-chats: purgeTrashed (stage 3a item 8)', () => {
   it('a restored chat (trashed_at null) is never purged', () => {
     const { db, chats } = store();
     chats.ensureRow('chat-restored');
-    const restored = db.rows.find((row) => row['id'] === 'chat-restored');
-    if (restored !== undefined) restored['trashed_at'] = null;
+    const restored = db.rows.find((row) => row.id === 'chat-restored');
+    if (restored !== undefined) restored.trashed_at = null;
     const purged = chats.purgeTrashed(Number.MAX_SAFE_INTEGER);
     expect(purged).toBe(0);
     expect(chats.get('chat-restored')).toBeDefined();

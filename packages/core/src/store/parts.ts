@@ -140,7 +140,7 @@ export function parseParts(json: string): MessagePart[] | undefined {
 function asPart(value: unknown): MessagePart | undefined {
   if (typeof value !== 'object' || value === null) return undefined;
   const record = value as Record<string, unknown>;
-  const kind = record['kind'];
+  const kind = record.kind;
   if (!isMessagePartKind(kind)) return undefined;
   switch (kind) {
     case 'text':
@@ -162,15 +162,15 @@ function asTextPart(
   kind: 'text' | 'reasoning',
   record: Record<string, unknown>,
 ): MessagePart | undefined {
-  const text = record['text'];
+  const text = record.text;
   return typeof text === 'string' ? { kind, text } : undefined;
 }
 
 /** A `tool_call` part: callId, name, raw arguments. */
 function asToolCallPart(record: Record<string, unknown>): ToolCallPart | undefined {
-  const callId = record['callId'];
-  const name = record['name'];
-  const args = record['arguments'];
+  const callId = record.callId;
+  const name = record.name;
+  const args = record.arguments;
   if (typeof callId !== 'string' || typeof name !== 'string' || typeof args !== 'string') {
     return undefined;
   }
@@ -179,14 +179,14 @@ function asToolCallPart(record: Record<string, unknown>): ToolCallPart | undefin
 
 /** A `tool_result` part: callId, status, output, optional name and note. */
 function asToolResultPart(record: Record<string, unknown>): ToolResultPart | undefined {
-  const callId = record['callId'];
-  const status = record['status'];
-  const output = record['output'];
+  const callId = record.callId;
+  const status = record.status;
+  const output = record.output;
   if (typeof callId !== 'string' || typeof output !== 'string' || !isToolResultStatus(status)) {
     return undefined;
   }
-  const name = record['name'];
-  const note = record['note'];
+  const name = record.name;
+  const note = record.note;
   const part: ToolResultPart = { kind: 'tool_result', callId, status, output };
   if (typeof name === 'string') part.name = name;
   if (typeof note === 'string') part.note = note;
@@ -195,15 +195,15 @@ function asToolResultPart(record: Record<string, unknown>): ToolResultPart | und
 
 /** An `approval_note` part: decision, text, optional callId. */
 function asApprovalNotePart(record: Record<string, unknown>): ApprovalNotePart | undefined {
-  const decision = record['decision'];
-  const text = record['text'];
+  const decision = record.decision;
+  const text = record.text;
   if (
     (decision !== 'approve' && decision !== 'deny' && decision !== 'dismiss') ||
     typeof text !== 'string'
   ) {
     return undefined;
   }
-  const callId = record['callId'];
+  const callId = record.callId;
   return typeof callId === 'string'
     ? { kind: 'approval_note', decision, text, callId }
     : { kind: 'approval_note', decision, text };
@@ -211,10 +211,10 @@ function asApprovalNotePart(record: Record<string, unknown>): ApprovalNotePart |
 
 /** An `attachment_ref` part: name, mime, size, hash, optional dimensions. */
 function asAttachmentRefPart(record: Record<string, unknown>): AttachmentRefPart | undefined {
-  const name = record['name'];
-  const mime = record['mime'];
-  const size = record['size'];
-  const hash = record['hash'];
+  const name = record.name;
+  const mime = record.mime;
+  const size = record.size;
+  const hash = record.hash;
   if (
     typeof name !== 'string' ||
     typeof mime !== 'string' ||
@@ -223,8 +223,8 @@ function asAttachmentRefPart(record: Record<string, unknown>): AttachmentRefPart
   ) {
     return undefined;
   }
-  const width = record['width'];
-  const height = record['height'];
+  const width = record.width;
+  const height = record.height;
   return typeof width === 'number' && typeof height === 'number'
     ? { kind: 'attachment_ref', name, mime, size, hash, width, height }
     : { kind: 'attachment_ref', name, mime, size, hash };

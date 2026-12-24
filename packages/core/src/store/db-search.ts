@@ -93,8 +93,8 @@ export function createDbSearchStore(db: Database): DbSearchStore {
       )
       .all(phrase, limit);
     for (const row of titleRows) {
-      const chatId = row['chat_id'];
-      const title = row['title'];
+      const chatId = row.chat_id;
+      const title = row.title;
       if (typeof chatId !== 'string' || typeof title !== 'string') continue;
       if (!options.includeArchived && !isSectionActive(db, chatId)) continue;
       hits.push({
@@ -119,10 +119,10 @@ export function createDbSearchStore(db: Database): DbSearchStore {
       )
       .all(phrase, limit);
     for (const row of messageRows) {
-      const messageId = row['message_id'];
-      const chatId = row['chat_id'];
-      const title = row['title'];
-      const partsJson = row['parts_json'];
+      const messageId = row.message_id;
+      const chatId = row.chat_id;
+      const title = row.title;
+      const partsJson = row.parts_json;
       if (typeof messageId !== 'string' || typeof chatId !== 'string') continue;
       if (!options.includeArchived && !isSectionActive(db, chatId)) continue;
       if (typeof partsJson !== 'string') continue;
@@ -153,9 +153,9 @@ export function createDbSearchStore(db: Database): DbSearchStore {
         )
         .all(limit);
       for (const row of toolRows) {
-        const messageId = row['message_id'];
-        const chatId = row['chat_id'];
-        const partsJson = row['parts_json'];
+        const messageId = row.message_id;
+        const chatId = row.chat_id;
+        const partsJson = row.parts_json;
         if (typeof messageId !== 'string' || typeof chatId !== 'string') continue;
         if (typeof partsJson !== 'string') continue;
         if (!options.includeArchived && !isSectionActive(db, chatId)) continue;
@@ -164,7 +164,7 @@ export function createDbSearchStore(db: Database): DbSearchStore {
         hits.push({
           chatId,
           messageId,
-          chatTitle: typeof row['title'] === 'string' ? row['title'] : '',
+          chatTitle: typeof row.title === 'string' ? row.title : '',
           snippet,
           kind: 'message',
         });
@@ -181,7 +181,7 @@ export function createDbSearchStore(db: Database): DbSearchStore {
 function isSectionActive(db: Database, chatId: string): boolean {
   const row = db.prepare(`SELECT archived_at, trashed_at FROM chats WHERE id = ?`).get(chatId);
   if (row === undefined) return false;
-  return row['archived_at'] === null && row['trashed_at'] === null;
+  return row.archived_at === null && row.trashed_at === null;
 }
 
 /**
@@ -203,8 +203,8 @@ function textSnippet(partsJson: string, query: string): string | undefined {
   for (const entry of parsed) {
     if (typeof entry !== 'object' || entry === null) continue;
     const record = entry as Record<string, unknown>;
-    if (record['kind'] !== 'text') continue;
-    const text = record['text'];
+    if (record.kind !== 'text') continue;
+    const text = record.text;
     if (typeof text !== 'string') continue;
     const index = text.toLowerCase().indexOf(needle);
     if (index < 0) continue;
@@ -231,8 +231,8 @@ function toolResultSnippet(partsJson: string, query: string): string | undefined
   for (const entry of parsed) {
     if (typeof entry !== 'object' || entry === null) continue;
     const record = entry as Record<string, unknown>;
-    if (record['kind'] !== 'tool_result') continue;
-    const output = record['output'];
+    if (record.kind !== 'tool_result') continue;
+    const output = record.output;
     if (typeof output !== 'string') continue;
     const index = output.toLowerCase().indexOf(needle);
     if (index < 0) continue;

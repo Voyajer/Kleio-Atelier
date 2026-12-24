@@ -40,20 +40,20 @@ export const slashCommands: SlashCommand[] = [
     handler: () => {
       const implemented = slashCommands.filter((c) => c.implemented);
       const unimplemented = slashCommands.filter((c) => !c.implemented);
-      
+
       let response = 'Available commands:\n\n';
       response += 'Implemented:\n';
       for (const cmd of implemented) {
         response += `  /${cmd.name} - ${cmd.description}\n`;
       }
-      
+
       if (unimplemented.length > 0) {
         response += '\nNot available yet:\n';
         for (const cmd of unimplemented) {
           response += `  /${cmd.name} - ${cmd.description} (coming in stage ${cmd.stage})\n`;
         }
       }
-      
+
       return response;
     },
   },
@@ -148,12 +148,12 @@ export function parseSlashCommand(text: string): { name: string; args: string } 
   if (!trimmed.startsWith('/')) {
     return null;
   }
-  
+
   const spaceIndex = trimmed.indexOf(' ');
   if (spaceIndex === -1) {
     return { name: trimmed.slice(1), args: '' };
   }
-  
+
   return {
     name: trimmed.slice(1, spaceIndex),
     args: trimmed.slice(spaceIndex + 1),

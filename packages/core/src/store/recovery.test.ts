@@ -231,7 +231,7 @@ describe('recoverChat (stage 3a item 3, decision 032)', () => {
     expect(result.incompleteMessages).toBe(0);
     const toolRows = db.messages.filter((row) => row.role === 'tool');
     expect(toolRows).toHaveLength(1);
-    const parts = parseParts(String(toolRows[0]?.['parts_json']));
+    const parts = parseParts(String(toolRows[0]?.parts_json));
     expect(parts).toEqual([
       {
         kind: 'tool_result',
@@ -241,9 +241,9 @@ describe('recoverChat (stage 3a item 3, decision 032)', () => {
       },
     ]);
     // The row carries the honest metadata: complete, no turn, no step.
-    expect(toolRows[0]?.['status']).toBe('complete');
-    expect(toolRows[0]?.['turn_id']).toBeNull();
-    expect(toolRows[0]?.['step']).toBeNull();
+    expect(toolRows[0]?.status).toBe('complete');
+    expect(toolRows[0]?.turn_id).toBeNull();
+    expect(toolRows[0]?.step).toBeNull();
   });
 
   it('a tool call that HAS a result is left alone', () => {
@@ -270,7 +270,7 @@ describe('recoverChat (stage 3a item 3, decision 032)', () => {
     expect(result.incompleteMessages).toBe(1);
     expect(result.orphanedCalls).toEqual([]);
     const row = db.messages.find((candidate) => candidate.role === 'assistant');
-    expect(row?.['status']).toBe('incomplete');
+    expect(row?.status).toBe('incomplete');
   });
 
   it('pending approvals are cancelled with the restart note', () => {

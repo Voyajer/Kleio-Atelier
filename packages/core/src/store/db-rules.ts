@@ -49,16 +49,16 @@ function parseWords(raw: SqlValue | undefined): string[] {
 /** One `rules` row, mapped to a {@link Rule}. */
 function ruleFromRow(row: Record<string, SqlValue> | undefined): Rule | undefined {
   if (row === undefined) return undefined;
-  const id = row['id'];
-  const tool = row['tool'];
-  const decision = row['decision'];
-  const createdAt = row['created_at'];
+  const id = row.id;
+  const tool = row.tool;
+  const decision = row.decision;
+  const createdAt = row.created_at;
   if (typeof id !== 'string' || typeof tool !== 'string') return undefined;
   if (decision !== 'always' && decision !== 'never') return undefined;
   if (typeof createdAt !== 'number') return undefined;
   return {
     id,
-    words: parseWords(row['words_json']),
+    words: parseWords(row.words_json),
     decision,
     tool,
     createdAt,

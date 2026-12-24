@@ -79,7 +79,7 @@ export function createDbHistory(
     const row = db
       .prepare(`SELECT COALESCE(MAX(seq), -1) AS seq FROM messages WHERE chat_id = ?`)
       .get(chatId);
-    const seq = row?.['seq'];
+    const seq = row?.seq;
     return typeof seq === 'number' ? seq + 1 : 0;
   };
 
@@ -116,7 +116,7 @@ export function createDbHistory(
       )
       .get(chatId, meta.turnId, meta.step);
     if (existing === undefined) return false;
-    const id = existing['id'];
+    const id = existing.id;
     if (typeof id !== 'string') return false;
     const parts = partsFromMessage(message, meta);
     db.prepare(`UPDATE messages SET parts_json = ?, status = ?, usage_json = ? WHERE id = ?`).run(
@@ -172,8 +172,8 @@ export function createDbHistory(
       const keepReasoning = preserveReasoning();
       const messages: ChatMessage[] = [];
       for (const row of rows) {
-        const role = row['role'];
-        const partsJson = row['parts_json'];
+        const role = row.role;
+        const partsJson = row.parts_json;
         if (typeof role !== 'string' || typeof partsJson !== 'string') continue;
         const parts = parseParts(partsJson);
         if (parts === undefined) continue;
@@ -207,7 +207,7 @@ export function createDbHistory(
         .get(chatId, identity.turnId, identity.step);
       const parts = serialiseParts(partsFromMessage(message, { ...meta, status: 'incomplete' }));
       if (existing !== undefined) {
-        const id = existing['id'];
+        const id = existing.id;
         if (typeof id === 'string') {
           db.prepare(
             `UPDATE messages SET parts_json = ?, status = 'incomplete', usage_json = ? WHERE id = ?`,
@@ -258,7 +258,7 @@ export function createDbHistory(
       const row = db
         .prepare(`SELECT COUNT(*) AS count FROM messages WHERE chat_id = ?`)
         .get(chatId);
-      const count = row?.['count'];
+      const count = row?.count;
       return typeof count === 'number' ? count : 0;
     },
 
@@ -266,8 +266,8 @@ export function createDbHistory(
       const row = db
         .prepare(`SELECT id, role FROM messages WHERE chat_id = ? ORDER BY seq DESC LIMIT 1`)
         .get(chatId);
-      if (row === undefined || row['role'] !== 'assistant') return false;
-      const id = row['id'];
+      if (row === undefined || row.role !== 'assistant') return false;
+      const id = row.id;
       if (typeof id !== 'string') return false;
       db.prepare(`DELETE FROM messages WHERE id = ?`).run(id);
       return true;

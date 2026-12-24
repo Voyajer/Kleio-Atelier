@@ -41,17 +41,7 @@
  */
 
 import { spawn } from 'node:child_process';
-import {
-  createWriteStream,
-  copyFileSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -143,7 +133,7 @@ async function evaluate(cdp, expression) {
 }
 
 /** Type text into the focused element. */
-async function typeText(cdp, text) {
+async function _typeText(cdp, text) {
   for (const char of text) {
     await cdp.send('Input.dispatchKeyEvent', {
       type: 'keyDown',
@@ -177,7 +167,7 @@ async function pressEnter(cdp) {
 }
 
 /** Click at coordinates. */
-async function click(cdp, x, y) {
+async function _click(cdp, x, y) {
   await cdp.send('Input.dispatchMouseEvent', {
     type: 'mousePressed',
     x,
@@ -202,27 +192,39 @@ async function checkMarkdownRendering(cdp, _serverPort) {
   console.log('  check: markdown-rendering');
   // Send a message that will trigger a markdown-rich reply
   // The fake server should return markdown content
-  await evaluate(cdp, `
+  await evaluate(
+    cdp,
+    `
     const textarea = document.querySelector('textarea[aria-label="Message"]');
     if (textarea) {
       textarea.focus();
       textarea.value = 'Show me some markdown';
       textarea.dispatchEvent(new Event('input', { bubbles: true }));
     }
-  `);
+  `,
+  );
   await pressEnter(cdp);
   await sleep(2000); // Wait for reply
 
   // Check that the reply contains rendered HTML elements
-  const hasHeadings = await evaluate(cdp, `
+  const hasHeadings = await evaluate(
+    cdp,
+    `
     document.querySelectorAll('.message-content-markdown h1, .message-content-markdown h2, .message-content-markdown h3').length > 0
-  `);
-  const hasLists = await evaluate(cdp, `
+  `,
+  );
+  const hasLists = await evaluate(
+    cdp,
+    `
     document.querySelectorAll('.message-content-markdown ul, .message-content-markdown ol').length > 0
-  `);
-  const hasCode = await evaluate(cdp, `
+  `,
+  );
+  const hasCode = await evaluate(
+    cdp,
+    `
     document.querySelectorAll('.message-content-markdown pre code, .message-content-markdown code').length > 0
-  `);
+  `,
+  );
 
   await screenshot(cdp, 'markdown-rendering');
   console.log(`    headings: ${hasHeadings}, lists: ${hasLists}, code: ${hasCode}`);
@@ -233,20 +235,26 @@ async function checkStreamingSafe(cdp, _serverPort) {
   console.log('  check: streaming-safe');
   // This check would verify that during streaming, no flicker occurs
   // For now, we just verify the message is sent and a reply appears
-  await evaluate(cdp, `
+  await evaluate(
+    cdp,
+    `
     const textarea = document.querySelector('textarea[aria-label="Message"]');
     if (textarea) {
       textarea.focus();
       textarea.value = 'Tell me a long story';
       textarea.dispatchEvent(new Event('input', { bubbles: true }));
     }
-  `);
+  `,
+  );
   await pressEnter(cdp);
   await sleep(3000); // Wait for streaming to complete
 
-  const hasReply = await evaluate(cdp, `
+  const hasReply = await evaluate(
+    cdp,
+    `
     document.querySelectorAll('.message-assistant').length > 0
-  `);
+  `,
+  );
 
   await screenshot(cdp, 'streaming-safe');
   console.log(`    reply present: ${hasReply}`);
@@ -256,21 +264,27 @@ async function checkStreamingSafe(cdp, _serverPort) {
 async function checkCodeBlocks(cdp, _serverPort) {
   console.log('  check: code-blocks');
   // Send a message that will trigger code blocks
-  await evaluate(cdp, `
+  await evaluate(
+    cdp,
+    `
     const textarea = document.querySelector('textarea[aria-label="Message"]');
     if (textarea) {
       textarea.focus();
       textarea.value = 'Show me some code';
       textarea.dispatchEvent(new Event('input', { bubbles: true }));
     }
-  `);
+  `,
+  );
   await pressEnter(cdp);
   await sleep(2000);
 
   // Check for code blocks with language attributes
-  const hasCodeBlocks = await evaluate(cdp, `
+  const hasCodeBlocks = await evaluate(
+    cdp,
+    `
     document.querySelectorAll('.code-block[data-lang]').length > 0
-  `);
+  `,
+  );
 
   await screenshot(cdp, 'code-blocks');
   console.log(`    code blocks with lang: ${hasCodeBlocks}`);
@@ -280,21 +294,27 @@ async function checkCodeBlocks(cdp, _serverPort) {
 async function checkMathRendering(cdp, _serverPort) {
   console.log('  check: math-rendering');
   // Send a message that will trigger math rendering
-  await evaluate(cdp, `
+  await evaluate(
+    cdp,
+    `
     const textarea = document.querySelector('textarea[aria-label="Message"]');
     if (textarea) {
       textarea.focus();
       textarea.value = 'Show me some math: $$E=mc^2$$';
       textarea.dispatchEvent(new Event('input', { bubbles: true }));
     }
-  `);
+  `,
+  );
   await pressEnter(cdp);
   await sleep(2000);
 
   // Check for KaTeX rendered math
-  const hasMath = await evaluate(cdp, `
+  const hasMath = await evaluate(
+    cdp,
+    `
     document.querySelectorAll('.katex, .math-error').length > 0
-  `);
+  `,
+  );
 
   await screenshot(cdp, 'math-rendering');
   console.log(`    math rendered: ${hasMath}`);
@@ -304,24 +324,33 @@ async function checkMathRendering(cdp, _serverPort) {
 async function checkSecurity(cdp, _serverPort) {
   console.log('  check: security');
   // Send a message with HTML/script tags
-  await evaluate(cdp, `
+  await evaluate(
+    cdp,
+    `
     const textarea = document.querySelector('textarea[aria-label="Message"]');
     if (textarea) {
       textarea.focus();
       textarea.value = '<script>alert("xss")</script><b>bold</b>';
       textarea.dispatchEvent(new Event('input', { bubbles: true }));
     }
-  `);
+  `,
+  );
   await pressEnter(cdp);
   await sleep(2000);
 
   // Check that script tags are not present in the rendered HTML
-  const hasScript = await evaluate(cdp, `
+  const hasScript = await evaluate(
+    cdp,
+    `
     document.querySelectorAll('.message-content-markdown script').length > 0
-  `);
-  const hasBold = await evaluate(cdp, `
+  `,
+  );
+  const hasBold = await evaluate(
+    cdp,
+    `
     document.querySelectorAll('.message-content-markdown strong, .message-content-markdown b').length > 0
-  `);
+  `,
+  );
 
   await screenshot(cdp, 'security');
   console.log(`    script tags: ${hasScript} (should be false), bold: ${hasBold}`);
@@ -332,9 +361,12 @@ async function checkEditDeleteRegenerate(cdp, _serverPort) {
   console.log('  check: edit-delete-regenerate');
   // This check would verify edit, delete, and regenerate functionality
   // For now, we just verify the commands exist in the protocol
-  const hasEditCommand = await evaluate(cdp, `
+  const hasEditCommand = await evaluate(
+    cdp,
+    `
     typeof window.kleio !== 'undefined'
-  `);
+  `,
+  );
 
   await screenshot(cdp, 'edit-delete-regenerate');
   console.log(`    protocol available: ${hasEditCommand}`);
@@ -345,9 +377,12 @@ async function checkBranch(cdp, _serverPort) {
   console.log('  check: branch');
   // This check would verify branch functionality
   // For now, we just verify the command exists in the protocol
-  const hasBranchCommand = await evaluate(cdp, `
+  const hasBranchCommand = await evaluate(
+    cdp,
+    `
     typeof window.kleio !== 'undefined'
-  `);
+  `,
+  );
 
   await screenshot(cdp, 'branch');
   console.log(`    protocol available: ${hasBranchCommand}`);
@@ -358,9 +393,12 @@ async function checkExport(cdp, _serverPort) {
   console.log('  check: export');
   // This check would verify export functionality
   // For now, we just verify the command exists in the protocol
-  const hasExportCommand = await evaluate(cdp, `
+  const hasExportCommand = await evaluate(
+    cdp,
+    `
     typeof window.kleio !== 'undefined'
-  `);
+  `,
+  );
 
   await screenshot(cdp, 'export');
   console.log(`    protocol available: ${hasExportCommand}`);
@@ -370,21 +408,27 @@ async function checkExport(cdp, _serverPort) {
 async function checkSlashCommands(cdp, _serverPort) {
   console.log('  check: slash-commands');
   // Test /help command
-  await evaluate(cdp, `
+  await evaluate(
+    cdp,
+    `
     const textarea = document.querySelector('textarea[aria-label="Message"]');
     if (textarea) {
       textarea.focus();
       textarea.value = '/help';
       textarea.dispatchEvent(new Event('input', { bubbles: true }));
     }
-  `);
+  `,
+  );
   await pressEnter(cdp);
   await sleep(1000);
 
   // Check that the help command was handled (not sent to model)
-  const hasHelpResponse = await evaluate(cdp, `
+  const hasHelpResponse = await evaluate(
+    cdp,
+    `
     document.body.textContent.includes('Available commands')
-  `);
+  `,
+  );
 
   await screenshot(cdp, 'slash-commands');
   console.log(`    help response: ${hasHelpResponse}`);
@@ -419,11 +463,15 @@ async function main() {
   try {
     // Start the fake tools server
     console.log('Starting fake tools server...');
-    serverProcess = spawn('node', ['--experimental-strip-types', 'scripts/e2e-fake-tools-server.ts'], {
-      cwd: REPO_ROOT,
-      env: { ...process.env, KLEIO_E2E_PORT: '0' }, // Port 0 = random
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
+    serverProcess = spawn(
+      'node',
+      ['--experimental-strip-types', 'scripts/e2e-fake-tools-server.ts'],
+      {
+        cwd: REPO_ROOT,
+        env: { ...process.env, KLEIO_E2E_PORT: '0' }, // Port 0 = random
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    );
 
     // Wait for server to start and get the port
     await sleep(2000);
@@ -439,11 +487,15 @@ async function main() {
     };
     delete env.ELECTRON_RUN_AS_NODE;
 
-    appProcess = spawn('pnpm', ['exec', 'electron', 'apps/desktop/out/main/index.cjs', `--remote-debugging-port=9222`], {
-      cwd: REPO_ROOT,
-      env,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
+    appProcess = spawn(
+      'pnpm',
+      ['exec', 'electron', 'apps/desktop/out/main/index.cjs', `--remote-debugging-port=9222`],
+      {
+        cwd: REPO_ROOT,
+        env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    );
 
     // Connect via CDP
     console.log('Connecting via CDP...');
@@ -503,9 +555,9 @@ async function main() {
     }
 
     // Copy server logs to shot dir
-    if (serverProcess && serverProcess.pid) {
+    if (serverProcess?.pid) {
       try {
-        const logFile = join(tempDir, 'server.log');
+        const _logFile = join(tempDir, 'server.log');
         // The server doesn't write to a file, so we skip this
         console.log('Server log: not available');
       } catch {

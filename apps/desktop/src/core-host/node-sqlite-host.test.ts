@@ -40,9 +40,9 @@ describe('node-sqlite-host (real node:sqlite, temp files)', () => {
       const journal = db.prepare('PRAGMA journal_mode').get();
       // WAL is the stage spec's mode. (:memory: reports 'memory'; a file
       // reports 'wal'.)
-      expect(String(journal?.['journal_mode'])).toBe('wal');
+      expect(String(journal?.journal_mode)).toBe('wal');
       const foreignKeys = db.prepare('PRAGMA foreign_keys').get();
-      expect(Number(foreignKeys?.['foreign_keys'])).toBe(1);
+      expect(Number(foreignKeys?.foreign_keys)).toBe(1);
       // The file really exists on disk.
       expect(existsSync(path)).toBe(true);
     } finally {
@@ -67,7 +67,7 @@ describe('node-sqlite-host (real node:sqlite, temp files)', () => {
       // The tables the schema declares exist and are usable.
       db.exec("INSERT INTO chats (id, title, created_at, updated_at) VALUES ('c1', 'hi', 1, 1)");
       const row = db.prepare('SELECT title FROM chats WHERE id = ?').get('c1');
-      expect(row?.['title']).toBe('hi');
+      expect(row?.title).toBe('hi');
     } finally {
       db.close();
     }
@@ -77,7 +77,7 @@ describe('node-sqlite-host (real node:sqlite, temp files)', () => {
     try {
       expect(readUserVersion(db)).toBe(SCHEMA_VERSION);
       const row = db.prepare('SELECT title FROM chats WHERE id = ?').get('c1');
-      expect(row?.['title']).toBe('hi');
+      expect(row?.title).toBe('hi');
       // FTS5 works in the real file database.
       db.exec("INSERT INTO chat_search (rowid, title) VALUES (1, 'hello world')");
       const hit = db.prepare("SELECT title FROM chat_search WHERE chat_search MATCH 'hello'").all();
@@ -174,7 +174,7 @@ describe('node-sqlite-host (real node:sqlite, temp files)', () => {
       const copied = createNodeSqliteDatabase(target);
       try {
         const row = copied.prepare('SELECT x FROM t').get();
-        expect(Number(row?.['x'])).toBe(42);
+        expect(Number(row?.x)).toBe(42);
       } finally {
         copied.close();
       }
@@ -193,7 +193,7 @@ describe('node-sqlite-host (real node:sqlite, temp files)', () => {
       db.transaction(() => {
         db.prepare('INSERT INTO t VALUES (?)').run(1);
       });
-      expect(db.prepare('SELECT COUNT(*) AS n FROM t').get()?.['n']).toBe(1);
+      expect(db.prepare('SELECT COUNT(*) AS n FROM t').get()?.n).toBe(1);
       // Rollback path.
       expect(() =>
         db.transaction(() => {
@@ -201,7 +201,7 @@ describe('node-sqlite-host (real node:sqlite, temp files)', () => {
           throw new Error('boom');
         }),
       ).toThrow('boom');
-      expect(db.prepare('SELECT COUNT(*) AS n FROM t').get()?.['n']).toBe(1);
+      expect(db.prepare('SELECT COUNT(*) AS n FROM t').get()?.n).toBe(1);
     } finally {
       db.close();
     }
@@ -219,7 +219,7 @@ describe('node-sqlite-host (real node:sqlite, temp files)', () => {
           db.prepare('INSERT INTO t VALUES (?)').run(2);
         });
       });
-      expect(db.prepare('SELECT COUNT(*) AS n FROM t').get()?.['n']).toBe(2);
+      expect(db.prepare('SELECT COUNT(*) AS n FROM t').get()?.n).toBe(2);
     } finally {
       db.close();
     }
