@@ -7,6 +7,7 @@
 - Respect the import boundaries in DESIGN.md section 3.
 - Tests live next to the code. New behavior gets a test.
 - Run `pnpm check` before calling anything done. Commit after each working step.
+- Run a `git pull` at the start of a task so the local branch is not stale before committing or pushing.
 - Commit the lockfile. Never commit secrets or user data.
 - Never push, and never work outside this folder.
 - Be honest in reports: say what you ran, what failed and what you couldn't verify.

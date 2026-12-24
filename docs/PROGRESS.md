@@ -3257,4 +3257,6 @@ None. Stage 2e fix pass is complete.
 5. `startupSettingsCommand` has no direct unit test (no `index.test.ts` exists); covered indirectly via the core apply-settings test, the main settings-store file test, and the window check.
 6. Cleanup note: six temp dirs from the first failed driver run remain in `/tmp` (`/tmp/kleio-2i-*-…`, fake-server data only).
 
+**Post-pass merge:** after the fix-pass commits, the branch was merged with `origin/main` (`dcaa648ca3b7c3cc083e93cae3eebe582de9baa9`, bringing in `756708b267cf368b298a9d514da05ec522f3b8c5` and `c6670380128cb51fb2ee85893aa33d0d5e44b2c4` — chat state / character docs); `c667038`'s biome table-format violation in `docs/DESIGN.md` was fixed by formatting-only follow-up `a06817c9b367400fa18741282a76cd5d3f6bbd7b`. Everything was pushed (`origin/main` == local `main`).
+
 **Full report:** `docs/STAGE-2I-REPORT.md`

@@ -115,3 +115,7 @@ At this documentation commit `pnpm check` was re-run to confirm the tree is stil
 ## Closing
 
 Nothing was pushed (AGENTS.md). The working tree was clean at `67813a0` when this report was written; the report and the PROGRESS.md update are this pass's final commit.
+
+## After the fix pass: merge + format follow-up
+
+After the fix-pass commits landed, the branch was merged with `origin/main` (merge commit `dcaa648ca3b7c3cc083e93cae3eebe582de9baa9`), bringing in `756708b267cf368b298a9d514da05ec522f3b8c5` and `c6670380128cb51fb2ee85893aa33d0d5e44b2c4` (chat state / character docs). `c667038` introduced a biome table-format violation in `docs/DESIGN.md`, fixed by formatting-only follow-up commit `a06817c9b367400fa18741282a76cd5d3f6bbd7b`. Everything was pushed (`origin/main` == local `main` at `a06817c`).
