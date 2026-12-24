@@ -69,9 +69,11 @@ describe('formatChatJson (stage 3b item 8)', () => {
   it('is lossless: parses back to the same messages', () => {
     const messages = [
       message({ content: 'q' }),
-      message({ role: 'assistant', content: '', tool_calls: [
-        { id: 'c1', type: 'function', function: { name: 'echo', arguments: '{}' } },
-      ] }),
+      message({
+        role: 'assistant',
+        content: '',
+        tool_calls: [{ id: 'c1', type: 'function', function: { name: 'echo', arguments: '{}' } }],
+      }),
       message({ role: 'tool', content: 'ok', tool_call_id: 'c1' }),
     ];
     const parsed = JSON.parse(formatChatJson(messages)) as {

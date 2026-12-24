@@ -1527,6 +1527,98 @@ export class ChatStore {
     return result;
   }
 
+  /**
+   * Stage 3b item 6: edit a USER message in place. The core replaces the
+   * message and DELETES every row after it (decision 039), so the local view
+   * must drop everything after the edited message too. Addressing is by
+   * transcript position (decision 039): the `messageId` the core receives is
+   * the 1-based position of the message in the stored history.
+   *
+   * Returns the command result so a caller can react to a refusal.
+   */
+  async editMessage(position: number, content: string): Promise<CommandResult> {
+    const result = await this.connection.send({
+      type: 'edit-message',
+      agentId: this.agentId,
+      chatId: this.chatId,
+      messageId: String(position),
+      content,
+    });
+    if (!result.ok) {
+      this.recordFailure(result);
+      return result;
+    }
+    await this.load();
+    return result;
+  }
+
+  /**
+   * Stage 3b item 6: delete a message. The core removes the addressed row and
+   * every row after it, expanding to whole tool-call groups so no call or
+   * result is orphaned (decision 039). The local view reloads from the core —
+   * the core is the source of truth for what the deletion removed.
+   */
+  async deleteMessage(position: number): Promise<CommandResult> {
+    const result = await this.connection.send({
+      type: 'delete-message',
+      agentId: this.agentId,
+      chatId: this.chatId,
+      messageId: String(position),
+    });
+    if (!result.ok) {
+      this.recordFailure(result);
+      return result;
+    }
+    await this.load();
+    return result;
+  }
+
+  /**
+   * Stage 3b item 6: "Regenerate from here". Discards every message after the
+   * addressed one and re-runs the turn from it. The confirmation dialog is the
+   * VIEW's job (the store only performs what the user confirmed); the core
+   * truncates, and this re-sends the addressed message so the model replies
+   * again. Rewinding never undoes anything on the computer.
+   */
+  async regenerateFrom(position: number): Promise<CommandResult> {
+    const result = await this.connection.send({
+      type: 'regenerate-from',
+      agentId: this.agentId,
+      chatId: this.chatId,
+      messageId: String(position),
+    });
+    if (!result.ok) {
+      this.recordFailure(result);
+      return result;
+    }
+    await this.load();
+    return result;
+  }
+
+  /**
+   * Stage 3b item 7: "Branch from here". Copies every stored message up to and
+   * including the addressed one into a NEW top-level chat with a "branched
+   * from" note; no approvals or terminals carry over (decision 039). The new
+   * chat's id is allocated by the core through `create-chat` semantics; this
+   * store generates a fresh id and lets the panel list the new chat through
+   * the `chats-changed` event the core emits.
+   */
+  async branchFrom(position: number): Promise<CommandResult> {
+    const newChatId = this.newId('branch');
+    const result = await this.connection.send({
+      type: 'branch-from',
+      agentId: this.agentId,
+      chatId: this.chatId,
+      messageId: String(position),
+      newChatId,
+    });
+    if (!result.ok) {
+      this.recordFailure(result);
+      return result;
+    }
+    return result;
+  }
+
   /** Load settings and current state from the core. */
   async load(): Promise<CommandResult> {
     const result = await this.connection.send({

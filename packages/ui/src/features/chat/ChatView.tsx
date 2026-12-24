@@ -47,6 +47,17 @@ export interface ChatViewProps {
    * surface — the header then shows no export buttons at all.
    */
   onExport?: (format: 'markdown' | 'json') => void;
+  /**
+   * Stage 3b item 6: edit a user message in place. `position` is the 1-based
+   * position of the message in the stored history (decision 039).
+   */
+  onEditMessage?: (position: number, content: string) => void;
+  /** Stage 3b item 6: delete a message (whole tool groups, decision 039). */
+  onDeleteMessage?: (position: number) => void;
+  /** Stage 3b item 6: regenerate from a user message (confirmation in view). */
+  onRegenerateFrom?: (position: number) => void;
+  /** Stage 3b item 7: branch from a message into a new chat. */
+  onBranchFrom?: (position: number) => void;
 }
 
 /**
@@ -238,6 +249,174 @@ function MessageBubble({
 }
 
 /**
+ * Stage 3b item 6: the action bar under a message. Edit on a user message;
+ * delete on any message; regenerate and branch on an assistant message. The
+ * regenerate/delete actions confirm in place — the spec asks for a
+ * confirmation, and an inline dialog keeps the user's place in the transcript.
+ * Hidden entirely when the shell supplies no message-operation handlers.
+ */
+function MessageActions({
+  message,
+  position,
+  isLastAssistant,
+  onEditMessage,
+  onDeleteMessage,
+  onRegenerateFrom,
+  onBranchFrom,
+}: {
+  message: UiMessage;
+  position: number;
+  isLastAssistant: boolean;
+  onEditMessage?: (position: number, content: string) => void;
+  onDeleteMessage?: (position: number) => void;
+  onRegenerateFrom?: (position: number) => void;
+  onBranchFrom?: (position: number) => void;
+}): React.ReactNode {
+  const [editing, setEditing] = useState(false);
+  const [editDraft, setEditDraft] = useState(message.content);
+  const [confirming, setConfirming] = useState<'regenerate' | 'delete' | null>(null);
+
+  if (
+    onEditMessage === undefined &&
+    onDeleteMessage === undefined &&
+    onRegenerateFrom === undefined &&
+    onBranchFrom === undefined
+  ) {
+    return null;
+  }
+
+  const saveEdit = (): void => {
+    const next = editDraft.trim();
+    if (next.length > 0 && next !== message.content) {
+      onEditMessage?.(position, next);
+    }
+    setEditing(false);
+  };
+
+  return (
+    <div className="message-actions">
+      {message.role === 'user' && !message.streaming && onEditMessage !== undefined && (
+        <button
+          type="button"
+          data-testid={`edit-message-${position}`}
+          onClick={() => {
+            setEditDraft(message.content);
+            setEditing(true);
+          }}
+        >
+          Edit
+        </button>
+      )}
+      {onDeleteMessage !== undefined && (
+        <button
+          type="button"
+          data-testid={`delete-message-${position}`}
+          onClick={() => setConfirming('delete')}
+        >
+          Delete
+        </button>
+      )}
+      {message.role === 'assistant' &&
+        isLastAssistant &&
+        !message.streaming &&
+        onRegenerateFrom !== undefined && (
+          <button
+            type="button"
+            data-testid={`regenerate-message-${position}`}
+            onClick={() => setConfirming('regenerate')}
+          >
+            Regenerate
+          </button>
+        )}
+      {onBranchFrom !== undefined && (
+        <button
+          type="button"
+          data-testid={`branch-message-${position}`}
+          onClick={() => onBranchFrom(position)}
+        >
+          Branch
+        </button>
+      )}
+      {editing && (
+        <div className="message-edit" data-testid={`edit-form-${position}`}>
+          <textarea
+            value={editDraft}
+            aria-label="Edit message"
+            onChange={(event) => setEditDraft(event.target.value)}
+          />
+          <button type="button" data-testid={`edit-save-${position}`} onClick={saveEdit}>
+            Save
+          </button>
+          <button type="button" onClick={() => setEditing(false)}>
+            Cancel
+          </button>
+        </div>
+      )}
+      {confirming !== null && (
+        <div className="message-confirm" role="alertdialog" data-testid={`confirm-${confirming}`}>
+          {confirming === 'regenerate' ? (
+            <span>
+              Discard everything after this message and ask again? This does NOT undo anything a
+              later turn did on the computer.
+            </span>
+          ) : (
+            <span>Delete this message and everything after it?</span>
+          )}
+          <button
+            type="button"
+            data-testid={`confirm-yes-${confirming}`}
+            onClick={() => {
+              if (confirming === 'regenerate') onRegenerateFrom?.(position);
+              else onDeleteMessage?.(position);
+              setConfirming(null);
+            }}
+          >
+            {confirming === 'regenerate' ? 'Regenerate' : 'Delete'}
+          </button>
+          <button type="button" onClick={() => setConfirming(null)}>
+            Cancel
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Stage 3b items 6,7 (decision 039): the 1-based position of a transcript
+ * message in the STORED history. The core counts only message ROWS (user,
+ * assistant, tool) — tool-call LINES and notes are not rows — so the position
+ * is the number of message entries up to and including this one.
+ */
+function positionOfMessage(transcript: ChatStoreState['transcript'], index: number): number {
+  let position = 0;
+  for (let i = 0; i <= index && i < transcript.length; i += 1) {
+    const entry = transcript[i];
+    if (entry !== undefined && entry.kind === 'message') position += 1;
+  }
+  return position;
+}
+
+/**
+ * Whether the transcript message at `index` is the LAST assistant message —
+ * the only one the spec offers "regenerate from here" / swipe on. True when no
+ * later entry carries an assistant message.
+ */
+function isLastAssistantMessage(transcript: ChatStoreState['transcript'], index: number): boolean {
+  const entry = transcript[index];
+  if (entry === undefined || entry.kind !== 'message' || entry.message.role !== 'assistant') {
+    return false;
+  }
+  for (let i = index + 1; i < transcript.length; i += 1) {
+    const later = transcript[i];
+    if (later !== undefined && later.kind === 'message' && later.message.role === 'assistant') {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
  * The last turn's token counts, or nothing at all (stage 1.6 item 8).
  *
  * DESIGN.md §4: "Unknown is shown as unknown, not zero." Decision 003 records
@@ -320,6 +499,10 @@ export function ChatView({
   onPauseApprovalTimer,
   onResumeApprovalTimer,
   onExport,
+  onEditMessage,
+  onDeleteMessage,
+  onRegenerateFrom,
+  onBranchFrom,
 }: ChatViewProps): React.ReactNode {
   const [draft, setDraft] = useState('');
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -513,7 +696,22 @@ export function ChatView({
         )}
         {state.transcript.map((entry, index) =>
           entry.kind === 'message' ? (
-            <MessageBubble key={entry.message.id} message={entry.message} onRetry={onRetry} />
+            <div key={entry.message.id}>
+              <MessageBubble message={entry.message} onRetry={onRetry} />
+              {/* Stage 3b items 6,7: the per-message action bar. The position is
+                  the 1-based position in the stored history (decision 039): the
+                  core counts only user/assistant/tool ROWS, so the position is
+                  the count of message entries up to and including this one. */}
+              <MessageActions
+                message={entry.message}
+                position={positionOfMessage(state.transcript, index)}
+                isLastAssistant={isLastAssistantMessage(state.transcript, index)}
+                onEditMessage={onEditMessage}
+                onDeleteMessage={onDeleteMessage}
+                onRegenerateFrom={onRegenerateFrom}
+                onBranchFrom={onBranchFrom}
+              />
+            </div>
           ) : entry.kind === 'note' ? (
             // Stage 3a item 2: an approval note restored from the stored
             // history. Rendered as a note, never as a user bubble — the same

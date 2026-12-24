@@ -208,10 +208,12 @@ export function App({ store, doctor, konsoleImport, exportChat }: AppProps): Rea
           state={state}
           onSend={(text) => void store.send(text)}
           onExport={
-            exportChat === undefined
-              ? undefined
-              : (format) => void exportChat(activeChatId, format)
+            exportChat === undefined ? undefined : (format) => void exportChat(activeChatId, format)
           }
+          onEditMessage={(position, content) => void store.editMessage(position, content)}
+          onDeleteMessage={(position) => void store.deleteMessage(position)}
+          onRegenerateFrom={(position) => void store.regenerateFrom(position)}
+          onBranchFrom={(position) => void store.branchFrom(position)}
           onRetry={() => void store.retry()}
           onStop={() => void store.stop()}
           onOpenSettings={() => setSettingsOpen(true)}

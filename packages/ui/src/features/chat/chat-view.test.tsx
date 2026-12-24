@@ -43,6 +43,11 @@ function renderChat(
     }) => void;
     /** Stage 3b item 8: export the chat. */
     onExport?: (format: 'markdown' | 'json') => void;
+    /** Stage 3b items 6, 7: the message action bar. */
+    onEditMessage?: (position: number, content: string) => void;
+    onDeleteMessage?: (position: number) => void;
+    onRegenerateFrom?: (position: number) => void;
+    onBranchFrom?: (position: number) => void;
   } = {},
 ) {
   const onSend = handlers.onSend ?? (() => undefined);
@@ -69,6 +74,10 @@ function renderChat(
       onAlwaysRule={onAlwaysRule}
       onAlwaysSegment={onAlwaysSegment}
       onExport={handlers.onExport}
+      onEditMessage={handlers.onEditMessage}
+      onDeleteMessage={handlers.onDeleteMessage}
+      onRegenerateFrom={handlers.onRegenerateFrom}
+      onBranchFrom={handlers.onBranchFrom}
     />,
   );
   const unsubscribe = store.subscribe((state) =>
@@ -87,6 +96,10 @@ function renderChat(
         onAlwaysRule={onAlwaysRule}
         onAlwaysSegment={onAlwaysSegment}
         onExport={handlers.onExport}
+        onEditMessage={handlers.onEditMessage}
+        onDeleteMessage={handlers.onDeleteMessage}
+        onRegenerateFrom={handlers.onRegenerateFrom}
+        onBranchFrom={handlers.onBranchFrom}
       />,
     ),
   );
@@ -248,6 +261,82 @@ describe('ChatView', () => {
     expect(onExport).toHaveBeenCalledExactlyOnceWith('markdown');
     fireEvent.click(screen.getByTestId('export-json'));
     expect(onExport).toHaveBeenCalledWith('json');
+  });
+});
+
+/**
+ * Stage 3b items 6 and 7: the per-message action bar. The buttons call the
+ * store methods with the message's 1-based position in the stored history
+ * (decision 039); regenerate and delete confirm in place first.
+ */
+describe('ChatView message actions (stage 3b items 6, 7)', () => {
+  afterEach(cleanup);
+
+  it('shows no action bar when the shell supplies no handlers', async () => {
+    const { store } = setup({ replyChunks: ['Sure.'] });
+    renderChat(store, {});
+    await store.send('hello');
+    await waitFor(() => expect(screen.getByText('Sure.')).toBeTruthy());
+    expect(screen.queryByTestId('edit-message-1')).toBeNull();
+    expect(screen.queryByTestId('delete-message-1')).toBeNull();
+  });
+
+  it('a user message offers Edit and Delete; Edit saves through onEditMessage (position 1)', async () => {
+    const { store } = setup({ replyChunks: ['Sure.'] });
+    const onEditMessage = vi.fn();
+    const onDeleteMessage = vi.fn();
+    renderChat(store, { onEditMessage, onDeleteMessage });
+    await store.send('hello');
+    await waitFor(() => expect(screen.getByText('Sure.')).toBeTruthy());
+
+    fireEvent.click(screen.getByTestId('edit-message-1'));
+    const form = screen.getByTestId('edit-form-1');
+    fireEvent.change(form.querySelector('textarea') as Element, {
+      target: { value: 'hello again' },
+    });
+    fireEvent.click(screen.getByTestId('edit-save-1'));
+    expect(onEditMessage).toHaveBeenCalledExactlyOnceWith(1, 'hello again');
+  });
+
+  it('Delete asks for confirmation first, then calls onDeleteMessage', async () => {
+    const { store } = setup({ replyChunks: ['Sure.'] });
+    const onDeleteMessage = vi.fn();
+    renderChat(store, { onDeleteMessage });
+    await store.send('hello');
+    await waitFor(() => expect(screen.getByText('Sure.')).toBeTruthy());
+
+    fireEvent.click(screen.getByTestId('delete-message-1'));
+    expect(onDeleteMessage).not.toHaveBeenCalled();
+    expect(screen.getByTestId('confirm-delete')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('confirm-yes-delete'));
+    expect(onDeleteMessage).toHaveBeenCalledExactlyOnceWith(1);
+  });
+
+  it('the LAST assistant message offers Regenerate with the rewind warning', async () => {
+    const { store } = setup({ replyChunks: ['Sure.'] });
+    const onRegenerateFrom = vi.fn();
+    renderChat(store, { onRegenerateFrom });
+    await store.send('hello');
+    await waitFor(() => expect(screen.getByText('Sure.')).toBeTruthy());
+
+    // The assistant reply is the last message: position 2 in the stored history.
+    fireEvent.click(screen.getByTestId('regenerate-message-2'));
+    const dialog = screen.getByTestId('confirm-regenerate');
+    expect(dialog.textContent).toContain('does NOT undo');
+    expect(onRegenerateFrom).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId('confirm-yes-regenerate'));
+    expect(onRegenerateFrom).toHaveBeenCalledExactlyOnceWith(2);
+  });
+
+  it('Branch asks the store to branch from the message position', async () => {
+    const { store } = setup({ replyChunks: ['Sure.'] });
+    const onBranchFrom = vi.fn();
+    renderChat(store, { onBranchFrom });
+    await store.send('hello');
+    await waitFor(() => expect(screen.getByText('Sure.')).toBeTruthy());
+
+    fireEvent.click(screen.getByTestId('branch-message-1'));
+    expect(onBranchFrom).toHaveBeenCalledExactlyOnceWith(1);
   });
 });
 
@@ -1345,10 +1434,14 @@ describe('ChatView transcript order and banner position (stage 2e items 4-5)', (
     emit(finished());
 
     // The tool line is INSIDE the transcript, after the message that asked
-    // for it — not in a separate block above the messages.
+    // for it — not in a separate block above the messages. Stage 3b item 6
+    // wraps each message in a div carrying its action bar, so the children are
+    // [message wrapper, tool line]; the wrapper's first child is the bubble.
     const messages = document.querySelector('.messages');
     expect(messages?.children).toHaveLength(2);
-    expect(messages?.children[0]?.className).toBe('message message-assistant');
+    expect(messages?.children[0]?.querySelector('.message')?.className).toBe(
+      'message message-assistant',
+    );
     expect(messages?.children[1]?.getAttribute('data-testid')).toBe('tool-call-line');
     // And there is NO separate tool-calls block any more.
     expect(document.querySelector('.tool-calls')).toBeNull();

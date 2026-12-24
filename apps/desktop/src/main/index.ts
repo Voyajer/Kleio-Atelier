@@ -411,10 +411,7 @@ async function exportChat(
   if (canceled || filePath === undefined) {
     return { ok: false };
   }
-  const content = formatChatExport(
-    state.history as Parameters<typeof formatChatExport>[0],
-    format,
-  );
+  const content = formatChatExport(state.history as Parameters<typeof formatChatExport>[0], format);
   await writeFile(filePath, content, 'utf-8');
   return { ok: true, path: filePath };
 }

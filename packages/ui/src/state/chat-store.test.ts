@@ -3096,3 +3096,76 @@ describe('ChatStore chat management (stage 3a item 5, decision 034)', () => {
     expect(store.getState().error?.message).toBe('the core refused that on purpose');
   });
 });
+
+/**
+ * Stage 3b items 6, 7 (decision 039): the store's message-operation methods.
+ * They address by transcript POSITION (the `messageId` carries the position as
+ * a string) and reload from the core afterwards, so the view and the stored
+ * history cannot disagree.
+ */
+describe('ChatStore message operations (stage 3b items 6, 7)', () => {
+  function recordingSetup() {
+    const commandsSent: Command[] = [];
+    const connection = {
+      ...createFakeConnection(),
+      send: async (command: Command): Promise<CommandResult> => {
+        commandsSent.push(command);
+        return { ok: true };
+      },
+    };
+    const store = new ChatStore(connection, ids);
+    store.attach();
+    return { store, commandsSent };
+  }
+
+  it('editMessage sends edit-message with the position and the new content', async () => {
+    const { store, commandsSent } = recordingSetup();
+    await store.editMessage(2, 'corrected text');
+    const command = commandsSent[0];
+    expect(command?.type).toBe('edit-message');
+    expect((command as { messageId?: string }).messageId).toBe('2');
+    expect((command as { content?: string }).content).toBe('corrected text');
+  });
+
+  it('deleteMessage sends delete-message with the position', async () => {
+    const { store, commandsSent } = recordingSetup();
+    await store.deleteMessage(3);
+    expect(commandsSent[0]?.type).toBe('delete-message');
+    expect((commandsSent[0] as { messageId?: string }).messageId).toBe('3');
+  });
+
+  it('regenerateFrom sends regenerate-from with the position', async () => {
+    const { store, commandsSent } = recordingSetup();
+    await store.regenerateFrom(1);
+    expect(commandsSent[0]?.type).toBe('regenerate-from');
+    expect((commandsSent[0] as { messageId?: string }).messageId).toBe('1');
+  });
+
+  it('branchFrom sends branch-from with the position and a fresh chat id', async () => {
+    const { store, commandsSent } = recordingSetup();
+    await store.branchFrom(2);
+    const command = commandsSent[0] as { type?: string; messageId?: string; newChatId?: string };
+    expect(command.type).toBe('branch-from');
+    expect(command.messageId).toBe('2');
+    expect(command.newChatId).toBeTruthy();
+    expect(command.newChatId).not.toBe('chat-1');
+  });
+
+  it('a refused operation surfaces via state.error and does NOT reload', async () => {
+    const commandsSent: Command[] = [];
+    const connection = {
+      ...createFakeConnection(),
+      send: async (command: Command): Promise<CommandResult> => {
+        commandsSent.push(command);
+        if (command.type === 'get-state') return { ok: true, history: [], running: false };
+        return { ok: false, code: 'bad-request', message: 'no such message' };
+      },
+    };
+    const store = new ChatStore(connection, ids);
+    store.attach();
+    await store.deleteMessage(9);
+    expect(store.getState().error?.message).toBe('no such message');
+    // Only the refused command was sent — no get-state reload followed.
+    expect(commandsSent.map((command) => command.type)).toEqual(['delete-message']);
+  });
+});
