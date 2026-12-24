@@ -209,7 +209,11 @@ export type Scenario =
   // Stage 3a item 10: a plain text reply for every request — the turn
   // completes with NO tool call, so the checks that only need a completed
   // turn run with the dev gate closed (the production shape).
-  | 'plain';
+  | 'plain'
+  // Stage 3b item 10: a rich markdown reply (headings, list, code fence,
+  // table, math, link) so the real-window driver can assert the renderer
+  // renders every markdown feature in a real window.
+  | 'markdown';
 
 /** The knobs, all settable from the command line or the environment. */
 interface Options {
@@ -373,6 +377,7 @@ const SCENARIOS: Scenario[] = [
   'term-read-no-ask',
   'title',
   'plain',
+  'markdown',
 ];
 const ROUTE_MODES: RouteMode[] = ['both', 'v1', 'root'];
 
@@ -632,6 +637,54 @@ function buildSlowFollowUpFrames(): string[] {
       model: MODELS[0],
       choices: [],
       usage: { prompt_tokens: 30, completion_tokens: 40 },
+    })}`,
+  );
+  frames.push('data: [DONE]');
+  return frames;
+}
+
+/**
+ * The frames of the rich markdown reply (stage 3b item 10): headings, a
+ * list, a fenced code block, a table, math and a link — every feature the
+ * real-window driver asserts on. Streamed in content fragments so the
+ * streaming-safe check has real deltas to render.
+ */
+function buildMarkdownReplyFrames(): string[] {
+  const markdown = [
+    '# Heading one',
+    '',
+    'A **bold** word and some *italic* text.',
+    '',
+    '- first item',
+    '- second item',
+    '',
+    '| col a | col b |',
+    '| ------ | ------ |',
+    '| 1      | 2      |',
+    '',
+    '```ts',
+    'const x = 1;',
+    '```',
+    '',
+    'Inline math $x^2$ and block math:',
+    '',
+    '$$E = mc^2$$',
+    '',
+    'A [link](https://example.com) to somewhere.',
+  ].join('\n');
+  const frames: string[] = [frame({ role: 'assistant', content: null })];
+  // Stream in fragments so the streaming path is exercised.
+  for (let index = 0; index < markdown.length; index += 24) {
+    frames.push(frame({ content: markdown.slice(index, index + 24) }));
+  }
+  frames.push(frame({}, 'stop'));
+  frames.push(
+    `data: ${JSON.stringify({
+      id: 'chatcmpl-e2e-tools',
+      object: 'chat.completion.chunk',
+      model: MODELS[0],
+      choices: [],
+      usage: { prompt_tokens: 30, completion_tokens: 12 },
     })}`,
   );
   frames.push('data: [DONE]');
@@ -1846,6 +1899,22 @@ export function createFakeToolsServer(options: Options) {
             );
             log(
               `plain stream finished: sent=${outcome.sent} disconnected=${String(outcome.disconnected)}`,
+            );
+            return;
+          }
+
+          // Stage 3b item 10: the `markdown` scenario answers EVERY request
+          // with the rich markdown reply — headings, list, code fence, table,
+          // math and a link — streamed in fragments. No tool call, so the
+          // rendering checks run with the dev gate closed.
+          if (options.scenario === 'markdown') {
+            const outcome = await streamFrames(
+              response,
+              buildMarkdownReplyFrames(),
+              options.delayMs,
+            );
+            log(
+              `markdown stream finished: sent=${outcome.sent} disconnected=${String(outcome.disconnected)}`,
             );
             return;
           }

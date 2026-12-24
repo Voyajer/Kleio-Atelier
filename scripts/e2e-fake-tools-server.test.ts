@@ -1844,6 +1844,32 @@ describe('the plain scenario (stage 3a item 10)', () => {
   });
 });
 
+describe('the markdown scenario (stage 3b item 10)', () => {
+  it('a chat-shaped request gets the rich markdown reply — no tool call', async () => {
+    const baseUrl = await start({ scenario: 'markdown' });
+    const payloads = await ssePayloads(baseUrl, {
+      messages: [
+        { role: 'system', content: 'You are Kleio, a coding agent.' },
+        { role: 'user', content: 'show me markdown' },
+      ],
+    });
+    expect(payloads.some((payload) => payload.includes('tool_calls'))).toBe(false);
+    const text = jsonPayloads(payloads)
+      .flatMap((chunk) => {
+        const choices = (chunk.choices ?? []) as Array<{ delta?: { content?: string } }>;
+        return choices.map((choice) => choice.delta?.content ?? '');
+      })
+      .join('');
+    // Every feature the real-window driver asserts on is present.
+    expect(text).toContain('# Heading one');
+    expect(text).toContain('```ts');
+    expect(text).toContain('| col a | col b |');
+    expect(text).toContain('$$E = mc^2$$');
+    expect(text).toContain('[link](https://example.com)');
+    expect(text).toContain('- first item');
+  });
+});
+
 describe('the title scenario (stage 3a item 10)', () => {
   /** One request body the shape the app's title flow sends (titles.ts). */
   function titleBody(text = 'hello there'): Record<string, unknown> {
