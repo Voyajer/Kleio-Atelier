@@ -91,6 +91,8 @@ const SETTINGS_SELECTORS = [
   '.settings-form label',
   '.settings-form input',
   '.settings-form select',
+  '.settings-form textarea',
+  '.settings-form textarea.settings-system-prompt',
   '.settings-form footer',
 ];
 
@@ -175,5 +177,27 @@ describe('settings card layout (item 4, extended by fix pass item 1)', () => {
         `styles.css has no rule for ${name}, which SettingsForm renders`,
       ).toBe(true);
     }
+  });
+
+  /**
+   * Fix pass item 2: the system-prompt textarea is the one field that must be
+   * big. The element carries `rows={12}`; this pins the two declarations the
+   * sizing contract rests on, so a regression in the CSS fails here:
+   *
+   * - a min-height floor, so the box can never collapse below a usable size
+   *   however the element's own rows are configured;
+   * - `resize: vertical` and NEVER horizontal, so dragging the corner cannot
+   *   widen the box past the panel and break the two-pane layout.
+   */
+  it('keeps the system-prompt textarea large and vertically resizable only', () => {
+    // The shared field rule now styles textareas like inputs/selects.
+    expect(has('.settings-form textarea', 'background: var(--panel-2)')).toBe(true);
+    // The dedicated rule: a floor and a vertical-only resize.
+    expect(has('.settings-form textarea.settings-system-prompt', 'min-height: 240px')).toBe(true);
+    expect(has('.settings-form textarea.settings-system-prompt', 'resize: vertical')).toBe(true);
+    // Horizontal resize must not be re-enabled anywhere: a compound selector
+    // that lists `resize: horizontal` (or `both`) would let a drag break the
+    // panel, which is the exact failure this contract exists to prevent.
+    expect(stylesheet).not.toMatch(/resize:\s*(horizontal|both)/);
   });
 });

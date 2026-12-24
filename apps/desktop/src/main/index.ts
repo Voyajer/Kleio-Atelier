@@ -117,6 +117,13 @@ function startupSettingsCommand(): Command {
           ...(loaded.config.approvalTimeoutSeconds !== undefined
             ? { approvalTimeoutSeconds: loaded.config.approvalTimeoutSeconds }
             : {}),
+          // Fix pass item 2: the global system prompt, carried so the
+          // never-saved (undefined) vs saved-empty ('') vs saved-verbatim
+          // distinction reaches the core's live config at startup. Explicit
+          // spread, like the others.
+          ...(loaded.config.systemPrompt !== undefined
+            ? { systemPrompt: loaded.config.systemPrompt }
+            : {}),
         },
       },
     };

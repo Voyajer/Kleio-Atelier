@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
+import { once } from 'node:events';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import {
   APPROVAL_TIMEOUT_DEFAULT_SECONDS,
+  DEFAULT_SYSTEM_PROMPT,
   connectionConfigSchema,
   effectiveContextSize,
   type CommandResult,
@@ -481,11 +485,18 @@ describe('failed turns and retry (item 6)', () => {
     return { service, client, events };
   }
 
-  /** Only the messages the model was actually asked to answer. */
-  function askedOf(client: {
+  /**
+   * Only the NON-system messages the model was actually asked to answer — the
+   * user/assistant conversation. Fix pass item 2 prepends the global system
+   * prompt to every request (never-saved sends the default), so the old
+   * "the whole message list equals the user message" assertion had to move to
+   * the conversation half; the system layer itself is pinned by the
+   * "global system prompt on the wire" describe block below.
+   */
+  function conversationOf(client: {
     requests: Array<{ messages: Array<{ role: string; content: string }> }>;
   }): Array<{ role: string; content: string }> {
-    return client.requests[0]?.messages ?? [];
+    return (client.requests[0]?.messages ?? []).filter((message) => message.role !== 'system');
   }
 
   it('a failed turn leaves the user message once and NO assistant message', async () => {
@@ -498,8 +509,9 @@ describe('failed turns and retry (item 6)', () => {
     // THE invariant: the user message is there, and no partial reply is.
     expect(state.history).toEqual([{ role: 'user', content: 'hi' }]);
     expect(state.history.filter((message) => message.role === 'assistant')).toHaveLength(0);
-    // The model did see the user message, exactly once.
-    expect(askedOf(client)).toEqual([{ role: 'user', content: 'hi' }]);
+    // The model did see the user message, exactly once (the system layer is
+    // separate and pinned elsewhere — see the wire-semantics block).
+    expect(conversationOf(client)).toEqual([{ role: 'user', content: 'hi' }]);
   });
 
   it('Retry resends WITHOUT adding a second copy of the user message', async () => {
@@ -2940,5 +2952,191 @@ describe('Always/Never rules (stage 2d item 2)', () => {
     const listed = asRules(await service.handle({ ...base, type: 'list-rules' }));
     expect(listed.rules).toEqual([]);
     expect(reported).toHaveLength(0);
+  });
+});
+
+/**
+ * Fix pass item 2: the global system prompt's three-way semantics, proven on
+ * the EXACT request the model server receives. The service's `createClient`
+ * seam is left UNSET so the real `clientFor()` path builds an OpenAI client
+ * from the config, pointed at a REAL local HTTP server (the pattern
+ * openai-client.test.ts uses); every assertion is on the parsed request body
+ * that went over the wire — not on an internal.
+ *
+ * The three cases, verbatim from the item:
+ *
+ * (a) never saved (the persisted setting is absent) → the request's FIRST
+ *     system message content EQUALS `DEFAULT_SYSTEM_PROMPT`, character for
+ *     character;
+ * (b) saved custom ("You are a pirate. Arr.") → the request's system message
+ *     content equals exactly that string;
+ * (c) saved empty ("") → the request contains NO system message at all, and
+ *     the history/messages are unaffected.
+ */
+describe('the global system prompt on the wire (fix pass item 2)', () => {
+  /** A persisted payload carrying only the given system prompt (if any). */
+  function settingsWithPrompt(systemPrompt?: string) {
+    return {
+      provider: {
+        id: 'p',
+        name: 'p',
+        type: 'openai-compatible' as const,
+        baseUrl: 'http://x/v1',
+      },
+      model: 'm',
+      ...(systemPrompt !== undefined ? { systemPrompt } : {}),
+    };
+  }
+
+  /** One chat request as it arrived on the wire. */
+  interface WireMessage {
+    role: string;
+    content: string;
+  }
+
+  /**
+   * A real local server that records every chat POST's parsed body and answers
+   * with a minimal SSE reply, so the turn completes and the request body can
+   * be asserted on. The body of `run` receives the base URL and the shared
+   * record of bodies.
+   */
+  async function withRecordingServer(
+    run: (baseUrl: string, bodies: Array<Record<string, unknown>>) => Promise<void>,
+  ): Promise<void> {
+    const bodies: Array<Record<string, unknown>> = [];
+    const server: Server = createServer((req, res) => {
+      const url = req.url ?? '';
+      // Only the chat endpoint is recorded and answered with a stream: the
+      // service also probes /models and /props before a turn, and those carry
+      // no body (or a different shape) — recording them would pollute the
+      // assertion and an empty body would crash the JSON parse.
+      if (!url.endsWith('/chat/completions')) {
+        res.writeHead(404, { 'content-type': 'application/json' });
+        res.end('{}');
+        return;
+      }
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk: Buffer) => chunks.push(chunk));
+      req.on('end', () => {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<
+          string,
+          unknown
+        >;
+        bodies.push(parsed);
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write('data: {"choices":[{"delta":{"content":"ok"}}]}\n\n');
+        res.end('data: [DONE]\n\n');
+      });
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (address === null || typeof address === 'string') throw new Error('no port');
+    const baseUrl = `http://127.0.0.1:${String((address as AddressInfo).port)}/v1`;
+    try {
+      await run(baseUrl, bodies);
+    } finally {
+      server.close();
+      await once(server, 'close');
+    }
+  }
+
+  /** Drive one real turn against the recording server; return its bodies. */
+  async function turnWithPrompt(systemPrompt: string | undefined): Promise<WireMessage[][]> {
+    const bodies: WireMessage[][] = [];
+    await withRecordingServer(async (baseUrl, recorded) => {
+      const service = createAgentService({
+        emit: () => undefined,
+        // NO createClient: the real clientFor() path builds the OpenAI client
+        // from the config, so the request below is the production wire path.
+      });
+      await service.handle({
+        ...base,
+        type: 'set-connection',
+        config: {
+          provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl },
+          model: 'm',
+          ...(systemPrompt !== undefined ? { systemPrompt } : {}),
+        },
+      });
+      await service.handle({ ...base, type: 'send-message', text: 'hi' });
+      for (const body of recorded) {
+        bodies.push(body.messages as WireMessage[]);
+      }
+    });
+    return bodies;
+  }
+
+  it('(a) never-saved sends the DEFAULT system prompt, character for character', async () => {
+    // No systemPrompt on the config at all: the never-saved case. The request
+    // the server receives must carry the shared default as its first message.
+    const messagesList = await turnWithPrompt(undefined);
+    expect(messagesList).toHaveLength(1);
+    const messages = messagesList[0] ?? [];
+    expect(messages[0]?.role).toBe('system');
+    // THE assertion: character-for-character equality with the shared constant.
+    expect(messages[0]?.content).toBe(DEFAULT_SYSTEM_PROMPT);
+    // The user message follows, unaffected.
+    expect(messages[1]).toEqual({ role: 'user', content: 'hi' });
+  });
+
+  it('(b) saved custom sends exactly the saved string, verbatim', async () => {
+    const messagesList = await turnWithPrompt('You are a pirate. Arr.');
+    expect(messagesList).toHaveLength(1);
+    const messages = messagesList[0] ?? [];
+    expect(messages[0]?.role).toBe('system');
+    expect(messages[0]?.content).toBe('You are a pirate. Arr.');
+    expect(messages[1]).toEqual({ role: 'user', content: 'hi' });
+  });
+
+  it('(c) saved empty sends NO system message and leaves the history alone', async () => {
+    const messagesList = await turnWithPrompt('');
+    expect(messagesList).toHaveLength(1);
+    const messages = messagesList[0] ?? [];
+    // THE assertion: no system message anywhere in the request.
+    expect(messages.some((message) => message.role === 'system')).toBe(false);
+    // The history is unaffected: just the user message.
+    expect(messages).toEqual([{ role: 'user', content: 'hi' }]);
+  });
+
+  /**
+   * The startup path: the main process hands the persisted payload over as
+   * `apply-settings`, and the live config must keep the never-saved /
+   * saved-empty distinction so the wire decision above is made on the right
+   * value. This is the gap the explicit-spread comment warned about — a field
+   * left out of the rebuild never reaches the live config.
+   */
+  it('apply-settings carries systemPrompt into the live config, undefined vs empty intact', async () => {
+    const service = createAgentService({
+      emit: () => undefined,
+      createClient: () => createFakeModel({ textChunks: ['ok'] }),
+    });
+
+    // Saved empty: the live config carries '' (present but empty).
+    await service.handle({
+      ...base,
+      type: 'apply-settings',
+      result: { settings: settingsWithPrompt('') },
+    });
+    const emptyConfig = asConfig(await service.handle({ ...base, type: 'get-connection' }));
+    expect(emptyConfig?.systemPrompt).toBe('');
+
+    // Saved custom: verbatim.
+    await service.handle({
+      ...base,
+      type: 'apply-settings',
+      result: { settings: settingsWithPrompt('You are a pirate. Arr.') },
+    });
+    const customConfig = asConfig(await service.handle({ ...base, type: 'get-connection' }));
+    expect(customConfig?.systemPrompt).toBe('You are a pirate. Arr.');
+
+    // Never saved: a payload WITHOUT the field yields undefined, never ''.
+    await service.handle({
+      ...base,
+      type: 'apply-settings',
+      result: { settings: settingsWithPrompt(undefined) },
+    });
+    const neverConfig = asConfig(await service.handle({ ...base, type: 'get-connection' }));
+    expect(neverConfig?.systemPrompt).toBeUndefined();
   });
 });

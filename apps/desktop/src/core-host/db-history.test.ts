@@ -25,6 +25,7 @@ import type {
   SearchHit,
   StateResult,
 } from '@kleio/protocol';
+import { titleSystemPrompt } from '@kleio/core';
 import type { Database } from '@kleio/core';
 import { z } from 'zod';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -1488,6 +1489,18 @@ describe('db-backed state: the title flow (stage 3a item 6, decision 035)', () =
     expect(row?.title).toBe(expected);
   }
 
+  /**
+   * Fix pass item 2: chat turns now carry the global system prompt as their
+   * first message, so the old "exactly two messages, first is system" shape
+   * no longer identifies a title call — a chat turn matches it too. A title
+   * call is identified by its OWN system prompt (the title flow's prompt, the
+   * one that starts 'You name chats.'), which no chat turn ever carries.
+   */
+  function isTitleCall(req: { messages: Array<{ role: string; content: string }> }): boolean {
+    const first = req.messages[0];
+    return first?.role === 'system' && first.content === titleSystemPrompt();
+  }
+
   it('a real title is stored as an AUTO title and announced as renamed', async () => {
     const { db } = openDb();
     const client = createFakeModel({
@@ -1640,9 +1653,7 @@ describe('db-backed state: the title flow (stage 3a item 6, decision 035)', () =
     });
     await turn(h, 'chat-1', 'hello');
     await awaitTitle(h, 'chat-1', 'Titled');
-    const utilityCall = client.requests.find(
-      (req) => req.messages.length === 2 && req.messages[0]?.role === 'system',
-    );
+    const utilityCall = client.requests.find(isTitleCall);
     expect(utilityCall).toBeDefined();
     expect(utilityCall?.model).toBe('utility-model');
     db.close();
@@ -1658,9 +1669,7 @@ describe('db-backed state: the title flow (stage 3a item 6, decision 035)', () =
     await connect(h);
     await turn(h, 'chat-1', 'hello');
     await awaitTitle(h, 'chat-1', 'Titled');
-    const utilityCall = client.requests.find(
-      (req) => req.messages.length === 2 && req.messages[0]?.role === 'system',
-    );
+    const utilityCall = client.requests.find(isTitleCall);
     expect(utilityCall).toBeDefined();
     expect(utilityCall?.model).toBe('fake-model');
     db.close();

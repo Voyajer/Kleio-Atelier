@@ -283,4 +283,47 @@ describe('settings-store (main process)', () => {
       expect(loaded.config.model).toBe('other');
     }
   });
+
+  /**
+   * Fix pass item 2: the never-saved vs saved-empty distinction must survive
+   * the file round trip, because the core reads it to decide what goes on the
+   * wire (undefined → default, '' → no layer, non-empty → verbatim). The file
+   * store is the first hop of that path, so a store that collapsed '' into
+   * undefined (or dropped the field) would silently change what the model
+   * receives on every startup.
+   */
+  it('keeps saved-empty distinct from never-saved through the file round trip', () => {
+    // Never saved: no systemPrompt key on disk, and loading yields undefined.
+    const neverPath = join(freshDir(), 'settings.json');
+    const { systemPrompt: _omitted, ...withoutPrompt } = CONFIG;
+    saveSettings(neverPath, withoutPrompt);
+    const rawNever = readFileSync(neverPath, 'utf8');
+    expect(rawNever).not.toContain('systemPrompt');
+    const loadedNever = loadSettings(neverPath);
+    expect(loadedNever.kind).toBe('loaded');
+    if (loadedNever.kind === 'loaded') {
+      expect(loadedNever.config.systemPrompt).toBeUndefined();
+    }
+
+    // Saved empty: an EMPTY STRING on disk, and loading yields '' — never
+    // undefined. The distinction is what the core's wire decision rests on.
+    const emptyPath = join(freshDir(), 'settings.json');
+    saveSettings(emptyPath, { ...CONFIG, systemPrompt: '' });
+    const rawEmpty = readFileSync(emptyPath, 'utf8');
+    expect(rawEmpty).toContain('"systemPrompt": ""');
+    const loadedEmpty = loadSettings(emptyPath);
+    expect(loadedEmpty.kind).toBe('loaded');
+    if (loadedEmpty.kind === 'loaded') {
+      expect(loadedEmpty.config.systemPrompt).toBe('');
+    }
+
+    // Saved non-empty: verbatim.
+    const customPath = join(freshDir(), 'settings.json');
+    saveSettings(customPath, { ...CONFIG, systemPrompt: 'You are a pirate. Arr.' });
+    const loadedCustom = loadSettings(customPath);
+    expect(loadedCustom.kind).toBe('loaded');
+    if (loadedCustom.kind === 'loaded') {
+      expect(loadedCustom.config.systemPrompt).toBe('You are a pirate. Arr.');
+    }
+  });
 });

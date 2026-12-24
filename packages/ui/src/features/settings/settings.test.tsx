@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import {
   APPROVAL_TIMEOUT_MAX_SECONDS,
   APPROVAL_TIMEOUT_MIN_SECONDS,
+  DEFAULT_SYSTEM_PROMPT,
   IDLE_TIMEOUT_MAX_SECONDS,
   IDLE_TIMEOUT_MIN_SECONDS,
   type ConnectionConfig,
@@ -1027,6 +1028,9 @@ describe('SettingsForm', () => {
    * Fix pass item 1: the System Prompt section's textarea and Reset button are
    * exercised through the nav — typing updates the draft, Reset fills in the
    * default text, and Save carries it.
+   *
+   * Fix pass item 2: the reset text and the saved value are now pinned to the
+   * SHARED `DEFAULT_SYSTEM_PROMPT` constant, character for character.
    */
   it('edits the system prompt and resets it to the default through the nav', () => {
     const onSave = vi.fn();
@@ -1038,14 +1042,60 @@ describe('SettingsForm', () => {
     expect(textarea.value).toBe('custom prompt');
 
     fireEvent.click(screen.getByTestId('reset-system-prompt'));
-    // The reset text is the fixed default, not blank and not the custom text.
-    expect((screen.getByTestId('system-prompt') as HTMLTextAreaElement).value).toMatch(
-      /^You are Kleio/,
+    // The reset text is the SHARED default constant, exactly — not blank and
+    // not the custom text. Character-for-character, because the core sends
+    // this same string when the prompt was never saved.
+    expect((screen.getByTestId('system-prompt') as HTMLTextAreaElement).value).toBe(
+      DEFAULT_SYSTEM_PROMPT,
     );
 
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     const saved = onSave.mock.calls[0]?.[0] as { systemPrompt?: string } | undefined;
-    expect(saved?.systemPrompt).toMatch(/^You are Kleio/);
+    expect(saved?.systemPrompt).toBe(DEFAULT_SYSTEM_PROMPT);
+  });
+
+  /**
+   * Fix pass item 2: the three-way save semantics at the form level.
+   *
+   * - never touched (`systemPrompt` undefined in the draft) → the field is
+   *   ABSENT from the saved config, so the core sends the default;
+   * - saved empty (`''`) → the field IS present and empty, so the core sends
+   *   no global layer;
+   * - saved non-empty → the verbatim value.
+   */
+  it('saves an untouched system prompt as absent, an empty one as empty, a typed one verbatim', () => {
+    // (1) Never touched: Save carries NO systemPrompt field at all.
+    const untouched = vi.fn();
+    render(<SettingsForm {...baseProps} onSave={untouched} />);
+    openSection('system-prompt');
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    const savedUntouched = untouched.mock.calls[0]?.[0] as { systemPrompt?: string } | undefined;
+    expect(savedUntouched?.systemPrompt).toBeUndefined();
+    cleanup();
+
+    // (2) Saved empty: the user cleared the box and saved. The field is an
+    // empty string — present, but empty — never dropped back to absent.
+    const emptySave = vi.fn();
+    render(<SettingsForm {...baseProps} onSave={emptySave} />);
+    openSection('system-prompt');
+    const textarea = screen.getByTestId('system-prompt') as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: 'was something' } });
+    fireEvent.change(textarea, { target: { value: '' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    const savedEmpty = emptySave.mock.calls[0]?.[0] as { systemPrompt?: string } | undefined;
+    expect(savedEmpty?.systemPrompt).toBe('');
+    cleanup();
+
+    // (3) Saved non-empty: verbatim.
+    const typedSave = vi.fn();
+    render(<SettingsForm {...baseProps} onSave={typedSave} />);
+    openSection('system-prompt');
+    fireEvent.change(screen.getByTestId('system-prompt') as HTMLTextAreaElement, {
+      target: { value: 'You are a pirate. Arr.' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    const savedTyped = typedSave.mock.calls[0]?.[0] as { systemPrompt?: string } | undefined;
+    expect(savedTyped?.systemPrompt).toBe('You are a pirate. Arr.');
   });
 
   /**

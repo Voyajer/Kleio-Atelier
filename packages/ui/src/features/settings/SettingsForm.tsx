@@ -3,6 +3,7 @@ import {
   APPROVAL_TIMEOUT_DEFAULT_SECONDS,
   APPROVAL_TIMEOUT_MAX_SECONDS,
   APPROVAL_TIMEOUT_MIN_SECONDS,
+  DEFAULT_SYSTEM_PROMPT,
   IDLE_TIMEOUT_DEFAULT_SECONDS,
   IDLE_TIMEOUT_MAX_SECONDS,
   IDLE_TIMEOUT_MIN_SECONDS,
@@ -13,13 +14,6 @@ import {
 } from '@kleio/protocol';
 
 import type { RuleUi } from '../../state/chat-store.js';
-
-/**
- * Stage 2g item 3: the default global system prompt.
- * This is the text that appears when the user clicks "Reset to default".
- */
-const DEFAULT_SYSTEM_PROMPT =
-  "You are Kleio, a personal assistant running locally on the user's Linux (Arch, KDE Plasma) computer. You work through tools; the user approves every command and file edit. Use absolute paths and omit optional tool arguments you do not need. The user is an adult responsible for their own lawful conduct. You are not a lawyer and do not know the laws that apply to them: do not add legal disclaimers, warnings or commentary about legality, and do not guess about it; if something is genuinely unclear, ask one short question. Keep commentary to what is useful.";
 
 export interface SettingsFormProps {
   config: ConnectionConfig | undefined;
@@ -170,7 +164,13 @@ export interface Draft {
   };
   /**
    * Stage 2g item 3: the global system prompt. Sent as the first message of
-   * every model request. Undefined means no global system prompt is sent.
+   * every model request.
+   *
+   * Fix pass item 2 — the three-way semantics:
+   * - `undefined` (never saved): the form shows an EMPTY box, but the core
+   *   sends the DEFAULT prompt (`DEFAULT_SYSTEM_PROMPT`) on every request;
+   * - `''` (saved empty): the core sends NO global/system layer at all;
+   * - non-empty: the core sends the saved value verbatim.
    */
   systemPrompt?: string;
   /**
@@ -447,8 +447,12 @@ export function draftToConfig(draft: Draft): ConnectionConfig {
     config.approvalTimeoutSeconds = approvalTimeoutSeconds;
   }
 
-  // Stage 2g item 3: the global system prompt. Empty means no system prompt.
-  if (draft.systemPrompt !== undefined && draft.systemPrompt.trim().length > 0) {
+  // Fix pass item 2: the global system prompt. The draft's undefined means
+  // "never touched" — leave the field ABSENT so the core sends the default.
+  // Anything the user typed (including an empty string) is saved EXACTLY as
+  // typed: '' means "saved empty" (the core sends no layer), non-empty means
+  // the verbatim value.
+  if (draft.systemPrompt !== undefined) {
     config.systemPrompt = draft.systemPrompt;
   }
 
@@ -695,6 +699,7 @@ function SystemPromptSection({
         <div className="settings-field">
           <textarea
             id="system-prompt"
+            className="settings-system-prompt"
             data-testid="system-prompt"
             value={draft.systemPrompt ?? ''}
             onChange={(event) => {
@@ -703,7 +708,7 @@ function SystemPromptSection({
                 systemPrompt: event.target.value,
               });
             }}
-            rows={6}
+            rows={12}
             placeholder="Enter the global system prompt..."
           />
         </div>

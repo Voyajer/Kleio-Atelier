@@ -2,6 +2,7 @@ import { z } from 'zod';
 
 import {
   APPROVAL_TIMEOUT_DEFAULT_SECONDS,
+  DEFAULT_SYSTEM_PROMPT,
   commandSchema,
   connectionConfigSchema,
   ruleSchema,
@@ -345,6 +346,27 @@ const DEFAULT_CONFIG: ConnectionConfig = {
   },
   model: '',
 };
+
+/**
+ * Fix pass item 2: the global prompt layer for a chat, in ONE place, so the
+ * next item (two-layer prompts) can insert a second layer right after it.
+ *
+ * The three-way semantics (superseding decision 028's "empty sends nothing"):
+ *
+ * - never saved (`config.systemPrompt` undefined) → the DEFAULT text;
+ * - saved empty (`config.systemPrompt` === '')    → undefined, so NO global
+ *   (or system) layer is sent at all;
+ * - saved non-empty                               → the saved value, verbatim.
+ *
+ * The return value is `undefined` for "send no layer", which is what
+ * `RunTurnOptions.instructions` accepts: `runTurn`'s `initialMessages` only
+ * unshifts a system message when `instructions` is defined and non-empty.
+ */
+function globalSystemPromptFor(config: ConnectionConfig): string | undefined {
+  if (config.systemPrompt === undefined) return DEFAULT_SYSTEM_PROMPT;
+  if (config.systemPrompt.length === 0) return undefined;
+  return config.systemPrompt;
+}
 
 /**
  * The `echo` tool as a loop definition (stage 2b carry-over 3: the echo tool
@@ -1208,10 +1230,14 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       turnId,
       model: config.model,
       ...(config.temperature !== undefined ? { temperature: config.temperature } : {}),
-      // Stage 2g item 3: the global system prompt. Sent as the first message of
-      // every request, before anything else, so prefix caching works. Character
-      // prompts (later) add on top; subagents inherit this.
-      ...(config.systemPrompt !== undefined ? { instructions: config.systemPrompt } : {}),
+      // Fix pass item 2: the global prompt layer (see `globalSystemPromptFor`).
+      // Sent as the first message of every request, before anything else, so
+      // prefix caching works. Character prompts (the next item) add on top;
+      // subagents inherit this. Never-saved sends the default; saved empty
+      // sends no layer; saved non-empty is sent verbatim.
+      ...(globalSystemPromptFor(config) !== undefined
+        ? { instructions: globalSystemPromptFor(config) }
+        : {}),
       messageId,
       // The chat's ONE sink, not a fresh emitter: the turn's events and the
       // service's events share a single per-chat counter (item 7).
@@ -1300,6 +1326,13 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         // setting take effect without a restart.
         ...(loaded.settings.approvalTimeoutSeconds !== undefined
           ? { approvalTimeoutSeconds: loaded.settings.approvalTimeoutSeconds }
+          : {}),
+        // Fix pass item 2: the global system prompt, carried into the live
+        // config so the never-saved/saved-empty/saved-verbatim distinction
+        // survives the startup apply. Explicit spread: a field left out here
+        // never reaches the live config at all (the same rule as the others).
+        ...(loaded.settings.systemPrompt !== undefined
+          ? { systemPrompt: loaded.settings.systemPrompt }
           : {}),
         // Stage 3a item 6: the utility model. Carried into the live config
         // like every other preference, so a saved utility model takes effect

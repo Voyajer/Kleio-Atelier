@@ -105,8 +105,10 @@ export function toConnectionConfig(raw: unknown): SettingsLoadResult {
       ...(persisted.approvalTimeoutSeconds !== undefined
         ? { approvalTimeoutSeconds: persisted.approvalTimeoutSeconds }
         : {}),
-      // Stage 2g item 3: the global system prompt. Carried through the round trip
-      // so a saved prompt survives startup. Omitted means no system message.
+      // Fix pass item 2: the global system prompt. Carried through the round
+      // trip so a saved prompt survives startup. The undefined-vs-'' distinction
+      // is what the core reads: never-saved (undefined) sends the DEFAULT,
+      // saved-empty ('') sends no layer, saved non-empty is sent verbatim.
       ...(persisted.systemPrompt !== undefined ? { systemPrompt: persisted.systemPrompt } : {}),
       // Stage 2g item 2: the terminal theme. Carried through so a saved theme
       // (possibly imported from Konsole) survives startup.
@@ -161,7 +163,9 @@ export function toPersistedConfig(config: ConnectionConfig): PersistedConnection
   if (config.approvalTimeoutSeconds !== undefined) {
     persisted.approvalTimeoutSeconds = config.approvalTimeoutSeconds;
   }
-  // Stage 2g item 3: the global system prompt. Written only when the user set one.
+  // Fix pass item 2: the global system prompt. Written only when the user set
+  // one; the field is optional, so an unset prompt stays ABSENT (never-saved)
+  // and an empty string stays an empty string (saved-empty, sends no layer).
   if (config.systemPrompt !== undefined) {
     persisted.systemPrompt = config.systemPrompt;
   }

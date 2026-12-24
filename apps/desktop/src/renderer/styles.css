@@ -739,13 +739,27 @@ button.danger {
 }
 
 .settings-form input,
-.settings-form select {
+.settings-form select,
+.settings-form textarea {
   background: var(--panel-2);
   border: 1px solid var(--border);
   border-radius: 6px;
   color: var(--text);
   padding: 6px 8px;
   font: inherit;
+}
+
+/*
+ * Fix pass item 2: the global system prompt's textarea is the one field that
+ * needs to be big — a system prompt is a paragraph, not a value. `rows={12}`
+ * on the element gives the default height; this rule adds a floor so the box
+ * can never collapse below a usable size, and `resize: vertical` (never
+ * horizontal) so dragging the corner cannot widen the panel and break the
+ * two-pane layout.
+ */
+.settings-form textarea.settings-system-prompt {
+  min-height: 240px;
+  resize: vertical;
 }
 
 /*

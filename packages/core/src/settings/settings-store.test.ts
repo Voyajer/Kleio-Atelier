@@ -423,6 +423,51 @@ describe('systemPrompt round trip', () => {
     });
     expect(persisted.systemPrompt).toBeUndefined();
   });
+
+  /**
+   * Fix pass item 2: the never-saved vs saved-empty distinction must survive
+   * the store in BOTH directions, because the core reads it to decide what
+   * goes on the wire (undefined → default, '' → no layer, non-empty →
+   * verbatim). A store that collapsed '' into undefined (or vice versa) would
+   * silently change what the model receives.
+   */
+  it('keeps saved-empty distinct from never-saved through the round trip', () => {
+    // Never saved: the persisted shape has NO systemPrompt key at all.
+    const neverSaved = toPersistedConfig({
+      provider: {
+        id: 'unsloth',
+        name: 'Unsloth Studio',
+        type: 'openai-compatible',
+        baseUrl: 'http://localhost:8888/v1',
+      },
+      model: 'qwen3',
+    });
+    expect('systemPrompt' in neverSaved).toBe(false);
+    const loadedNever = toConnectionConfig(neverSaved);
+    expect('settings' in loadedNever).toBe(true);
+    if ('settings' in loadedNever) {
+      expect(loadedNever.settings.systemPrompt).toBeUndefined();
+    }
+
+    // Saved empty: the persisted shape carries an EMPTY STRING, and loading
+    // it back yields '' — never undefined.
+    const savedEmpty = toPersistedConfig({
+      provider: {
+        id: 'unsloth',
+        name: 'Unsloth Studio',
+        type: 'openai-compatible',
+        baseUrl: 'http://localhost:8888/v1',
+      },
+      model: 'qwen3',
+      systemPrompt: '',
+    });
+    expect(savedEmpty.systemPrompt).toBe('');
+    const loadedEmpty = toConnectionConfig(savedEmpty);
+    expect('settings' in loadedEmpty).toBe(true);
+    if ('settings' in loadedEmpty) {
+      expect(loadedEmpty.settings.systemPrompt).toBe('');
+    }
+  });
 });
 
 describe('terminalTheme round trip', () => {
