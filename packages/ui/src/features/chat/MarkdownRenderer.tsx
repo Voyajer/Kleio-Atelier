@@ -24,7 +24,24 @@ marked.setOptions({
   breaks: true, // Convert \n to <br> for chat-style messages
 });
 
-// Custom renderer for code blocks with syntax highlighting
+// Stage 3b item 5: Security of rendered content.
+// Links open only http, https or mailto in the external browser.
+// Remote images are not loaded by default and show a placeholder.
+function sanitizeHref(href: string): string {
+  try {
+    const url = new URL(href);
+    // Only allow http, https, and mailto protocols
+    if (url.protocol === 'http:' || url.protocol === 'https:' || url.protocol === 'mailto:') {
+      return href;
+    }
+    return '#';
+  } catch {
+    // Invalid URL, return safe default
+    return '#';
+  }
+}
+
+// Custom renderer for code blocks with syntax highlighting and secure links
 marked.use({
   renderer: {
     code({ text, lang }: { text: string; lang?: string; escaped?: boolean }) {
@@ -42,6 +59,17 @@ marked.use({
       }
       // No language specified, plain code block
       return `<pre class="code-block"><code>${escapeHtml(text)}</code></pre>`;
+    },
+    link({ href, title, text }: { href: string; title?: string | null; text: string; tokens?: unknown; autolink?: boolean }) {
+      // Stage 3b item 5: Links open only http, https or mailto in the external browser
+      const safeHref = sanitizeHref(href);
+      const titleAttr = title ? ` title="${escapeHtml(title)}"` : '';
+      return `<a href="${escapeHtml(safeHref)}"${titleAttr} target="_blank" rel="noopener noreferrer">${text}</a>`;
+    },
+    image({ text }: { text: string; href?: string; title?: string | null; tokens?: unknown }) {
+      // Stage 3b item 5: Remote images are not loaded by default and show a placeholder
+      // Show a placeholder instead of loading the remote image
+      return `<span class="image-placeholder" title="Image: ${escapeHtml(text || 'remote image not loaded')}">[Image not loaded]</span>`;
     },
   },
 });
