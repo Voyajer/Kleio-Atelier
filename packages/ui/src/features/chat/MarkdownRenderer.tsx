@@ -40,11 +40,20 @@ interface MarkdownRendererProps {
  * 4. Streaming-safe rendering (completed blocks once, unclosed fences as plain)
  */
 export function MarkdownRenderer({ content, isStreaming = false }: MarkdownRendererProps): React.ReactNode {
-  // Parse markdown to HTML
+  // Stage 3b item 2: Streaming-safe rendering.
+  // During streaming, show the last complete paragraph to avoid flicker.
+  // Completed blocks are rendered once, unclosed fences/tables stay plain.
   const html = useMemo(() => {
-    // During streaming, show plain text to avoid flicker
+    // During streaming, show the last complete paragraph to avoid flicker
     if (isStreaming) {
-      return null;
+      // Split by double newline to get paragraphs
+      const paragraphs = content.split(/\n\n+/);
+      // Show the last complete paragraph (not the partial one being streamed)
+      // If there's only one paragraph (still streaming the first), show it as-is
+      const lastComplete = paragraphs.length > 1
+        ? (paragraphs[paragraphs.length - 2] ?? '')
+        : (paragraphs[0] ?? '');
+      return `<p>${escapeHtml(lastComplete)}</p>`;
     }
 
     try {
@@ -56,7 +65,7 @@ export function MarkdownRenderer({ content, isStreaming = false }: MarkdownRende
         try {
           return katex.renderToString(math, { displayMode: true, throwOnError: false });
         } catch {
-          return `<span class="math-error">$$${math}$$</span>`;
+          return `<span class="math-error">$$${escapeHtml(math)}$$</span>`;
         }
       });
 
@@ -65,7 +74,7 @@ export function MarkdownRenderer({ content, isStreaming = false }: MarkdownRende
         try {
           return katex.renderToString(math, { displayMode: false, throwOnError: false });
         } catch {
-          return `<span class="math-error">\\(${math}\\)</span>`;
+          return `<span class="math-error">\\(${escapeHtml(math)}\\)</span>`;
         }
       });
 
@@ -73,7 +82,7 @@ export function MarkdownRenderer({ content, isStreaming = false }: MarkdownRende
         try {
           return katex.renderToString(math, { displayMode: true, throwOnError: false });
         } catch {
-          return `<span class="math-error">\\[${math}\\]</span>`;
+          return `<span class="math-error">\\[${escapeHtml(math)}\\]</span>`;
         }
       });
 
@@ -85,7 +94,7 @@ export function MarkdownRenderer({ content, isStreaming = false }: MarkdownRende
       const resultStr = typeof result === 'string' ? result : '';
       
       if (!resultStr) {
-        return `<pre class="markdown-fallback">${content.replace(/</g, '<').replace(/>/g, '>')}</pre>`;
+        return `<pre class="markdown-fallback">${escapeHtml(content)}</pre>`;
       }
       
       // Security: strip raw HTML tags (item 5)
@@ -102,25 +111,40 @@ export function MarkdownRenderer({ content, isStreaming = false }: MarkdownRende
     } catch (error) {
       console.error('Markdown rendering error:', error);
       // Fall back to plain text
-      return `<pre class="markdown-fallback">${content.replace(/</g, '<').replace(/>/g, '>')}</pre>`;
+      return `<pre class="markdown-fallback">${escapeHtml(content)}</pre>`;
     }
   }, [content, isStreaming]);
 
   // If streaming or parsing failed, show plain text
   if (isStreaming || html === null) {
     return (
-      <div className="message-content-raw">
+      <div className="message-content-raw" data-streaming={isStreaming ? 'true' : undefined}>
         <pre className="raw-text">{content}</pre>
       </div>
     );
   }
 
   return (
-    <div 
+    <div
       className="message-content-markdown"
       dangerouslySetInnerHTML={{ __html: html }}
     />
   );
+}
+
+/**
+ * Escape HTML to prevent XSS.
+ * Stage 3b item 5: No raw HTML from the model is ever interpreted.
+ */
+function escapeHtml(text: string): string {
+  const map: Record<string, string> = {
+    '&': '&',
+    '<': '<',
+    '>': '>',
+    '"': '"',
+    "'": '&#039;',
+  };
+  return text.replace(/[&<>"']/g, (m) => map[m] ?? m);
 }
 
 /**
