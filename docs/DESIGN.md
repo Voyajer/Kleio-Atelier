@@ -370,6 +370,22 @@ Paste at the bottom of docs/DESIGN.md. It overrides earlier text where they diff
 
 The core detects short-string repeats, repeated blocks and repeated tool calls (also A-B-A-B), in the reply, in reasoning (looser limits) and across steps. A text loop aborts the stream, keeps the partial reply as incomplete with a notice, ends the turn and is trimmed from what is sent back next time; a tool loop never runs the repeated calls and is never retried automatically. Sampler penalties (repeat penalty, DRY) are optional per-model settings, unset by default and never set by Kleio, since they hurt reasoning and tool use.
 
+## Chat state, modes, characters and skills (stage 3e)
+
+Characters, chat state and skills answer different questions:
+
+| | Answers | Lives on | Can it change permissions? |
+|---|---|---|---|
+| Character | Who is acting? | The speaker (persistent) | Sets its own baseline, up to the user's rules |
+| Chat state | What is allowed here right now? | The chat | Only lowers, never raises |
+| Skill | How do I do this kind of task? | Loaded on demand | No, instructions only |
+
+Only characters and chat state can limit what an agent may do; a skill (including one the agent writes) never restricts or loosens anything. Research and similar specialised behaviour is a character or a skill, not a mode.
+
+Chat state is two settings per chat plus two flags, shown as one header chip. **Attendance:** present or away (set by `/away`, the chip, or the origin of a timer- or task-started turn; a user message ends it). **Restriction:** normal, read-only (mutating tools do not run) or careful (Always rules are ignored and every call asks; Never still blocks). **Memory off:** the chat neither reads nor writes memory (stage 4). **Temporary:** the chat is never stored (in-memory history, temp attachments, not searched, backed up or titled; "Keep this chat" promotes it; a non-local model provider still receives the conversation). State applies to every participant and to subagents, is rebuilt into a short system note after the character prompt on each request (never at the start, to keep prefix caching), and can only be changed by the user.
+
+In an away chat a call that would ask does not wait: it returns "Not run: needs approval and the user is away; queued", the request stays in a list the user reviews on return (Dismiss, or create an Always rule), and approving never resumes a turn; the user tells the agent in chat to try again. A read-only `check_command` tool (stage 4) answers "runs / would ask / blocked" per segment for a list of commands, without executing and without quoting the rules.
+
 ## Rendering (stage 3b)
 
 GitHub-flavoured markdown for assistant messages, Shiki highlighting with copy and collapse, math only as `$$…$$`, `\(…\)` and `\[…\]`, Mermaid stays a code block. User messages plain except code; per-message raw/markdown toggle. No raw HTML, remote images blocked until clicked, links external only (`http`, `https`, `mailto`) with the real URL shown, local paths inert. Streaming renders finished blocks once and keeps scroll stable. Edit, delete and regenerate act on whole tool-call groups; swipes only on the latest reply; branching copies into a new chat; rewinding never undoes actions on the computer and says so.
