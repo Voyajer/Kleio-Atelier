@@ -1507,3 +1507,111 @@ button.danger {
   overflow: hidden;
   padding: 4px;
 }
+
+/*
+ * Stage 3b items 6, 7: the per-message action bar (Edit / Delete / Regenerate /
+ * Branch) and its inline edit form and confirmation. Small, quiet buttons under
+ * the bubble; the confirmation is an inline alertdialog so the user keeps their
+ * place in the transcript.
+ */
+.message-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.message-actions button {
+  font-size: 11px;
+  padding: 2px 8px;
+}
+
+.message-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  margin-top: 4px;
+}
+
+.message-edit textarea {
+  width: 100%;
+  min-height: 60px;
+  font-family: inherit;
+  font-size: 13px;
+}
+
+.message-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  margin-top: 4px;
+  padding: 6px 8px;
+  border: 1px solid var(--border, #444);
+  border-radius: 6px;
+  font-size: 12px;
+}
+
+/*
+ * Stage 3b item 9: the slash-command autocomplete above the composer, and the
+ * one-line confirmation for an unknown `/…`. The menu is a small listbox; the
+ * confirmation is an inline alertdialog above the composer.
+ */
+.slash-menu {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0 8px 4px;
+  padding: 4px;
+  border: 1px solid var(--border, #444);
+  border-radius: 6px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+.slash-option {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  text-align: left;
+  font-size: 12px;
+  padding: 3px 6px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.slash-option.active {
+  background: var(--hover, rgba(255, 255, 255, 0.08));
+}
+
+.slash-name {
+  font-family: monospace;
+  font-weight: 600;
+}
+
+.slash-description {
+  color: var(--muted);
+}
+
+.slash-stage {
+  margin-left: auto;
+  font-size: 10px;
+  color: var(--muted);
+  text-transform: lowercase;
+}
+
+.slash-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 0 8px 4px;
+  padding: 6px 8px;
+  border: 1px solid var(--border, #444);
+  border-radius: 6px;
+  font-size: 12px;
+}

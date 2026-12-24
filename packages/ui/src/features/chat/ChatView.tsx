@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { ChatStoreState, UiMessage } from '../../state/chat-store.js';
 import { ApprovalBanner } from './ApprovalBanner.js';
 import { MarkdownRenderer, hasMarkdown } from './MarkdownRenderer.js';
+import { knownSlashCommand, matchingSlashCommands } from './slash-commands.js';
 import { ToolCallLine } from './ToolCallLine.js';
 
 export interface ChatViewProps {
@@ -599,9 +600,34 @@ export function ChatView({
   // so whether the window is hidden, unfocused or closed changes nothing about
   // what happens when expiry occurs.
 
+  // Stage 3b item 9: the one-line confirmation for an unknown `/…`. Local
+  // state: the text is NOT sent until the user confirms; confirming sends it
+  // as-is and the core treats it as normal text (its dispatch reports
+  // `unknown`, and the core's send-message path stores it as a user message).
+  const [pendingConfirmation, setPendingConfirmation] = useState<string | null>(null);
+
+  // Stage 3b item 9: the slash-command autocomplete. Shown while the draft is
+  // a bare `/` or `/partial` (no space yet): the matching commands from the
+  // shared registry. Selecting one fills the draft with `/name ` so the user
+  // can type its arguments.
+  const slashMatches =
+    draft.startsWith('/') && !draft.includes(' ') ? matchingSlashCommands(draft.slice(1)) : [];
+  const [slashIndex, setSlashIndex] = useState(0);
+
+  useEffect(() => {
+    setSlashIndex(0);
+  }, [draft]);
+
   const submit = (): void => {
     const text = draft.trim();
     if (text.length === 0 || state.running) return;
+    // An unknown `/…` is sent as normal text only after a one-line
+    // confirmation (the spec, stage 3b item 9).
+    if (text.startsWith('/') && !knownSlashCommand(text)) {
+      setPendingConfirmation(text);
+      setDraft('');
+      return;
+    }
     setDraft('');
     onSend(text);
   };
@@ -806,13 +832,88 @@ export function ChatView({
         </button>
       )}
 
+      {/* Stage 3b item 9: the one-line confirmation for an unknown `/…`. */}
+      {pendingConfirmation !== null && (
+        <div className="slash-confirm" role="alertdialog" data-testid="slash-confirm">
+          <span>“{pendingConfirmation}” is not a known command. Send it as a normal message?</span>
+          <button
+            type="button"
+            data-testid="slash-confirm-yes"
+            onClick={() => {
+              const text = pendingConfirmation;
+              setPendingConfirmation(null);
+              onSend(text);
+            }}
+          >
+            Send
+          </button>
+          <button
+            type="button"
+            data-testid="slash-confirm-no"
+            onClick={() => setPendingConfirmation(null)}
+          >
+            Cancel
+          </button>
+        </div>
+      )}
+
       <footer className="composer">
+        {/* Stage 3b item 9: the slash-command autocomplete. Shown while the
+            draft is a bare `/` or `/partial`; arrow keys move, Enter/Tab
+            selects, Escape clears. */}
+        {slashMatches.length > 0 && (
+          <div className="slash-menu" data-testid="slash-menu" role="listbox">
+            {slashMatches.map((command, index) => (
+              <button
+                key={command.name}
+                type="button"
+                role="option"
+                aria-selected={index === slashIndex}
+                data-testid={`slash-option-${command.name}`}
+                className={index === slashIndex ? 'slash-option active' : 'slash-option'}
+                onMouseEnter={() => setSlashIndex(index)}
+                onClick={() => {
+                  setDraft(`/${command.name} `);
+                }}
+              >
+                <span className="slash-name">/{command.name}</span>
+                <span className="slash-description">{command.description}</span>
+                {!command.implemented && <span className="slash-stage">not available yet</span>}
+              </button>
+            ))}
+          </div>
+        )}
         <textarea
           value={draft}
           placeholder="Message Kleio…"
           aria-label="Message"
           onChange={(event) => setDraft(event.target.value)}
           onKeyDown={(event) => {
+            if (slashMatches.length > 0) {
+              if (event.key === 'ArrowDown') {
+                event.preventDefault();
+                setSlashIndex((index) => (index + 1) % slashMatches.length);
+                return;
+              }
+              if (event.key === 'ArrowUp') {
+                event.preventDefault();
+                setSlashIndex((index) => (index - 1 + slashMatches.length) % slashMatches.length);
+                return;
+              }
+              if (event.key === 'Tab' || (event.key === 'Enter' && !event.shiftKey)) {
+                const selected = slashMatches[slashIndex];
+                if (selected !== undefined) {
+                  event.preventDefault();
+                  setDraft(`/${selected.name} `);
+                  return;
+                }
+              }
+              if (event.key === 'Escape') {
+                event.preventDefault();
+                setDraft('');
+                return;
+              }
+            }
             if (event.key === 'Enter' && !event.shiftKey) {
               event.preventDefault();
               submit();

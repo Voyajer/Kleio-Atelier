@@ -2516,3 +2516,87 @@ describe('ChatView markdown rendering and toggle (stage 3b items 1, 2, 5)', () =
     unsubscribe();
   });
 });
+
+/**
+ * Stage 3b item 9: the composer's slash-command surface. A typed `/` shows the
+ * matching commands; an unknown `/…` is sent as normal text only after a
+ * one-line confirmation.
+ */
+describe('ChatView slash commands (stage 3b item 9)', () => {
+  afterEach(cleanup);
+
+  it('typing / shows the matching commands', () => {
+    const { store } = setup();
+    renderChat(store);
+    fireEvent.change(screen.getByLabelText('Message'), { target: { value: '/' } });
+    expect(screen.getByTestId('slash-menu')).toBeTruthy();
+    expect(screen.getByTestId('slash-option-help')).toBeTruthy();
+    expect(screen.getByTestId('slash-option-title')).toBeTruthy();
+    // Not everything: the menu narrows as the user types.
+    fireEvent.change(screen.getByLabelText('Message'), { target: { value: '/ti' } });
+    expect(screen.getByTestId('slash-option-title')).toBeTruthy();
+    expect(screen.queryByTestId('slash-option-help')).toBeNull();
+  });
+
+  it('no menu for plain text; a completed command keeps its one match', () => {
+    const { store } = setup();
+    renderChat(store);
+    fireEvent.change(screen.getByLabelText('Message'), { target: { value: 'hello' } });
+    expect(screen.queryByTestId('slash-menu')).toBeNull();
+    fireEvent.change(screen.getByLabelText('Message'), { target: { value: '/help' } });
+    // A complete command (no space yet) still shows the menu for one match.
+    expect(screen.getByTestId('slash-menu')).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('Message'), { target: { value: '/help now' } });
+    expect(screen.queryByTestId('slash-menu')).toBeNull();
+  });
+
+  it('selecting a command fills the draft with the command and a space', () => {
+    const { store } = setup();
+    renderChat(store);
+    fireEvent.change(screen.getByLabelText('Message'), { target: { value: '/ti' } });
+    fireEvent.click(screen.getByTestId('slash-option-title'));
+    const textarea = screen.getByLabelText('Message') as HTMLTextAreaElement;
+    expect(textarea.value).toBe('/title ');
+    // The menu is gone once the draft has a space.
+    expect(screen.queryByTestId('slash-menu')).toBeNull();
+  });
+
+  it('an unknown /command asks for a one-line confirmation before sending', () => {
+    const { store } = setup();
+    const onSend = vi.fn();
+    renderChat(store, { onSend });
+    fireEvent.change(screen.getByLabelText('Message'), { target: { value: '/frobnicate' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+
+    // Nothing sent yet — the confirmation is up.
+    expect(onSend).not.toHaveBeenCalled();
+    expect(screen.getByTestId('slash-confirm')).toBeTruthy();
+    expect(screen.getByTestId('slash-confirm').textContent).toContain('/frobnicate');
+
+    // Confirming sends it as normal text.
+    fireEvent.click(screen.getByTestId('slash-confirm-yes'));
+    expect(onSend).toHaveBeenCalledExactlyOnceWith('/frobnicate');
+    expect(screen.queryByTestId('slash-confirm')).toBeNull();
+  });
+
+  it('cancelling the confirmation sends nothing', () => {
+    const { store } = setup();
+    const onSend = vi.fn();
+    renderChat(store, { onSend });
+    fireEvent.change(screen.getByLabelText('Message'), { target: { value: '/nope' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    fireEvent.click(screen.getByTestId('slash-confirm-no'));
+    expect(onSend).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('slash-confirm')).toBeNull();
+  });
+
+  it('a KNOWN command sends straight through without a confirmation', () => {
+    const { store } = setup();
+    const onSend = vi.fn();
+    renderChat(store, { onSend });
+    fireEvent.change(screen.getByLabelText('Message'), { target: { value: '/help' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    expect(onSend).toHaveBeenCalledExactlyOnceWith('/help');
+    expect(screen.queryByTestId('slash-confirm')).toBeNull();
+  });
+});
