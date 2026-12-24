@@ -490,6 +490,422 @@ function ruleWordsFromText(text: string): string[] {
     .filter((word) => word.length > 0);
 }
 
+/**
+ * Fix pass item 1: the six sections the two-pane layout navigates between, in
+ * nav order. One type so the nav list and the content pane cannot disagree.
+ */
+type SettingsSectionId =
+  'connection' | 'models' | 'terminal' | 'system-prompt' | 'rules' | 'system-checks';
+
+/** The nav entries as data: id, label. Rendered in this order, left to right. */
+const SETTINGS_SECTIONS: ReadonlyArray<{ id: SettingsSectionId; label: string }> = [
+  { id: 'connection', label: 'Connection' },
+  { id: 'models', label: 'Models' },
+  { id: 'terminal', label: 'Terminal' },
+  { id: 'system-prompt', label: 'System Prompt' },
+  { id: 'rules', label: 'Rules' },
+  { id: 'system-checks', label: 'System Checks' },
+];
+
+/**
+ * Fix pass item 1: the Models section body — the existing utility model
+ * section, labelled "Models" in the nav. Extracted from the component so its
+ * cognitive complexity stays inside the lint budget; the markup and behaviour
+ * are unchanged.
+ */
+function ModelsSection({
+  draft,
+  setDraft,
+}: {
+  draft: Draft;
+  setDraft: React.Dispatch<React.SetStateAction<Draft>>;
+}): React.ReactNode {
+  return (
+    <div className="settings-form-fields" data-testid="settings-section-models">
+      {/* Stage 3a item 6: the utility model (small background calls: chat titles).
+        Labeled as "Models" in the nav. */}
+      <div className="settings-section" data-testid="utility-model-section">
+        <h3>Utility model</h3>
+        <p className="settings-hint">
+          A small model for background calls like chat titles. Leave blank to use the chat's own
+          model — background calls then use the main model.
+        </p>
+        <div className="settings-field">
+          <label htmlFor="utility-base-url">Utility Base URL</label>
+          <input
+            id="utility-base-url"
+            data-testid="utility-base-url"
+            type="text"
+            value={draft.utilityBaseUrl}
+            onChange={(event) => {
+              setDraft({
+                ...draft,
+                utilityBaseUrl: event.target.value,
+              });
+            }}
+            placeholder="http://localhost:8888/v1"
+          />
+        </div>
+        <div className="settings-field">
+          <label htmlFor="utility-model">Utility Model</label>
+          <input
+            id="utility-model"
+            data-testid="utility-model"
+            type="text"
+            value={draft.utilityModel}
+            onChange={(event) => {
+              setDraft({
+                ...draft,
+                utilityModel: event.target.value,
+              });
+            }}
+            placeholder="utility-model"
+          />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Fix pass item 1: the Terminal section body — the existing terminal theme
+ * settings. Extracted from the component for the same reason as
+ * `ModelsSection`; the markup and behaviour are unchanged.
+ */
+function TerminalSection({
+  draft,
+  setDraft,
+  onImportKonsoleTheme,
+  setMessage,
+}: {
+  draft: Draft;
+  setDraft: React.Dispatch<React.SetStateAction<Draft>>;
+  onImportKonsoleTheme: SettingsFormProps['onImportKonsoleTheme'];
+  setMessage: (message: string) => void;
+}): React.ReactNode {
+  return (
+    <div className="settings-form-fields" data-testid="settings-section-terminal">
+      {/* Stage 2g item 2: Terminal theme settings. */}
+      <div className="settings-section">
+        <h3>Terminal</h3>
+        <p className="settings-hint">
+          Configure the terminal appearance. Default: app's own colors and monospace font.
+        </p>
+        <div className="settings-field">
+          <label htmlFor="terminal-font-family">Font family</label>
+          <input
+            id="terminal-font-family"
+            type="text"
+            data-testid="terminal-font-family"
+            value={draft.terminalTheme?.fontFamily ?? 'Monospace'}
+            onChange={(event) => {
+              const current = draft.terminalTheme ?? {
+                fontFamily: 'Monospace',
+                fontSize: 13,
+                colors: defaultTerminalColors(),
+              };
+              setDraft({
+                ...draft,
+                terminalTheme: {
+                  ...current,
+                  fontFamily: event.target.value,
+                },
+              });
+            }}
+          />
+        </div>
+        <div className="settings-field">
+          <label htmlFor="terminal-font-size">Font size</label>
+          <input
+            id="terminal-font-size"
+            type="number"
+            min={8}
+            max={32}
+            data-testid="terminal-font-size"
+            value={draft.terminalTheme?.fontSize ?? 13}
+            onChange={(event) => {
+              const current = draft.terminalTheme ?? {
+                fontFamily: 'Monospace',
+                fontSize: 13,
+                colors: defaultTerminalColors(),
+              };
+              setDraft({
+                ...draft,
+                terminalTheme: {
+                  ...current,
+                  fontSize: parseInt(event.target.value, 10) || 13,
+                },
+              });
+            }}
+          />
+        </div>
+        <div className="settings-field">
+          <button
+            type="button"
+            data-testid="import-konsole-theme"
+            onClick={async () => {
+              if (!onImportKonsoleTheme) {
+                setMessage('Konsole import is not available.');
+                return;
+              }
+              const result = await onImportKonsoleTheme();
+              if (result.ok && result.theme) {
+                setDraft({
+                  ...draft,
+                  terminalTheme: result.theme,
+                });
+                setMessage('Imported Konsole theme.');
+              } else {
+                setMessage(result.message ?? 'Could not import Konsole theme.');
+              }
+            }}
+          >
+            Import from Konsole
+          </button>
+          <p className="settings-hint">
+            Read your Konsole profile and color scheme, and apply them to the terminal.
+          </p>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Fix pass item 1: the System Prompt section body. Extracted from the
+ * component for the same reason as `ModelsSection`; the markup and behaviour
+ * are unchanged.
+ */
+function SystemPromptSection({
+  draft,
+  setDraft,
+}: {
+  draft: Draft;
+  setDraft: React.Dispatch<React.SetStateAction<Draft>>;
+}): React.ReactNode {
+  return (
+    <div className="settings-form-fields" data-testid="settings-section-system-prompt">
+      {/* Stage 2g item 3: Global system prompt. */}
+      <div className="settings-section">
+        <h3>System Prompt</h3>
+        <p className="settings-hint">
+          The global system prompt sent as the first message of every model request. Character cards
+          add their own system prompt on top of this. Subagents inherit it.
+        </p>
+        <div className="settings-field">
+          <textarea
+            id="system-prompt"
+            data-testid="system-prompt"
+            value={draft.systemPrompt ?? ''}
+            onChange={(event) => {
+              setDraft({
+                ...draft,
+                systemPrompt: event.target.value,
+              });
+            }}
+            rows={6}
+            placeholder="Enter the global system prompt..."
+          />
+        </div>
+        <div className="settings-field">
+          <button
+            type="button"
+            data-testid="reset-system-prompt"
+            onClick={() => {
+              setDraft({
+                ...draft,
+                systemPrompt: DEFAULT_SYSTEM_PROMPT,
+              });
+            }}
+          >
+            Reset to default
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Fix pass item 1: the Rules section body. Extracted from the component for
+ * the same reason as `ModelsSection`; the markup and behaviour are unchanged.
+ */
+function RulesSection({
+  rules,
+  editingRuleId,
+  editWords,
+  editDecision,
+  setEditWords,
+  setEditDecision,
+  startEditRule,
+  cancelEditRule,
+  saveEditRule,
+  onDeleteRule,
+}: {
+  rules: RuleUi[];
+  editingRuleId: string | undefined;
+  editWords: string;
+  editDecision: 'always' | 'never';
+  setEditWords: (words: string) => void;
+  setEditDecision: (decision: 'always' | 'never') => void;
+  startEditRule: (rule: RuleUi) => void;
+  cancelEditRule: () => void;
+  saveEditRule: () => void;
+  onDeleteRule: SettingsFormProps['onDeleteRule'];
+}): React.ReactNode {
+  return (
+    <div className="settings-form-fields" data-testid="settings-section-rules">
+      {/* Stage 2d fix item 2: the Rules section — every stored Always/Never
+        rule with its tool, words and decision, editable and deletable.
+        USER-ONLY: every mutation is a create-rule/edit-rule/delete-rule
+        command through the store; no tool or agent path can reach these
+        (the protocol shapes are commands, and no tool definition carries
+        a rule field). */}
+      <div className="settings-section" data-testid="rules-section">
+        <h3>Rules</h3>
+        <p className="settings-hint">
+          Commands the agent may run without asking (Always) or that are always blocked (Never).
+          Rules are compared word-wise; a broad prefix (sudo, bash, python…) is warned about.
+        </p>
+        {rules.length === 0 ? (
+          <p className="settings-hint" data-testid="rules-empty">
+            No rules yet.
+          </p>
+        ) : (
+          <ul className="rules-list" data-testid="rules-list">
+            {rules.map((rule) => (
+              <li key={rule.id} className="rule-row" data-testid={`rule-row-${rule.id}`}>
+                <span className="rule-tool">{rule.tool}</span>
+                <span className="rule-words">{rule.words.join(' ')}</span>
+                <span className={`rule-decision rule-${rule.decision}`}>
+                  {rule.decision === 'always' ? 'Always' : 'Never'}
+                </span>
+                {isBroadPrefixRule(rule.words) && (
+                  <span className="rule-broad-warning" data-testid={`rule-warning-${rule.id}`}>
+                    Broad prefix: this rule covers a broad command (sudo, bash, sh, python, env and
+                    friends) — it will allow many commands.
+                  </span>
+                )}
+                {editingRuleId === rule.id ? (
+                  <div className="rule-editor" data-testid={`rule-editor-${rule.id}`}>
+                    <label htmlFor={`rule-words-${rule.id}`}>Words:</label>
+                    <input
+                      id={`rule-words-${rule.id}`}
+                      value={editWords}
+                      onChange={(event) => setEditWords(event.target.value)}
+                      placeholder="e.g. pacman -Syu"
+                    />
+                    <div className="rule-editor-decision">
+                      <label>
+                        <input
+                          type="radio"
+                          name={`rule-decision-${rule.id}`}
+                          checked={editDecision === 'always'}
+                          onChange={() => setEditDecision('always')}
+                        />
+                        Always (run without asking)
+                      </label>
+                      <label>
+                        <input
+                          type="radio"
+                          name={`rule-decision-${rule.id}`}
+                          checked={editDecision === 'never'}
+                          onChange={() => setEditDecision('never')}
+                        />
+                        Never (block this command)
+                      </label>
+                    </div>
+                    {isBroadPrefixRule(ruleWordsFromText(editWords)) && (
+                      <p className="rule-editor-warning" data-testid="rule-editor-warning">
+                        This rule covers a broad command (sudo, bash, sh, python, env and friends) —
+                        it will allow many commands. Make sure you mean it.
+                      </p>
+                    )}
+                    <div className="rule-editor-buttons">
+                      <button
+                        type="button"
+                        data-testid={`rule-save-${rule.id}`}
+                        onClick={saveEditRule}
+                      >
+                        Save rule
+                      </button>
+                      <button type="button" onClick={cancelEditRule}>
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="rule-row-buttons">
+                    <button
+                      type="button"
+                      data-testid={`rule-edit-${rule.id}`}
+                      onClick={() => startEditRule(rule)}
+                    >
+                      Edit
+                    </button>
+                    {onDeleteRule && (
+                      <button
+                        type="button"
+                        data-testid={`rule-delete-${rule.id}`}
+                        onClick={() => onDeleteRule(rule.id)}
+                      >
+                        Remove
+                      </button>
+                    )}
+                  </div>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Fix pass item 1: the System Checks section body. Extracted from the
+ * component for the same reason as `ModelsSection`; the markup and behaviour
+ * are unchanged.
+ */
+function SystemChecksSection({
+  doctorResults,
+  runDoctor,
+}: {
+  doctorResults: Array<{ name: string; ok: boolean; detail: string; fix?: string }> | undefined;
+  runDoctor: () => void;
+}): React.ReactNode {
+  return (
+    <div className="settings-form-fields" data-testid="settings-section-system-checks">
+      {/* Stage 2d item 3: System checks (doctor) — read-only, never installs. */}
+      <div className="settings-section">
+        <h3>System Checks</h3>
+        <p className="settings-hint">
+          Read-only checks for the Kleio runtime environment. Never installs anything.
+        </p>
+        <button type="button" onClick={runDoctor}>
+          Run System Checks
+        </button>
+        {doctorResults && (
+          <div className="doctor-results" data-testid="doctor-results">
+            {doctorResults.map((check) => (
+              <div
+                key={check.name}
+                className={`doctor-check ${check.ok ? 'doctor-ok' : 'doctor-fail'}`}
+              >
+                <span className="doctor-status">{check.ok ? '✓' : '✗'}</span>
+                <span className="doctor-name">{check.name}</span>
+                <span className="doctor-detail">{check.detail}</span>
+                {!check.ok && check.fix && <div className="doctor-fix">Fix: {check.fix}</div>}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export function SettingsForm({
   config,
   models,
@@ -516,6 +932,11 @@ export function SettingsForm({
   const [keyDraft, setKeyDraft] = useState('');
   const [draft, setDraft] = useState<Draft>(() => toDraft(config));
   const [message, setMessage] = useState<string | undefined>(undefined);
+  /**
+   * The currently selected section in the settings form.
+   * Default is 'connection' so the form opens to the Base URL field.
+   */
+  const [activeSection, setActiveSection] = useState<SettingsSectionId>('connection');
   /**
    * The address the field held when the last probe was SENT (stage 1.6 item 3).
    * A probe result is adopted into the field only while the field still holds
@@ -550,7 +971,12 @@ export function SettingsForm({
     Array<{ name: string; ok: boolean; detail: string; fix?: string }> | undefined
   >(undefined);
 
-  /** Run the read-only system checks (stage 2d item 3) via IPC. */
+  /**
+   * Run the read-only system checks (stage 2d item 3) via IPC. Extracted so
+   * the component's cognitive complexity stays inside the lint budget (fix
+   * pass item 1): the two-pane layout added branches the component no longer
+   * needs to carry inline.
+   */
   const runDoctor = (): void => {
     if (!onRunDoctor) {
       setDoctorResults([]);
@@ -770,469 +1196,232 @@ export function SettingsForm({
         </header>
 
         {/*
-          The fields scroll, and only the fields (stage 1.6 item 4).
-
-          Before this the CARD scrolled (`overflow-y: auto` on `.settings-form`)
-          and the footer was the last thing in it, so on a short window the
-          buttons sat below the fold: the card's own scrollbar was the only way
-          to reach them, and a raw click aimed at where they used to be landed on
-          whatever the compositor had there instead. Scrolling the middle and
-          pinning the footer means the buttons are always where they look, which
-          is the condition a raw click depends on.
-
-          This element is a plain sibling of the sticky footer, not an overlay on
-          top of it: the footer is a flex item of the card below this box, so the
-          two can never overlap and no field is ever covered.
+          The new two-pane layout: LEFT is a section navigation list, RIGHT is the
+          selected section's content pane. The card scrolls ONLY the right content
+          pane (not the whole card) so header/nav/footer stay put and are always
+          hittable (stage 1.6 item 4 pattern). Scrolling happens INSIDE the content
+          pane, resizing with the window, with a sensible max-width on the card.
         */}
-        <div className="settings-form-fields">
-          <label>
-            Base URL
-            <input
-              data-testid="base-url"
-              value={draft.baseUrl}
-              onChange={(event) => set('baseUrl', event.target.value)}
-              placeholder="http://localhost:8888/v1"
-            />
-          </label>
-          {/* The address the probe actually answered at (stage 1.6 item 3). Shown
-            only when the core had to add or remove /v1; the resolution itself
-            happened in the core, never here — the UI does not fetch. */}
-          {baseUrlInfo.status && <p className="settings-hint">{baseUrlInfo.status}</p>}
-          <p className="settings-hint">{BASE_URL_EXAMPLE}</p>
-
-          {warning && <p className="settings-warning">{warning}</p>}
-
-          <label>
-            API key
-            <input
-              type="password"
-              value={keyDraft}
-              onChange={(event) => setKeyDraft(event.target.value)}
-              placeholder={
-                hasApiKey ? 'key set, leave blank to keep' : 'leave blank for a local server'
-              }
-            />
-            <button
-              type="button"
-              disabled={keyDraft.trim().length === 0}
-              onClick={() => {
-                // An empty field means "leave unchanged" — only a non-empty
-                // value is ever sent. Clearing is the explicit Clear key button.
-                const value = keyDraft.trim();
-                if (value.length === 0) return;
-                onSetApiKey(value);
-                setKeyDraft('');
-              }}
-            >
-              Set key
-            </button>
-            {hasApiKey && (
-              <button type="button" onClick={onClearApiKey}>
-                Clear key
+        <div className="settings-layout">
+          {/* LEFT: section navigation. The six entries come from SETTINGS_SECTIONS,
+            so the nav and the content pane can never disagree about what exists. */}
+          <nav className="settings-nav" data-testid="settings-nav" aria-label="Settings sections">
+            {SETTINGS_SECTIONS.map(({ id, label }) => (
+              <button
+                key={id}
+                type="button"
+                className={`settings-nav-button ${
+                  activeSection === id ? 'settings-nav-active' : ''
+                }`}
+                onClick={() => setActiveSection(id)}
+                data-testid={`settings-nav-button-${id}`}
+                data-section-id={id}
+                aria-pressed={activeSection === id}
+              >
+                {label}
               </button>
-            )}
-          </label>
-          <p className="settings-hint">
-            {hasApiKey ? 'Key set in the system keyring.' : 'No key set.'}
-          </p>
+            ))}
+          </nav>
 
-          <label>
-            Model
-            {/* Pre-Part-2a fix: the saved model stays selected and visible even
-              when the server's list is empty or does not contain it. An option
-              is added for it, marked "not in the server's list", so nothing the
-              user saved is silently dropped from the dropdown. */}
-            <select
-              data-testid="model-select"
-              value={draft.model}
-              onChange={(event) => set('model', event.target.value)}
-            >
-              <option value="">(pick a model)</option>
-              {models.map((model) => (
-                <option key={model} value={model}>
-                  {model}
-                </option>
-              ))}
-              {missingSavedModel !== undefined && (
-                <option value={missingSavedModel}>
-                  {`${missingSavedModel} (not in the server's list)`}
-                </option>
-              )}
-            </select>
-            <button type="button" onClick={onRefreshModels}>
-              Refresh models
-            </button>
-          </label>
+          {/* RIGHT: the selected section's content, scrolling inside the pane. */}
+          <div className="settings-content" data-testid="settings-content">
+            {activeSection === 'connection' && (
+              <div className="settings-form-fields" data-testid="settings-section-connection">
+                {/* Connection fields: kept exactly as they are now (same labels/order/markup).
+                  Drivers depend on `.settings-form label:nth-of-type(1) input` being the Base URL
+                  field inside the Connection section. */}
+                <label>
+                  Base URL
+                  <input
+                    data-testid="base-url"
+                    value={draft.baseUrl}
+                    onChange={(event) => set('baseUrl', event.target.value)}
+                    placeholder="http://localhost:8888/v1"
+                  />
+                </label>
+                {/* The address the probe actually answered at (stage 1.6 item 3). Shown
+                  only when the core had to add or remove /v1; the resolution itself
+                  happened in the core, never here — the UI does not fetch. */}
+                {baseUrlInfo.status && <p className="settings-hint">{baseUrlInfo.status}</p>}
+                <p className="settings-hint">{BASE_URL_EXAMPLE}</p>
 
-          <label>
-            Temperature
-            <input
-              value={draft.temperature}
-              onChange={(event) => set('temperature', event.target.value)}
-              placeholder="server default"
-              inputMode="decimal"
-            />
-          </label>
+                {warning && <p className="settings-warning">{warning}</p>}
 
-          <label>
-            Context size
-            {/* The field is the MANUAL override, labelled as such: a number here
-              is what the user typed, never what a probe read (decision 005). */}
-            <input
-              value={draft.contextSizeOverride}
-              onChange={(event) => set('contextSizeOverride', event.target.value)}
-              placeholder={contextSize.placeholder}
-              inputMode="numeric"
-            />
-            {/* "Use detected" drops the manual override so the detected value is
-              the effective one again. Enabled whenever an override exists, even
-              with nothing detected: dropping a stale manual value is the point,
-              and saying the detected size is unknown is more honest than
-              leaving it looking in force (decision 005). */}
-            <button
-              type="button"
-              disabled={!contextSize.hasOverride}
-              onClick={() => set('contextSizeOverride', '')}
-            >
-              Use detected
-            </button>
-          </label>
-          {contextSize.status && <p className="settings-hint">{contextSize.status}</p>}
-          {contextSize.note && <p className="settings-hint">{contextSize.note}</p>}
-          {contextSize.failure && <p className="settings-hint">{contextSize.failure}</p>}
-          {probedModelCount !== undefined && (
-            <p className="settings-hint">{`The server listed ${probedModelCount} model${
-              probedModelCount === 1 ? '' : 's'
-            }.`}</p>
-          )}
-
-          <label>
-            Idle timeout (seconds)
-            <input
-              value={draft.idleTimeoutSeconds}
-              onChange={(event) => set('idleTimeoutSeconds', event.target.value)}
-              placeholder={`default: ${IDLE_TIMEOUT_DEFAULT_SECONDS}`}
-              inputMode="numeric"
-            />
-          </label>
-          <p className="settings-hint">
-            How long the server may stay silent before a reply is treated as stalled. The timer
-            resets on every chunk, so a slow reply is not cut off. Between{' '}
-            {IDLE_TIMEOUT_MIN_SECONDS} and {IDLE_TIMEOUT_MAX_SECONDS} seconds.
-          </p>
-
-          <label>
-            Approval deadline (seconds)
-            {/* Stage 2a gap 4 / stage 2g item 10: the default is adjustable and
-              is now the core's one hour. Expiry still DEFERS and never denies,
-              and nothing here can approve anything — this only changes how long
-              the user gets. */}
-            <input
-              value={draft.approvalTimeoutSeconds}
-              onChange={(event) => set('approvalTimeoutSeconds', event.target.value)}
-              placeholder={`default: ${APPROVAL_TIMEOUT_DEFAULT_SECONDS}`}
-              inputMode="numeric"
-            />
-          </label>
-          <p className="settings-hint">
-            How long an approval request waits before it is deferred. Expiry never approves and
-            never denies anything — it only stops the request waiting. Between{' '}
-            {APPROVAL_TIMEOUT_MIN_SECONDS} and {APPROVAL_TIMEOUT_MAX_SECONDS} seconds.
-          </p>
-
-          {message && <p className="settings-message">{message}</p>}
-
-          {/* Stage 2d fix item 2: the Rules section — every stored Always/Never
-              rule with its tool, words and decision, editable and deletable.
-              USER-ONLY: every mutation is a create-rule/edit-rule/delete-rule
-              command through the store; no tool or agent path can reach these
-              (the protocol shapes are commands, and no tool definition carries
-              a rule field). */}
-          <div className="settings-section" data-testid="rules-section">
-            <h3>Rules</h3>
-            <p className="settings-hint">
-              Commands the agent may run without asking (Always) or that are always blocked (Never).
-              Rules are compared word-wise; a broad prefix (sudo, bash, python…) is warned about.
-            </p>
-            {rules.length === 0 ? (
-              <p className="settings-hint" data-testid="rules-empty">
-                No rules yet.
-              </p>
-            ) : (
-              <ul className="rules-list" data-testid="rules-list">
-                {rules.map((rule) => (
-                  <li key={rule.id} className="rule-row" data-testid={`rule-row-${rule.id}`}>
-                    <span className="rule-tool">{rule.tool}</span>
-                    <span className="rule-words">{rule.words.join(' ')}</span>
-                    <span className={`rule-decision rule-${rule.decision}`}>
-                      {rule.decision === 'always' ? 'Always' : 'Never'}
-                    </span>
-                    {isBroadPrefixRule(rule.words) && (
-                      <span className="rule-broad-warning" data-testid={`rule-warning-${rule.id}`}>
-                        Broad prefix: this rule covers a broad command (sudo, bash, sh, python, env
-                        and friends) — it will allow many commands.
-                      </span>
-                    )}
-                    {editingRuleId === rule.id ? (
-                      <div className="rule-editor" data-testid={`rule-editor-${rule.id}`}>
-                        <label htmlFor={`rule-words-${rule.id}`}>Words:</label>
-                        <input
-                          id={`rule-words-${rule.id}`}
-                          value={editWords}
-                          onChange={(event) => setEditWords(event.target.value)}
-                          placeholder="e.g. pacman -Syu"
-                        />
-                        <div className="rule-editor-decision">
-                          <label>
-                            <input
-                              type="radio"
-                              name={`rule-decision-${rule.id}`}
-                              checked={editDecision === 'always'}
-                              onChange={() => setEditDecision('always')}
-                            />
-                            Always (run without asking)
-                          </label>
-                          <label>
-                            <input
-                              type="radio"
-                              name={`rule-decision-${rule.id}`}
-                              checked={editDecision === 'never'}
-                              onChange={() => setEditDecision('never')}
-                            />
-                            Never (block this command)
-                          </label>
-                        </div>
-                        {isBroadPrefixRule(ruleWordsFromText(editWords)) && (
-                          <p className="rule-editor-warning" data-testid="rule-editor-warning">
-                            This rule covers a broad command (sudo, bash, sh, python, env and
-                            friends) — it will allow many commands. Make sure you mean it.
-                          </p>
-                        )}
-                        <div className="rule-editor-buttons">
-                          <button
-                            type="button"
-                            data-testid={`rule-save-${rule.id}`}
-                            onClick={saveEditRule}
-                          >
-                            Save rule
-                          </button>
-                          <button type="button" onClick={cancelEditRule}>
-                            Cancel
-                          </button>
-                        </div>
-                      </div>
-                    ) : (
-                      <div className="rule-row-buttons">
-                        <button
-                          type="button"
-                          data-testid={`rule-edit-${rule.id}`}
-                          onClick={() => startEditRule(rule)}
-                        >
-                          Edit
-                        </button>
-                        {onDeleteRule && (
-                          <button
-                            type="button"
-                            data-testid={`rule-delete-${rule.id}`}
-                            onClick={() => onDeleteRule(rule.id)}
-                          >
-                            Remove
-                          </button>
-                        )}
-                      </div>
-                    )}
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
-
-          {/* Stage 2d item 3: System checks (doctor) — read-only, never installs. */}
-          <div className="settings-section">
-            <h3>System Checks</h3>
-            <p className="settings-hint">
-              Read-only checks for the Kleio runtime environment. Never installs anything.
-            </p>
-            <button type="button" onClick={runDoctor}>
-              Run System Checks
-            </button>
-            {doctorResults && (
-              <div className="doctor-results" data-testid="doctor-results">
-                {doctorResults.map((check) => (
-                  <div
-                    key={check.name}
-                    className={`doctor-check ${check.ok ? 'doctor-ok' : 'doctor-fail'}`}
+                <label>
+                  API key
+                  <input
+                    type="password"
+                    value={keyDraft}
+                    onChange={(event) => setKeyDraft(event.target.value)}
+                    placeholder={
+                      hasApiKey ? 'key set, leave blank to keep' : 'leave blank for a local server'
+                    }
+                  />
+                  <button
+                    type="button"
+                    disabled={keyDraft.trim().length === 0}
+                    onClick={() => {
+                      // An empty field means "leave unchanged" — only a non-empty
+                      // value is ever sent. Clearing is the explicit Clear key button.
+                      const value = keyDraft.trim();
+                      if (value.length === 0) return;
+                      onSetApiKey(value);
+                      setKeyDraft('');
+                    }}
                   >
-                    <span className="doctor-status">{check.ok ? '✓' : '✗'}</span>
-                    <span className="doctor-name">{check.name}</span>
-                    <span className="doctor-detail">{check.detail}</span>
-                    {!check.ok && check.fix && <div className="doctor-fix">Fix: {check.fix}</div>}
-                  </div>
-                ))}
+                    Set key
+                  </button>
+                  {hasApiKey && (
+                    <button type="button" onClick={onClearApiKey}>
+                      Clear key
+                    </button>
+                  )}
+                </label>
+                <p className="settings-hint">
+                  {hasApiKey ? 'Key set in the system keyring.' : 'No key set.'}
+                </p>
+
+                <label>
+                  Model
+                  {/* Pre-Part-2a fix: the saved model stays selected and visible even
+                    when the server's list is empty or does not contain it. An option
+                    is added for it, marked "not in the server's list", so nothing the
+                    user saved is silently dropped from the dropdown. */}
+                  <select
+                    data-testid="model-select"
+                    value={draft.model}
+                    onChange={(event) => set('model', event.target.value)}
+                  >
+                    <option value="">(pick a model)</option>
+                    {models.map((model) => (
+                      <option key={model} value={model}>
+                        {model}
+                      </option>
+                    ))}
+                    {missingSavedModel !== undefined && (
+                      <option value={missingSavedModel}>
+                        {`${missingSavedModel} (not in the server's list)`}
+                      </option>
+                    )}
+                  </select>
+                  <button type="button" onClick={onRefreshModels}>
+                    Refresh models
+                  </button>
+                </label>
+
+                <label>
+                  Temperature
+                  <input
+                    value={draft.temperature}
+                    onChange={(event) => set('temperature', event.target.value)}
+                    placeholder="server default"
+                    inputMode="decimal"
+                  />
+                </label>
+
+                <label>
+                  Context size
+                  {/* The field is the MANUAL override, labelled as such: a number here
+                    is what the user typed, never what a probe read (decision 005). */}
+                  <input
+                    value={draft.contextSizeOverride}
+                    onChange={(event) => set('contextSizeOverride', event.target.value)}
+                    placeholder={contextSize.placeholder}
+                    inputMode="numeric"
+                  />
+                  {/* "Use detected" drops the manual override so the detected value is
+                    the effective one again. Enabled whenever an override exists, even
+                    with nothing detected: dropping a stale manual value is the point,
+                    and saying the detected size is unknown is more honest than
+                    leaving it looking in force (decision 005). */}
+                  <button
+                    type="button"
+                    disabled={!contextSize.hasOverride}
+                    onClick={() => set('contextSizeOverride', '')}
+                  >
+                    Use detected
+                  </button>
+                </label>
+                {contextSize.status && <p className="settings-hint">{contextSize.status}</p>}
+                {contextSize.note && <p className="settings-hint">{contextSize.note}</p>}
+                {contextSize.failure && <p className="settings-hint">{contextSize.failure}</p>}
+                {probedModelCount !== undefined && (
+                  <p className="settings-hint">{`The server listed ${probedModelCount} model${
+                    probedModelCount === 1 ? '' : 's'
+                  }.`}</p>
+                )}
+
+                <label>
+                  Idle timeout (seconds)
+                  <input
+                    value={draft.idleTimeoutSeconds}
+                    onChange={(event) => set('idleTimeoutSeconds', event.target.value)}
+                    placeholder={`default: ${IDLE_TIMEOUT_DEFAULT_SECONDS}`}
+                    inputMode="numeric"
+                  />
+                </label>
+                <p className="settings-hint">
+                  How long the server may stay silent before a reply is treated as stalled. The
+                  timer resets on every chunk, so a slow reply is not cut off. Between{' '}
+                  {IDLE_TIMEOUT_MIN_SECONDS} and {IDLE_TIMEOUT_MAX_SECONDS} seconds.
+                </p>
+
+                <label>
+                  Approval deadline (seconds)
+                  {/* Stage 2a gap 4 / stage 2g item 10: the default is adjustable and
+                    is now the core's one hour. Expiry still DEFERS and never denies,
+                    and nothing here can approve anything — this only changes how long
+                    the user gets. */}
+                  <input
+                    value={draft.approvalTimeoutSeconds}
+                    onChange={(event) => set('approvalTimeoutSeconds', event.target.value)}
+                    placeholder={`default: ${APPROVAL_TIMEOUT_DEFAULT_SECONDS}`}
+                    inputMode="numeric"
+                  />
+                </label>
+                <p className="settings-hint">
+                  How long an approval request waits before it is deferred. Expiry never approves
+                  and never denies anything — it only stops the request waiting. Between{' '}
+                  {APPROVAL_TIMEOUT_MIN_SECONDS} and {APPROVAL_TIMEOUT_MAX_SECONDS} seconds.
+                </p>
+
+                {message && <p className="settings-message">{message}</p>}
               </div>
             )}
-          </div>
 
-          {/* Stage 2g item 2: Terminal theme settings. */}
-          <div className="settings-section">
-            <h3>Terminal</h3>
-            <p className="settings-hint">
-              Configure the terminal appearance. Default: app's own colors and monospace font.
-            </p>
-            <div className="settings-field">
-              <label htmlFor="terminal-font-family">Font family</label>
-              <input
-                id="terminal-font-family"
-                type="text"
-                data-testid="terminal-font-family"
-                value={draft.terminalTheme?.fontFamily ?? 'Monospace'}
-                onChange={(event) => {
-                  const current = draft.terminalTheme ?? {
-                    fontFamily: 'Monospace',
-                    fontSize: 13,
-                    colors: defaultTerminalColors(),
-                  };
-                  setDraft({
-                    ...draft,
-                    terminalTheme: {
-                      ...current,
-                      fontFamily: event.target.value,
-                    },
-                  });
-                }}
-              />
-            </div>
-            <div className="settings-field">
-              <label htmlFor="terminal-font-size">Font size</label>
-              <input
-                id="terminal-font-size"
-                type="number"
-                min={8}
-                max={32}
-                data-testid="terminal-font-size"
-                value={draft.terminalTheme?.fontSize ?? 13}
-                onChange={(event) => {
-                  const current = draft.terminalTheme ?? {
-                    fontFamily: 'Monospace',
-                    fontSize: 13,
-                    colors: defaultTerminalColors(),
-                  };
-                  setDraft({
-                    ...draft,
-                    terminalTheme: {
-                      ...current,
-                      fontSize: parseInt(event.target.value, 10) || 13,
-                    },
-                  });
-                }}
-              />
-            </div>
-            <div className="settings-field">
-              <button
-                type="button"
-                data-testid="import-konsole-theme"
-                onClick={async () => {
-                  if (!onImportKonsoleTheme) {
-                    setMessage('Konsole import is not available.');
-                    return;
-                  }
-                  const result = await onImportKonsoleTheme();
-                  if (result.ok && result.theme) {
-                    setDraft({
-                      ...draft,
-                      terminalTheme: result.theme,
-                    });
-                    setMessage('Imported Konsole theme.');
-                  } else {
-                    setMessage(result.message ?? 'Could not import Konsole theme.');
-                  }
-                }}
-              >
-                Import from Konsole
-              </button>
-              <p className="settings-hint">
-                Read your Konsole profile and color scheme, and apply them to the terminal.
-              </p>
-            </div>
-          </div>
+            {activeSection === 'models' && <ModelsSection draft={draft} setDraft={setDraft} />}
 
-          {/* Stage 2g item 3: Global system prompt. */}
-          <div className="settings-section">
-            <h3>System Prompt</h3>
-            <p className="settings-hint">
-              The global system prompt sent as the first message of every model request. Character
-              cards add their own system prompt on top of this. Subagents inherit it.
-            </p>
-            <div className="settings-field">
-              <textarea
-                id="system-prompt"
-                data-testid="system-prompt"
-                value={draft.systemPrompt ?? ''}
-                onChange={(event) => {
-                  setDraft({
-                    ...draft,
-                    systemPrompt: event.target.value,
-                  });
-                }}
-                rows={6}
-                placeholder="Enter the global system prompt..."
+            {activeSection === 'terminal' && (
+              <TerminalSection
+                draft={draft}
+                setDraft={setDraft}
+                onImportKonsoleTheme={onImportKonsoleTheme}
+                setMessage={setMessage}
               />
-            </div>
-            <div className="settings-field">
-              <button
-                type="button"
-                data-testid="reset-system-prompt"
-                onClick={() => {
-                  setDraft({
-                    ...draft,
-                    systemPrompt: DEFAULT_SYSTEM_PROMPT,
-                  });
-                }}
-              >
-                Reset to default
-              </button>
-            </div>
-          </div>
+            )}
 
-          {/* Stage 3a item 6: the utility model (small background calls: chat titles). */}
-          <div className="settings-section" data-testid="utility-model-section">
-            <h3>Utility model</h3>
-            <p className="settings-hint">
-              A small model for background calls like chat titles. Leave blank to use the chat's own
-              model — background calls then use the main model.
-            </p>
-            <div className="settings-field">
-              <label htmlFor="utility-base-url">Utility Base URL</label>
-              <input
-                id="utility-base-url"
-                data-testid="utility-base-url"
-                type="text"
-                value={draft.utilityBaseUrl}
-                onChange={(event) => {
-                  setDraft({
-                    ...draft,
-                    utilityBaseUrl: event.target.value,
-                  });
-                }}
-                placeholder="http://localhost:8888/v1"
+            {activeSection === 'system-prompt' && (
+              <SystemPromptSection draft={draft} setDraft={setDraft} />
+            )}
+
+            {activeSection === 'rules' && (
+              <RulesSection
+                rules={rules}
+                editingRuleId={editingRuleId}
+                editWords={editWords}
+                editDecision={editDecision}
+                setEditWords={setEditWords}
+                setEditDecision={setEditDecision}
+                startEditRule={startEditRule}
+                cancelEditRule={cancelEditRule}
+                saveEditRule={saveEditRule}
+                onDeleteRule={onDeleteRule}
               />
-            </div>
-            <div className="settings-field">
-              <label htmlFor="utility-model">Utility Model</label>
-              <input
-                id="utility-model"
-                data-testid="utility-model"
-                type="text"
-                value={draft.utilityModel}
-                onChange={(event) => {
-                  setDraft({
-                    ...draft,
-                    utilityModel: event.target.value,
-                  });
-                }}
-                placeholder="utility-model"
-              />
-            </div>
+            )}
+
+            {activeSection === 'system-checks' && (
+              <SystemChecksSection doctorResults={doctorResults} runDoctor={runDoctor} />
+            )}
           </div>
         </div>
 

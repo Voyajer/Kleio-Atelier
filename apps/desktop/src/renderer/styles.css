@@ -610,22 +610,26 @@ button.danger {
 }
 
 /*
- * The form itself is a single card, not a stack of per-child cards.
+ * The form itself is a single wide card, not a stack of per-child cards.
  *
  * The card does NOT scroll (stage 1.6 item 4). It used to carry
  * `overflow-y: auto`, which made the footer part of the scrolling content: on a
  * short window the buttons fell below the fold and had to be scrolled to, and a
  * raw click aimed at where they were landed on whatever the compositor had
- * there instead. Now the card is a fixed-height flex column — header, scrolling
- * fields, footer — and only the fields scroll, so the buttons are always in the
- * same place and always hittable.
+ * there instead. Now the card is a fixed-height flex column — header, the
+ * two-pane body, footer — and only the body's content pane scrolls, so the
+ * buttons are always in the same place and always hittable.
+ *
+ * Fix pass item 1: the panel is wide — `min(1100px, 94vw)` uses most of the
+ * window with a sensible maximum, and the `vw` term makes it resize with the
+ * window instead of staying pinned to a fixed pixel width.
  */
 .settings-form {
   background: var(--panel);
   border: 1px solid var(--border);
   border-radius: 12px;
   padding: 20px;
-  width: min(480px, 90vw);
+  width: min(1100px, 94vw);
   max-height: 86vh;
   display: flex;
   flex-direction: column;
@@ -633,20 +637,83 @@ button.danger {
 }
 
 /*
- * The fields: the only part that scrolls.
+ * Fix pass item 1: the two-pane body of the card.
  *
- * `min-height: 0` is what lets this box give up space instead of forcing the
- * card past its max-height — without it a flex item refuses to shrink below its
- * content and pushes the footer out of the card. `flex: 1` takes the space the
- * header and the footer leave, so the footer sits at the bottom of the card
- * rather than immediately after the last field.
+ * LEFT: `.settings-nav`, the section list — a fixed-width column that never
+ * scrolls and never shrinks. RIGHT: `.settings-content`, the selected
+ * section's content — the only part of the card that scrolls.
+ *
+ * `flex: 1` + `min-height: 0` is the house pattern (`.messages`,
+ * `.settings-form-fields` before this): without `min-height: 0` a flex item
+ * refuses to shrink below its content and pushes the footer out of the card —
+ * the stage 1.6 item 4 failure mode.
  */
-.settings-form-fields {
+.settings-layout {
+  display: flex;
+  flex-direction: row;
   flex: 1;
   min-height: 0;
+  min-width: 0;
+  gap: 16px;
+}
+
+/*
+ * The section navigation list: never scrolls, never squeezed. The six entries
+ * are buttons (keyboard access), styled as a quiet list rather than as card
+ * buttons; the active entry is marked with `.settings-nav-active`.
+ */
+.settings-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex-shrink: 0;
+  width: 168px;
+  padding-right: 12px;
+  border-right: 1px solid var(--border);
+}
+
+.settings-nav-button {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  text-align: left;
+  padding: 8px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  font: inherit;
+  font-size: 13px;
+}
+
+.settings-nav-button:hover {
+  color: var(--text);
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+}
+
+.settings-nav-active {
+  color: var(--text);
+  background: color-mix(in srgb, var(--text) 14%, transparent);
+}
+
+/*
+ * The content pane: the ONLY scrolling part of the card. `flex: 1` +
+ * `min-height: 0` let it take the space the nav and the card's chrome leave
+ * and give up space instead of pushing the footer out of the card;
+ * `overflow-y: auto` is the scroll. The nav, header and footer never scroll.
+ */
+.settings-content {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
   overflow-y: auto;
-  /* The card's own gap no longer separates the fields from the footer, since
-     the footer is no longer a sibling in the same flow as the last field. */
+  display: flex;
+  flex-direction: column;
+}
+
+/*
+ * The fields of one section. Scrolling moved to `.settings-content` (item 1);
+ * this box is the section's column of fields with the card's usual rhythm.
+ */
+.settings-form-fields {
   display: flex;
   flex-direction: column;
   gap: 12px;

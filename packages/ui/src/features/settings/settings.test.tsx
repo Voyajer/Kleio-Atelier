@@ -266,6 +266,17 @@ describe('SettingsForm', () => {
     onClose: vi.fn(),
   };
 
+  /**
+   * Fix pass item 1: the form opens with the Connection section selected.
+   * These helpers click the left nav so each section's controls are exercised
+   * through the new navigation, exactly as a user would.
+   */
+  function openSection(
+    id: 'connection' | 'models' | 'terminal' | 'system-prompt' | 'rules' | 'system-checks',
+  ): void {
+    fireEvent.click(screen.getByTestId(`settings-nav-button-${id}`));
+  }
+
   it('says the connection was not checked when no probe has run', () => {
     render(<SettingsForm {...baseProps} />);
     expect(screen.getByText('Connection not checked yet')).toBeTruthy();
@@ -776,59 +787,292 @@ describe('SettingsForm', () => {
     // Exactly one overlay wraps the form.
     expect(document.querySelectorAll('.settings-overlay')).toHaveLength(1);
 
-    // The header, the fields and the actions are direct children of the form
-    // card, not each wrapped in their own card-like element. The fields are now
-    // inside one scrolling container (stage 1.6 item 4) rather than loose
-    // children of the card, which is what lets the card itself stay put.
+    // The header, the two-pane layout and the actions are direct children of
+    // the form card, not each wrapped in their own card-like element. Fix pass
+    // item 1: the fields now live inside the layout's content pane rather than
+    // as loose children of the card, which is what lets the card itself stay
+    // put.
     const childClasses = Array.from(form?.children ?? []).map((child) => child.className);
-    expect(childClasses).toContain('settings-form-fields');
+    expect(childClasses).toContain('settings-layout');
     expect(form?.querySelector('header')).not.toBeNull();
     expect(form?.querySelectorAll('label').length).toBeGreaterThan(0);
     expect(form?.querySelector('footer')).not.toBeNull();
   });
 
   /**
-   * Stage 1.6 item 4. The card is a flex column of THREE boxes — a fixed
-   * header, a scrolling middle, a fixed footer — and the footer is a SIBLING of
-   * the scrolling box, not a child of it.
+   * Stage 1.6 item 4, extended by fix pass item 1. The card is a flex column
+   * of THREE boxes — a fixed header, the two-pane layout, a fixed footer —
+   * and the footer is a SIBLING of the layout, not a child of it. Inside the
+   * layout the section navigation sits on the LEFT and the content pane on the
+   * RIGHT; the content pane is the only scrolling part of the card.
    *
    * This is the DOM half of the sticky-footer fix. The stylesheet half is
    * checked in `apps/desktop/src/renderer/settings-layout.test.ts`, which reads
    * the real CSS; jsdom has no layout engine, so it cannot say where a box ends
    * up on screen. What it can say is that the arrangement the CSS depends on is
    * the one the component renders: if the footer were put back inside the
-   * scrolling container, or the fields container removed, this fails.
+   * scrolling container, or the panes removed, this fails.
    */
-  it('puts the fields in a scrolling container with the footer as a distinct sibling', () => {
+  it('puts the panes in a layout with the footer as a distinct sibling', () => {
     render(<SettingsForm {...baseProps} />);
 
     const form = document.querySelector('.settings-form');
-    const fields = form?.querySelector('.settings-form-fields');
+    const layout = form?.querySelector('.settings-layout');
+    const nav = form?.querySelector('.settings-nav');
+    const content = form?.querySelector('.settings-content');
     const footer = form?.querySelector('footer');
-    expect(fields).not.toBeNull();
+    expect(layout).not.toBeNull();
+    expect(nav).not.toBeNull();
+    expect(content).not.toBeNull();
     expect(footer).not.toBeNull();
 
-    // Both are direct children of the card, so they are adjacent flex items:
-    // the fields end where the footer begins and neither can cover the other.
-    expect(fields?.parentElement).toBe(form);
+    // The layout and the footer are both direct children of the card, so they
+    // are adjacent flex items: the panes end where the footer begins and
+    // neither can cover the other.
+    expect(layout?.parentElement).toBe(form);
     expect(footer?.parentElement).toBe(form);
-    expect(fields?.nextElementSibling).toBe(footer);
+    expect(layout?.nextElementSibling).toBe(footer);
 
     // The footer is NOT inside the scrolling container — that is the whole fix.
-    // A footer inside it scrolls away with the fields and lands below the fold.
-    expect(footer?.closest('.settings-form-fields')).toBeNull();
+    // A footer inside it scrolls away with the content and lands below the fold.
+    expect(footer?.closest('.settings-content')).toBeNull();
 
     // The header is fixed too, so only the middle moves.
     expect(form?.querySelector('header')?.parentElement).toBe(form);
-    expect(form?.querySelector('header')?.closest('.settings-form-fields')).toBeNull();
+    expect(form?.querySelector('header')?.closest('.settings-content')).toBeNull();
 
-    // Every field is inside the scrolling box, so the box is what scrolls and
+    // The nav comes before the content inside the layout (left, then right).
+    expect(nav?.parentElement).toBe(layout);
+    expect(content?.parentElement).toBe(layout);
+    expect(nav?.nextElementSibling).toBe(content);
+
+    // Every field is inside the content pane, so the pane is what scrolls and
     // nothing is left behind outside it.
     const labels = Array.from(form?.querySelectorAll('label') ?? []);
     expect(labels.length).toBeGreaterThan(0);
     for (const label of labels) {
-      expect(label.closest('.settings-form-fields')).toBe(fields);
+      expect(label.closest('.settings-content')).toBe(content);
     }
+  });
+
+  /**
+   * Fix pass item 1. The left nav holds exactly six entries, in this order,
+   * and selecting one shows that section's content while the others stay
+   * unmounted. The default section is Connection, so a driver (and the user)
+   * lands on the Base URL field.
+   */
+  it('shows six nav entries in order, with Connection selected by default', () => {
+    render(<SettingsForm {...baseProps} />);
+
+    const nav = screen.getByTestId('settings-nav');
+    const buttons = Array.from(nav.querySelectorAll('button'));
+    expect(buttons.map((button) => button.textContent)).toEqual([
+      'Connection',
+      'Models',
+      'Terminal',
+      'System Prompt',
+      'Rules',
+      'System Checks',
+    ]);
+
+    // Default selection: Connection. Its fields are on screen; the other
+    // sections' testids are not (they unmount when not selected).
+    expect(screen.getByTestId('settings-section-connection')).toBeTruthy();
+    expect(screen.getByTestId('base-url')).toBeTruthy();
+    expect(screen.queryByTestId('settings-section-models')).toBeNull();
+    expect(screen.queryByTestId('settings-section-rules')).toBeNull();
+    expect(screen.queryByTestId('settings-section-terminal')).toBeNull();
+    expect(screen.queryByTestId('settings-section-system-prompt')).toBeNull();
+    expect(screen.queryByTestId('settings-section-system-checks')).toBeNull();
+  });
+
+  it('selecting a nav entry shows that section and hides the others', () => {
+    render(
+      <SettingsForm
+        {...baseProps}
+        rules={[
+          { id: 'r1', words: ['pacman'], decision: 'always', tool: 'terminal', createdAt: 1 },
+        ]}
+      />,
+    );
+
+    openSection('rules');
+    expect(screen.getByTestId('settings-section-rules')).toBeTruthy();
+    expect(screen.getByTestId('rules-section')).toBeTruthy();
+    expect(screen.queryByTestId('settings-section-connection')).toBeNull();
+    expect(screen.queryByTestId('base-url')).toBeNull();
+
+    openSection('models');
+    expect(screen.getByTestId('settings-section-models')).toBeTruthy();
+    expect(screen.getByTestId('utility-model-section')).toBeTruthy();
+    expect(screen.queryByTestId('settings-section-rules')).toBeNull();
+
+    openSection('terminal');
+    expect(screen.getByTestId('settings-section-terminal')).toBeTruthy();
+    expect(screen.getByTestId('terminal-font-family')).toBeTruthy();
+    expect(screen.queryByTestId('settings-section-models')).toBeNull();
+
+    openSection('system-prompt');
+    expect(screen.getByTestId('settings-section-system-prompt')).toBeTruthy();
+    expect(screen.getByTestId('system-prompt')).toBeTruthy();
+    expect(screen.queryByTestId('settings-section-terminal')).toBeNull();
+
+    openSection('system-checks');
+    expect(screen.getByTestId('settings-section-system-checks')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Run System Checks' })).toBeTruthy();
+    expect(screen.queryByTestId('settings-section-system-prompt')).toBeNull();
+
+    openSection('connection');
+    expect(screen.getByTestId('settings-section-connection')).toBeTruthy();
+    expect(screen.getByTestId('base-url')).toBeTruthy();
+    expect(screen.queryByTestId('settings-section-system-checks')).toBeNull();
+  });
+
+  /**
+   * The driver contract fix pass item 1 exists for: `.settings-form
+   * label:nth-of-type(1) input` must still be the Base URL field, because the
+   * real-window drivers (verify-3a-window.mjs configureFakeServer) resolve it
+   * that way. The Connection section's markup and order are untouched.
+   */
+  it('keeps the first label input of the Connection section as the Base URL field', () => {
+    render(<SettingsForm {...baseProps} />);
+
+    const connection = screen.getByTestId('settings-section-connection');
+    const firstInput = connection.querySelector('label:nth-of-type(1) input');
+    expect(firstInput).toBe(screen.getByTestId('base-url'));
+  });
+
+  /**
+   * Fix pass item 1: the Terminal section's controls are exercised through the
+   * nav — the font fields edit the draft, and the Konsole import lands in the
+   * draft for Save to persist.
+   */
+  it('edits the terminal font settings through the nav', () => {
+    const onSave = vi.fn();
+    render(<SettingsForm {...baseProps} onSave={onSave} />);
+
+    openSection('terminal');
+    fireEvent.change(screen.getByTestId('terminal-font-family'), {
+      target: { value: 'JetBrains Mono' },
+    });
+    fireEvent.change(screen.getByTestId('terminal-font-size'), { target: { value: '15' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    const saved = onSave.mock.calls[0]?.[0] as
+      | { terminalTheme?: { fontFamily: string; fontSize: number } }
+      | undefined;
+    expect(saved?.terminalTheme?.fontFamily).toBe('JetBrains Mono');
+    expect(saved?.terminalTheme?.fontSize).toBe(15);
+  });
+
+  it('imports a Konsole theme into the draft through the nav', async () => {
+    const onSave = vi.fn();
+    const onImportKonsoleTheme = vi.fn(() =>
+      Promise.resolve({
+        ok: true,
+        theme: {
+          fontFamily: 'Konsole Mono',
+          fontSize: 12,
+          colors: {
+            background: '#000000',
+            foreground: '#ffffff',
+            cursor: '#ffffff',
+            selection: '#444444',
+            black: '#000000',
+            red: '#ff0000',
+            green: '#00ff00',
+            yellow: '#ffff00',
+            blue: '#0000ff',
+            magenta: '#ff00ff',
+            cyan: '#00ffff',
+            white: '#ffffff',
+            brightBlack: '#555555',
+            brightRed: '#ff5555',
+            brightGreen: '#55ff55',
+            brightYellow: '#ffff55',
+            brightBlue: '#5555ff',
+            brightMagenta: '#ff55ff',
+            brightCyan: '#55ffff',
+            brightWhite: '#ffffff',
+          },
+        },
+      }),
+    );
+    render(
+      <SettingsForm {...baseProps} onSave={onSave} onImportKonsoleTheme={onImportKonsoleTheme} />,
+    );
+
+    openSection('terminal');
+    fireEvent.click(screen.getByTestId('import-konsole-theme'));
+
+    // The draft carries the imported theme; nothing is saved until Save. (The
+    // "Imported" message lives in the Connection section's state, which is not
+    // mounted while Terminal is selected — the draft itself is the evidence.)
+    await vi.waitFor(() => {
+      expect((screen.getByTestId('terminal-font-family') as HTMLInputElement).value).toBe(
+        'Konsole Mono',
+      );
+    });
+    expect((screen.getByTestId('terminal-font-size') as HTMLInputElement).value).toBe('12');
+    expect(onSave).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    const saved = onSave.mock.calls[0]?.[0] as
+      | { terminalTheme?: { fontFamily: string } }
+      | undefined;
+    expect(saved?.terminalTheme?.fontFamily).toBe('Konsole Mono');
+  });
+
+  /**
+   * Fix pass item 1: the System Prompt section's textarea and Reset button are
+   * exercised through the nav — typing updates the draft, Reset fills in the
+   * default text, and Save carries it.
+   */
+  it('edits the system prompt and resets it to the default through the nav', () => {
+    const onSave = vi.fn();
+    render(<SettingsForm {...baseProps} onSave={onSave} />);
+
+    openSection('system-prompt');
+    const textarea = screen.getByTestId('system-prompt') as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: 'custom prompt' } });
+    expect(textarea.value).toBe('custom prompt');
+
+    fireEvent.click(screen.getByTestId('reset-system-prompt'));
+    // The reset text is the fixed default, not blank and not the custom text.
+    expect((screen.getByTestId('system-prompt') as HTMLTextAreaElement).value).toMatch(
+      /^You are Kleio/,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    const saved = onSave.mock.calls[0]?.[0] as { systemPrompt?: string } | undefined;
+    expect(saved?.systemPrompt).toMatch(/^You are Kleio/);
+  });
+
+  /**
+   * Fix pass item 1: the System Checks section runs the doctor through the
+   * nav and renders the results.
+   */
+  it('runs the system checks through the nav and shows the results', async () => {
+    const onRunDoctor = vi.fn(() =>
+      Promise.resolve([
+        { name: 'sqlite', ok: true, detail: 'ok' },
+        { name: 'data folder', ok: false, detail: 'read-only', fix: 'chmod u+w' },
+      ]),
+    );
+    render(<SettingsForm {...baseProps} onRunDoctor={onRunDoctor} />);
+
+    openSection('system-checks');
+    fireEvent.click(screen.getByRole('button', { name: 'Run System Checks' }));
+
+    expect(onRunDoctor).toHaveBeenCalledOnce();
+    await vi.waitFor(() => {
+      expect(screen.getByTestId('doctor-results')).toBeTruthy();
+    });
+    const results = screen.getByTestId('doctor-results');
+    expect(results.textContent).toContain('sqlite');
+    expect(results.textContent).toContain('data folder');
+    // The failed check carries its fix line; the passing one does not.
+    expect(results.textContent).toContain('Fix: chmod u+w');
   });
 
   it('shows "No key set." when no key is stored and never a key value', () => {
@@ -1101,8 +1345,26 @@ describe('Rules section (stage 2d fix item 2)', () => {
     onClose: vi.fn(),
   };
 
+  /**
+   * Fix pass item 1: the utility model lives in the "Models" section now, so
+   * every test that touches its fields navigates there first — the same path a
+   * user takes through the left nav.
+   */
+  function openModels(): void {
+    fireEvent.click(screen.getByTestId('settings-nav-button-models'));
+  }
+
+  /**
+   * Fix pass item 1: the rules live in the "Rules" section now, so every test
+   * that touches their controls navigates there first.
+   */
+  function openRules(): void {
+    fireEvent.click(screen.getByTestId('settings-nav-button-rules'));
+  }
+
   it('shows the utility model section with its fallback notice', () => {
     render(<SettingsForm {...baseProps} />);
+    openModels();
     expect(screen.getByTestId('utility-model-section')).toBeTruthy();
     // The notice says what happens when the field is left blank: the main model.
     expect(screen.getByText(/use the chat's own model/i)).toBeTruthy();
@@ -1127,6 +1389,7 @@ describe('Rules section (stage 2d fix item 2)', () => {
         }}
       />,
     );
+    openModels();
     const url = screen.getByTestId('utility-base-url') as HTMLInputElement;
     const model = screen.getByTestId('utility-model') as HTMLInputElement;
     expect(url.value).toBe('http://utility/v1');
@@ -1143,6 +1406,7 @@ describe('Rules section (stage 2d fix item 2)', () => {
         }}
       />,
     );
+    openModels();
     expect((screen.getByTestId('utility-model') as HTMLInputElement).value).toBe('');
     expect((screen.getByTestId('utility-base-url') as HTMLInputElement).value).toBe('');
   });
@@ -1161,6 +1425,7 @@ describe('Rules section (stage 2d fix item 2)', () => {
 
   it('shows the honest empty state when there are no rules', () => {
     render(<SettingsForm {...baseProps} />);
+    openRules();
     expect(screen.getByTestId('rules-section')).toBeTruthy();
     expect(screen.getByTestId('rules-empty').textContent).toContain('No rules yet');
     // No list, no edit buttons, no warning: nothing to show.
@@ -1178,6 +1443,7 @@ describe('Rules section (stage 2d fix item 2)', () => {
         ]}
       />,
     );
+    openRules();
 
     const list = screen.getByTestId('rules-list');
     expect(screen.queryByTestId('rules-empty')).toBeNull();
@@ -1204,6 +1470,7 @@ describe('Rules section (stage 2d fix item 2)', () => {
         ]}
       />,
     );
+    openRules();
 
     // The broad rule (first word `sudo`) carries the visible warning.
     expect(screen.getByTestId('rule-warning-rule-1').textContent).toContain('Broad prefix');
@@ -1211,7 +1478,10 @@ describe('Rules section (stage 2d fix item 2)', () => {
     expect(screen.queryByTestId('rule-warning-rule-2')).toBeNull();
   });
 
-  it('asks for the rules when the section mounts', () => {
+  it('asks for the rules when the form mounts', () => {
+    // The store's `state.rules` feeds the section whatever section is selected;
+    // the ask happens once on mount so the Rules section is never stale when
+    // the user navigates to it.
     const onLoadRules = vi.fn();
     render(<SettingsForm {...baseProps} onLoadRules={onLoadRules} />);
     expect(onLoadRules).toHaveBeenCalledTimes(1);
@@ -1226,6 +1496,7 @@ describe('Rules section (stage 2d fix item 2)', () => {
         onEditRule={onEditRule}
       />,
     );
+    openRules();
 
     // Open the editor: the row's CURRENT words and decision are pre-filled.
     fireEvent.click(screen.getByTestId('rule-edit-rule-1'));
@@ -1251,6 +1522,7 @@ describe('Rules section (stage 2d fix item 2)', () => {
     render(
       <SettingsForm {...baseProps} rules={[rule({ id: 'rule-1' })]} onEditRule={onEditRule} />,
     );
+    openRules();
 
     fireEvent.click(screen.getByTestId('rule-edit-rule-1'));
     fireEvent.change(screen.getByLabelText(/Words/i), { target: { value: '   ' } });
@@ -1263,6 +1535,7 @@ describe('Rules section (stage 2d fix item 2)', () => {
 
   it('the editor warns about a broad prefix as the user types it', () => {
     render(<SettingsForm {...baseProps} rules={[rule({ id: 'rule-1' })]} onEditRule={vi.fn()} />);
+    openRules();
 
     fireEvent.click(screen.getByTestId('rule-edit-rule-1'));
     // The pre-filled words are ordinary: no warning yet.
@@ -1278,6 +1551,7 @@ describe('Rules section (stage 2d fix item 2)', () => {
     render(
       <SettingsForm {...baseProps} rules={[rule({ id: 'rule-7' })]} onDeleteRule={onDeleteRule} />,
     );
+    openRules();
 
     fireEvent.click(screen.getByTestId('rule-delete-rule-7'));
     expect(onDeleteRule).toHaveBeenCalledOnce();
