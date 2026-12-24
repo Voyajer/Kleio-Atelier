@@ -3273,6 +3273,15 @@ describe('slash commands handled by the core (stage 3b item 9)', () => {
     expect(JSON.stringify(completed)).toContain('/help');
   });
 
+  it('the slash reply ends the turn: a turn-finished event follows the completion', async () => {
+    const { service, events } = trackingSetup();
+    await service.handle({ ...base, type: 'send-message', text: '/help' });
+    // The UI's send() set running: true before the command; without a
+    // turn-finished the UI would stay stuck in "running" forever.
+    const finished = events.filter((e) => e.type === 'turn-finished');
+    expect(finished.length).toBe(1);
+  });
+
   it('a not-yet-implemented command answers with its stage', async () => {
     const { service, events, client } = trackingSetup();
     const result = await service.handle({ ...base, type: 'send-message', text: '/recap' });

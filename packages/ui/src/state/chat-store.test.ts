@@ -3169,3 +3169,83 @@ describe('ChatStore message operations (stage 3b items 6, 7)', () => {
     expect(commandsSent.map((command) => command.type)).toEqual(['delete-message']);
   });
 });
+
+describe('ChatStore slash-command reply (stage 3b item 9 integration fix)', () => {
+  function storeWithEventSink(): {
+    store: ChatStore;
+    emit: (event: CoreEvent) => void;
+  } {
+    const listeners = new Set<(event: CoreEvent) => void>();
+    const connection = {
+      ready: true,
+      sent: [] as Command[],
+      send: async (): Promise<CommandResult> => ({ ok: true }),
+      onEvent: (listener: (event: CoreEvent) => void): (() => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, ids);
+    store.attach();
+    return {
+      store,
+      emit: (event: CoreEvent): void => {
+        for (const listener of listeners) listener(event);
+      },
+    };
+  }
+
+  it('a message-completed whose id was never streamed is APPENDED (the slash reply)', () => {
+    const { store, emit } = storeWithEventSink();
+    emit({
+      type: 'message-completed',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 0,
+      message: { id: 'slash-chat-1-1', role: 'assistant', content: 'Available commands:' },
+    });
+    const messages = store.getState().messages;
+    expect(messages).toHaveLength(1);
+    expect(messages[0]?.role).toBe('assistant');
+    expect(messages[0]?.content).toBe('Available commands:');
+  });
+
+  it('a message-completed for an existing id still UPDATES it, never duplicates', () => {
+    const { store, emit } = storeWithEventSink();
+    emit({
+      type: 'text-delta',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 0,
+      messageId: 'm1',
+      text: 'hello',
+    });
+    emit({
+      type: 'message-completed',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 1,
+      message: { id: 'm1', role: 'assistant', content: 'hello world' },
+    });
+    const messages = store.getState().messages;
+    expect(messages).toHaveLength(1);
+    expect(messages[0]?.content).toBe('hello world');
+  });
+
+  it('turn-finished clears the running flag the send() set (the slash turn ends)', async () => {
+    const { store, emit } = storeWithEventSink();
+    await store.send('/help');
+    expect(store.getState().running).toBe(true);
+    emit({
+      type: 'turn-finished',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 2,
+      messageId: 'slash-chat-1-1',
+      reason: 'done',
+    });
+    expect(store.getState().running).toBe(false);
+  });
+});
