@@ -9,6 +9,11 @@
   --accent: #7aa2f7;
   --danger: #f7768e;
   --ok: #9ece6a;
+  /* Fix pass item 4: the monospace font stack for code-like text (rule words,
+     tool chips). One entry for the palette so the rules-row rules do not each
+     hard-code the same stack. */
+  --font-mono:
+    ui-monospace, "Cascadia Code", "Source Code Pro", Menlo, Consolas, "DejaVu Sans Mono", monospace;
   /* Stage 2a defect 2: the colour of a request the user has DEFERRED. Defined
      here with the other palette entries so no rule has to fall back to a
      hard-coded colour. */
@@ -717,6 +722,129 @@ button.danger {
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+/*
+ * Fix pass item 4: the Rules section's list rows. The rows used to be bare
+ * inline spans — "terminalcd ~/Documents/…Always" ran together, with no
+ * spacing or visual separation. Each part is now its own element:
+ *
+ *   .rule-tool   the tool name as a pill/chip — the visual language of
+ *                `.rule-dialog-chip` (background, padding, radius, monospace,
+ *                small), so a tool reads as one separable thing;
+ *   .rule-words  the words in a monospace font — the text a rule matches,
+ *                visually distinct from the chip and the decision label;
+ *   .rule-decision  the Always/Never label as a bordered pill — the same
+ *                affordance as the approval buttons (`.approval-approve` is
+ *                bordered `--ok`, `.approval-deny` bordered `--danger`), so
+ *                "always runs" and "never runs" keep the app's existing
+ *                colour language.
+ *
+ * Layout: the row is a flex row with a 10px gap and centred items. Long word
+ * lists ellipsize instead of breaking the row: the words span is the flex item
+ * that shrinks (`flex: 1; min-width: 0`) and clips (`overflow: hidden`,
+ * `text-overflow: ellipsis`); the chip and the decision label are
+ * `flex-shrink: 0` so they never squash, and the row buttons sit behind them
+ * and keep their own space.
+ */
+.rules-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.rule-row {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
+}
+
+.rule-tool {
+  display: inline-block;
+  flex-shrink: 0;
+  padding: 2px 8px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.rule-words {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  color: var(--text);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.rule-decision {
+  flex-shrink: 0;
+  display: inline-block;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.rule-decision.rule-always {
+  color: var(--ok);
+  border-color: var(--ok);
+}
+
+.rule-decision.rule-never {
+  color: var(--danger);
+  border-color: var(--danger);
+}
+
+.rule-broad-warning {
+  flex-shrink: 0;
+  font-size: 12px;
+  color: var(--deferred);
+}
+
+.rule-row-buttons {
+  flex-shrink: 0;
+  display: flex;
+  gap: 6px;
+}
+
+.rule-editor {
+  flex-basis: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.rule-editor-decision {
+  display: flex;
+  gap: 12px;
+}
+
+.rule-editor-warning {
+  margin: 0;
+  font-size: 12px;
+  color: var(--deferred);
+}
+
+.rule-editor-buttons {
+  display: flex;
+  gap: 8px;
 }
 
 .settings-form header {

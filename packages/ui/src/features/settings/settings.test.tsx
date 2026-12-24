@@ -1510,6 +1510,51 @@ describe('Rules section (stage 2d fix item 2)', () => {
     expect(rows[1]?.querySelector('.rule-never, .rule-decision')?.textContent).toBe('Never');
   });
 
+  /**
+   * Fix pass item 4: the row's three parts must be SEPARATE elements — tool
+   * chip, monospace words, decision label — each carrying its own class. The
+   * rows used to run together ("terminalcd ~/Documents/…Always") because the
+   * parts were inline spans with no visual separation; a regression to
+   * run-together markup (missing chip, missing words element, missing label)
+   * fails here.
+   */
+  it('renders each rule row as a separate tool chip, monospace words and decision label', () => {
+    render(
+      <SettingsForm
+        {...baseProps}
+        rules={[
+          rule({ id: 'rule-1', words: ['pacman', '-Syu'], decision: 'always' }),
+          rule({ id: 'rule-2', words: ['rm', '-rf'], decision: 'never' }),
+        ]}
+      />,
+    );
+    openRules();
+
+    const rows = Array.from(screen.getByTestId('rules-list').querySelectorAll('.rule-row'));
+    expect(rows).toHaveLength(2);
+
+    // The row is a list item with exactly the three part elements — no extra
+    // spans run together with them.
+    for (const row of rows) {
+      expect(row.tagName).toBe('LI');
+      expect(row.querySelectorAll('span.rule-tool')).toHaveLength(1);
+      expect(row.querySelectorAll('span.rule-words')).toHaveLength(1);
+      expect(row.querySelectorAll('.rule-decision')).toHaveLength(1);
+    }
+
+    // Row 1: the chip's text IS the tool name; the words element carries the
+    // space-joined words; the label reads "Always".
+    const [first, second] = rows;
+    expect(first?.querySelector('.rule-tool')?.textContent).toBe('terminal');
+    expect(first?.querySelector('.rule-words')?.textContent).toBe('pacman -Syu');
+    expect(first?.querySelector('.rule-decision')?.textContent).toBe('Always');
+    expect(first?.querySelector('.rule-decision')?.classList.contains('rule-always')).toBe(true);
+
+    // Row 2: the Never label, classed as the Never modifier.
+    expect(second?.querySelector('.rule-decision')?.textContent).toBe('Never');
+    expect(second?.querySelector('.rule-decision')?.classList.contains('rule-never')).toBe(true);
+  });
+
   it('warns about a broad-prefix rule but not an ordinary one', () => {
     render(
       <SettingsForm

@@ -76,7 +76,9 @@ function definesRule(selector: string): boolean {
  * The `settings-section-<id>` and `settings-nav-active` names are state
  * modifiers the component also emits (`settings-nav-active` carries no rule of
  * its own by design — the active entry is marked, not restyled — so it is not
- * listed).
+ * listed). Fix pass item 4 added the rules-row names to this list: the sheet
+ * now styles every one of them, so a rule that loses its declarations fails
+ * the divergence check even before the contract tests below run.
  */
 const SETTINGS_SELECTORS = [
   '.settings-overlay',
@@ -94,6 +96,17 @@ const SETTINGS_SELECTORS = [
   '.settings-form textarea',
   '.settings-form textarea.settings-system-prompt',
   '.settings-form footer',
+  '.rules-list',
+  '.rule-row',
+  '.rule-tool',
+  '.rule-words',
+  '.rule-decision',
+  '.rule-broad-warning',
+  '.rule-row-buttons',
+  '.rule-editor',
+  '.rule-editor-decision',
+  '.rule-editor-warning',
+  '.rule-editor-buttons',
 ];
 
 describe('settings card layout (item 4, extended by fix pass item 1)', () => {
@@ -199,5 +212,47 @@ describe('settings card layout (item 4, extended by fix pass item 1)', () => {
     // that lists `resize: horizontal` (or `both`) would let a drag break the
     // panel, which is the exact failure this contract exists to prevent.
     expect(stylesheet).not.toMatch(/resize:\s*(horizontal|both)/);
+  });
+
+  /**
+   * Fix pass item 4: the Rules section's rows must read as three separate,
+   * spaced parts — tool chip, monospace words, decision label — not as one
+   * run-together line. The declarations below are what the row's layout and
+   * legibility rest on; a regression in any of them fails here.
+   */
+  it('lays a rules row out as spaced tool chip, monospace words and decision label', () => {
+    // The row is a flex row with a gap, items centred — the parts are laid
+    // out, not stacked as inline spans.
+    expect(has('.rule-row', 'display: flex')).toBe(true);
+    expect(has('.rule-row', 'flex-direction: row')).toBe(true);
+    expect(has('.rule-row', 'gap: 10px')).toBe(true);
+    expect(has('.rule-row', 'align-items: center')).toBe(true);
+
+    // The tool chip: a distinct pill — background, border, padding, radius —
+    // and it never shrinks, so the tool name stays readable.
+    expect(has('.rule-tool', 'background: var(--panel-2)')).toBe(true);
+    expect(has('.rule-tool', 'border: 1px solid var(--border)')).toBe(true);
+    expect(has('.rule-tool', 'padding: 2px 8px')).toBe(true);
+    expect(has('.rule-tool', 'border-radius: 999px')).toBe(true);
+    expect(has('.rule-tool', 'flex-shrink: 0')).toBe(true);
+    expect(has('.rule-tool', 'font-weight: 600')).toBe(true);
+
+    // The words: monospace (a code-like stack, one entry for the palette),
+    // the item that shrinks, and ellipsized so a long word list cannot break
+    // the row.
+    expect(has('.rule-words', 'font-family: var(--font-mono)')).toBe(true);
+    expect(has('.rule-words', 'flex: 1')).toBe(true);
+    expect(has('.rule-words', 'min-width: 0')).toBe(true);
+    expect(has('.rule-words', 'overflow: hidden')).toBe(true);
+    expect(has('.rule-words', 'text-overflow: ellipsis')).toBe(true);
+
+    // The decision label: a bordered pill with padding, never shrinking; the
+    // Always/Never modifiers carry the app's colour language (approve = --ok,
+    // deny = --danger), matching `.approval-approve`/`.approval-deny`.
+    expect(has('.rule-decision', 'border: 1px solid var(--border)')).toBe(true);
+    expect(has('.rule-decision', 'padding: 2px 8px')).toBe(true);
+    expect(has('.rule-decision', 'flex-shrink: 0')).toBe(true);
+    expect(has('.rule-decision.rule-always', 'color: var(--ok)')).toBe(true);
+    expect(has('.rule-decision.rule-never', 'color: var(--danger)')).toBe(true);
   });
 });
