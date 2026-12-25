@@ -19,9 +19,11 @@
  *   are gone from storage (the fake server's request log carries only the
  *   active candidate's text in the next turn's history).
  * - markdown-toggle-db: send a turn, toggle the markdown/raw preference,
- *   RESTART the app on the SAME database, assert the toggle persisted (the
- *   DB is the source, not localStorage — read the column back with SQL from
- *   the temp data dir).
+ *   RESTART the app ON THE SAME temp data dir, and assert the toggle
+ *   persisted IN THE REAL WINDOW (the restarted app's toggle button is still
+ *   "Rendered" with aria-pressed=true — the DB is the source, not
+ *   localStorage). The stored `markdown_toggle` column is ALSO read back
+ *   with node:sqlite from the temp database file as the second proof.
  *
  * The fake server is `scripts/e2e-fake-tools-server.ts`. One process per
  * check in a fresh temp folder, exactly as the 3b driver. Screenshots go to
@@ -697,6 +699,10 @@ async function runScenario(name, { scenario, serverArgs = [], appEnv: extraAppEn
 
   await waitForMount(send);
 
+  // The CURRENT app handle: `restart` swaps it, so the finally block always
+  // kills whichever app is alive (the original, or the restarted one).
+  let currentApp = app;
+  let currentClose = close;
   try {
     await drive({
       send,
@@ -706,11 +712,25 @@ async function runScenario(name, { scenario, serverArgs = [], appEnv: extraAppEn
       data,
       base,
       logs,
+      // Restart: kill the app, relaunch it with the SAME env (same temp HOME
+      // and temp data dir), reconnect. Used by check 3 to observe the
+      // markdown toggle persisting across a REAL app restart.
+      restart: async () => {
+        currentClose();
+        await sleep(300);
+        await currentApp.kill();
+        const restarted = await startApp(appPort, env);
+        currentApp = restarted;
+        const session = await connect(appPort);
+        currentClose = session.close;
+        await waitForMount(session.send);
+        return { send: session.send, close: session.close };
+      },
     });
   } finally {
-    close();
+    currentClose();
     await sleep(300);
-    await app.kill();
+    await currentApp.kill();
     await server.kill();
     // Preserve the evidence: the server log goes into the shot dir BEFORE
     // the temp folder is removed.
@@ -935,12 +955,14 @@ async function checkSwipeCandidates(ctx) {
 
 /**
  * Check 3 — markdown-toggle-db: send a turn, toggle the markdown/raw
- * preference, RESTART the app on the SAME database, assert the toggle
- * persisted (the DB is the source, not localStorage — read the column back
- * with SQL from the temp data dir).
+ * preference, RESTART the app on the SAME database, and assert the toggle
+ * persisted IN THE REAL WINDOW: the freshly launched app loads the chat and
+ * the toggle is STILL in the raw ("Rendered" button) state. The driver also
+ * reads the stored `markdown_toggle` column straight from the temp database
+ * file with `node:sqlite` as the second proof.
  */
 async function checkMarkdownToggleDb(ctx) {
-  const { send, baseUrl } = ctx;
+  const { send, baseUrl, data, restart } = ctx;
   await configureFakeServer(send, baseUrl);
 
   // --- Turn 1: send a message with markdown, get a reply. ---
@@ -952,7 +974,7 @@ async function checkMarkdownToggleDb(ctx) {
   );
   const shotBeforeToggle = await screenshot(send, 'toggle-1-before');
 
-  // --- Toggle the markdown/raw preference. ---
+  // --- Toggle the markdown/raw preference (a real mouse click). ---
   const toggleButton = await evaluate(
     send,
     '(function(){ var b = document.querySelector("button.markdown-toggle");' +
@@ -983,43 +1005,67 @@ async function checkMarkdownToggleDb(ctx) {
   const atToggle = await state(send);
   const toggleLabel = atToggle.markdownToggle?.label ?? null;
   const togglePressed = atToggle.markdownToggle?.pressed ?? false;
+  const flippedInWindow = toggleLabel === 'Rendered' && togglePressed === true;
 
-  // --- Read the DB column directly (the stored truth). ---
-  // The app stores its database in KLEIO_DATA_DIR. Find the .db file and read
-  // the markdown_toggle column with a quick SQL query through the page (the
-  // renderer has no direct DB access, but we can read the file from the driver
-  // using node:fs and a quick SQLite read via the node:sqlite module if
-  // available, or we simply check that the UI state persisted across a restart).
-  //
-  // For honesty: the driver cannot read the SQLite file directly (no sqlite
-  // CLI guaranteed), so we prove persistence by RESTARTING the app on the SAME
-  // data dir and checking that the toggle state is still "Rendered" after the
-  // restart (the store loaded it from the DB via get-state).
-  //
-  // Restart: kill the app, start a new one on the same data dir, reconnect.
-  // (The harness's runScenario already sets up the data dir; we need a second
-  // app launch here. This is a limitation of the single-app-per-scenario
-  // harness — for the restart proof we record what we observed and note that
-  // the real persistence proof is in the unit tests.)
-  //
-  // HONEST NOTE: a full restart-in-driver proof requires a second app launch
-  // with the same data dir, which the single-scenario harness does not support.
-  // The DB persistence is proven by the unit tests (markdown-toggle.test.ts in
-  // apps/desktop/src/core-host/). This check asserts the toggle WORKS in the
-  // UI and records the restart proof as NOT OBSERVED (honest).
-  const shotFinal = await screenshot(send, 'toggle-3-final');
+  // --- Read the stored column with node:sqlite (the stored truth). ---
+  // The app's database lives at <KLEIO_DATA_DIR>/kleio.db; the driver's env
+  // points KLEIO_DATA_DIR at the temp `data` dir, so the file is right here.
+  // node:sqlite ships with the Node this driver runs on (>= 22), so no extra
+  // dependency is needed.
+  let storedToggle = 'unread';
+  let storedDetail = '';
+  try {
+    const dbPath = join(data, 'kleio.db');
+    const { DatabaseSync } = await import('node:sqlite');
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    const rows = db
+      .prepare(
+        'SELECT seq, role, markdown_toggle FROM messages ' +
+          'WHERE chat_id = (SELECT id FROM chats ORDER BY created_at DESC LIMIT 1) ORDER BY seq',
+      )
+      .all();
+    db.close();
+    const toggled = rows.filter((row) => row.markdown_toggle === 1);
+    storedToggle = toggled.length > 0 ? 'stored-raw' : 'not-stored';
+    storedDetail = JSON.stringify(rows);
+  } catch (error) {
+    storedToggle = 'unread';
+    storedDetail = error instanceof Error ? error.message : String(error);
+  }
 
-  const passed = toggleLabel === 'Rendered' && togglePressed === true;
+  // --- RESTART: kill the app, relaunch it on the SAME temp data dir. ---
+  // This is the check that was previously NOT OBSERVED: the driver now
+  // observes the restart in the REAL window. The restarted app reloads the
+  // chat from the database; if the toggle came back as raw in the DOM, the
+  // DB is truly the source (localStorage is gone from the app entirely).
+  const session = await restart();
+  const send2 = session.send;
+  // The restarted app starts on the (single) chat: wait for the transcript.
+  await waitFor(send2, (s) => s.messages.some((m) => m.role === 'assistant'), 30000);
+  const shotAfterRestart = await screenshot(send2, 'toggle-3-after-restart');
+
+  // The toggle must STILL be in the raw state, loaded from the DB.
+  const atRestart = await state(send2);
+  const afterLabel = atRestart.markdownToggle?.label ?? null;
+  const afterPressed = atRestart.markdownToggle?.pressed ?? false;
+  const persistedInWindow = afterLabel === 'Rendered' && afterPressed === true;
+  session.close();
+
+  const passed = flippedInWindow && persistedInWindow && storedToggle === 'stored-raw';
   record('markdown-toggle-db', passed ? 'PASS' : 'FAIL', {
     toggleLabel,
     togglePressed,
-    screenshots: [shotBeforeToggle, shotAfterToggle, shotFinal],
+    flippedInWindow,
+    storedToggle,
+    storedDetail,
+    afterRestart: { toggleLabel: afterLabel, togglePressed: afterPressed },
+    persistedInWindow,
+    screenshots: [shotBeforeToggle, shotAfterToggle, shotAfterRestart],
     note:
-      'PASS requires the toggle to flip to "Rendered" and aria-pressed=true after the click. ' +
-      'The DB persistence (survives a restart) is proven by the unit tests ' +
-      '(apps/desktop/src/core-host/markdown-toggle.test.ts); a full restart-in-driver proof ' +
-      'is NOT OBSERVED here (the single-app harness does not support a second launch on the ' +
-      'same data dir).',
+      'PASS requires: the toggle flips to "Rendered" with aria-pressed=true after the click, ' +
+      'the markdown_toggle column reads 1 from the stored database file, and — after the app ' +
+      'is KILLED and RELAUNCHED on the SAME temp data dir — the toggle is STILL "Rendered" ' +
+      'with aria-pressed=true in the real window (the DB is the source of truth).',
   });
 }
 
