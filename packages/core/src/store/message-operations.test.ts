@@ -28,6 +28,13 @@ interface StoredRow {
   seq: number;
   role: string;
   parts_json: string;
+  /**
+   * Stage 3B fix pass item 4: the swipe-candidate and toggle columns. NULL for
+   * a row that is not a swipe candidate / has no toggle preference. Optional in
+   * the fixtures so existing tests do not have to spell it out.
+   */
+  is_active?: number | null;
+  markdown_toggle?: number | null;
 }
 
 /**
@@ -74,7 +81,7 @@ class FakeStoreDatabase implements Database {
 
     if (
       normalised.startsWith(
-        'SELECT id, seq, role, parts_json FROM messages WHERE chat_id = ? ORDER BY seq',
+        'SELECT id, seq, role, parts_json, is_active, markdown_toggle FROM messages WHERE chat_id = ? ORDER BY seq',
       )
     ) {
       return {
@@ -90,6 +97,8 @@ class FakeStoreDatabase implements Database {
               seq: row.seq,
               role: row.role,
               parts_json: row.parts_json,
+              is_active: row.is_active ?? null,
+              markdown_toggle: row.markdown_toggle ?? null,
             }));
         },
       };
@@ -136,12 +145,20 @@ class FakeStoreDatabase implements Database {
       return {
         run: (...params: SqlValue[]) => {
           this.nextId += 1;
+          // The branch INSERT carries 14 columns (id, chat_id, seq, role,
+          // agent_id, turn_id, step, status, usage_json, parts_json,
+          // parent_id, is_active, markdown_toggle, created_at); the other
+          // insert paths carry 11. Read the columns by position, tolerating
+          // both shapes.
+          const isColumnCount14 = params.length >= 14;
           this.rows.push({
             id: `new-${this.nextId}`,
             chat_id: typeof params[1] === 'string' ? params[1] : '',
             seq: typeof params[2] === 'number' ? params[2] : 0,
             role: typeof params[3] === 'string' ? params[3] : '',
             parts_json: typeof params[9] === 'string' ? params[9] : '',
+            is_active: isColumnCount14 && typeof params[11] === 'number' ? params[11] : null,
+            markdown_toggle: isColumnCount14 && typeof params[12] === 'number' ? params[12] : null,
           });
           return { changes: 1, lastInsertRowid: this.rows.length };
         },

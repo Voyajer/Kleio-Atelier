@@ -37,6 +37,14 @@ interface MessageRow {
   seq: number;
   role: string;
   parts_json: string;
+  /**
+   * Stage 3B fix pass item 4: the swipe-candidate columns and the markdown
+   * toggle, so `branchChatFromMessageId` can copy only the visible rows and
+   * preserve the toggle. Optional because `resolveRow` (which needs only the
+   * addressing columns) does not read them; `listRows` always sets them.
+   */
+  is_active?: number | null;
+  markdown_toggle?: number | null;
 }
 
 /**
@@ -49,7 +57,9 @@ interface MessageRow {
  */
 function listRows(db: Database, chatId: string): MessageRow[] {
   const rows = db
-    .prepare(`SELECT id, seq, role, parts_json FROM messages WHERE chat_id = ? ORDER BY seq`)
+    .prepare(
+      `SELECT id, seq, role, parts_json, is_active, markdown_toggle FROM messages WHERE chat_id = ? ORDER BY seq`,
+    )
     .all(chatId);
   const result: MessageRow[] = [];
   for (const row of rows) {
@@ -65,7 +75,17 @@ function listRows(db: Database, chatId: string): MessageRow[] {
     ) {
       continue;
     }
-    result.push({ id, seq, role, parts_json: partsJson });
+    const isActive = typeof row['is_active'] === 'number' ? Number(row['is_active']) : null;
+    const markdownToggle =
+      typeof row['markdown_toggle'] === 'number' ? Number(row['markdown_toggle']) : null;
+    result.push({
+      id,
+      seq,
+      role,
+      parts_json: partsJson,
+      is_active: isActive,
+      markdown_toggle: markdownToggle,
+    });
   }
   return result;
 }
@@ -231,11 +251,30 @@ export function truncateAfterMessageId(db: Database, chatId: string, messageId: 
 /**
  * Branch a chat (stage 3b item 7).
  *
- * Copies every message with `seq <=` the addressed row into `newChatId`,
- * re-sequencing from 0 and stamping the new chat id with fresh UUIDv7 ids. A
- * "branched from" note is prepended so the new chat records its origin
- * (STAGE-3.md item 7: "top-level, with a 'branched from' note"). Approvals and
- * terminals do not carry over (they live outside the messages table).
+ * Copies every VISIBLE message with `seq <=` the addressed row into
+ * `newChatId`, re-sequencing from 0 and stamping the new chat id with fresh
+ * UUIDv7 ids. A "branched from" note is prepended so the new chat records its
+ * origin (STAGE-3.md item 7: "top-level, with a 'branched from' note").
+ * Approvals and terminals do not carry over (they live outside the messages
+ * table).
+ *
+ * Stage 3B fix pass item 4 — "branch copies only what is visible":
+ *
+ * 1. INACTIVE swipe candidates are NOT copied. An `is_active = 0` row is not
+ *    what the transcript renders (decision 042: only the active candidate is
+ *    visible), so it must not appear in the new chat. The ACTIVE candidate of
+ *    a swipe group IS copied, but it becomes a NORMAL row in the new chat:
+ *    `parent_id = NULL` and `is_active = NULL`. It has no siblings in the new
+ *    chat (the inactive candidates were not copied), so carrying the group's
+ *    `parent_id` would point at a group that does not exist there, and
+ *    `is_active = 1` would mark it as "the active candidate of a group" when
+ *    there is no group. NULL/NULL is the honest shape for a row with no
+ *    siblings.
+ *
+ * 2. The `markdown_toggle` column IS preserved on the copied row. The toggle
+ *    is a user preference about how a message is rendered (decision 039 as
+ *    amended / fix pass item 3 of the 3B pass); branching copies the message,
+ *    so it copies the preference with it.
  *
  * Decision 043: addressed by the stored row ID. Returns the number of messages
  * copied (including the note), or -1 when the id resolves to no row in this
@@ -252,7 +291,8 @@ export function branchChatFromMessageId(
   const target = resolveRow(db, chatId, messageId);
   if (target === undefined) return -1;
   const rows = listRows(db, chatId);
-  const toCopy = rows.filter((row) => row.seq <= target.seq);
+  // Copy only the VISIBLE rows: skip inactive swipe candidates (item 4).
+  const toCopy = rows.filter((row) => row.seq <= target.seq && row.is_active !== 0);
   const makeId = (): string => newUuidv7({ ...idOptions, now });
 
   db.transaction(() => {
@@ -272,9 +312,12 @@ export function branchChatFromMessageId(
 
     let seq = 1;
     for (const row of toCopy) {
+      // Item 4: preserve the markdown toggle on the copied row. The active
+      // candidate of a swipe group becomes a normal row (parent_id NULL,
+      // is_active NULL — it has no siblings in the new chat).
       db.prepare(
-        `INSERT INTO messages (id, chat_id, seq, role, agent_id, turn_id, step, status, usage_json, parts_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO messages (id, chat_id, seq, role, agent_id, turn_id, step, status, usage_json, parts_json, parent_id, is_active, markdown_toggle, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         makeId(),
         newChatId,
@@ -286,6 +329,9 @@ export function branchChatFromMessageId(
         'complete',
         null,
         row.parts_json,
+        null, // parent_id: the copied row has no group in the new chat
+        null, // is_active: the copied row is not a candidate of a group
+        row.markdown_toggle ?? null,
         now(),
       );
       seq += 1;
