@@ -61,8 +61,17 @@ export {
   type HistoryAppendMeta,
 } from './history/in-memory-history.js';
 export {
+  addSwipeCandidate,
   classifyToolOutput,
+  cleanupSwipeCandidates,
   createDbHistory,
+  createSwipeGroup,
+  getMarkdownToggle,
+  getAllMarkdownToggles,
+  getSwipeCandidates,
+  getSwipeGroupId,
+  setMarkdownToggle,
+  switchSwipeCandidate,
   type DbHistoryOptions,
   type ToolOutputClassification,
 } from './store/chat-history.js';

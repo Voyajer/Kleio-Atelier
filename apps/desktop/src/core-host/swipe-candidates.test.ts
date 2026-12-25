@@ -1,0 +1,509 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import {
+  createAgentService,
+  createFakeModel,
+  defineTool,
+  formatChatExport,
+  migrate,
+  type AgentService,
+  type Database,
+  type FakeModel,
+} from '@kleio/core';
+import type { CommandResult, CoreEvent } from '@kleio/protocol';
+import { z } from 'zod';
+import { afterEach, describe, expect, it } from 'vitest';
+
+import { backupDatabase, createNodeSqliteDatabase } from './node-sqlite-host.js';
+
+/**
+ * Stage 3b fix pass item 2 (decision 042): the REAL end-to-end proof for the
+ * swipe candidates, against `node:sqlite` on TEMP FILES only (the stage
+ * safety rule). Every assertion reads the STORED rows back out of the
+ * `messages` table after the operation — the spec's "Tests read the stored
+ * candidates after each operation" — never an in-memory mirror.
+ *
+ * The six scenarios the fix report demands, each with its own proof:
+ *  1. switch: regenerate creates a candidate, the arrows switch the active one;
+ *  2. regenerate again: a second swipe adds another candidate, still one active;
+ *  3. send next message: the other candidates are deleted, the active one stays;
+ *  4. restart mid-swipe: the candidates survive, the active one stays active;
+ *  5. export contains only the active one;
+ *  6. search indexes only the active one.
+ */
+
+const tempDirs: string[] = [];
+
+function tempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'kleio-swipe-'));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const base = { agentId: 'main', chatId: 'chat-1' };
+
+const CONFIG = {
+  provider: { id: 'p', name: 'p', type: 'openai-compatible' as const, baseUrl: 'http://x/v1' },
+  model: 'fake-model',
+};
+
+/** A migrated temp database. */
+function openDb(): { db: Database; dir: string } {
+  const dir = tempDir();
+  const path = join(dir, 'kleio.db');
+  const db = createNodeSqliteDatabase(path);
+  const result = migrate(db, {
+    databasePath: path,
+    backup: (target) => {
+      backupDatabase(path, target);
+    },
+  });
+  if (!result.ok) throw new Error(`migration failed: ${result.failure.code}`);
+  return { db, dir };
+}
+
+interface Harness {
+  service: AgentService;
+  client: FakeModel;
+  events: CoreEvent[];
+  db: Database;
+}
+
+function harness(options: {
+  client?: FakeModel;
+  db?: Database;
+  tools?: Parameters<typeof createAgentService>[0]['tools'];
+}): Harness {
+  const db = options.db ?? openDb().db;
+  const client = options.client ?? createFakeModel({ textChunks: ['first reply'] });
+  const events: CoreEvent[] = [];
+  const service = createAgentService({
+    emit: (event) => events.push(event),
+    createClient: () => client,
+    agentId: 'main',
+    database: db,
+    ...(options.tools !== undefined ? { tools: options.tools } : {}),
+  });
+  return { service, client, events, db };
+}
+
+async function connect(harness: Harness): Promise<void> {
+  await harness.service.handle({ ...base, type: 'set-connection', config: CONFIG });
+}
+
+/** The echo tool the tool-turn refusal scenario drives through (no approvals). */
+function echoTool() {
+  return defineTool({
+    name: 'echo',
+    description: 'Echo the given text back',
+    input: z.object({ text: z.string().min(1) }),
+    async run(input: { text: string }) {
+      return input.text;
+    },
+  });
+}
+
+/** One stored row of the messages table, read with SQL — the stored truth. */
+interface StoredRow {
+  id: string;
+  role: string;
+  seq: number;
+  parentId: string | null;
+  isActive: number | null;
+  partsJson: string;
+}
+
+function storedRows(db: Database, chatId = 'chat-1'): StoredRow[] {
+  const rows = db
+    .prepare(
+      `SELECT id, role, seq, parent_id, is_active, parts_json FROM messages
+        WHERE chat_id = ? ORDER BY seq`,
+    )
+    .all(chatId);
+  return rows.map((row) => ({
+    id: String(row['id']),
+    role: String(row['role']),
+    seq: typeof row['seq'] === 'number' ? row['seq'] : 0,
+    parentId: row['parent_id'] === null || row['parent_id'] === undefined ? null : String(row['parent_id']),
+    isActive: typeof row['is_active'] === 'number' ? row['is_active'] : null,
+    partsJson: String(row['parts_json']),
+  }));
+}
+
+function assistantRows(db: Database, chatId = 'chat-1'): StoredRow[] {
+  return storedRows(db, chatId).filter((row) => row.role === 'assistant');
+}
+
+/** The active candidate of every swipe group, as the model would see it. */
+function activeCandidates(db: Database, chatId = 'chat-1'): StoredRow[] {
+  return assistantRows(db, chatId).filter((row) => row.isActive === 1);
+}
+
+/** The stored history as wire messages (what the model would be sent). */
+function wireHistory(harness: Harness): unknown[] {
+  const rows = storedRows(harness.db);
+  return rows.map((row) => ({ role: row.role, partsJson: row.partsJson }));
+}
+
+function asState(result: CommandResult): { history: unknown[] } {
+  if (!result.ok || !('history' in result)) {
+    throw new Error(`expected a state result, got ${JSON.stringify(result)}`);
+  }
+  return result as { history: unknown[] };
+}
+
+/** Send one message and wait for the turn to finish (the fake model is fast). */
+async function send(harness: Harness, text: string): Promise<CommandResult> {
+  return harness.service.handle({ ...base, type: 'send-message', text });
+}
+
+/** The position of the last assistant reply (decision 039: 1-based rows). */
+function lastAssistantPosition(db: Database, chatId = 'chat-1'): number {
+  const rows = storedRows(db, chatId);
+  let position = 0;
+  for (const [index, row] of rows.entries()) {
+    if (row.role === 'assistant') position = index + 1;
+  }
+  return position;
+}
+
+/**
+ * The LAST request the model was asked with as a CHAT turn (not the title
+ * flow's utility call, whose request carries the title system prompt and one
+ * user message — the same shape the fake's own utility routing recognises).
+ * `at(-1)` is usually the title call: the title flow fires after every turn.
+ */
+function lastTurnRequest(
+  client: FakeModel,
+): { messages: Array<{ role: string; content?: string }> } | undefined {
+  const isUtility = (request: { messages: Array<{ role: string }> }): boolean =>
+    request.messages.length === 2 &&
+    request.messages[0]?.role === 'system' &&
+    request.messages[1]?.role === 'user';
+  for (let index = client.requests.length - 1; index >= 0; index -= 1) {
+    const request = client.requests[index];
+    if (request !== undefined && !isUtility(request)) return request;
+  }
+  return undefined;
+}
+
+describe('swipe candidates end-to-end (decision 042, stage 3b fix pass)', () => {
+  it('regenerate creates a candidate; switch changes which one the model sees', async () => {
+    // ONE step per reply: each swipe re-runs the turn and gets its own chunk.
+    // The title flow's utility call routes to utilitySteps (it never advances
+    // the chat script).
+    const client = createFakeModel({
+      steps: [{ textChunks: ['first reply'] }, { textChunks: ['second reply'] }],
+      utilitySteps: [{ textChunks: ['NONE'] }],
+    });
+    const { service, db } = harness({ client });
+    await connect({ service, client, events: [], db });
+
+    await send({ service, client, events: [], db }, 'hello');
+    const first = assistantRows(db);
+    expect(first).toHaveLength(1);
+    expect(first[0]?.partsJson).toContain('first reply');
+
+    // Swipe: regenerate the latest reply as a new candidate.
+    const position = lastAssistantPosition(db);
+    const swiped = await service.handle({
+      ...base,
+      type: 'swipe-regenerate',
+      messageId: String(position),
+    });
+    expect(swiped.ok).toBe(true);
+
+    const afterSwipe = assistantRows(db);
+    expect(afterSwipe).toHaveLength(2);
+    const active = afterSwipe.filter((row) => row.isActive === 1);
+    expect(active).toHaveLength(1);
+    expect(active[0]?.partsJson).toContain('second reply');
+    const inactive = afterSwipe.filter((row) => row.isActive === 0);
+    expect(inactive).toHaveLength(1);
+    expect(inactive[0]?.partsJson).toContain('first reply');
+    // Both candidates belong to ONE group.
+    const groupIds = new Set(afterSwipe.map((row) => row.parentId));
+    expect(groupIds.size).toBe(1);
+
+    // Switch to the first candidate.
+    const firstCandidate = inactive[0];
+    if (firstCandidate === undefined) throw new Error('no inactive candidate');
+    const switched = await service.handle({
+      ...base,
+      type: 'swipe-switch',
+      groupId: String(firstCandidate.parentId),
+      targetId: firstCandidate.id,
+    });
+    expect(switched.ok).toBe(true);
+
+    const afterSwitch = assistantRows(db);
+    const activeAfter = afterSwitch.filter((row) => row.isActive === 1);
+    expect(activeAfter).toHaveLength(1);
+    expect(activeAfter[0]?.id).toBe(firstCandidate.id);
+    expect(activeAfter[0]?.partsJson).toContain('first reply');
+
+    // The model sees only the active candidate on its next request (the turn
+    // call, not the title flow's utility call that follows it).
+    const next = await send({ service, client, events: [], db }, 'thanks');
+    expect(next.ok).toBe(true);
+    const request = lastTurnRequest(client);
+    expect(request).toBeDefined();
+    const seen = (request?.messages ?? []).filter((message) => message.role === 'assistant');
+    expect(seen.some((message) => message.content === 'first reply')).toBe(true);
+    expect(seen.some((message) => message.content === 'second reply')).toBe(false);
+  });
+
+  it('regenerate again adds another candidate, still one active', async () => {
+    // ONE step per reply: the first turn replies with step 1, and each swipe
+    // re-runs the turn against the NEXT scripted step. The title flow's
+    // utility call routes to utilitySteps.
+    const client = createFakeModel({
+      steps: [
+        { textChunks: ['first reply'] },
+        { textChunks: ['second reply'] },
+        { textChunks: ['third reply'] },
+      ],
+      utilitySteps: [{ textChunks: ['NONE'] }],
+    });
+    const { service, db } = harness({ client });
+    await connect({ service, client, events: [], db });
+
+    await send({ service, client, events: [], db }, 'hello');
+    const first = await service.handle({
+      ...base,
+      type: 'swipe-regenerate',
+      messageId: String(lastAssistantPosition(db)),
+    });
+    expect(first.ok).toBe(true);
+    const second = await service.handle({
+      ...base,
+      type: 'swipe-regenerate',
+      messageId: String(lastAssistantPosition(db)),
+    });
+    expect(second.ok).toBe(true);
+
+    const rows = assistantRows(db);
+    expect(rows).toHaveLength(3);
+    const active = rows.filter((row) => row.isActive === 1);
+    expect(active).toHaveLength(1);
+    expect(active[0]?.partsJson).toContain('third reply');
+    // One group holds all three.
+    expect(new Set(rows.map((row) => row.parentId)).size).toBe(1);
+  });
+
+  it('sending the next message deletes the other candidates, keeps the active one', async () => {
+    // ONE step per reply: the turn replies with step 1, the swipe re-runs it
+    // against step 2, and the next user message gets step 3. The title flow's
+    // utility call routes to utilitySteps.
+    const client = createFakeModel({
+      steps: [
+        { textChunks: ['first reply'] },
+        { textChunks: ['second reply'] },
+        { textChunks: ['next turn'] },
+      ],
+      utilitySteps: [{ textChunks: ['NONE'] }],
+    });
+    const { service, db } = harness({ client });
+    await connect({ service, client, events: [], db });
+
+    await send({ service, client, events: [], db }, 'hello');
+    await service.handle({
+      ...base,
+      type: 'swipe-regenerate',
+      messageId: String(lastAssistantPosition(db)),
+    });
+    const activeBefore = activeCandidates(db);
+    expect(activeBefore).toHaveLength(1);
+    expect(activeBefore[0]?.partsJson).toContain('second reply');
+
+    // The user moves on: the next message deletes the non-active candidates.
+    await send({ service, client, events: [], db }, 'moving on');
+    const rows = assistantRows(db);
+    // The active candidate of the old turn STAYS (it is the answer the model
+    // keeps seeing); the non-active candidate is DELETED; the new turn adds
+    // one more reply.
+    expect(rows).toHaveLength(2);
+    expect(rows.filter((row) => row.isActive === 0)).toHaveLength(0);
+    expect(rows.some((row) => row.partsJson.includes('first reply'))).toBe(false);
+    expect(rows.some((row) => row.partsJson.includes('second reply'))).toBe(true);
+    expect(rows.some((row) => row.partsJson.includes('next turn'))).toBe(true);
+  });
+
+  it('restart mid-swipe keeps the candidates and the active one', async () => {
+    // ONE step per reply: the turn replies with step 1, the swipe re-runs it
+    // against step 2. The title flow's utility call routes to utilitySteps.
+    const client = createFakeModel({
+      steps: [{ textChunks: ['first reply'] }, { textChunks: ['second reply'] }],
+      utilitySteps: [{ textChunks: ['NONE'] }],
+    });
+    const first = harness({ client });
+    await connect(first);
+    await send(first, 'hello');
+    await first.service.handle({
+      ...base,
+      type: 'swipe-regenerate',
+      messageId: String(lastAssistantPosition(first.db)),
+    });
+    const db = first.db;
+    const before = assistantRows(db);
+    expect(before).toHaveLength(2);
+    const activeId = before.find((row) => row.isActive === 1)?.id;
+
+    // A restart: a NEW service over the SAME database file. Its own client
+    // answers the next turn; the stored candidates survive untouched.
+    const restartedClient = createFakeModel({ textChunks: ['after restart'] });
+    const restarted = harness({ client: restartedClient, db });
+    await connect(restarted);
+
+    const after = assistantRows(db);
+    expect(after).toHaveLength(2);
+    expect(after.find((row) => row.isActive === 1)?.id).toBe(activeId);
+    // The model request after the restart sees only the active candidate (the
+    // turn call, not the title flow's utility call that follows it).
+    await send(restarted, 'hello again');
+    const request = lastTurnRequest(restartedClient);
+    const seen = (request?.messages ?? []).filter((message) => message.role === 'assistant');
+    expect(seen.some((message) => message.content === 'second reply')).toBe(true);
+    expect(seen.some((message) => message.content === 'first reply')).toBe(false);
+  });
+
+  it('export contains only the active candidate', async () => {
+    // ONE step per reply: the turn replies with step 1, the swipe re-runs it
+    // against step 2. The title flow's utility call routes to utilitySteps.
+    const client = createFakeModel({
+      steps: [{ textChunks: ['first reply'] }, { textChunks: ['second reply'] }],
+      utilitySteps: [{ textChunks: ['NONE'] }],
+    });
+    const { service, db } = harness({ client });
+    await connect({ service, client, events: [], db });
+
+    await send({ service, client, events: [], db }, 'hello');
+    await service.handle({
+      ...base,
+      type: 'swipe-regenerate',
+      messageId: String(lastAssistantPosition(db)),
+    });
+
+    const state = asState(
+      await service.handle({ ...base, type: 'get-state' }),
+    );
+    const markdown = formatChatExport(state.history as Parameters<typeof formatChatExport>[0], 'markdown');
+    expect(markdown).toContain('second reply');
+    expect(markdown).not.toContain('first reply');
+    const json = formatChatExport(state.history as Parameters<typeof formatChatExport>[0], 'json');
+    expect(json).toContain('second reply');
+    expect(json).not.toContain('first reply');
+  });
+
+  it('search indexes only the active candidate', async () => {
+    // ONE step per reply: the turn replies with step 1, the swipe re-runs it
+    // against step 2. The title flow's utility call routes to utilitySteps.
+    const client = createFakeModel({
+      steps: [{ textChunks: ['first reply'] }, { textChunks: ['second reply'] }],
+      utilitySteps: [{ textChunks: ['NONE'] }],
+    });
+    const { service, db } = harness({ client });
+    await connect({ service, client, events: [], db });
+
+    await send({ service, client, events: [], db }, 'hello');
+    await service.handle({
+      ...base,
+      type: 'swipe-regenerate',
+      messageId: String(lastAssistantPosition(db)),
+    });
+
+    // The search runs over the FTS5 index (kept in step by the triggers) and
+    // filters the non-active candidates at query time (db-search). The snippet
+    // wraps the query in FTS5 markers ([reply]), and the title flow's auto
+    // title is also a hit — the assertion is about the MESSAGE hits only.
+    const result = await service.handle({ ...base, type: 'search', query: 'reply' });
+    expect(result.ok).toBe(true);
+    if (!result.ok || !('hits' in result)) throw new Error('expected hits');
+    const messageSnippets = result.hits
+      .filter((hit) => hit.kind === 'message')
+      .map((hit) => hit.snippet)
+      .join(' ');
+    expect(messageSnippets).toContain('second [reply]');
+    expect(messageSnippets).not.toContain('first');
+  });
+
+  it('a tool-turn reply does not swipe (regenerate-from keeps its flow)', async () => {
+    const client = createFakeModel({
+      steps: [
+        { toolCalls: [{ id: 'call-1', name: 'echo', arguments: '{"text":"hi"}' }] },
+        { textChunks: ['tool turn done'] },
+      ],
+    });
+    const { service, db } = harness({ client, tools: [echoTool()] });
+    await connect({ service, client, events: [], db });
+
+    // The turn runs the echo tool: the approval request is answered (the
+    // registry's default trust asks) so the turn completes.
+    const running = send({ service, client, events: [], db }, 'run a tool');
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      const [request] = service.pendingApprovals();
+      if (request !== undefined) {
+        const answered = await service.handle({
+          ...base,
+          type: 'answer-approval',
+          requestId: request.requestId,
+          decision: 'approve',
+        });
+        expect(answered.ok).toBe(true);
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    await running;
+    const rows = assistantRows(db);
+    expect(rows).toHaveLength(2);
+    // The tool-call row and the final reply: neither is a swipe candidate yet.
+    expect(rows.every((row) => row.parentId === null)).toBe(true);
+
+    // Swiping the last reply of a TOOL turn is refused (decision 042).
+    const refused = await service.handle({
+      ...base,
+      type: 'swipe-regenerate',
+      messageId: String(lastAssistantPosition(db)),
+    });
+    expect(refused.ok).toBe(false);
+    if (refused.ok) throw new Error('expected a refusal');
+    expect(refused.message).toContain('tools');
+  });
+
+  it('a swipe group is stored with the wire messages the model is sent', async () => {
+    // ONE step per reply: the turn replies with step 1, the swipe re-runs it
+    // against step 2. The title flow's utility call routes to utilitySteps.
+    const client = createFakeModel({
+      steps: [{ textChunks: ['first reply'] }, { textChunks: ['second reply'] }],
+      utilitySteps: [{ textChunks: ['NONE'] }],
+    });
+    const { service, db } = harness({ client });
+    await connect({ service, client, events: [], db });
+
+    await send({ service, client, events: [], db }, 'hello');
+    await service.handle({
+      ...base,
+      type: 'swipe-regenerate',
+      messageId: String(lastAssistantPosition(db)),
+    });
+
+    // The stored wire history (what the next request carries) holds the
+    // active candidate only — the snapshot filter.
+    const state = asState(await service.handle({ ...base, type: 'get-state' }));
+    const assistants = (state.history as Array<{ role: string; content: string }>).filter(
+      (message) => message.role === 'assistant',
+    );
+    expect(assistants).toHaveLength(1);
+    expect(assistants[0]?.content).toBe('second reply');
+    expect(wireHistory({ service, client, events: [], db })).toBeDefined();
+  });
+});

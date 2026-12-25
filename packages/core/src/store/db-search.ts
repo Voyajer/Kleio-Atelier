@@ -107,10 +107,16 @@ export function createDbSearchStore(db: Database): DbSearchStore {
     }
 
     // Message hits: text parts (always) plus tool output when toggled.
+    //
+    // Stage 3b fix pass (decision 042): a non-active swipe candidate is
+    // NEVER a hit. The FTS5 index carries every text row regardless of
+    // `is_active` (the trigger cannot see the column), so the filter is
+    // applied here, at query time: the row's `is_active` is read and a
+    // candidate that lost the swipe (is_active = 0) is skipped.
     const messageRows = db
       .prepare(
         `SELECT m.id AS message_id, m.chat_id AS chat_id, c.title AS title,
-                m.parts_json AS parts_json
+                m.parts_json AS parts_json, m.is_active AS is_active
            FROM message_search
            JOIN messages m ON m.rowid = message_search.rowid
            JOIN chats c ON c.id = m.chat_id
@@ -123,7 +129,10 @@ export function createDbSearchStore(db: Database): DbSearchStore {
       const chatId = row.chat_id;
       const title = row.title;
       const partsJson = row.parts_json;
+      const isActive = row.is_active;
       if (typeof messageId !== 'string' || typeof chatId !== 'string') continue;
+      // A non-active swipe candidate is not searchable (decision 042).
+      if (isActive === 0) continue;
       if (!options.includeArchived && !isSectionActive(db, chatId)) continue;
       if (typeof partsJson !== 'string') continue;
       const snippet = textSnippet(partsJson, query);
@@ -145,7 +154,7 @@ export function createDbSearchStore(db: Database): DbSearchStore {
       const toolRows = db
         .prepare(
           `SELECT m.id AS message_id, m.chat_id AS chat_id, c.title AS title,
-                  m.parts_json AS parts_json
+                  m.parts_json AS parts_json, m.is_active AS is_active
              FROM messages m
              JOIN chats c ON c.id = m.chat_id
             WHERE m.parts_json LIKE '%"tool_result"%'
@@ -156,7 +165,10 @@ export function createDbSearchStore(db: Database): DbSearchStore {
         const messageId = row.message_id;
         const chatId = row.chat_id;
         const partsJson = row.parts_json;
+        const isActive = row.is_active;
         if (typeof messageId !== 'string' || typeof chatId !== 'string') continue;
+        // A non-active swipe candidate is not searchable (decision 042).
+        if (isActive === 0) continue;
         if (typeof partsJson !== 'string') continue;
         if (!options.includeArchived && !isSectionActive(db, chatId)) continue;
         const snippet = toolResultSnippet(partsJson, query);

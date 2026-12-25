@@ -3,7 +3,13 @@ import './zod-env.js';
 import { z } from 'zod';
 
 import { connectionConfigSchema, connectionStateSchema } from './connection.js';
-import { chatInfoSchema, commandSchema, ruleSchema, searchHitSchema } from './commands.js';
+import {
+  chatInfoSchema,
+  commandSchema,
+  ruleSchema,
+  searchHitSchema,
+  swipeGroupSchema,
+} from './commands.js';
 import { coreEventSchema } from './events.js';
 import { chatMessageSchema } from './messages.js';
 
@@ -140,6 +146,16 @@ export const searchResultSchema = z.object({
 });
 
 /**
+ * Stage 3b fix pass (decision 042): the answer to a swipe command — the
+ * stored swipe groups after the operation. The UI re-renders the `‹ n/m ›`
+ * arrows from this. An empty list is the honest "nothing swiped".
+ */
+export const swipeStateResultSchema = z.object({
+  ok: z.literal(true),
+  swipeGroups: z.array(swipeGroupSchema),
+});
+
+/**
  * Stage 3a item 5: the answer to `open-chat` — the FULL get-state shape for
  * the opened chat (opening a chat IS loading it). Distinct from
  * `stateResultSchema` only by name at the wire level; the discriminating
@@ -156,6 +172,14 @@ export const openChatResultSchema = z.object({
   incomplete: z.array(z.number().int().min(0)).optional(),
   recovery: z.string().optional(),
   workingFolder: z.string().min(1).optional(),
+  /**
+   * Stage 3b fix pass (decision 042): the stored swipe groups — the replies
+   * that were swiped (regenerated as candidates) and still have siblings.
+   * Absent (or empty) means nothing is swiped. The UI renders `‹ n/m ›` from
+   * the group whose `position` matches a message, and sends `swipe-switch`
+   * with the group's ids.
+   */
+  swipeGroups: z.array(swipeGroupSchema).optional(),
 });
 
 export const stateResultSchema = z.object({
@@ -186,6 +210,12 @@ export const stateResultSchema = z.object({
    * as before a folder was announced (never a guessed default).
    */
   workingFolder: z.string().min(1).optional(),
+  /**
+   * Stage 3b fix pass (decision 042): the stored swipe groups, same shape as
+   * `openChatResultSchema.swipeGroups`. Absent (or empty) means nothing is
+   * swiped — the honest "no candidates yet" state.
+   */
+  swipeGroups: z.array(swipeGroupSchema).optional(),
 });
 
 export const failureResultSchema = z.object({
@@ -214,6 +244,10 @@ export const failureResultSchema = z.object({
 export const commandResultSchema = z.union([
   openChatResultSchema,
   stateResultSchema,
+  // Stage 3b fix pass (decision 042): the swipe result carries a `swipeGroups`
+  // key that `okResult` would strip, so it must precede it too (the bugfix-5
+  // lesson — most-specific-first).
+  swipeStateResultSchema,
   settingsResultSchema,
   // Stage 3a item 5 (decision 034): the chat results carry discriminating
   // keys (`chats` / `chatId`) that `okResult` would strip, so they must
@@ -249,6 +283,7 @@ export type ChatListResult = z.infer<typeof chatListResultSchema>;
 export type CreateChatResult = z.infer<typeof createChatResultSchema>;
 export type OpenChatResult = z.infer<typeof openChatResultSchema>;
 export type SearchResult = z.infer<typeof searchResultSchema>;
+export type SwipeStateResult = z.infer<typeof swipeStateResultSchema>;
 
 /**
  * Wire format for one IPC round trip. Both sides validate with Zod, so a bad or

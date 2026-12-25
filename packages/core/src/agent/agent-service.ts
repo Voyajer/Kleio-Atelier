@@ -26,6 +26,9 @@ import {
   type RegenerateFromCommand,
   type BranchFromCommand,
   type ExportChatCommand,
+  type SwipeRegenerateCommand,
+  type SwipeSwitchCommand,
+  type SwipeGroup,
   type TerminalInputCommand,
   type TerminalListCommand,
   type TerminalReadCommand,
@@ -51,13 +54,14 @@ import {
   type DevToolsEnv,
 } from './dev-approval-scenario.js';
 import { createGuidance, type Guidance } from './guidance.js';
-import {
-  createInMemoryHistory,
-  type History,
-  type HistoryAppendMeta,
-} from '../history/in-memory-history.js';
+import { createInMemoryHistory, type History, type HistoryAppendMeta } from '../history/in-memory-history.js';
 import { dispatchSlashCommand, type SlashCommandResult } from './slash-commands.js';
-import { createDbHistory } from '../store/chat-history.js';
+import {
+  cleanupSwipeCandidates,
+  createDbHistory,
+  createSwipeGroup,
+  switchSwipeCandidate,
+} from '../store/chat-history.js';
 import { createDbChatStore, type DbChatStore } from '../store/db-chats.js';
 import type { Database } from '../store/database.js';
 import {
@@ -68,6 +72,7 @@ import {
 } from '../store/message-operations.js';
 import { createDbSearchStore, type DbSearchStore } from '../store/db-search.js';
 import { preserveReasoningFor, type ModelProfiles } from '../store/model-profiles.js';
+import { parseParts } from '../store/parts.js';
 import { createPartialWriter } from '../store/partial-writer.js';
 import {
   incompleteIndices,
@@ -1285,6 +1290,13 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     // id still identifies the new attempt's rows.
     const turnId = `turn-${chatId}-${chat.turns}`;
     if (!isRetry) {
+      // Stage 3b fix pass (decision 042): the user has moved on. Delete the
+      // non-active candidates of every swipe group in this chat BEFORE the new
+      // user message is appended — once the user sends the next message the
+      // other candidates are discarded, and the active candidate stays.
+      if (options.database !== undefined) {
+        cleanupSwipeCandidates(options.database, chatId);
+      }
       const userMeta: HistoryAppendMeta = { turnId };
       chat.history.append({ role: 'user', content: replayedText }, userMeta);
     }
@@ -2102,7 +2114,6 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
           };
         }
       }
-
       case 'get-state': {
         const chat = chatState(chatId);
         const history = chat.history.snapshot();
@@ -2113,6 +2124,10 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         // message shape is untouched.
         const incomplete =
           options.database !== undefined ? incompleteIndices(options.database, chatId) : [];
+        // Stage 3b fix pass (decision 042): the stored swipe groups — the
+        // replies that were swiped and still have siblings. Empty when
+        // nothing is swiped (the honest "no candidates yet").
+        const swipeGroups = swipeGroupsFor(chatId);
         return {
           ok: true,
           history,
@@ -2127,6 +2142,7 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
           ...(chat.persistedWorkingFolder !== undefined
             ? { workingFolder: chat.persistedWorkingFolder }
             : {}),
+          ...(swipeGroups.length > 0 ? { swipeGroups } : {}),
         };
       }
 
@@ -2253,6 +2269,14 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       case 'export-chat':
         // Stage 3b item 8: export chat history in markdown or JSON format.
         return handleExportChat(command);
+
+      case 'swipe-regenerate':
+        // Stage 3b fix pass (decision 042): swipe the latest reply.
+        return await handleSwipeRegenerate(command);
+
+      case 'swipe-switch':
+        // Stage 3b fix pass (decision 042): switch the active candidate.
+        return handleSwipeSwitch(command);
 
       default: {
         const exhaustive: never = command;
@@ -2409,6 +2433,255 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     }
     emitChatsChanged(command.chatId, 'created');
     return { ok: true };
+  };
+
+  /**
+   * Stage 3b fix pass (decision 042): the stored swipe groups of a chat,
+   * as the UI renders them — one entry per group, each with its candidates
+   * (oldest first) and the position of the reply in the stored history.
+   *
+   * The position is computed the same way the UI computes it (decision 039):
+   * the number of message ROWS up to and including the group's first
+   * candidate. The active candidate is the one the model sees; the others
+   * stay stored until the next user message (then they are deleted).
+   */
+  const swipeGroupsFor = (chatId: string): SwipeGroup[] => {
+    if (options.database === undefined) return [];
+    const db = options.database;
+    // Every row that belongs to a swipe group, in transcript order, with its
+    // 1-based position.
+    const rows = db
+      .prepare(
+        `SELECT id, parent_id, is_active, parts_json FROM messages
+          WHERE chat_id = ? AND parent_id IS NOT NULL
+          ORDER BY seq`,
+      )
+      .all(chatId);
+    if (rows.length === 0) return [];
+    // The position of a row: count of rows up to and including it (decision 039).
+    const positionOf = (rowIndex: number): number => rowIndex + 1;
+    const groups = new Map<string, SwipeGroup>();
+    rows.forEach((row, index) => {
+      const parentId = row.parent_id;
+      const id = row.id;
+      const isActive = row.is_active;
+      const partsJson = row.parts_json;
+      if (typeof parentId !== 'string' || typeof id !== 'string') return;
+      let content = '';
+      if (typeof partsJson === 'string') {
+        const parts = parseParts(partsJson);
+        const textPart = parts?.find((part) => part.kind === 'text');
+        if (textPart !== undefined && textPart.kind === 'text') content = textPart.text;
+      }
+      const existing = groups.get(parentId);
+      if (existing === undefined) {
+        groups.set(parentId, {
+          groupId: parentId,
+          position: positionOf(index),
+          candidates: [{ id, isActive: isActive === 1, content }],
+          activeId: isActive === 1 ? id : '',
+        });
+        return;
+      }
+      existing.candidates.push({ id, isActive: isActive === 1, content });
+      if (isActive === 1) existing.activeId = id;
+    });
+    // A group with no active candidate (a corrupt state) is dropped: the UI
+    // cannot render arrows for a group it cannot point the model at.
+    return [...groups.values()].filter((group) => group.activeId.length > 0);
+  };
+
+  /**
+   * Stage 3b fix pass (decision 042): regenerate the latest assistant reply
+   * as a NEW swipe candidate. The existing reply becomes candidate 1 of the
+   * group (is_active = 0); the model is re-run for the same user message and
+   * the new reply is inserted active (is_active = 1).
+   *
+   * Refused when the addressed message is not the LAST assistant reply of a
+   * no-tools turn: a reply whose turn ran tool calls keeps the existing
+   * "regenerate from here" flow (decision 042: "Tool turns: a turn that ran
+   * tool calls does not swipe").
+   */
+  const handleSwipeRegenerate = async (
+    command: SwipeRegenerateCommand,
+  ): Promise<CommandResult> => {
+    if (options.database === undefined) return noDatabaseResult();
+    const position = positionFromMessageId(command.messageId);
+    if (position === undefined) {
+      return { ok: false, code: 'bad-request', message: 'messageId must be a message position' };
+    }
+    const db = options.database;
+    // The addressed row must be the last assistant reply of a no-tools turn.
+    const last = db
+      .prepare(
+        `SELECT id, role FROM messages WHERE chat_id = ? ORDER BY seq DESC LIMIT 1`,
+      )
+      .get(command.chatId);
+    if (last === undefined || last.role !== 'assistant') {
+      return { ok: false, code: 'bad-request', message: 'Only the latest reply can be swiped' };
+    }
+    const lastId = last.id;
+    if (typeof lastId !== 'string') {
+      return { ok: false, code: 'bad-request', message: 'Only the latest reply can be swiped' };
+    }
+    const addressedId = rowIdAtPositionFor(db, command.chatId, position);
+    if (addressedId === undefined || addressedId !== lastId) {
+      return { ok: false, code: 'bad-request', message: 'Only the latest reply can be swiped' };
+    }
+    // A turn that ran tool calls does not swipe (decision 042). The tool calls
+    // do NOT sit on the final reply row: the model asks for tools on an
+    // earlier STEP of the same turn, and the tool results are role:"tool"
+    // rows. The turn's own rows (matching the reply's turn_id) are the ones
+    // that prove the tool phase ran — any tool_call part on them, or a single
+    // tool-result row, refuses the swipe.
+    const turnRow = db
+      .prepare(`SELECT turn_id FROM messages WHERE id = ? AND chat_id = ?`)
+      .get(lastId, command.chatId);
+    const replyTurnId = turnRow?.turn_id;
+    if (typeof replyTurnId === 'string') {
+      const turnRows = db
+        .prepare(`SELECT parts_json, role FROM messages WHERE chat_id = ? AND turn_id = ?`)
+        .all(command.chatId, replyTurnId);
+      let ranTools = false;
+      let toolResultRows = 0;
+      for (const turnRow of turnRows) {
+        const role = turnRow.role;
+        const partsJson = turnRow.parts_json;
+        if (typeof role === 'string' && role === 'tool') {
+          toolResultRows += 1;
+        }
+        if (typeof partsJson === 'string') {
+          const parts = parseParts(partsJson);
+          if (parts?.some((part) => part.kind === 'tool_call') === true) {
+            ranTools = true;
+          }
+        }
+      }
+      if (ranTools || toolResultRows > 0) {
+        return {
+          ok: false,
+          code: 'bad-request',
+          message: 'A reply whose turn ran tools cannot be swiped; use Regenerate',
+        };
+      }
+    }
+    // The user message that produced this reply — the re-run replays it.
+    const userRow = db
+      .prepare(
+        `SELECT parts_json FROM messages
+          WHERE chat_id = ? AND role = 'user' AND seq < (SELECT seq FROM messages WHERE id = ?)
+          ORDER BY seq DESC LIMIT 1`,
+      )
+      .get(command.chatId, lastId);
+    const userPartsJson = userRow?.parts_json;
+    if (typeof userPartsJson !== 'string') {
+      return { ok: false, code: 'bad-request', message: 'No user message before this reply' };
+    }
+    const userParts = parseParts(userPartsJson);
+    const userText = userParts?.find((part) => part.kind === 'text');
+    if (userText === undefined || userText.kind !== 'text') {
+      return { ok: false, code: 'bad-request', message: 'No user message before this reply' };
+    }
+    // Turn the existing reply into candidate 1 of a group (idempotent: an
+    // existing group is reused, so a second swipe does not split it).
+    const groupId = createSwipeGroup(db, command.chatId, lastId);
+    const chat = chatState(command.chatId);
+    if (chat.controller) {
+      return {
+        ok: false,
+        code: 'bad-request',
+        message: 'A reply is already running. Stop it first.',
+      };
+    }
+    // Re-run the model for the same user message. The new reply is stored as
+    // an active candidate of the group; the model sees the group's active
+    // candidate only (the DB history snapshot filters is_active = 0).
+    const controller = new AbortController();
+    chat.controller = controller;
+    chat.turns += 1;
+    const turnId = `turn-${command.chatId}-${chat.turns}`;
+    const messageId = `msg-${chat.turns}`;
+    emitFor(command.chatId, { type: 'status', status: 'connecting' });
+    const partial = createPartialWriter({ history: chat.history });
+    const result = await runTurn({
+      client: clientFor(config),
+      history: chat.history,
+      turnId,
+      model: config.model,
+      ...(config.temperature !== undefined ? { temperature: config.temperature } : {}),
+      systemLayers: systemPromptLayersFor(config),
+      messageId,
+      sink: chat.sink,
+      signal: controller.signal,
+      tools: toolsFor(command.chatId),
+      takeGuidance: chat.guidance.takeGuidance,
+      partial,
+    });
+    chat.controller = null;
+    // The loop stored the reply as a plain assistant row (append). Turn it
+    // into the group's active candidate: deactivate the group's other
+    // candidates and mark the new row active.
+    const newRow = db
+      .prepare(
+        `SELECT id FROM messages WHERE chat_id = ? AND role = 'assistant'
+          AND seq > (SELECT seq FROM messages WHERE id = ?)
+          AND parent_id IS NULL
+          ORDER BY seq DESC LIMIT 1`,
+      )
+      .get(command.chatId, lastId);
+    const newRowId = newRow?.id;
+    if (typeof newRowId === 'string') {
+      db.prepare(
+        `UPDATE messages SET is_active = 0 WHERE parent_id = ? AND chat_id = ?`,
+      ).run(groupId, command.chatId);
+      db.prepare(`UPDATE messages SET parent_id = ?, is_active = 1 WHERE id = ?`).run(
+        groupId,
+        newRowId,
+      );
+    }
+    if (result === 'error') {
+      failedTurns.set(command.chatId, { text: userText.text, queued: false });
+    }
+    try {
+      emitChatsChanged(command.chatId, 'activity');
+    } catch {
+      /* the list is a view; the turn's result is the truth */
+    }
+    if (result === 'done') {
+      void runTitleFlow(command.chatId);
+    }
+    return { ok: true, swipeGroups: swipeGroupsFor(command.chatId) };
+  };
+
+  /**
+   * Stage 3b fix pass (decision 042): switch the active candidate of a swipe
+   * group. The target becomes active, the others inactive; the model sees the
+   * active one on its next request.
+   */
+  const handleSwipeSwitch = (command: SwipeSwitchCommand): CommandResult => {
+    if (options.database === undefined) return noDatabaseResult();
+    const db = options.database;
+    // The target must be a candidate of the named group.
+    const target = db
+      .prepare(`SELECT parent_id FROM messages WHERE id = ? AND chat_id = ?`)
+      .get(command.targetId, command.chatId);
+    const parentId = target?.parent_id;
+    if (typeof parentId !== 'string' || parentId !== command.groupId) {
+      return { ok: false, code: 'bad-request', message: 'No such candidate in this chat' };
+    }
+    switchSwipeCandidate(db, command.chatId, command.groupId, command.targetId);
+    emitChatsChanged(command.chatId, 'activity');
+    return { ok: true, swipeGroups: swipeGroupsFor(command.chatId) };
+  };
+
+  /** Resolve a 1-based position to a row id for the swipe handlers. */
+  const rowIdAtPositionFor = (db: Database, chatId: string, position: number): string | undefined => {
+    const rows = db
+      .prepare(`SELECT id FROM messages WHERE chat_id = ? ORDER BY seq`)
+      .all(chatId);
+    const row = rows[position - 1];
+    const id = row?.id;
+    return typeof id === 'string' ? id : undefined;
   };
 
   const handleExportChat = (_command: ExportChatCommand): CommandResult => {

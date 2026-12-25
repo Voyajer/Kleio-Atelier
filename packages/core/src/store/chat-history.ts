@@ -538,8 +538,14 @@ function messageFromParts(
  * Create a swipe group from an existing assistant reply.
  * The existing reply becomes the first candidate (is_active = 0).
  * Returns the group id (a new UUID).
+ *
+ * Idempotent: when the addressed row ALREADY belongs to a swipe group, the
+ * EXISTING group is returned and nothing is written — a regenerate from a
+ * message that is already a candidate must not split the group into two.
  */
 export function createSwipeGroup(db: Database, chatId: string, messageId: string): string {
+  const existing = getSwipeGroupId(db, chatId, messageId);
+  if (existing !== undefined) return existing;
   const groupId = newUuidv7({});
   db.prepare(`UPDATE messages SET parent_id = ?, is_active = 0 WHERE id = ? AND chat_id = ?`).run(
     groupId,

@@ -732,6 +732,79 @@ export const exportChatCommandSchema = commandBaseSchema.extend({
   upToMessageId: z.string().min(1).optional(),
 });
 
+/**
+ * Stage 3b fix pass (decision 042): swipe candidates for assistant replies.
+ *
+ * A swipe is a set of sibling assistant replies for the same user turn. Only
+ * the LATEST reply of a turn that ran NO tools can be swiped; a reply whose
+ * turn ran tool calls keeps the existing "regenerate from here" flow. The
+ * model sees only the ACTIVE candidate; when the user sends the next message
+ * the other candidates are discarded.
+ *
+ * Addressing is POSITIONAL (decision 039): `messageId` carries the 1-based
+ * position of the message in the stored history, the same scheme the
+ * edit/delete/regenerate/branch commands use.
+ */
+
+/**
+ * One candidate of a swipe group, as the UI shows it. `id` is the candidate's
+ * row id (the core's own — never crosses back over the wire as an address);
+ * `isActive` marks the one the model sees; `content` is the candidate's text.
+ */
+export const swipeCandidateSchema = z.object({
+  id: z.string().min(1),
+  isActive: z.boolean(),
+  content: z.string(),
+});
+
+export type SwipeCandidate = z.infer<typeof swipeCandidateSchema>;
+
+/**
+ * Regenerate the latest assistant reply as a NEW swipe candidate. The existing
+ * reply becomes candidate 1 of the group (is_active = 0); the new reply is
+ * inserted active (is_active = 1). The model is re-run for the same user
+ * message. Refused when the addressed message is not the last assistant reply
+ * of a no-tools turn (a tool turn keeps the regenerate-from flow).
+ */
+export const swipeRegenerateCommandSchema = commandBaseSchema.extend({
+  type: z.literal('swipe-regenerate'),
+  /** The 1-based position of the assistant reply to swipe. */
+  messageId: z.string().min(1),
+});
+
+/**
+ * Switch the active candidate of a swipe group. `groupId` is the group the
+ * candidates belong to (from `swipe-state`); `targetId` is the candidate's row
+ * id (the core's own id — this command DOES carry row ids, because the group
+ * is addressed by them and the UI learns them from `swipe-state`).
+ */
+export const swipeSwitchCommandSchema = commandBaseSchema.extend({
+  type: z.literal('swipe-switch'),
+  /** The swipe group to switch within. */
+  groupId: z.string().min(1),
+  /** The candidate row id to make active. */
+  targetId: z.string().min(1),
+});
+
+/**
+ * The stored history's swipe groups, as the UI renders them. A group exists
+ * only after a swipe was created (regenerate on a no-tools reply); the
+ * `swipeGroups` field on `get-state` / `open-chat` carries the ones that
+ * exist. An empty list is the honest "nothing swiped yet".
+ */
+export const swipeGroupSchema = z.object({
+  /** The group's id (the first candidate's parent_id). */
+  groupId: z.string().min(1),
+  /** The 1-based position of the reply in the stored history. */
+  position: z.number().int().positive(),
+  /** The candidates, oldest first (seq order). */
+  candidates: z.array(swipeCandidateSchema),
+  /** The id of the active candidate. */
+  activeId: z.string().min(1),
+});
+
+export type SwipeGroup = z.infer<typeof swipeGroupSchema>;
+
 export const commandSchema = z.discriminatedUnion('type', [
   sendMessageCommandSchema,
   listChatsCommandSchema,
@@ -772,6 +845,8 @@ export const commandSchema = z.discriminatedUnion('type', [
   regenerateFromCommandSchema,
   branchFromCommandSchema,
   exportChatCommandSchema,
+  swipeRegenerateCommandSchema,
+  swipeSwitchCommandSchema,
 ]);
 
 export type Command = z.infer<typeof commandSchema>;
@@ -804,6 +879,8 @@ export type DeleteMessageCommand = z.infer<typeof deleteMessageCommandSchema>;
 export type RegenerateFromCommand = z.infer<typeof regenerateFromCommandSchema>;
 export type BranchFromCommand = z.infer<typeof branchFromCommandSchema>;
 export type ExportChatCommand = z.infer<typeof exportChatCommandSchema>;
+export type SwipeRegenerateCommand = z.infer<typeof swipeRegenerateCommandSchema>;
+export type SwipeSwitchCommand = z.infer<typeof swipeSwitchCommandSchema>;
 export type ChatInfo = z.infer<typeof chatInfoSchema>;
 export type ListChatsCommand = z.infer<typeof listChatsCommandSchema>;
 export type CreateChatCommand = z.infer<typeof createChatCommandSchema>;
