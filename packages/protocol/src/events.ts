@@ -98,6 +98,15 @@ export const statusEventSchema = eventBaseSchema.extend({
  * one assistant message per step). It is a DISPLAY field — the UI uses it to
  * group a step's reasoning/text/tool lines together — and it never changes what
  * is stored or sent back to the model. Absent on events from older cores.
+ *
+ * Decision 043 (fix pass item 1): `rowId` is the STORED database row id
+ * (`messages.id`) of the message this event introduces. Every live event that
+ * carries a message carries the row id with it, so a message that arrives
+ * mid-session is addressable (edit / delete / regenerate / branch / swipe /
+ * markdown toggle) the moment it appears, without a reload. ABSENT when the
+ * message has no row yet — an optimistic or echoed local message — which is
+ * exactly how the UI knows the message is not yet addressable and must
+ * disable those operations rather than invent a position.
  */
 export const messageCompletedEventSchema = eventBaseSchema.extend({
   type: z.literal('message-completed'),
@@ -107,6 +116,11 @@ export const messageCompletedEventSchema = eventBaseSchema.extend({
     content: z.string(),
     reasoning: z.string().optional(),
     step: z.number().int().min(0).optional(),
+    /**
+     * Decision 043: the stored row id (`messages.id`) of this message, so the
+     * UI can address it immediately. Absent when the message has no row yet.
+     */
+    rowId: z.string().min(1).optional(),
   }),
 });
 

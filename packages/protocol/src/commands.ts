@@ -677,12 +677,35 @@ export const listRulesCommandSchema = commandBaseSchema.extend({
 });
 
 /**
+ * Decision 043 (fix pass item 1): ADDRESSING IS BY THE STORED ROW ID.
+ *
+ * Every message operation below is addressed by `messageId`, which carries the
+ * STORED database row id (`messages.id`, a UUIDv7) — the durable identity the
+ * UI learns from `get-state`/`open-chat` and from every live event that
+ * introduces a message. Position addressing (decision 039's `ROW_NUMBER()`
+ * over `ORDER BY seq`) is REMOVED, not merely supplemented: three
+ * position-counting schemes disagreed over which rows to count, so an
+ * operation could resolve to the WRONG row and delete destroyed more than
+ * asked.
+ *
+ * An id that does not resolve to a row IN THIS CHAT is an error: the command
+ * fails with a readable message, the transaction rolls back, NO rows change,
+ * and the UI does not mutate its optimistic state.
+ *
+ * A message with no row yet (optimistic/echoed local) has no id to send, so it
+ * is not addressable — the UI disables the operation rather than inventing one.
+ */
+
+/**
  * Stage 3b item 6: Edit a user message in place.
  * The core replaces the message content and any subsequent messages are discarded.
  */
 export const editMessageCommandSchema = commandBaseSchema.extend({
   type: z.literal('edit-message'),
-  /** The message id to edit. */
+  /**
+   * Decision 043: the STORED row id (`messages.id`) of the message to edit —
+   * never a position. Unknown id: the command fails and nothing changes.
+   */
   messageId: z.string().min(1),
   /** The new content for the message. */
   content: z.string().min(1, 'Message content must not be empty'),
@@ -694,7 +717,10 @@ export const editMessageCommandSchema = commandBaseSchema.extend({
  */
 export const deleteMessageCommandSchema = commandBaseSchema.extend({
   type: z.literal('delete-message'),
-  /** The message id to delete. */
+  /**
+   * Decision 043: the STORED row id (`messages.id`) of the message to delete —
+   * never a position. Unknown id: the command fails and nothing changes.
+   */
   messageId: z.string().min(1),
 });
 
@@ -704,7 +730,11 @@ export const deleteMessageCommandSchema = commandBaseSchema.extend({
  */
 export const regenerateFromCommandSchema = commandBaseSchema.extend({
   type: z.literal('regenerate-from'),
-  /** The message id to regenerate from. All messages after this are discarded. */
+  /**
+   * Decision 043: the STORED row id (`messages.id`) to regenerate from — never
+   * a position. All messages after this are discarded. Unknown id: the command
+   * fails and nothing changes.
+   */
   messageId: z.string().min(1),
 });
 
@@ -714,7 +744,11 @@ export const regenerateFromCommandSchema = commandBaseSchema.extend({
  */
 export const branchFromCommandSchema = commandBaseSchema.extend({
   type: z.literal('branch-from'),
-  /** The message id to branch from. Messages up to and including this are copied. */
+  /**
+   * Decision 043: the STORED row id (`messages.id`) to branch from — never a
+   * position. Messages up to and including this are copied. Unknown id: the
+   * command fails and nothing changes.
+   */
   messageId: z.string().min(1),
   /** The new chat id to create. */
   newChatId: z.string().min(1),
@@ -741,15 +775,16 @@ export const exportChatCommandSchema = commandBaseSchema.extend({
  * model sees only the ACTIVE candidate; when the user sends the next message
  * the other candidates are discarded.
  *
- * Addressing is POSITIONAL (decision 039): `messageId` carries the 1-based
- * position of the message in the stored history, the same scheme the
- * edit/delete/regenerate/branch commands use.
+ * Addressing is BY ROW ID (decision 043): `messageId` carries the STORED
+ * `messages.id` of the reply, the same durable identity the
+ * edit/delete/regenerate/branch commands use. The positional field is gone.
  */
 
 /**
  * One candidate of a swipe group, as the UI shows it. `id` is the candidate's
- * row id (the core's own — never crosses back over the wire as an address);
- * `isActive` marks the one the model sees; `content` is the candidate's text.
+ * STORED row id (`messages.id`) — decision 043 makes it the address the UI
+ * sends back for `swipe-switch`; `isActive` marks the one the model sees;
+ * `content` is the candidate's text.
  */
 export const swipeCandidateSchema = z.object({
   id: z.string().min(1),
@@ -768,7 +803,10 @@ export type SwipeCandidate = z.infer<typeof swipeCandidateSchema>;
  */
 export const swipeRegenerateCommandSchema = commandBaseSchema.extend({
   type: z.literal('swipe-regenerate'),
-  /** The 1-based position of the assistant reply to swipe. */
+  /**
+   * Decision 043: the STORED row id (`messages.id`) of the assistant reply to
+   * swipe — never a position. Unknown id: the command fails and nothing changes.
+   */
   messageId: z.string().min(1),
 });
 
@@ -791,15 +829,18 @@ export const swipeSwitchCommandSchema = commandBaseSchema.extend({
  * only after a swipe was created (regenerate on a no-tools reply); the
  * `swipeGroups` field on `get-state` / `open-chat` carries the ones that
  * exist. An empty list is the honest "nothing swiped yet".
+ *
+ * Decision 043: a group is matched to a rendered reply by the ACTIVE
+ * candidate's row id (`activeId`), NOT by a position. The old `position`
+ * field is REMOVED — it was the third competing count (decision 043) and the
+ * UI can always find the reply by id.
  */
 export const swipeGroupSchema = z.object({
   /** The group's id (the first candidate's parent_id). */
   groupId: z.string().min(1),
-  /** The 1-based position of the reply in the stored history. */
-  position: z.number().int().positive(),
   /** The candidates, oldest first (seq order). */
   candidates: z.array(swipeCandidateSchema),
-  /** The id of the active candidate. */
+  /** The row id of the active candidate — the reply the UI renders. */
   activeId: z.string().min(1),
 });
 
@@ -811,13 +852,18 @@ export type SwipeGroup = z.infer<typeof swipeGroupSchema>;
  * migration v5). The preference survives a profile reset, appears in the
  * backup, and rides the stored history like every other per-message field.
  *
- * Addressing is POSITIONAL (decision 039): `messageId` carries the 1-based
- * position of the message in the stored history, the same scheme the
- * edit/delete/regenerate/branch/swipe commands use.
+ * Addressing is BY ROW ID (decision 043): `messageId` carries the STORED
+ * `messages.id` of the message, the same durable identity the
+ * edit/delete/regenerate/branch/swipe commands use. The positional field is
+ * gone; an unknown id fails and changes nothing.
  */
 export const setMarkdownToggleCommandSchema = commandBaseSchema.extend({
   type: z.literal('set-markdown-toggle'),
-  /** The 1-based position of the message whose toggle to set. */
+  /**
+   * Decision 043: the STORED row id (`messages.id`) of the message whose
+   * toggle to set — never a position. Unknown id: the command fails and
+   * nothing changes.
+   */
   messageId: z.string().min(1),
   /** true = show raw text, false = render as markdown. */
   showRaw: z.boolean(),

@@ -43,6 +43,17 @@ export const chatToolCallSchema = z.object({
  * exact shape it gets today. llama.cpp and other OpenAI-compatible servers
  * ignore unrecognised fields on a message, so an absent field is invisible
  * to them.
+ *
+ * `rowId` (decision 043, fix pass item 1): the STORED database row id
+ * (`messages.id`, a UUIDv7) of this message — the durable identity the UI
+ * addresses edit / delete / regenerate / branch / swipe / markdown-toggle
+ * by. It is OPTIONAL and ADDITIVE: present on a message read back from
+ * storage, ABSENT on a message that has no row yet (an optimistic or echoed
+ * local message) and on the model-request side, where there is no row to
+ * point at. A message with no `rowId` is not addressable for server
+ * operations, and the UI disables those controls rather than inventing an
+ * address. The core strips it before a request goes to the model (see
+ * `toModelMessages`), so it never rides the wire to a server.
  */
 export const chatMessageSchema = z.object({
   role: roleSchema,
@@ -52,7 +63,32 @@ export const chatMessageSchema = z.object({
   name: z.string().optional(),
   /** The model's thinking, when the service preserved it for this request. */
   reasoning: z.string().optional(),
+  /**
+   * Decision 043: the stored row id (`messages.id`) of this message — the
+   * durable identity every message operation is addressed by. Absent when
+   * the message has no row yet (optimistic/echoed local message), which is
+   * exactly how the UI knows the message is not yet addressable.
+   */
+  rowId: z.string().min(1).optional(),
 });
 
 export type Role = z.infer<typeof roleSchema>;
 export type ChatMessage = z.infer<typeof chatMessageSchema>;
+
+/**
+ * Decision 043: strip the stored row id from a message before it goes to the
+ * model. `rowId` is a KLEIO identity field (the `messages.id` of the stored
+ * row) and is not part of the OpenAI wire shape; the core keeps it on the
+ * history it hands the UI and removes it from the request body. Returns the
+ * SAME object when there is no row id, so the common path allocates nothing.
+ *
+ * Lives in the protocol so the rule has one home and is testable without the
+ * core (the import boundary: protocol imports Zod only).
+ */
+export function toModelMessages(messages: readonly ChatMessage[]): ChatMessage[] {
+  return messages.map((message) => {
+    if (message.rowId === undefined) return message;
+    const { rowId: _rowId, ...wire } = message;
+    return wire;
+  });
+}

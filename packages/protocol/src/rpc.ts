@@ -175,17 +175,19 @@ export const openChatResultSchema = z.object({
   /**
    * Stage 3b fix pass (decision 042): the stored swipe groups — the replies
    * that were swiped (regenerated as candidates) and still have siblings.
-   * Absent (or empty) means nothing is swiped. The UI renders `‹ n/m ›` from
-   * the group whose `position` matches a message, and sends `swipe-switch`
-   * with the group's ids.
+   * Absent (or empty) means nothing is swiped. Decision 043: the UI renders
+   * `‹ n/m ›` from the group whose `activeId` (the active candidate's STORED
+   * row id) matches a message's `rowId`, and sends `swipe-switch` with the
+   * group's ids. A group carries NO position any more.
    */
   swipeGroups: z.array(swipeGroupSchema).optional(),
   /**
-   * Stage 3b fix pass (item 3): the per-message markdown/raw toggle states,
-   * keyed by the message's 1-based stored position (decision 039). Absent
-   * (or empty) means no message has a preference — the honest default. The
-   * UI applies them on hydration so a restarted app shows the same rendering
-   * the user left it with.
+   * Stage 3b fix pass (item 3): the per-message markdown/raw toggle states.
+   * Decision 043: keyed by the message's STORED row id (`messages.id`), NOT
+   * by a position — the UI reads `toggles[message.rowId]`. Absent (or empty)
+   * means no message has a preference, the honest default. The UI applies
+   * them on hydration so a restarted app shows the same rendering the user
+   * left it with.
    */
   markdownToggles: z.record(z.string(), z.boolean()).optional(),
 });
@@ -219,19 +221,21 @@ export const stateResultSchema = z.object({
    */
   workingFolder: z.string().min(1).optional(),
   /**
-   * Stage 3b fix pass (decision 042): the stored swipe groups, same shape as
-   * `openChatResultSchema.swipeGroups`. Absent (or empty) means nothing is
-   * swiped — the honest "no candidates yet" state.
-   */
-  swipeGroups: z.array(swipeGroupSchema).optional(),
-  /**
-   * Stage 3b fix pass (item 3): the per-message markdown/raw toggle states,
-   * keyed by the message's 1-based stored position (decision 039). Absent
-   * (or empty) means no message has a preference — the honest default.
-   */
-  markdownToggles: z.record(z.string(), z.boolean()).optional(),
-});
-
+   /**
+    * Stage 3b fix pass (decision 042): the stored swipe groups, same shape as
+    * `openChatResultSchema.swipeGroups`. Absent (or empty) means nothing is
+    * swiped — the honest "no candidates yet" state. Decision 043: a group is
+    * matched to a rendered reply by `activeId` (a row id), never a position.
+    */
+   swipeGroups: z.array(swipeGroupSchema).optional(),
+   /**
+    * Stage 3b fix pass (item 3): the per-message markdown/raw toggle states.
+    * Decision 043: keyed by the message's STORED row id (`messages.id`), NOT
+    * by a position. Absent (or empty) means no message has a preference — the
+    * honest default.
+    */
+   markdownToggles: z.record(z.string(), z.boolean()).optional(),
+ });
 export const failureResultSchema = z.object({
   ok: z.literal(false),
   code: z.enum([

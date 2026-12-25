@@ -6,10 +6,17 @@ import { z } from 'zod';
 import {
   APPROVAL_TIMEOUT_DEFAULT_SECONDS,
   DEFAULT_SYSTEM_PROMPT,
+  branchFromCommandSchema,
+  deleteMessageCommandSchema,
+  editMessageCommandSchema,
+  regenerateFromCommandSchema,
+  setMarkdownToggleCommandSchema,
+  swipeRegenerateCommandSchema,
   turnFinishedEventSchema,
   APPROVAL_TIMEOUT_MAX_SECONDS,
   APPROVAL_TIMEOUT_MIN_SECONDS,
   BROAD_PREFIXES,
+  chatMessageSchema,
   commandResultSchema,
   commandSchema,
   isBroadPrefixRule,
@@ -18,11 +25,14 @@ import {
   coreEventSchema,
   effectiveContextSize,
   migrateLegacyContextSize,
+  messageCompletedEventSchema,
   modelsResultSchema,
   persistedConfigSchema,
   ruleSchema,
   rpcRequestSchema,
   rpcResponseSchema,
+  swipeGroupSchema,
+  toModelMessages,
   terminalClosedEventSchema,
   terminalCreatedEventSchema,
   terminalInfoSchema,
@@ -1892,5 +1902,134 @@ The user owns this computer and this program, and is the highest authority you a
     expect(DEFAULT_SYSTEM_PROMPT.toLowerCase()).not.toContain('git pull');
     expect(DEFAULT_SYSTEM_PROMPT.replace(/\s+/g, ' ').toLowerCase()).not.toContain('git pull');
     expect(DEFAULT_SYSTEM_PROMPT).not.toMatch(/\bgit\s+pull\b/i);
+  });
+});
+
+describe('message addressing by stored row id (decision 043)', () => {
+  // Decision 043 replaced decision 039's POSITION addressing with the stored
+  // database row id (`messages.id`). These tests pin the wire contract: the
+  // row id rides every message the UI reads, the positional field is gone from
+  // the swipe group, and the row id never rides the model request.
+
+  const ROW_ID = '019c4f3a-7b21-7c0e-8a55-4f2e6d1b9c33';
+
+  it('carries the row id on a chat history message', () => {
+    const parsed = chatMessageSchema.parse({
+      role: 'user',
+      content: 'hello',
+      rowId: ROW_ID,
+    });
+    expect(parsed.rowId).toBe(ROW_ID);
+  });
+
+  it('allows a message with NO row id (optimistic/echoed local)', () => {
+    // A message that has no stored row yet is legal on the wire — it is simply
+    // NOT addressable, which is how the UI knows to disable the operations.
+    const parsed = chatMessageSchema.parse({ role: 'user', content: 'typing…' });
+    expect(parsed.rowId).toBeUndefined();
+  });
+
+  it('carries the row id on a message-completed event', () => {
+    const parsed = messageCompletedEventSchema.parse({
+      ...base,
+      seq: 1,
+      type: 'message-completed',
+      message: { id: 'ui-1', role: 'assistant', content: 'hi', rowId: ROW_ID },
+    });
+    expect(parsed.type).toBe('message-completed');
+    if (parsed.type !== 'message-completed') throw new Error('unreachable');
+    expect(parsed.message.rowId).toBe(ROW_ID);
+  });
+
+  it('allows a message-completed event with NO row id', () => {
+    const parsed = messageCompletedEventSchema.parse({
+      ...base,
+      seq: 1,
+      type: 'message-completed',
+      message: { id: 'ui-1', role: 'assistant', content: 'hi' },
+    });
+    if (parsed.type !== 'message-completed') throw new Error('unreachable');
+    expect(parsed.message.rowId).toBeUndefined();
+  });
+
+  it('has NO position field on a swipe group any more', () => {
+    // The positional field is REMOVED, not ignored: a group is matched to a
+    // rendered reply by the active candidate's row id.
+    const parsed = swipeGroupSchema.parse({
+      groupId: 'group-1',
+      candidates: [
+        { id: 'row-a', isActive: false, content: 'first' },
+        { id: 'row-b', isActive: true, content: 'second' },
+      ],
+      activeId: 'row-b',
+    });
+    expect(parsed.activeId).toBe('row-b');
+    expect(parsed).not.toHaveProperty('position');
+  });
+
+  it('every message operation command parses with a row id as its messageId', () => {
+    // Parsed through each command's OWN schema (not the discriminated union) so
+    // every branch is concrete and `messageId` is visible to the type checker.
+    // The field is the SAME name across all six, but decision 043 gives it a
+    // new meaning: the stored row id, never a position. Each schema still
+    // carries its own `type` literal, so it is supplied here too.
+    expect(
+      editMessageCommandSchema.parse({
+        ...base,
+        type: 'edit-message',
+        messageId: ROW_ID,
+        content: 'x',
+      }).messageId,
+    ).toBe(ROW_ID);
+    expect(
+      deleteMessageCommandSchema.parse({
+        ...base,
+        type: 'delete-message',
+        messageId: ROW_ID,
+      }).messageId,
+    ).toBe(ROW_ID);
+    expect(
+      regenerateFromCommandSchema.parse({
+        ...base,
+        type: 'regenerate-from',
+        messageId: ROW_ID,
+      }).messageId,
+    ).toBe(ROW_ID);
+    expect(
+      branchFromCommandSchema.parse({
+        ...base,
+        type: 'branch-from',
+        messageId: ROW_ID,
+        newChatId: 'chat-2',
+      }).messageId,
+    ).toBe(ROW_ID);
+    expect(
+      swipeRegenerateCommandSchema.parse({
+        ...base,
+        type: 'swipe-regenerate',
+        messageId: ROW_ID,
+      }).messageId,
+    ).toBe(ROW_ID);
+    expect(
+      setMarkdownToggleCommandSchema.parse({
+        ...base,
+        type: 'set-markdown-toggle',
+        messageId: ROW_ID,
+        showRaw: true,
+      }).messageId,
+    ).toBe(ROW_ID);
+  });
+
+  it('toModelMessages strips the row id before the request goes to the model', () => {
+    const wire = toModelMessages([
+      { role: 'user', content: 'hello', rowId: ROW_ID },
+      { role: 'assistant', content: 'hi' },
+    ]);
+    // The stored identity is Kleio's, not part of the OpenAI shape.
+    expect(wire[0]).not.toHaveProperty('rowId');
+    expect(wire[0]?.content).toBe('hello');
+    // The message with no row id is passed through untouched (same reference).
+    expect(wire[1]).not.toHaveProperty('rowId');
+    expect(wire[1]?.content).toBe('hi');
   });
 });
