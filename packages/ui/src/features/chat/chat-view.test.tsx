@@ -2697,7 +2697,7 @@ describe('ChatView swipe arrows (stage 3b fix pass, decision 042)', () => {
     unsubscribe();
   });
 
-  it('no arrows for a chat with no swipe groups', async () => {
+  it('the latest no-tool reply shows the swipe ENTRY POINT (Regenerate only) before any swipe', async () => {
     const { store } = storeWithSwipes({
       history: [
         { role: 'user', content: 'hi' },
@@ -2706,9 +2706,18 @@ describe('ChatView swipe arrows (stage 3b fix pass, decision 042)', () => {
       swipeGroups: [],
     });
     await store.load();
-    const { unsubscribe } = renderChat(store);
+    const { unsubscribe } = renderChat(store, {
+      onSwipeRegenerate: (position) => void store.swipeRegenerate(position),
+    });
 
-    expect(screen.queryByTestId(/swipe-arrows-/)).toBeNull();
+    // The entry point renders: the Regenerate button (the ONLY control — no
+    // ‹ n/m › arrows, there is nothing to switch to yet).
+    const control = screen.getByTestId('swipe-arrows-2');
+    expect(control.textContent).not.toContain('‹');
+    expect(screen.getByTestId('swipe-regenerate-2')).toBeTruthy();
+    expect(screen.queryByTestId('swipe-prev-2')).toBeNull();
+    expect(screen.queryByTestId('swipe-next-2')).toBeNull();
+    expect(screen.queryByTestId('swipe-position-2')).toBeNull();
     unsubscribe();
   });
   it('the next arrow sends swipe-switch with the group and target ids', async () => {
@@ -2798,9 +2807,174 @@ describe('ChatView swipe arrows (stage 3b fix pass, decision 042)', () => {
       ],
     });
     await store.load();
-    const { unsubscribe } = renderChat(store);
+    const { unsubscribe } = renderChat(store, {
+      onSwipeRegenerate: (position) => void store.swipeRegenerate(position),
+    });
 
-    expect(screen.queryByTestId('swipe-arrows-2')).toBeNull();
+    // No ‹ n/m › arrows — but the control RENDERS as the entry point: the
+    // Regenerate button stays clickable so a second swipe can be created.
+    expect(screen.queryByTestId('swipe-prev-2')).toBeNull();
+    expect(screen.queryByTestId('swipe-next-2')).toBeNull();
+    expect(screen.queryByTestId('swipe-position-2')).toBeNull();
+    expect(screen.getByTestId('swipe-regenerate-2')).toBeTruthy();
+    unsubscribe();
+  });
+
+  /**
+   * Stage 3b fix pass: the swipe ENTRY POINT. A store whose get-state answers
+   * with a fixed history (no stored swipe groups) and whose swipe commands
+   * the test records — the shape before the first swipe is created.
+   */
+  function storeForEntry(options: { history: ChatMessage[] }) {
+    const sent: Command[] = [];
+    const connection = {
+      ready: true,
+      sent,
+      send: async (command: Command): Promise<CommandResult> => {
+        sent.push(command);
+        if (command.type === 'get-state') {
+          return {
+            ok: true,
+            history: options.history,
+            running: false,
+            config: {
+              provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://x/v1' },
+              model: 'fake-model',
+            },
+            state: { reachable: true, models: ['fake-model'] },
+            swipeGroups: [],
+          };
+        }
+        return { ok: true };
+      },
+      onEvent: (): (() => void) => () => undefined,
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, { agentId: 'main', chatId: 'chat-1' });
+    store.attach();
+    return { store, sent };
+  }
+
+  it('the entry point renders ONLY on the latest no-tool assistant reply', async () => {
+    const { store } = storeForEntry({
+      history: [
+        { role: 'user', content: 'hi' },
+        { role: 'assistant', content: 'first reply' },
+        { role: 'user', content: 'again' },
+        { role: 'assistant', content: 'second reply' },
+      ],
+    });
+    await store.load();
+    const { unsubscribe } = renderChat(store, {
+      onSwipeRegenerate: (position) => void store.swipeRegenerate(position),
+    });
+
+    // The LATEST assistant reply (position 4) carries the entry point.
+    expect(screen.getByTestId('swipe-regenerate-4')).toBeTruthy();
+    // The EARLIER assistant reply (position 2) carries NOTHING — swipes apply
+    // to the latest reply of a turn only.
+    expect(screen.queryByTestId('swipe-regenerate-2')).toBeNull();
+    expect(screen.queryAllByTestId(/^swipe-arrows-/)).toHaveLength(1);
+    unsubscribe();
+  });
+
+  it('clicking the entry point sends swipe-regenerate for that reply position', async () => {
+    const { store, sent } = storeForEntry({
+      history: [
+        { role: 'user', content: 'hi' },
+        { role: 'assistant', content: 'Hello there.' },
+      ],
+    });
+    await store.load();
+    const { unsubscribe } = renderChat(store, {
+      onSwipeRegenerate: (position) => void store.swipeRegenerate(position),
+    });
+
+    fireEvent.click(screen.getByTestId('swipe-regenerate-2'));
+    await waitFor(() => {
+      const regenerateCommand = sent.find((command) => command.type === 'swipe-regenerate');
+      expect(regenerateCommand).toMatchObject({ type: 'swipe-regenerate', messageId: '2' });
+    });
+    unsubscribe();
+  });
+  it('a tool-turn reply shows NO swipe control and keeps the regenerate-from-here warning', async () => {
+    // A store whose connection the test can push raw core events through —
+    // the same pattern the transcript-order suite uses. The history carries
+    // one plain turn; the tool events below turn the LAST assistant reply
+    // into a tool-turn reply (decision 042: the model asks for tools on an
+    // earlier step of the same turn).
+    const listeners = new Set<(event: CoreEvent) => void>();
+    const connection = {
+      ready: true,
+      sent: [] as Command[],
+      send: async (command: Command): Promise<CommandResult> => {
+        if (command.type === 'get-state') {
+          return {
+            ok: true,
+            history: [
+              { role: 'user', content: 'hi' },
+              { role: 'assistant', content: 'the first step' },
+            ],
+            running: false,
+            config: {
+              provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://x/v1' },
+              model: 'fake-model',
+            },
+            state: { reachable: true, models: ['fake-model'] },
+            swipeGroups: [],
+          };
+        }
+        return { ok: true };
+      },
+      onEvent: (listener: (event: CoreEvent) => void): (() => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, { agentId: 'main', chatId: 'chat-1' });
+    store.attach();
+    const emit = (event: CoreEvent): void => {
+      for (const listener of listeners) listener(event);
+    };
+    await store.load();
+    const { unsubscribe } = renderChat(store, {
+      onRegenerateFrom: () => undefined,
+    });
+
+    // The tool line anchors at the message count when it started (2: the
+    // user message + the first assistant step), so it renders AFTER the
+    // final assistant reply — inside that turn.
+    emit({
+      type: 'tool-call-started',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 1,
+      callId: 'c1',
+      tool: 'echo',
+      summary: 'text="hi"',
+      arguments: '{"text":"hi"}',
+    });
+    emit({
+      type: 'message-completed',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 2,
+      message: { id: 'm2', role: 'assistant', content: 'the final reply after the tool' },
+    });
+
+    // NO swipe control on the tool-turn reply: the entry point is for
+    // no-tool turns only (the core refuses a swipe on a tool turn).
+    expect(screen.queryByTestId(/^swipe-arrows-/)).toBeNull();
+    expect(screen.queryByTestId(/^swipe-regenerate-/)).toBeNull();
+    // The tool-turn reply keeps the existing "regenerate from here" flow
+    // with its warning (MessageActions), which still confirms in place.
+    const regenerateButton = screen.getByTestId('regenerate-message-3');
+    fireEvent.click(regenerateButton);
+    const dialog = screen.getByTestId('confirm-regenerate');
+    expect(dialog.textContent).toContain('does NOT undo');
     unsubscribe();
   });
 });

@@ -383,11 +383,41 @@ function isLastAssistantMessage(transcript: ChatStoreState['transcript'], index:
 }
 
 /**
- * Stage 3b fix pass (decision 042): the `‹ n/m ›` arrows under a swiped
- * assistant reply. Shown only for the group whose `position` matches the
- * message's stored position; the arrows send `swipe-switch` with the group's
- * ids, and the Regenerate button sends `swipe-regenerate` for the position.
- * A group with a single candidate shows no arrows (nothing to switch to).
+ * Stage 3b fix pass (decision 042): whether the turn the assistant reply at
+ * `index` belongs to ran tool calls. The transcript interleaves tool-call
+ * lines with the messages of the turn they belong to, so the reply's turn
+ * spans from the previous user message up to and including this reply; any
+ * tool-call line in that span proves the turn ran tools, and the swipe is
+ * refused (the reply keeps the "Regenerate from here" flow instead). The
+ * CORE enforces the same rule on the stored rows (a tool_call part on the
+ * turn's rows, or a tool-result row, refuses the swipe); this is the view's
+ * mirror so the entry point never offers a swipe the core would refuse.
+ */
+function turnRanToolCalls(transcript: ChatStoreState['transcript'], index: number): boolean {
+  for (let i = index - 1; i >= 0; i -= 1) {
+    const entry = transcript[i];
+    if (entry === undefined) continue;
+    if (entry.kind === 'tool-call') return true;
+    if (entry.kind === 'message' && entry.message.role === 'user') return false;
+  }
+  return false;
+}
+
+/**
+ * Stage 3b fix pass (decision 042): the swipe control under the LATEST
+ * assistant reply of a no-tools turn. It is the UI's entry point to the
+ * swipe flow: a single-candidate reply (nothing swiped yet) shows ONLY the
+ * Regenerate button — no ‹ n/m › arrows, there is nothing to switch to —
+ * and clicking it sends `swipe-regenerate`, which creates the group. Once
+ * the group has 2+ candidates the SAME control becomes the `‹ n/m ›` arrows
+ * (with the Regenerate button kept for further candidates). The Regenerate
+ * button's testid (`swipe-regenerate-<position>`) is stable across both
+ * shapes, so a driver that clicks it works before and after the first swipe.
+ *
+ * A tool-turn reply never reaches this component: the view renders it only
+ * for the latest assistant reply of a turn that ran no tools, and the core
+ * refuses a swipe on a tool turn anyway (the "Regenerate from here" flow
+ * with its warning stays the tool-turn path).
  */
 function SwipeArrows({
   group,
@@ -395,46 +425,70 @@ function SwipeArrows({
   onSwipeRegenerate,
   onSwipeSwitch,
 }: {
-  group: SwipeGroup;
+  /** The stored group when one exists; undefined before the first swipe. */
+  group: SwipeGroup | undefined;
   position: number;
   onSwipeRegenerate?: (position: number) => void;
   onSwipeSwitch?: (groupId: string, targetId: string) => void;
 }): React.ReactNode {
-  const activeIndex = group.candidates.findIndex((candidate) => candidate.id === group.activeId);
-  const total = group.candidates.length;
-  if (total <= 1) return null;
+  // A single-candidate group and "no group yet" render the SAME shape: the
+  // entry point (the Regenerate button only). Only 2+ candidates show the
+  // ‹ n/m › arrows — there is nothing to switch to otherwise.
+  const total = group?.candidates.length ?? 0;
+  const activeIndex =
+    group === undefined
+      ? -1
+      : group.candidates.findIndex((candidate) => candidate.id === group.activeId);
+  const showArrows = total >= 2;
   const previous =
-    activeIndex > 0 ? group.candidates[activeIndex - 1] : group.candidates[total - 1];
-  const next = activeIndex < total - 1 ? group.candidates[activeIndex + 1] : group.candidates[0];
+    group !== undefined && activeIndex > 0
+      ? group.candidates[activeIndex - 1]
+      : group !== undefined
+        ? group.candidates[total - 1]
+        : undefined;
+  const next =
+    group !== undefined && activeIndex < total - 1
+      ? group.candidates[activeIndex + 1]
+      : group !== undefined
+        ? group.candidates[0]
+        : undefined;
   return (
     <div className="swipe-arrows" data-testid={`swipe-arrows-${position}`}>
-      <button
-        type="button"
-        className="swipe-prev"
-        data-testid={`swipe-prev-${position}`}
-        aria-label="Previous candidate"
-        disabled={onSwipeSwitch === undefined || previous === undefined}
-        onClick={() => {
-          if (previous !== undefined) onSwipeSwitch?.(group.groupId, previous.id);
-        }}
-      >
-        ‹
-      </button>
-      <span className="swipe-position" data-testid={`swipe-position-${position}`}>
-        {String(activeIndex + 1)}/{String(total)}
-      </span>
-      <button
-        type="button"
-        className="swipe-next"
-        data-testid={`swipe-next-${position}`}
-        aria-label="Next candidate"
-        disabled={onSwipeSwitch === undefined || next === undefined}
-        onClick={() => {
-          if (next !== undefined) onSwipeSwitch?.(group.groupId, next.id);
-        }}
-      >
-        ›
-      </button>
+      {showArrows && (
+        <>
+          <button
+            type="button"
+            className="swipe-prev"
+            data-testid={`swipe-prev-${position}`}
+            aria-label="Previous candidate"
+            disabled={onSwipeSwitch === undefined || previous === undefined}
+            onClick={() => {
+              if (group !== undefined && previous !== undefined) {
+                onSwipeSwitch?.(group.groupId, previous.id);
+              }
+            }}
+          >
+            ‹
+          </button>
+          <span className="swipe-position" data-testid={`swipe-position-${position}`}>
+            {String(activeIndex + 1)}/{String(total)}
+          </span>
+          <button
+            type="button"
+            className="swipe-next"
+            data-testid={`swipe-next-${position}`}
+            aria-label="Next candidate"
+            disabled={onSwipeSwitch === undefined || next === undefined}
+            onClick={() => {
+              if (group !== undefined && next !== undefined) {
+                onSwipeSwitch?.(group.groupId, next.id);
+              }
+            }}
+          >
+            ›
+          </button>
+        </>
+      )}
       {onSwipeRegenerate !== undefined && (
         <button
           type="button"
@@ -447,6 +501,47 @@ function SwipeArrows({
         </button>
       )}
     </div>
+  );
+}
+
+/**
+ * Stage 3b fix pass (decision 042): render the swipe control for one
+ * transcript entry. Returns the `‹ n/m ›` arrows (or, before the first
+ * swipe, the lone Regenerate entry point) ONLY for the LATEST assistant
+ * reply of a turn that ran no tools:
+ *
+ *  - not the latest assistant reply → nothing (the spec swipes the latest
+ *    reply only);
+ *  - the latest reply of a turn that ran tool calls → nothing: the reply
+ *    keeps the existing "Regenerate from here" flow with its warning
+ *    (MessageActions), and the core refuses a swipe on a tool turn;
+ *  - otherwise → the control, wired to the stored group when one exists.
+ */
+function SwipeControl({
+  transcript,
+  index,
+  position,
+  swipeGroups,
+  onSwipeRegenerate,
+  onSwipeSwitch,
+}: {
+  transcript: ChatStoreState['transcript'];
+  index: number;
+  position: number;
+  swipeGroups: SwipeGroup[];
+  onSwipeRegenerate?: (position: number) => void;
+  onSwipeSwitch?: (groupId: string, targetId: string) => void;
+}): React.ReactNode {
+  if (!isLastAssistantMessage(transcript, index)) return null;
+  if (turnRanToolCalls(transcript, index)) return null;
+  const group = swipeGroups.find((candidate) => candidate.position === position);
+  return (
+    <SwipeArrows
+      group={group}
+      position={position}
+      onSwipeRegenerate={onSwipeRegenerate}
+      onSwipeSwitch={onSwipeSwitch}
+    />
   );
 }
 
@@ -779,24 +874,21 @@ export function ChatView({
                 onRegenerateFrom={onRegenerateFrom}
                 onBranchFrom={onBranchFrom}
               />
-              {/* Stage 3b fix pass (decision 042): the swipe arrows for a
-                  swiped reply. The group whose `position` matches this
-                  message's stored position renders the `‹ n/m ›` arrows. */}
-              {(() => {
-                const position = positionOfMessage(state.transcript, index);
-                const group = state.swipeGroups.find(
-                  (candidate) => candidate.position === position,
-                );
-                if (group === undefined) return null;
-                return (
-                  <SwipeArrows
-                    group={group}
-                    position={position}
-                    onSwipeRegenerate={onSwipeRegenerate}
-                    onSwipeSwitch={onSwipeSwitch}
-                  />
-                );
-              })()}
+              {/* Stage 3b fix pass (decision 042): the swipe control. Rendered
+                  ONLY for the latest assistant reply of a turn that ran no
+                  tools: before the first swipe it is the lone Regenerate
+                  button (the entry point that creates the group), after it
+                  the `‹ n/m ›` arrows with the Regenerate button kept. A
+                  tool-turn reply shows nothing here — it keeps the
+                  "Regenerate from here" flow (MessageActions) instead. */}
+              <SwipeControl
+                transcript={state.transcript}
+                index={index}
+                position={positionOfMessage(state.transcript, index)}
+                swipeGroups={state.swipeGroups}
+                onSwipeRegenerate={onSwipeRegenerate}
+                onSwipeSwitch={onSwipeSwitch}
+              />
             </div>
           ) : entry.kind === 'note' ? (
             // Stage 3a item 2: an approval note restored from the stored
