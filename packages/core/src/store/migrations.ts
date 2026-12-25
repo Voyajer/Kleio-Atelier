@@ -15,7 +15,7 @@
 import type { Database } from './database.js';
 
 /** The schema version this build of Kleio writes. Bump it with a new migration. */
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 /**
  * Why opening a database failed. The codes are distinct on purpose: a
@@ -248,6 +248,20 @@ export const MIGRATIONS: Migration[] = [
              SELECT 1 FROM json_each(m.parts_json) j2
               WHERE json_extract(j2.value, '$.kind') = 'text'
            );
+      `);
+    },
+  },
+  {
+    version: 4,
+    up(db) {
+      // Stage 3b fix pass item 2 (decision 042): swipe candidates storage.
+      // Add parent_id and is_active columns to support swipe groups.
+      // - parent_id: the id of the "turn group" this message belongs to (NULL for normal messages)
+      // - is_active: 1 for the active candidate, 0 for non-active, NULL for normal messages
+      db.exec(`
+        ALTER TABLE messages ADD COLUMN parent_id TEXT;
+        ALTER TABLE messages ADD COLUMN is_active INTEGER;
+        CREATE INDEX idx_messages_parent ON messages(parent_id);
       `);
     },
   },

@@ -166,15 +166,21 @@ export function createDbHistory(
 
   return {
     snapshot(): ChatMessage[] {
+      // Filter out local_note messages (shown in UI, never sent to model)
+      // and non-active swipe candidates (only the active candidate is sent to the model)
       const rows = db
-        .prepare(`SELECT role, parts_json FROM messages WHERE chat_id = ? ORDER BY seq`)
+        .prepare(
+          `SELECT role, parts_json FROM messages
+           WHERE chat_id = ?
+             AND (role != 'local_note')
+             AND (is_active IS NULL OR is_active = 1)
+           ORDER BY seq`,
+        )
         .all(chatId);
       const keepReasoning = preserveReasoning();
       const messages: ChatMessage[] = [];
       for (const row of rows) {
         const role = row.role;
-        // Filter out local_note messages - they are shown in the UI but never sent to the model
-        if (role === 'local_note') continue;
         const partsJson = row.parts_json;
         if (typeof role !== 'string' || typeof partsJson !== 'string') continue;
         const parts = parseParts(partsJson);
@@ -521,4 +527,156 @@ function messageFromParts(
   }
 
   return undefined;
+}
+
+/**
+ * Stage 3b fix pass item 2 (decision 042): swipe candidates operations.
+ * These functions manage the swipe group for assistant replies.
+ */
+
+/**
+ * Create a swipe group from an existing assistant reply.
+ * The existing reply becomes the first candidate (is_active = 0).
+ * Returns the group id (a new UUID).
+ */
+export function createSwipeGroup(db: Database, chatId: string, messageId: string): string {
+  const groupId = newUuidv7({});
+  db.prepare(
+    `UPDATE messages SET parent_id = ?, is_active = 0 WHERE id = ? AND chat_id = ?`,
+  ).run(groupId, messageId, chatId);
+  return groupId;
+}
+
+/**
+ * Add a new candidate to a swipe group.
+ * The new candidate becomes active (is_active = 1).
+ * All other candidates in the group become inactive (is_active = 0).
+ */
+export function addSwipeCandidate(
+  db: Database,
+  chatId: string,
+  groupId: string,
+  message: ChatMessage,
+  meta?: HistoryAppendMeta,
+): string {
+  // Deactivate all existing candidates in the group
+  db.prepare(`UPDATE messages SET is_active = 0 WHERE parent_id = ? AND chat_id = ?`).run(
+    groupId,
+    chatId,
+  );
+
+  // Insert the new candidate as active
+  const now = Date.now();
+  const makeId = (): string => newUuidv7({});
+  const nextSeq = (): number => {
+    const row = db
+      .prepare(`SELECT COALESCE(MAX(seq), -1) AS seq FROM messages WHERE chat_id = ?`)
+      .get(chatId);
+    const seq = row?.seq;
+    return typeof seq === 'number' ? seq + 1 : 0;
+  };
+
+  const messageId = makeId();
+  const parts = partsFromMessage(message, meta);
+  db.prepare(
+    `INSERT INTO messages (id, chat_id, seq, role, agent_id, turn_id, step, status, usage_json, parts_json, created_at, parent_id, is_active)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    messageId,
+    chatId,
+    nextSeq(),
+    message.role,
+    'main',
+    meta?.turnId ?? null,
+    meta?.step ?? null,
+    meta?.status ?? 'complete',
+    meta?.usage !== undefined ? JSON.stringify(meta.usage) : null,
+    serialiseParts(parts),
+    now,
+    groupId,
+    1,
+  );
+
+  // Touch the chat
+  db.prepare(`UPDATE chats SET updated_at = ?, last_message_at = ? WHERE id = ?`).run(now, now, chatId);
+
+  return messageId;
+}
+
+/**
+ * Switch to a different candidate in a swipe group.
+ * Sets the target candidate to active and all others to inactive.
+ */
+export function switchSwipeCandidate(
+  db: Database,
+  chatId: string,
+  groupId: string,
+  targetMessageId: string,
+): void {
+  db.prepare(
+    `UPDATE messages SET is_active = 0 WHERE parent_id = ? AND chat_id = ?`,
+  ).run(groupId, chatId);
+  db.prepare(`UPDATE messages SET is_active = 1 WHERE id = ? AND chat_id = ?`).run(
+    targetMessageId,
+    chatId,
+  );
+}
+
+/**
+ * Clean up non-active candidates in a swipe group.
+ * Called when a new user message arrives.
+ */
+export function cleanupSwipeCandidates(db: Database, chatId: string): void {
+  db.prepare(
+    `DELETE FROM messages WHERE parent_id IS NOT NULL AND is_active = 0 AND chat_id = ?`,
+  ).run(chatId);
+}
+
+/**
+ * Get the swipe group id for a message, if it belongs to one.
+ */
+export function getSwipeGroupId(db: Database, chatId: string, messageId: string): string | undefined {
+  const row = db
+    .prepare(`SELECT parent_id FROM messages WHERE id = ? AND chat_id = ?`)
+    .get(messageId, chatId);
+  const parentId = row?.parent_id;
+  return typeof parentId === 'string' ? parentId : undefined;
+}
+
+/**
+ * Get all candidates in a swipe group, ordered by seq.
+ */
+export function getSwipeCandidates(db: Database, chatId: string, groupId: string): Array<{
+  id: string;
+  isActive: boolean;
+  content: string;
+}> {
+  const rows = db
+    .prepare(
+      `SELECT id, is_active, parts_json FROM messages
+       WHERE parent_id = ? AND chat_id = ?
+       ORDER BY seq`,
+    )
+    .all(groupId, chatId);
+
+  return rows.map((row) => {
+    const id = row.id;
+    const isActive = row.is_active === 1;
+    const partsJson = row.parts_json;
+    let content = '';
+    if (typeof partsJson === 'string') {
+      const parts = parseParts(partsJson);
+      if (parts !== undefined) {
+        const textPart = parts.find((p) => p.kind === 'text');
+        if (textPart !== undefined && textPart.kind === 'text') {
+          content = textPart.text;
+        }
+      }
+    }
+    return {
+      id: typeof id === 'string' ? id : '',
+      isActive,
+      content,
+    };
+  });
 }
