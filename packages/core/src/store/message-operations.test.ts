@@ -52,7 +52,11 @@ class FakeStoreDatabase implements Database {
     const normalised = sql.trim().replace(/\s+/g, ' ');
     this.statements.push(normalised);
 
-    if (normalised.startsWith('SELECT id, seq, role, parts_json FROM messages WHERE id = ? AND chat_id = ?')) {
+    if (
+      normalised.startsWith(
+        'SELECT id, seq, role, parts_json FROM messages WHERE id = ? AND chat_id = ?',
+      )
+    ) {
       return {
         run: () => ({ changes: 0, lastInsertRowid: 0 }),
         get: (...params: SqlValue[]) => {
@@ -68,7 +72,11 @@ class FakeStoreDatabase implements Database {
       };
     }
 
-    if (normalised.startsWith('SELECT id, seq, role, parts_json FROM messages WHERE chat_id = ? ORDER BY seq')) {
+    if (
+      normalised.startsWith(
+        'SELECT id, seq, role, parts_json FROM messages WHERE chat_id = ? ORDER BY seq',
+      )
+    ) {
       return {
         run: () => ({ changes: 0, lastInsertRowid: 0 }),
         get: () => undefined,

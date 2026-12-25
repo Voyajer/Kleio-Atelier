@@ -174,7 +174,10 @@ export function editMessageById(
   if (target === undefined) return false;
   const parts: MessagePart[] = [{ kind: 'text', text: content }];
   db.transaction(() => {
-    db.prepare(`UPDATE messages SET parts_json = ? WHERE id = ?`).run(serialiseParts(parts), target.id);
+    db.prepare(`UPDATE messages SET parts_json = ? WHERE id = ?`).run(
+      serialiseParts(parts),
+      target.id,
+    );
     // Discard everything after the edited message.
     db.prepare(`DELETE FROM messages WHERE chat_id = ? AND seq > ?`).run(chatId, target.seq);
   });
@@ -215,11 +218,7 @@ export function deleteMessageById(db: Database, chatId: string, messageId: strin
  * something was actually removed; false when the id resolves to no row in this
  * chat (nothing changed) or there was nothing after it to remove.
  */
-export function truncateAfterMessageId(
-  db: Database,
-  chatId: string,
-  messageId: string,
-): boolean {
+export function truncateAfterMessageId(db: Database, chatId: string, messageId: string): boolean {
   const target = resolveRow(db, chatId, messageId);
   if (target === undefined) return false;
   const keepThrough = expandDeletionToToolGroups(db, chatId, target.seq);

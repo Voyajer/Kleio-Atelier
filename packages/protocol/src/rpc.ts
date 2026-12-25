@@ -227,15 +227,15 @@ export const stateResultSchema = z.object({
     * swiped — the honest "no candidates yet" state. Decision 043: a group is
     * matched to a rendered reply by `activeId` (a row id), never a position.
     */
-   swipeGroups: z.array(swipeGroupSchema).optional(),
-   /**
-    * Stage 3b fix pass (item 3): the per-message markdown/raw toggle states.
-    * Decision 043: keyed by the message's STORED row id (`messages.id`), NOT
-    * by a position. Absent (or empty) means no message has a preference — the
-    * honest default.
-    */
-   markdownToggles: z.record(z.string(), z.boolean()).optional(),
- });
+  swipeGroups: z.array(swipeGroupSchema).optional(),
+  /**
+   * Stage 3b fix pass (item 3): the per-message markdown/raw toggle states.
+   * Decision 043: keyed by the message's STORED row id (`messages.id`), NOT
+   * by a position. Absent (or empty) means no message has a preference — the
+   * honest default.
+   */
+  markdownToggles: z.record(z.string(), z.boolean()).optional(),
+});
 export const failureResultSchema = z.object({
   ok: z.literal(false),
   code: z.enum([

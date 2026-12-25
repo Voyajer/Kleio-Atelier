@@ -2447,7 +2447,12 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
 
   const handleEditMessage = (command: EditMessageCommand): CommandResult => {
     if (options.database === undefined) return noDatabaseResult();
-    const ok = editMessageById(options.database, command.chatId, command.messageId, command.content);
+    const ok = editMessageById(
+      options.database,
+      command.chatId,
+      command.messageId,
+      command.content,
+    );
     if (!ok) return unknownMessageIdResult();
     emitChatsChanged(command.chatId, 'activity');
     return { ok: true };
@@ -2466,11 +2471,7 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     // Truncate everything after the addressed message so the turn can be re-run
     // from it. Re-running the turn itself is the caller's next `send`; this only
     // rewinds the stored history (rewinding never undoes actions on the computer).
-    const removed = truncateAfterMessageId(
-      options.database,
-      command.chatId,
-      command.messageId,
-    );
+    const removed = truncateAfterMessageId(options.database, command.chatId, command.messageId);
     if (!removed) return unknownMessageIdResult();
     emitChatsChanged(command.chatId, 'activity');
     return { ok: true };

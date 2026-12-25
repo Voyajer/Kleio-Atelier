@@ -71,8 +71,8 @@ different list. They agree only when a chat contains no tool call, no
 the ones that matter. On any other chat:
 
 - `edit-message`, `delete-message`, `regenerate-from`, `branch-from` and
-  `set-markdown-toggle` can act on the WRONG row — the row at UI-position *n*
-  in the transcript is not the row at index *n-1* of the unfiltered list.
+  `set-markdown-toggle` can act on the WRONG row — the row at UI-position _n_
+  in the transcript is not the row at index _n-1_ of the unfiltered list.
 - `delete-message` then DESTROYS MORE THAN ASKED: it deletes the resolved row
   and everything after it, so an off-by-k resolution destroys k extra real
   messages. This is data loss, not a display bug.
@@ -81,7 +81,7 @@ the ones that matter. On any other chat:
 - Commit `3dd0861` half-fixed this by making `swipeGroupsFor` filter, but it
   did so by making Scheme C's swipe half match the snapshot while leaving the
   toggle and the operation handlers on the unfiltered list. Three schemes
-  became three-and-a-half, and the disagreement is now *inside* one file.
+  became three-and-a-half, and the disagreement is now _inside_ one file.
 
 A positional address is not an identity. It is a claim about what else is in
 the table, recomputed on every read, by code that does not agree with itself.
@@ -129,7 +129,7 @@ failure this decision exists to remove.
 ### Operations keep their 039 semantics, with the target resolved by id
 
 The group semantics decided in 039 and its addendum are UNCHANGED; only how the
-target is *found* changes:
+target is _found_ changes:
 
 - **edit / delete / regenerate** still act on WHOLE tool-call groups — a tool
   row is never orphaned from its call or its result.
