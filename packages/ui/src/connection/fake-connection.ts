@@ -68,6 +68,14 @@ export interface FakeConnectionOptions {
    * real core in `apps/desktop/src/core-host/swipe-candidates.test.ts`.
    */
   swipeGroups?: SwipeGroup[];
+  /**
+   * Stage 3b fix pass (item 3): the per-message markdown/raw toggles
+   * `get-state` answers with, keyed by 1-based position. Absent by default —
+   * an empty record is the honest "no preference set", the same rule as
+   * `list-models`. A test that needs the real persistence drives the real
+   * core in `apps/desktop/src/core-host/`.
+   */
+  markdownToggles?: Record<string, boolean>;
 }
 
 export interface FakeConnection {
@@ -360,7 +368,15 @@ export function createFakeConnection(options: FakeConnectionOptions = {}): FakeC
         case 'list-models':
           return { ok: true, models: options.models ?? ['fake-model'] };
         case 'get-state':
-          return { ok: true, history: [], running, config, state, swipeGroups: options.swipeGroups ?? [] };
+          return {
+            ok: true,
+            history: [],
+            running,
+            config,
+            state,
+            swipeGroups: options.swipeGroups ?? [],
+            markdownToggles: options.markdownToggles ?? {},
+          };
         case 'swipe-regenerate': {
           // The fake has no stored rows of its own: it answers with the
           // scripted groups (the UI's job is only to SEND the command and
@@ -372,6 +388,12 @@ export function createFakeConnection(options: FakeConnectionOptions = {}): FakeC
           // scripted groups come back. A test that needs the real switch
           // drives the real core.
           return { ok: true, swipeGroups: options.swipeGroups ?? [] };
+        }
+        case 'set-markdown-toggle': {
+          // Stage 3b fix pass (item 3): the fake accepts the command (the UI's
+          // job here is only to SEND it and render what the core reports back).
+          // A test that needs the real persistence drives the real core.
+          return { ok: true };
         }
         case 'reset-history':
           return { ok: true };

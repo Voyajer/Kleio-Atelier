@@ -3376,3 +3376,127 @@ describe('ChatStore swipe candidates (stage 3b fix pass, decision 042)', () => {
     expect(store.getState().error?.message).toContain('Only the latest reply');
   });
 });
+
+describe('ChatStore markdown toggles (stage 3b fix pass item 3)', () => {
+  function connectionWithToggles(toggles: Record<string, boolean>) {
+    const listeners = new Set<(event: CoreEvent) => void>();
+    const sent: Command[] = [];
+    const connection = {
+      ready: true,
+      sent,
+      send: async (command: Command): Promise<CommandResult> => {
+        sent.push(command);
+        if (command.type === 'get-state') {
+          return {
+            ok: true,
+            history: [],
+            running: false,
+            config: {
+              provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://x/v1' },
+              model: 'fake-model',
+            },
+            state: { reachable: true, models: ['fake-model'] },
+            markdownToggles: toggles,
+          };
+        }
+        return { ok: true };
+      },
+      onEvent: (listener: (event: CoreEvent) => void): (() => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    return { connection, sent };
+  }
+
+  it('load() carries the markdown toggles from get-state', async () => {
+    const { connection } = connectionWithToggles({ '2': true, '4': false });
+    const store = new ChatStore(connection, { agentId: 'main', chatId: 'chat-1' });
+    store.attach();
+    await store.load();
+    expect(store.getState().markdownToggles).toEqual({ 2: true, 4: false });
+  });
+
+  it('an absent field marks nothing — the honest default', async () => {
+    const listeners = new Set<(event: CoreEvent) => void>();
+    const connection = {
+      ready: true,
+      sent: [] as Command[],
+      send: async (command: Command): Promise<CommandResult> => {
+        if (command.type === 'get-state') {
+          return {
+            ok: true,
+            history: [],
+            running: false,
+            config: {
+              provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://x/v1' },
+              model: 'fake-model',
+            },
+            state: { reachable: true, models: ['fake-model'] },
+          };
+        }
+        return { ok: true };
+      },
+      onEvent: (listener: (event: CoreEvent) => void): (() => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, { agentId: 'main', chatId: 'chat-1' });
+    store.attach();
+    await store.load();
+    expect(store.getState().markdownToggles).toEqual({});
+  });
+
+  it('setMarkdownToggle sends the command with the position and showRaw', async () => {
+    const { connection, sent } = connectionWithToggles({});
+    const store = new ChatStore(connection, { agentId: 'main', chatId: 'chat-1' });
+    store.attach();
+    await store.setMarkdownToggle(2, true);
+    const toggleCommand = sent.find((c) => c.type === 'set-markdown-toggle');
+    expect(toggleCommand).toBeDefined();
+    expect(toggleCommand?.type).toBe('set-markdown-toggle');
+    if (toggleCommand?.type === 'set-markdown-toggle') {
+      expect(toggleCommand.messageId).toBe('2');
+      expect(toggleCommand.showRaw).toBe(true);
+    }
+  });
+
+  it('a failed toggle surfaces the failure, never a silent success', async () => {
+    const listeners = new Set<(event: CoreEvent) => void>();
+    const connection = {
+      ready: true,
+      sent: [] as Command[],
+      send: async (command: Command): Promise<CommandResult> => {
+        if (command.type === 'get-state') {
+          return {
+            ok: true,
+            history: [],
+            running: false,
+            config: {
+              provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://x/v1' },
+              model: 'fake-model',
+            },
+            state: { reachable: true, models: ['fake-model'] },
+          };
+        }
+        return { ok: false, code: 'bad-request', message: 'No message at that position' };
+      },
+      onEvent: (listener: (event: CoreEvent) => void): (() => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, { agentId: 'main', chatId: 'chat-1' });
+    store.attach();
+    const result = await store.setMarkdownToggle(99, true);
+    expect(result.ok).toBe(false);
+    expect(store.getState().error?.message).toContain('No message at that position');
+  });
+});

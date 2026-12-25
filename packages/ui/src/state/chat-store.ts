@@ -89,6 +89,25 @@ function readUsage(usage: WireUsage | undefined): WireUsage | undefined {
 }
 
 /**
+ * Stage 3b fix pass (item 3): normalise the wire's markdownToggles record
+ * (string keys) into the store's position-keyed record (number keys). An
+ * absent or empty field means no message has a preference — the honest
+ * default (rendered as markdown).
+ */
+function normalizeMarkdownToggles(result: { markdownToggles?: Record<string, boolean> }): Record<number, boolean> {
+  const wire = result.markdownToggles;
+  if (wire === undefined) return {};
+  const out: Record<number, boolean> = {};
+  for (const [key, value] of Object.entries(wire)) {
+    const position = Number.parseInt(key, 10);
+    if (Number.isFinite(position) && position >= 1) {
+      out[position] = value;
+    }
+  }
+  return out;
+}
+
+/**
  * The approval-note marker line (core: note-marker.ts). The UI cannot
  * import core (no workspace dependency, by design), so the one constant
  * the history hydration needs is duplicated here and pinned by a test
@@ -501,6 +520,15 @@ export interface ChatStoreState {
    * the groups arrive on `get-state` / `open-chat` / the swipe results.
    */
   swipeGroups: SwipeGroup[];
+  /**
+   * Stage 3b fix pass (item 3): the per-message markdown/raw toggle states,
+   * keyed by 1-based message position (decision 039). The core is the single
+   * holder (the `markdown_toggle` column is the source), so every toggle is a
+   * `set-markdown-toggle` command and the states arrive on `get-state` /
+   * `open-chat`. Absent (or empty) means no message has a preference — the
+   * honest default (rendered as markdown).
+   */
+  markdownToggles: Record<number, boolean>;
 }
 
 /**
@@ -543,6 +571,8 @@ export class ChatStore {
     searchResults: [],
     // Stage 3b fix pass: nothing swiped yet (the honest empty state).
     swipeGroups: [],
+    // Stage 3b fix pass: no markdown toggles set yet (the honest default).
+    markdownToggles: {},
   };
 
   private readonly listeners = new Set<(state: ChatStoreState) => void>();
@@ -1703,6 +1733,31 @@ export class ChatStore {
     return result;
   }
 
+  /**
+   * Stage 3b fix pass (item 3): set the markdown/raw toggle for a message.
+   * The core is the single holder (the `markdown_toggle` column), so this
+   * sends the `set-markdown-toggle` command and reloads from the core so the
+   * rendered state matches what is stored.
+   */
+  async setMarkdownToggle(position: number, showRaw: boolean): Promise<CommandResult> {
+    const result = await this.connection.send({
+      type: 'set-markdown-toggle',
+      agentId: this.agentId,
+      chatId: this.chatId,
+      messageId: String(position),
+      showRaw,
+    });
+    if (!result.ok) {
+      this.recordFailure(result);
+      return result;
+    }
+    // Optimistically apply the toggle locally, then reload from the core so
+    // the state matches what is stored (the core is the single source).
+    this.set({ markdownToggles: { ...this.state.markdownToggles, [position]: showRaw } });
+    await this.load();
+    return result;
+  }
+
   /** Load settings and current state from the core. */
   async load(): Promise<CommandResult> {
     const result = await this.connection.send({
@@ -1745,10 +1800,15 @@ export class ChatStore {
       // Stage 3b fix pass (decision 042): the stored swipe groups ride the
       // same result — the honest "nothing swiped" state when the field is
       // absent (an older core). The view renders the arrows from them.
+      //
+      // Stage 3b fix pass (item 3): the per-message markdown/raw toggles ride
+      // the same result, keyed by 1-based position (decision 039). Absent
+      // (or empty) means no message has a preference — the honest default.
       this.set({
         recoveryNotice: 'recovery' in result ? result.recovery : undefined,
         ...('workingFolder' in result ? { workingFolder: result.workingFolder } : {}),
         swipeGroups: 'swipeGroups' in result ? result.swipeGroups : [],
+        markdownToggles: normalizeMarkdownToggles(result),
       });
     } else if (!result.ok) {
       this.recordFailure(result);
@@ -2041,6 +2101,11 @@ export class ChatStore {
       // Stage 2c item 4: a reset clears the transcript, not the terminals —
       // the shells outlive a chat reset (DESIGN.md addendum: shells stay
       // open). The tab strip keeps showing them.
+      //
+      // Stage 3b fix pass: a reset clears the swipe groups and markdown
+      // toggles too — the honest "nothing swiped / no preference" state.
+      swipeGroups: [],
+      markdownToggles: {},
     });
   }
 

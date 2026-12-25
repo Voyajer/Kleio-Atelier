@@ -5,7 +5,7 @@ import {
   getMarkdownToggle,
   setMarkdownToggle,
 } from './chat-history.js';
-import type { Database, SqlRow, SqlStatement, SqlValue } from './database.js';
+import type { Database, SqlStatement, SqlValue } from './database.js';
 
 /**
  * Stage 3b fix pass item 3: the markdown/raw toggle STORE layer, unit-tested

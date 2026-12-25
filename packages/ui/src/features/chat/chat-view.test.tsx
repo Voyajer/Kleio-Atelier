@@ -5,7 +5,7 @@ import type { ChatMessage, Command, CommandResult, CoreEvent, SwipeGroup } from 
 
 import { ChatStore } from '../../state/chat-store.js';
 import { createFakeConnection } from '../../connection/fake-connection.js';
-import { ChatView, __resetRawTogglesForTests } from './ChatView.js';
+import { ChatView } from './ChatView.js';
 
 function setup(options: Parameters<typeof createFakeConnection>[0] = {}) {
   const connection = createFakeConnection(options);
@@ -51,6 +51,8 @@ function renderChat(
     /** Stage 3b fix pass (decision 042): the swipe arrows. */
     onSwipeRegenerate?: (position: number) => void;
     onSwipeSwitch?: (groupId: string, targetId: string) => void;
+    /** Stage 3b fix pass (item 3): the per-message markdown/raw toggle. */
+    onSetMarkdownToggle?: (position: number, showRaw: boolean) => void;
   } = {},
 ) {
   const onSend = handlers.onSend ?? (() => undefined);
@@ -83,6 +85,7 @@ function renderChat(
       onBranchFrom={handlers.onBranchFrom}
       onSwipeRegenerate={handlers.onSwipeRegenerate}
       onSwipeSwitch={handlers.onSwipeSwitch}
+      onSetMarkdownToggle={handlers.onSetMarkdownToggle}
     />,
   );
   const unsubscribe = store.subscribe((state) =>
@@ -107,6 +110,7 @@ function renderChat(
         onBranchFrom={handlers.onBranchFrom}
         onSwipeRegenerate={handlers.onSwipeRegenerate}
         onSwipeSwitch={handlers.onSwipeSwitch}
+        onSetMarkdownToggle={handlers.onSetMarkdownToggle}
       />,
     ),
   );
@@ -2408,10 +2412,8 @@ describe('ChatView crash safety (stage 3a item 3, decision 032)', () => {
 describe('ChatView markdown rendering and toggle (stage 3b items 1, 2, 5)', () => {
   afterEach(() => {
     cleanup();
-    // Clear the persisted toggle preference AND the module cache between tests.
-    // The fake connection reuses message ids, so a leaked toggle would flip
-    // later cases that expect markdown rendering.
-    __resetRawTogglesForTests();
+    // Stage 3b fix pass: the toggle is now DB-backed, so no localStorage to
+    // clear. The store is re-created per test, so the state is fresh.
   });
 
   it('renders markdown in assistant messages by default', async () => {
@@ -2441,34 +2443,41 @@ describe('ChatView markdown rendering and toggle (stage 3b items 1, 2, 5)', () =
     unsubscribe();
   });
 
-  it('the raw/markdown toggle flips rendering and persists across remount', async () => {
+  it('the raw/markdown toggle flips rendering and sends the command (stage 3b fix pass item 3)', async () => {
+    const toggleSpy = vi.fn();
     const { store } = setup({ replyChunks: ['**bold text**'] });
-    const { unsubscribe } = renderChat(store);
+    const { unsubscribe } = renderChat(store, { onSetMarkdownToggle: toggleSpy });
 
     await store.send('hi');
     await waitFor(() => {
       expect(document.querySelector('.message-content strong')).toBeTruthy();
     });
 
-    // Toggle to raw: the markdown source shows as literal text
+    // Toggle to raw: the button click sends the command with the position.
     const toggle = screen.getByRole('button', { name: 'Show raw markdown' });
     fireEvent.click(toggle);
+    expect(toggleSpy).toHaveBeenCalledWith(2, true); // position 2 is the assistant message
+    unsubscribe();
+  });
+
+  it('a stored toggle from the core is applied on hydration (stage 3b fix pass item 3)', async () => {
+    // The core answers get-state with a stored toggle at position 2 (the assistant reply).
+    const { store } = setup({
+      replyChunks: ['**bold text**'],
+      markdownToggles: { '2': true },
+    });
+    // Load the state (which carries the stored toggle) BEFORE rendering.
+    await store.load();
+    const { unsubscribe } = renderChat(store);
+
+    await store.send('hi');
     await waitFor(() => {
-      // Use getAllByText because the raw text and the toggle button text both
-      // contain "**bold text**" — the button label is "Rendered" when raw
+      // The toggle was applied from the core: the raw text shows as literal.
       const rawTextElements = screen.getAllByText('**bold text**');
       expect(rawTextElements.length).toBeGreaterThan(0);
       expect(document.querySelector('.message-content strong')).toBeNull();
     });
-
-    // The preference persisted: a fresh render of the same store starts raw.
-    // Clean up the first render first so we don't have duplicate DOM.
     unsubscribe();
-    cleanup();
-    const { unsubscribe: unsubscribe2 } = renderChat(store);
-    const rawTextAfterRemount = screen.getAllByText('**bold text**');
-    expect(rawTextAfterRemount.length).toBeGreaterThan(0);
-    unsubscribe2();
   });
 
   it('remote images render as click-to-load placeholders, never as img', async () => {

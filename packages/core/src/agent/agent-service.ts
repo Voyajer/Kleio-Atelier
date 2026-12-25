@@ -29,6 +29,7 @@ import {
   type SwipeRegenerateCommand,
   type SwipeSwitchCommand,
   type SwipeGroup,
+  type SetMarkdownToggleCommand,
   type TerminalInputCommand,
   type TerminalListCommand,
   type TerminalReadCommand,
@@ -60,6 +61,7 @@ import {
   cleanupSwipeCandidates,
   createDbHistory,
   createSwipeGroup,
+  setMarkdownToggle,
   switchSwipeCandidate,
 } from '../store/chat-history.js';
 import { createDbChatStore, type DbChatStore } from '../store/db-chats.js';
@@ -1933,6 +1935,10 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     const history = chat.history.snapshot();
     const incomplete =
       options.database !== undefined ? incompleteIndices(options.database, command.chatId) : [];
+    // Stage 3b fix pass (item 3): the per-message markdown/raw toggles,
+    // keyed by 1-based position (decision 039). Absent when none were ever set.
+    const markdownToggles =
+      options.database !== undefined ? markdownTogglesFor(options.database, command.chatId) : {};
     return {
       ok: true,
       chatId: command.chatId,
@@ -1945,6 +1951,7 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       ...(chat.persistedWorkingFolder !== undefined
         ? { workingFolder: chat.persistedWorkingFolder }
         : {}),
+      ...(Object.keys(markdownToggles).length > 0 ? { markdownToggles } : {}),
     };
   };
 
@@ -2128,6 +2135,10 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         // replies that were swiped and still have siblings. Empty when
         // nothing is swiped (the honest "no candidates yet").
         const swipeGroups = swipeGroupsFor(chatId);
+        // Stage 3b fix pass (item 3): the per-message markdown/raw toggles,
+        // keyed by 1-based position. Absent (empty) when none were ever set.
+        const markdownToggles =
+          options.database !== undefined ? markdownTogglesFor(options.database, chatId) : {};
         return {
           ok: true,
           history,
@@ -2143,6 +2154,7 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
             ? { workingFolder: chat.persistedWorkingFolder }
             : {}),
           ...(swipeGroups.length > 0 ? { swipeGroups } : {}),
+          ...(Object.keys(markdownToggles).length > 0 ? { markdownToggles } : {}),
         };
       }
 
@@ -2277,6 +2289,11 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       case 'swipe-switch':
         // Stage 3b fix pass (decision 042): switch the active candidate.
         return handleSwipeSwitch(command);
+
+      case 'set-markdown-toggle':
+        // Stage 3b fix pass (item 3): persist the per-message markdown/raw
+        // preference in the database (the markdown_toggle column).
+        return handleSetMarkdownToggle(command);
 
       default: {
         const exhaustive: never = command;
@@ -2682,6 +2699,61 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     const row = rows[position - 1];
     const id = row?.id;
     return typeof id === 'string' ? id : undefined;
+  };
+
+  /**
+   * Stage 3b fix pass (item 3): set the markdown/raw toggle for a message.
+   * The command carries a 1-based position; the store layer works by row id,
+   * so we resolve position → row id, then delegate to setMarkdownToggle.
+   */
+  const handleSetMarkdownToggle = (command: SetMarkdownToggleCommand): CommandResult => {
+    if (options.database === undefined) return noDatabaseResult();
+    const db = options.database;
+    const position = positionFromMessageId(command.messageId);
+    if (position === undefined) {
+      return { ok: false, code: 'bad-request', message: 'messageId must be a message position' };
+    }
+    const rowId = rowIdAtPositionFor(db, command.chatId, position);
+    if (rowId === undefined) {
+      return { ok: false, code: 'bad-request', message: 'No message at that position' };
+    }
+    setMarkdownToggle(db, command.chatId, rowId, command.showRaw);
+    emitChatsChanged(command.chatId, 'activity');
+    return { ok: true };
+  };
+
+  /**
+   * Stage 3b fix pass (item 3): gather all markdown toggles for a chat, keyed by
+   * 1-based message position (not row id — the UI speaks positions, decision 039).
+   */
+  const markdownTogglesFor = (db: Database, chatId: string): Record<number, boolean> => {
+    const rows = db
+      .prepare(
+        `SELECT id, markdown_toggle FROM messages WHERE chat_id = ? AND markdown_toggle IS NOT NULL ORDER BY seq`,
+      )
+      .all(chatId);
+    const byId = new Map<string, number>();
+    for (const row of rows) {
+      const id = row.id;
+      const toggle = row.markdown_toggle;
+      if (typeof id === 'string' && typeof toggle === 'number') {
+        byId.set(id, toggle);
+      }
+    }
+    if (byId.size === 0) return {};
+    const allRows = db
+      .prepare(`SELECT id FROM messages WHERE chat_id = ? ORDER BY seq`)
+      .all(chatId);
+    const result: Record<number, boolean> = {};
+    for (let i = 0; i < allRows.length; i += 1) {
+      const id = allRows[i]?.id;
+      if (typeof id !== 'string') continue;
+      const toggle = byId.get(id);
+      if (toggle !== undefined) {
+        result[i + 1] = toggle === 1;
+      }
+    }
+    return result;
   };
 
   const handleExportChat = (_command: ExportChatCommand): CommandResult => {

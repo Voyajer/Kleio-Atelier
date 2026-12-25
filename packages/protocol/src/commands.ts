@@ -805,6 +805,26 @@ export const swipeGroupSchema = z.object({
 
 export type SwipeGroup = z.infer<typeof swipeGroupSchema>;
 
+/**
+ * Stage 3b fix pass (item 3): set the per-message "render as markdown / show
+ * raw" preference, persisted in the database (the `markdown_toggle` column,
+ * migration v5). The preference survives a profile reset, appears in the
+ * backup, and rides the stored history like every other per-message field.
+ *
+ * Addressing is POSITIONAL (decision 039): `messageId` carries the 1-based
+ * position of the message in the stored history, the same scheme the
+ * edit/delete/regenerate/branch/swipe commands use.
+ */
+export const setMarkdownToggleCommandSchema = commandBaseSchema.extend({
+  type: z.literal('set-markdown-toggle'),
+  /** The 1-based position of the message whose toggle to set. */
+  messageId: z.string().min(1),
+  /** true = show raw text, false = render as markdown. */
+  showRaw: z.boolean(),
+});
+
+export type SetMarkdownToggleCommand = z.infer<typeof setMarkdownToggleCommandSchema>;
+
 export const commandSchema = z.discriminatedUnion('type', [
   sendMessageCommandSchema,
   listChatsCommandSchema,
@@ -847,6 +867,7 @@ export const commandSchema = z.discriminatedUnion('type', [
   exportChatCommandSchema,
   swipeRegenerateCommandSchema,
   swipeSwitchCommandSchema,
+  setMarkdownToggleCommandSchema,
 ]);
 
 export type Command = z.infer<typeof commandSchema>;

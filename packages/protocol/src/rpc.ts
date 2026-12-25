@@ -180,6 +180,14 @@ export const openChatResultSchema = z.object({
    * with the group's ids.
    */
   swipeGroups: z.array(swipeGroupSchema).optional(),
+  /**
+   * Stage 3b fix pass (item 3): the per-message markdown/raw toggle states,
+   * keyed by the message's 1-based stored position (decision 039). Absent
+   * (or empty) means no message has a preference — the honest default. The
+   * UI applies them on hydration so a restarted app shows the same rendering
+   * the user left it with.
+   */
+  markdownToggles: z.record(z.string(), z.boolean()).optional(),
 });
 
 export const stateResultSchema = z.object({
@@ -216,6 +224,12 @@ export const stateResultSchema = z.object({
    * swiped — the honest "no candidates yet" state.
    */
   swipeGroups: z.array(swipeGroupSchema).optional(),
+  /**
+   * Stage 3b fix pass (item 3): the per-message markdown/raw toggle states,
+   * keyed by the message's 1-based stored position (decision 039). Absent
+   * (or empty) means no message has a preference — the honest default.
+   */
+  markdownToggles: z.record(z.string(), z.boolean()).optional(),
 });
 
 export const failureResultSchema = z.object({

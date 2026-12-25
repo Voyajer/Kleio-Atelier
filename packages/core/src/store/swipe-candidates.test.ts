@@ -8,7 +8,7 @@ import {
   getSwipeGroupId,
   switchSwipeCandidate,
 } from './chat-history.js';
-import type { Database, SqlRow, SqlStatement, SqlValue } from './database.js';
+import type { Database, SqlStatement, SqlValue } from './database.js';
 
 /**
  * Stage 3b fix pass item 2 (decision 042): the swipe candidates STORE layer,
