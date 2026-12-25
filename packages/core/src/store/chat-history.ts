@@ -680,3 +680,54 @@ export function getSwipeCandidates(db: Database, chatId: string, groupId: string
     };
   });
 }
+
+/**
+ * Stage 3b fix pass item 3: markdown/raw toggle persistence.
+ * These functions manage the per-message "render as markdown / show raw" preference.
+ */
+
+/**
+ * Get the markdown toggle state for a message.
+ * Returns true if the message should be shown as raw text, false if it should be rendered as markdown.
+ * Returns null if the toggle has never been set (use default behavior).
+ */
+export function getMarkdownToggle(db: Database, chatId: string, messageId: string): boolean | null {
+  const row = db
+    .prepare(`SELECT markdown_toggle FROM messages WHERE id = ? AND chat_id = ?`)
+    .get(messageId, chatId);
+  const toggle = row?.markdown_toggle;
+  if (typeof toggle === 'number') {
+    return toggle === 1;
+  }
+  return null;
+}
+
+/**
+ * Set the markdown toggle state for a message.
+ * @param showRaw - true to show raw text, false to render as markdown
+ */
+export function setMarkdownToggle(db: Database, chatId: string, messageId: string, showRaw: boolean): void {
+  db.prepare(
+    `UPDATE messages SET markdown_toggle = ? WHERE id = ? AND chat_id = ?`,
+  ).run(showRaw ? 1 : 0, messageId, chatId);
+}
+
+/**
+ * Get all markdown toggle states for a chat.
+ * Returns a map of message id to toggle state.
+ */
+export function getAllMarkdownToggles(db: Database, chatId: string): Record<string, boolean> {
+  const rows = db
+    .prepare(`SELECT id, markdown_toggle FROM messages WHERE chat_id = ? AND markdown_toggle IS NOT NULL`)
+    .all(chatId);
+
+  const result: Record<string, boolean> = {};
+  for (const row of rows) {
+    const id = row.id;
+    const toggle = row.markdown_toggle;
+    if (typeof id === 'string' && typeof toggle === 'number') {
+      result[id] = toggle === 1;
+    }
+  }
+  return result;
+}

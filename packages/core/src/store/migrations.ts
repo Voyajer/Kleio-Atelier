@@ -15,7 +15,7 @@
 import type { Database } from './database.js';
 
 /** The schema version this build of Kleio writes. Bump it with a new migration. */
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 /**
  * Why opening a database failed. The codes are distinct on purpose: a
@@ -262,6 +262,17 @@ export const MIGRATIONS: Migration[] = [
         ALTER TABLE messages ADD COLUMN parent_id TEXT;
         ALTER TABLE messages ADD COLUMN is_active INTEGER;
         CREATE INDEX idx_messages_parent ON messages(parent_id);
+      `);
+    },
+  },
+  {
+    version: 5,
+    up(db) {
+      // Stage 3b fix pass item 3: move markdown/raw toggle from localStorage to database.
+      // Add a markdown_toggle column to the messages table to persist the per-message
+      // "render as markdown / show raw" preference in the database.
+      db.exec(`
+        ALTER TABLE messages ADD COLUMN markdown_toggle INTEGER;
       `);
     },
   },
