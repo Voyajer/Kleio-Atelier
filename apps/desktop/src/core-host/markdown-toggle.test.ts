@@ -13,7 +13,11 @@ import {
 import type { CommandResult, CoreEvent } from '@kleio/protocol';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { backupDatabase, checkpointForBackup, createNodeSqliteDatabase } from './node-sqlite-host.js';
+import {
+  backupDatabase,
+  checkpointForBackup,
+  createNodeSqliteDatabase,
+} from './node-sqlite-host.js';
 
 /**
  * Stage 3b fix pass item 3: the REAL end-to-end proof for the per-message
@@ -74,9 +78,10 @@ interface Harness {
 }
 
 function harness(options: { client?: FakeModel; db?: Database; dbPath?: string }): Harness {
-  const { db, path } = options.db !== undefined
-    ? { db: options.db, path: options.dbPath ?? join(tempDir(), 'kleio.db') }
-    : openDb();
+  const { db, path } =
+    options.db !== undefined
+      ? { db: options.db, path: options.dbPath ?? join(tempDir(), 'kleio.db') }
+      : openDb();
   const client = options.client ?? createFakeModel({ textChunks: ['first reply'] });
   const events: CoreEvent[] = [];
   const service = createAgentService({
@@ -102,10 +107,15 @@ function toggleColumn(db: Database, chatId = 'chat-1'): Array<number | null> {
   const rows = db
     .prepare(`SELECT markdown_toggle FROM messages WHERE chat_id = ? ORDER BY seq`)
     .all(chatId);
-  return rows.map((row) => (typeof row['markdown_toggle'] === 'number' ? row['markdown_toggle'] : null));
+  return rows.map((row) =>
+    typeof row['markdown_toggle'] === 'number' ? row['markdown_toggle'] : null,
+  );
 }
 
-function asState(result: CommandResult): { history: unknown[]; markdownToggles?: Record<string, boolean> } {
+function asState(result: CommandResult): {
+  history: unknown[];
+  markdownToggles?: Record<string, boolean>;
+} {
   if (!result.ok || !('history' in result)) {
     throw new Error(`expected a state result, got ${JSON.stringify(result)}`);
   }
@@ -115,8 +125,20 @@ function asState(result: CommandResult): { history: unknown[]; markdownToggles?:
 describe('markdown toggle (stage 3b fix pass item 3)', () => {
   it('the command writes the markdown_toggle column (the stored truth)', async () => {
     const { service, db } = harness({});
-    await connect({ service, client: createFakeModel({ textChunks: ['first reply'] }), events: [], db, dbPath: '' });
-    await runOneTurn({ service, client: createFakeModel({ textChunks: ['first reply'] }), events: [], db, dbPath: '' });
+    await connect({
+      service,
+      client: createFakeModel({ textChunks: ['first reply'] }),
+      events: [],
+      db,
+      dbPath: '',
+    });
+    await runOneTurn({
+      service,
+      client: createFakeModel({ textChunks: ['first reply'] }),
+      events: [],
+      db,
+      dbPath: '',
+    });
 
     // Position 2 is the assistant reply. Set its toggle to raw.
     const setResult = await service.handle({
@@ -136,7 +158,12 @@ describe('markdown toggle (stage 3b fix pass item 3)', () => {
     const first = harness({ db, dbPath: path });
     await connect(first);
     await runOneTurn(first);
-    await first.service.handle({ ...base, type: 'set-markdown-toggle', messageId: '2', showRaw: true });
+    await first.service.handle({
+      ...base,
+      type: 'set-markdown-toggle',
+      messageId: '2',
+      showRaw: true,
+    });
 
     // A FRESH service on the SAME database (the "restart").
     const second = harness({ db, dbPath: path });
@@ -150,7 +177,12 @@ describe('markdown toggle (stage 3b fix pass item 3)', () => {
     const service = harness({ db, dbPath: path });
     await connect(service);
     await runOneTurn(service);
-    await service.service.handle({ ...base, type: 'set-markdown-toggle', messageId: '2', showRaw: true });
+    await service.service.handle({
+      ...base,
+      type: 'set-markdown-toggle',
+      messageId: '2',
+      showRaw: true,
+    });
 
     // Make a backup (with a checkpoint so the copy is complete) and read the
     // column from the BACKUP file.
@@ -163,8 +195,20 @@ describe('markdown toggle (stage 3b fix pass item 3)', () => {
 
   it('the toggles ride the get-state result, keyed by position', async () => {
     const { service, db } = harness({});
-    await connect({ service, client: createFakeModel({ textChunks: ['first reply'] }), events: [], db, dbPath: '' });
-    await runOneTurn({ service, client: createFakeModel({ textChunks: ['first reply'] }), events: [], db, dbPath: '' });
+    await connect({
+      service,
+      client: createFakeModel({ textChunks: ['first reply'] }),
+      events: [],
+      db,
+      dbPath: '',
+    });
+    await runOneTurn({
+      service,
+      client: createFakeModel({ textChunks: ['first reply'] }),
+      events: [],
+      db,
+      dbPath: '',
+    });
     await service.handle({ ...base, type: 'set-markdown-toggle', messageId: '2', showRaw: false });
 
     const state = asState(await service.handle({ ...base, type: 'get-state' }));
@@ -180,7 +224,12 @@ describe('markdown toggle (stage 3b fix pass item 3)', () => {
       agentId: 'main',
       // NO database option.
     });
-    const result = await service.handle({ ...base, type: 'set-markdown-toggle', messageId: '1', showRaw: true });
+    const result = await service.handle({
+      ...base,
+      type: 'set-markdown-toggle',
+      messageId: '1',
+      showRaw: true,
+    });
     expect(result.ok).toBe(false);
     if (!result.ok) {
       expect(result.code).toBe('bad-request');

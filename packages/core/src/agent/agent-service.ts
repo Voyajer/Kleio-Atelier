@@ -55,7 +55,11 @@ import {
   type DevToolsEnv,
 } from './dev-approval-scenario.js';
 import { createGuidance, type Guidance } from './guidance.js';
-import { createInMemoryHistory, type History, type HistoryAppendMeta } from '../history/in-memory-history.js';
+import {
+  createInMemoryHistory,
+  type History,
+  type HistoryAppendMeta,
+} from '../history/in-memory-history.js';
 import { dispatchSlashCommand, type SlashCommandResult } from './slash-commands.js';
 import {
   cleanupSwipeCandidates,
@@ -2519,9 +2523,7 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
    * "regenerate from here" flow (decision 042: "Tool turns: a turn that ran
    * tool calls does not swipe").
    */
-  const handleSwipeRegenerate = async (
-    command: SwipeRegenerateCommand,
-  ): Promise<CommandResult> => {
+  const handleSwipeRegenerate = async (command: SwipeRegenerateCommand): Promise<CommandResult> => {
     if (options.database === undefined) return noDatabaseResult();
     const position = positionFromMessageId(command.messageId);
     if (position === undefined) {
@@ -2530,9 +2532,7 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     const db = options.database;
     // The addressed row must be the last assistant reply of a no-tools turn.
     const last = db
-      .prepare(
-        `SELECT id, role FROM messages WHERE chat_id = ? ORDER BY seq DESC LIMIT 1`,
-      )
+      .prepare(`SELECT id, role FROM messages WHERE chat_id = ? ORDER BY seq DESC LIMIT 1`)
       .get(command.chatId);
     if (last === undefined || last.role !== 'assistant') {
       return { ok: false, code: 'bad-request', message: 'Only the latest reply can be swiped' };
@@ -2648,9 +2648,10 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       .get(command.chatId, lastId);
     const newRowId = newRow?.id;
     if (typeof newRowId === 'string') {
-      db.prepare(
-        `UPDATE messages SET is_active = 0 WHERE parent_id = ? AND chat_id = ?`,
-      ).run(groupId, command.chatId);
+      db.prepare(`UPDATE messages SET is_active = 0 WHERE parent_id = ? AND chat_id = ?`).run(
+        groupId,
+        command.chatId,
+      );
       db.prepare(`UPDATE messages SET parent_id = ?, is_active = 1 WHERE id = ?`).run(
         groupId,
         newRowId,
@@ -2692,10 +2693,12 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
   };
 
   /** Resolve a 1-based position to a row id for the swipe handlers. */
-  const rowIdAtPositionFor = (db: Database, chatId: string, position: number): string | undefined => {
-    const rows = db
-      .prepare(`SELECT id FROM messages WHERE chat_id = ? ORDER BY seq`)
-      .all(chatId);
+  const rowIdAtPositionFor = (
+    db: Database,
+    chatId: string,
+    position: number,
+  ): string | undefined => {
+    const rows = db.prepare(`SELECT id FROM messages WHERE chat_id = ? ORDER BY seq`).all(chatId);
     const row = rows[position - 1];
     const id = row?.id;
     return typeof id === 'string' ? id : undefined;

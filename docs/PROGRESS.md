@@ -12,11 +12,18 @@ addressed edit/delete/regenerate/branch over the DB history (decision 039), main
 and a 9-check real-window harness — all 9 checks PASS against the built app, with two integration
 bugs found and fixed along the way.
 
-**Stage 3B Fix Pass** is COMPLETE as of 2026-12-24 (commits `cd44f3d` → `f791519`; report
+**Stage 3B Fix Pass** is COMPLETE as of 2026-12-25 (commits `cd44f3d` → `7fc77fb`; report
 `docs/STAGE-3B-FIX-REPORT.md`): slash replies as local notes (never sent to model), swipe candidates
-storage for assistant replies (decision 042), markdown/raw toggle persisted in database, and
-comprehensive testing (1695 tests passing). The fix pass implements the core/data layer for these
-features; UI integration for swipes and markdown toggle is a separate concern.
+for assistant replies END-TO-END (decision 042 — storage, protocol commands, the `‹ n/m ›` swipe UI
+with wrapping arrows and per-reply regenerate, cleanup on the next message, tool-turn refusal,
+8 stored-row e2e tests + 7 store unit tests + 10 UI tests), markdown/raw toggle persisted in the
+database WHOLE-STACK (`set-markdown-toggle` command, `markdownToggles` on get-state/open-chat keyed
+by position, the UI reads the store — localStorage removed; 5 real-DB tests prove the column write,
+restart read-back and backup carry), and the real-window verification script
+`apps/desktop/scripts/verify-3b-fix-window.mjs` (3 checks, decision 019 pattern; written and
+lint-clean, execution pending a built app + display). 1716 tests passing, `pnpm check` clean.
+The completion pass commits: `11b68fc` (swipe core+protocol+e2e), `7b297d1` (swipe UI),
+`3e7a725` (markdown toggle whole stack), `7fc77fb` (verification script) + this docs commit.
 
 Parts 3c and 3d of stage 3 are NOT started. Keep this file
 updated after every working step so work can resume after a context condense. Rule reminder: read

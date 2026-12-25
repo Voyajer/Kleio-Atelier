@@ -94,7 +94,9 @@ function readUsage(usage: WireUsage | undefined): WireUsage | undefined {
  * absent or empty field means no message has a preference — the honest
  * default (rendered as markdown).
  */
-function normalizeMarkdownToggles(result: { markdownToggles?: Record<string, boolean> }): Record<number, boolean> {
+function normalizeMarkdownToggles(result: {
+  markdownToggles?: Record<string, boolean>;
+}): Record<number, boolean> {
   const wire = result.markdownToggles;
   if (wire === undefined) return {};
   const out: Record<number, boolean> = {};

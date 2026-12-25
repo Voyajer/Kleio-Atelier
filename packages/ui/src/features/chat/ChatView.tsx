@@ -405,8 +405,7 @@ function SwipeArrows({
   if (total <= 1) return null;
   const previous =
     activeIndex > 0 ? group.candidates[activeIndex - 1] : group.candidates[total - 1];
-  const next =
-    activeIndex < total - 1 ? group.candidates[activeIndex + 1] : group.candidates[0];
+  const next = activeIndex < total - 1 ? group.candidates[activeIndex + 1] : group.candidates[0];
   return (
     <div className="swipe-arrows" data-testid={`swipe-arrows-${position}`}>
       <button
@@ -785,7 +784,9 @@ export function ChatView({
                   message's stored position renders the `‹ n/m ›` arrows. */}
               {(() => {
                 const position = positionOfMessage(state.transcript, index);
-                const group = state.swipeGroups.find((candidate) => candidate.position === position);
+                const group = state.swipeGroups.find(
+                  (candidate) => candidate.position === position,
+                );
                 if (group === undefined) return null;
                 return (
                   <SwipeArrows

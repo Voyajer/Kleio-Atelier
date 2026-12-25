@@ -87,9 +87,7 @@ class FakeStoreDatabase implements Database {
     }
 
     if (
-      normalised.startsWith(
-        'UPDATE messages SET is_active = 0 WHERE parent_id = ? AND chat_id = ?',
-      )
+      normalised.startsWith('UPDATE messages SET is_active = 0 WHERE parent_id = ? AND chat_id = ?')
     ) {
       return {
         run: (...params: SqlValue[]) => {
@@ -145,11 +143,7 @@ class FakeStoreDatabase implements Database {
       };
     }
 
-    if (
-      normalised.startsWith(
-        'UPDATE messages SET is_active = 1 WHERE id = ? AND chat_id = ?',
-      )
-    ) {
+    if (normalised.startsWith('UPDATE messages SET is_active = 1 WHERE id = ? AND chat_id = ?')) {
       return {
         run: (...params: SqlValue[]) => {
           const [id, chatId] = params;
@@ -181,7 +175,9 @@ class FakeStoreDatabase implements Database {
       };
     }
 
-    if (normalised.startsWith('DELETE FROM messages WHERE parent_id IS NOT NULL AND is_active = 0')) {
+    if (
+      normalised.startsWith('DELETE FROM messages WHERE parent_id IS NOT NULL AND is_active = 0')
+    ) {
       return {
         run: (...params: SqlValue[]) => {
           const [chatId] = params;

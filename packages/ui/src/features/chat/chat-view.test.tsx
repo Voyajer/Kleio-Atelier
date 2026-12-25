@@ -2711,76 +2711,76 @@ describe('ChatView swipe arrows (stage 3b fix pass, decision 042)', () => {
     expect(screen.queryByTestId(/swipe-arrows-/)).toBeNull();
     unsubscribe();
   });
-it('the next arrow sends swipe-switch with the group and target ids', async () => {
-  const { store, sent } = storeWithSwipes({
-    history: [
-      { role: 'user', content: 'hi' },
-      { role: 'assistant', content: 'second reply' },
-    ],
-    swipeGroups: [GROUP],
-  });
-  await store.load();
-  const { unsubscribe } = renderChat(store, {
-    onSwipeSwitch: (groupId, targetId) => void store.swipeSwitch(groupId, targetId),
-  });
-
-  fireEvent.click(screen.getByTestId('swipe-next-2'));
-  await waitFor(() => {
-    const switchCommand = sent.find((command) => command.type === 'swipe-switch');
-    expect(switchCommand).toMatchObject({
-      type: 'swipe-switch',
-      groupId: 'group-1',
-      targetId: 'candidate-1',
+  it('the next arrow sends swipe-switch with the group and target ids', async () => {
+    const { store, sent } = storeWithSwipes({
+      history: [
+        { role: 'user', content: 'hi' },
+        { role: 'assistant', content: 'second reply' },
+      ],
+      swipeGroups: [GROUP],
     });
-  });
-  unsubscribe();
-});
-
-it('the previous arrow wraps to the last candidate', async () => {
-  const { store, sent } = storeWithSwipes({
-    history: [
-      { role: 'user', content: 'hi' },
-      { role: 'assistant', content: 'second reply' },
-    ],
-    swipeGroups: [GROUP],
-  });
-  await store.load();
-  const { unsubscribe } = renderChat(store, {
-    onSwipeSwitch: (groupId, targetId) => void store.swipeSwitch(groupId, targetId),
-  });
-
-  fireEvent.click(screen.getByTestId('swipe-prev-2'));
-  await waitFor(() => {
-    const switchCommand = sent.find((command) => command.type === 'swipe-switch');
-    expect(switchCommand).toMatchObject({
-      type: 'swipe-switch',
-      groupId: 'group-1',
-      targetId: 'candidate-1',
+    await store.load();
+    const { unsubscribe } = renderChat(store, {
+      onSwipeSwitch: (groupId, targetId) => void store.swipeSwitch(groupId, targetId),
     });
-  });
-  unsubscribe();
-});
 
-it('the Regenerate button sends swipe-regenerate with the reply position', async () => {
-  const { store, sent } = storeWithSwipes({
-    history: [
-      { role: 'user', content: 'hi' },
-      { role: 'assistant', content: 'second reply' },
-    ],
-    swipeGroups: [GROUP],
-  });
-  await store.load();
-  const { unsubscribe } = renderChat(store, {
-    onSwipeRegenerate: (position) => void store.swipeRegenerate(position),
+    fireEvent.click(screen.getByTestId('swipe-next-2'));
+    await waitFor(() => {
+      const switchCommand = sent.find((command) => command.type === 'swipe-switch');
+      expect(switchCommand).toMatchObject({
+        type: 'swipe-switch',
+        groupId: 'group-1',
+        targetId: 'candidate-1',
+      });
+    });
+    unsubscribe();
   });
 
-  fireEvent.click(screen.getByTestId('swipe-regenerate-2'));
-  await waitFor(() => {
-    const regenerateCommand = sent.find((command) => command.type === 'swipe-regenerate');
-    expect(regenerateCommand).toMatchObject({ type: 'swipe-regenerate', messageId: '2' });
+  it('the previous arrow wraps to the last candidate', async () => {
+    const { store, sent } = storeWithSwipes({
+      history: [
+        { role: 'user', content: 'hi' },
+        { role: 'assistant', content: 'second reply' },
+      ],
+      swipeGroups: [GROUP],
+    });
+    await store.load();
+    const { unsubscribe } = renderChat(store, {
+      onSwipeSwitch: (groupId, targetId) => void store.swipeSwitch(groupId, targetId),
+    });
+
+    fireEvent.click(screen.getByTestId('swipe-prev-2'));
+    await waitFor(() => {
+      const switchCommand = sent.find((command) => command.type === 'swipe-switch');
+      expect(switchCommand).toMatchObject({
+        type: 'swipe-switch',
+        groupId: 'group-1',
+        targetId: 'candidate-1',
+      });
+    });
+    unsubscribe();
   });
-  unsubscribe();
-});
+
+  it('the Regenerate button sends swipe-regenerate with the reply position', async () => {
+    const { store, sent } = storeWithSwipes({
+      history: [
+        { role: 'user', content: 'hi' },
+        { role: 'assistant', content: 'second reply' },
+      ],
+      swipeGroups: [GROUP],
+    });
+    await store.load();
+    const { unsubscribe } = renderChat(store, {
+      onSwipeRegenerate: (position) => void store.swipeRegenerate(position),
+    });
+
+    fireEvent.click(screen.getByTestId('swipe-regenerate-2'));
+    await waitFor(() => {
+      const regenerateCommand = sent.find((command) => command.type === 'swipe-regenerate');
+      expect(regenerateCommand).toMatchObject({ type: 'swipe-regenerate', messageId: '2' });
+    });
+    unsubscribe();
+  });
 
   it('a single-candidate group shows NO arrows (nothing to switch to)', async () => {
     const { store } = storeWithSwipes({

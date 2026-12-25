@@ -132,7 +132,8 @@ function storedRows(db: Database, chatId = 'chat-1'): StoredRow[] {
     id: String(row['id']),
     role: String(row['role']),
     seq: typeof row['seq'] === 'number' ? row['seq'] : 0,
-    parentId: row['parent_id'] === null || row['parent_id'] === undefined ? null : String(row['parent_id']),
+    parentId:
+      row['parent_id'] === null || row['parent_id'] === undefined ? null : String(row['parent_id']),
     isActive: typeof row['is_active'] === 'number' ? row['is_active'] : null,
     partsJson: String(row['parts_json']),
   }));
@@ -392,10 +393,11 @@ describe('swipe candidates end-to-end (decision 042, stage 3b fix pass)', () => 
       messageId: String(lastAssistantPosition(db)),
     });
 
-    const state = asState(
-      await service.handle({ ...base, type: 'get-state' }),
+    const state = asState(await service.handle({ ...base, type: 'get-state' }));
+    const markdown = formatChatExport(
+      state.history as Parameters<typeof formatChatExport>[0],
+      'markdown',
     );
-    const markdown = formatChatExport(state.history as Parameters<typeof formatChatExport>[0], 'markdown');
     expect(markdown).toContain('second reply');
     expect(markdown).not.toContain('first reply');
     const json = formatChatExport(state.history as Parameters<typeof formatChatExport>[0], 'json');

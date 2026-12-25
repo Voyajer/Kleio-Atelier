@@ -1,10 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import {
-  getAllMarkdownToggles,
-  getMarkdownToggle,
-  setMarkdownToggle,
-} from './chat-history.js';
+import { getAllMarkdownToggles, getMarkdownToggle, setMarkdownToggle } from './chat-history.js';
 import type { Database, SqlStatement, SqlValue } from './database.js';
 
 /**
@@ -39,7 +35,9 @@ class FakeStoreDatabase implements Database {
     const normalised = sql.trim().replace(/\s+/g, ' ');
     this.statements.push(normalised);
 
-    if (normalised.startsWith('SELECT markdown_toggle FROM messages WHERE id = ? AND chat_id = ?')) {
+    if (
+      normalised.startsWith('SELECT markdown_toggle FROM messages WHERE id = ? AND chat_id = ?')
+    ) {
       return {
         run: () => ({ changes: 0, lastInsertRowid: 0 }),
         get: (...params: SqlValue[]) => {
@@ -53,7 +51,9 @@ class FakeStoreDatabase implements Database {
       };
     }
 
-    if (normalised.startsWith('UPDATE messages SET markdown_toggle = ? WHERE id = ? AND chat_id = ?')) {
+    if (
+      normalised.startsWith('UPDATE messages SET markdown_toggle = ? WHERE id = ? AND chat_id = ?')
+    ) {
       return {
         run: (...params: SqlValue[]) => {
           const [toggle, id, chatId] = params;
@@ -71,7 +71,11 @@ class FakeStoreDatabase implements Database {
       };
     }
 
-    if (normalised.startsWith('SELECT id, markdown_toggle FROM messages WHERE chat_id = ? AND markdown_toggle IS NOT NULL')) {
+    if (
+      normalised.startsWith(
+        'SELECT id, markdown_toggle FROM messages WHERE chat_id = ? AND markdown_toggle IS NOT NULL',
+      )
+    ) {
       return {
         run: () => ({ changes: 0, lastInsertRowid: 0 }),
         get: () => undefined,
