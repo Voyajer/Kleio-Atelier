@@ -3000,6 +3000,153 @@ describe('ChatStore chat management (stage 3a item 5, decision 034)', () => {
     expect(sendCommand?.chatId).toBe('chat-9');
   });
 
+  /**
+   * Stage 3b fix pass item 5 (carried-over gap): `openChat` must HYDRATE the
+   * transcript from the core's stored history, not leave the old chat's
+   * transcript on screen. The tests below prove the store's side of that
+   * contract; the end-to-end proof (real core over a temp database) is in
+   * `apps/desktop/src/core-host/new-chat-draft.test.ts`.
+   */
+  it('openChat HYDRATES the transcript from the stored history (carried-over gap)', async () => {
+    const listeners = new Set<(event: CoreEvent) => void>();
+    const commandsSent: Command[] = [];
+    const connection = {
+      ready: true,
+      send: async (command: Command): Promise<CommandResult> => {
+        commandsSent.push(command);
+        if (command.type === 'open-chat') {
+          return {
+            ok: true,
+            chatId: command.chatId,
+            history: [
+              { rowId: 'row-1', role: 'user', content: 'the stored question' },
+              { rowId: 'row-2', role: 'assistant', content: 'the stored reply' },
+            ],
+            running: false,
+            config: {
+              provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://x/v1' },
+              model: 'm',
+            },
+            state: { reachable: true, models: ['m'] },
+          };
+        }
+        return { ok: true };
+      },
+      onEvent: (listener: (event: CoreEvent) => void): (() => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, { agentId: 'main', chatId: 'chat-1' });
+    store.attach();
+
+    await store.openChat('chat-9');
+
+    const state = store.getState();
+    // The transcript was rebuilt from the history: the old chat's content is
+    // GONE, the opened chat's content is there.
+    expect(state.transcript.length).toBe(2);
+    expect(state.messages.length).toBe(2);
+    expect(state.messages[0]?.role).toBe('user');
+    expect(state.messages[0]?.content).toBe('the stored question');
+    expect(state.messages[1]?.role).toBe('assistant');
+    expect(state.messages[1]?.content).toBe('the stored reply');
+    // Decision 043: the stored row ids ride along, so the view can address them.
+    expect(state.messages[0]?.rowId).toBe('row-1');
+    expect(state.messages[1]?.rowId).toBe('row-2');
+  });
+
+  it('openChat hydrates a stored local_note into a message (carried-over gap)', async () => {
+    const listeners = new Set<(event: CoreEvent) => void>();
+    const connection = {
+      ready: true,
+      send: async (command: Command): Promise<CommandResult> => {
+        if (command.type === 'open-chat') {
+          return {
+            ok: true,
+            chatId: command.chatId,
+            history: [
+              { rowId: 'row-1', role: 'user', content: 'a question' },
+              { rowId: 'row-2', role: 'assistant', content: 'a reply' },
+              { rowId: 'row-3', role: 'local_note', content: 'Available commands: /help' },
+            ],
+            running: false,
+            config: {
+              provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://x/v1' },
+              model: 'm',
+            },
+            state: { reachable: true, models: ['m'] },
+          };
+        }
+        return { ok: true };
+      },
+      onEvent: (listener: (event: CoreEvent) => void): (() => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, { agentId: 'main', chatId: 'chat-1' });
+    store.attach();
+
+    await store.openChat('chat-9');
+
+    const state = store.getState();
+    // The local_note is hydrated as a MESSAGE with role `local_note` (matching
+    // the live `message-completed` path), NOT dropped and NOT a note entry.
+    expect(state.messages.length).toBe(3);
+    const noteMessage = state.messages.find((m) => m.role === 'local_note');
+    expect(noteMessage).toBeDefined();
+    expect(noteMessage?.content).toBe('Available commands: /help');
+    expect(noteMessage?.rowId).toBe('row-3');
+    // And it is in the transcript too.
+    const noteInTranscript = state.transcript.find(
+      (entry) => entry.kind === 'message' && entry.message.role === 'local_note',
+    );
+    expect(noteInTranscript).toBeDefined();
+  });
+
+  it('openChat CLEARS the draft marker (the visible chat is a stored one again)', async () => {
+    const listeners = new Set<(event: CoreEvent) => void>();
+    const connection = {
+      ready: true,
+      send: async (command: Command): Promise<CommandResult> => {
+        if (command.type === 'open-chat') {
+          return {
+            ok: true,
+            chatId: command.chatId,
+            history: [],
+            running: false,
+            config: {
+              provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://x/v1' },
+              model: 'm',
+            },
+            state: { reachable: true, models: ['m'] },
+          };
+        }
+        return { ok: true };
+      },
+      onEvent: (listener: (event: CoreEvent) => void): (() => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, { agentId: 'main', chatId: 'chat-1' });
+    store.attach();
+
+    // Set a draft, then open a stored chat — the marker must clear.
+    store.setDraftChat('chat-draft');
+    expect(store.getState().draftChatId).toBe('chat-draft');
+
+    await store.openChat('chat-9');
+    expect(store.getState().draftChatId).toBeUndefined();
+  });
+
   it('renameChat sends rename-chat with the title and the target chatId', async () => {
     const { store, commandsSent } = setup();
     await store.renameChat('chat-3', 'My typed title');

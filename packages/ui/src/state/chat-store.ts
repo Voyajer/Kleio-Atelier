@@ -541,6 +541,21 @@ export interface ChatStoreState {
    * a preference — the honest default (rendered as markdown).
    */
   markdownToggles: Record<string, boolean>;
+  /**
+   * Stage 3b fix pass (item 5): the id of the DRAFT chat — a chat the user
+   * created with "+ New" that has stored NOTHING yet (decision 034(b):
+   * creation writes no row; the row appears through `ensureChat` on the first
+   * append). `undefined` when the visible chat is a stored one.
+   *
+   * It exists so the UI can give the empty chat a VISIBLE identity (a
+   * highlighted draft row in the panel and an empty-state affordance in the
+   * view): without it "+ New" looked like it did nothing, which is exactly the
+   * bug report. It is UI state only — it never creates a row, never survives a
+   * restart, and is dropped when the user switches away without sending
+   * anything (an abandoned draft vanishes; there is nothing to vanish from the
+   * database because nothing was ever written there).
+   */
+  draftChatId: string | undefined;
 }
 
 /**
@@ -585,6 +600,9 @@ export class ChatStore {
     swipeGroups: [],
     // Stage 3b fix pass: no markdown toggles set yet (the honest default).
     markdownToggles: {},
+    // Stage 3b fix pass (item 5): no draft chat yet — the visible chat is a
+    // stored one until "+ New" allocates an id.
+    draftChatId: undefined,
   };
 
   private readonly listeners = new Set<(state: ChatStoreState) => void>();
@@ -1118,6 +1136,22 @@ export class ChatStore {
     const incomplete = new Set(incompleteIndices);
 
     history.forEach((message, index) => {
+      // Stage 3b fix item 5 (decision 034): a stored `local_note` (a slash-command reply like `/help`)
+      // becomes a UiMessage with role `local_note`, matching how the live path handles it in
+      // `finishMessage` (the message-completed handler appends it to the messages list).
+      if (message.role === 'local_note') {
+        const message_: UiMessage = {
+          id: this.newId('local-note'),
+          ...(message.rowId !== undefined ? { rowId: message.rowId } : {}),
+          role: 'local_note',
+          content: message.content,
+          reasoning: '',
+          streaming: false,
+        };
+        messages.push(message_);
+        transcript.push({ kind: 'message', message: message_ });
+        return;
+      }
       if (message.role === 'user') {
         if (message.content.startsWith(NOTE_MARKER_LINE)) {
           // An approval note: a note entry in the transcript, never a user
@@ -2292,9 +2326,22 @@ export class ChatStore {
 
   /**
    * Create a chat lazily: the core allocates an id and writes NOTHING (no
-   * empty chats saved — the row appears on the first stored write). The
-   * returned id is the chat's identity; the panel adds it to the list when
-   * the first `chats-changed` event arrives (or on the next `loadChats`).
+   * empty chats saved — the row appears on the first stored write, decision
+   * 034(b)). The returned id is the chat's identity; the panel adds it to the
+   * list when the first `chats-changed` event arrives (or on the next
+   * `loadChats`).
+   *
+   * Stage 3b fix pass (item 5): creating a chat also SWITCHES THE VIEW to it —
+   * the store's anchor moves, the visible transcript/approvals/notices/tool
+   * lines/swipe groups/toggles/notice are CLEARED (a brand-new chat has none
+   * of them, and leaving the old chat's on screen is exactly the bug report:
+   * "'+ New' appears to do nothing"), and the chat is marked as a DRAFT so the
+   * panel can render a highlighted row for it.
+   *
+   * What it does NOT do: touch a running turn. A turn in flight belongs to its
+   * own chat and keeps running (the core owns the turn, not this store); its
+   * events are routed by the chat's own sink and land in that chat when it is
+   * opened again.
    */
   async createChat(newChatId: string, parentId?: string, title?: string): Promise<CommandResult> {
     const result = await this.connection.send({
@@ -2316,17 +2363,62 @@ export class ChatStore {
     // chat never receives a message (the row stays lazy and never appears).
     if (result.ok && 'chatId' in result && typeof result.chatId === 'string') {
       this.chatId = result.chatId;
+      // Item 5: the view follows the anchor. A new chat shows an EMPTY
+      // transcript, no approvals, no notices and no tabs of the old chat —
+      // the honest state of a chat that has never run a turn.
+      this.clearVisibleChat();
+      this.set({ draftChatId: result.chatId });
     }
     return result;
   }
 
   /**
+   * Stage 3b fix pass (item 5): the per-chat fields that belong to the
+   * PREVIOUS chat and must not be shown for a chat that has none. Extracted
+   * from `createChat` so the list of "what leaves the view on a switch" lives
+   * in exactly one place — the same fields `hydrateFromHistory` replaces.
+   *
+   * `running` is deliberately NOT cleared here: a turn in another chat keeps
+   * running and this chat's own state must not claim it is busy. The store's
+   * `running` describes the anchored chat, and a brand-new chat is idle.
+   */
+  private clearVisibleChat(): void {
+    this.set({
+      messages: [],
+      toolCalls: [],
+      transcript: [],
+      pendingApprovals: [],
+      terminals: [],
+      activeTerminalId: undefined,
+      workingFolder: undefined,
+      recoveryNotice: undefined,
+      swipeGroups: [],
+      markdownToggles: {},
+      lastUsage: undefined,
+      running: false,
+      status: 'idle',
+      error: undefined,
+    });
+  }
+
+  /**
    * Open a chat: load its history (the get-state shape), record it as the
-   * last-open chat, and clear its unread badge. The base `chatId` IS the
-   * chat to open (the protocol's one id per command). The store's own
-   * transcript is NOT swapped here — the caller (the panel) decides when to
-   * switch the visible chat; this only records the open and returns the
-   * loaded state.
+   * last-open chat, clear its unread badge, AND put that chat's transcript in
+   * the store.
+   *
+   * Amendment (stage 3b fix pass item 5 / the carried-over UI gap, recorded in
+   * docs/decisions/034-chat-management.md): the original decision said the
+   * store does NOT swap the transcript here because "the caller decides when
+   * to switch the visible chat". That left a real defect — `App.openChat`
+   * never called `load()` after switching, so the RENDERED transcript stayed
+   * on the OLD chat and a chat switch looked like it did nothing. The user's
+   * item 5 requires the old chat's view to leave and come back intact, so the
+   * swap now happens HERE, where the loaded state already is: the result of
+   * `open-chat` IS the get-state shape for the chat being opened, so
+   * hydrating from it is the same path `load()` takes.
+   *
+   * The caller still owns WHICH chat is visible (`App.activeChatId`); what it
+   * no longer has to do is re-read the state afterwards.
    */
   async openChat(chatId: string): Promise<CommandResult> {
     const result = await this.connection.send({
@@ -2344,7 +2436,55 @@ export class ChatStore {
     // message, stop, approval answer and terminal command would still go to
     // the OLD chat (the same bug createChat had, the same fix).
     this.chatId = chatId;
+    // Item 5: opening a chat also clears the draft marker — the chat being
+    // opened is a stored one (or at least not the draft the user abandoned).
+    // This is what makes an abandoned draft VANISH from the UI: no phantom
+    // empty chat is left selected, and there is no row to clean up because
+    // nothing was ever written.
+    this.set({ draftChatId: undefined });
+    // The carried-over gap: the opened chat's transcript REPLACES the visible
+    // one, exactly as `load()` does for the anchored chat. An empty history
+    // (a chat that never ran a turn) hydrates to an EMPTY transcript — the
+    // honest "nothing yet" state, which is also what "+ New" shows.
+    if ('history' in result) {
+      this.hydrateFromHistory(result.history, 'incomplete' in result ? result.incomplete : []);
+      this.set({
+        running: result.running,
+        config: result.config,
+        connectionState: result.state,
+        models: result.state.models,
+        ...(result.state.reachable ? { probeStatus: 'reachable' as const } : {}),
+        recoveryNotice: 'recovery' in result ? result.recovery : undefined,
+        ...('workingFolder' in result ? { workingFolder: result.workingFolder } : {}),
+        swipeGroups: 'swipeGroups' in result ? result.swipeGroups : [],
+        markdownToggles: normalizeMarkdownToggles(result),
+      });
+    }
     return result;
+  }
+
+  /**
+   * The id of the chat the store is anchored to. Exposed read-only so the UI
+   * can tell "the visible chat IS this one" without inventing a second source
+   * of truth (App owns the visible chat; this is the store's anchor).
+   */
+  get activeChatId(): string {
+    return this.chatId;
+  }
+
+  /**
+   * Stage 3b fix pass (item 5): mark the DRAFT chat — the not-yet-stored chat
+   * "+ New" switched to. `undefined` clears the marker (the user opened a
+   * stored chat, or the draft got its first message and is no longer a draft).
+   *
+   * This is UI state only. It writes NOTHING: no `chats` row, no `messages`
+   * row (decision 034(b) — creation writes nothing, the row appears through
+   * `ensureChat` on the first append), and it is not persisted, so a restart
+   * never sees it.
+   */
+  setDraftChat(chatId: string | undefined): void {
+    if (this.state.draftChatId === chatId) return;
+    this.set({ draftChatId: chatId });
   }
 
   /** Rename a chat in place. A typed title is never overwritten (item 6). */

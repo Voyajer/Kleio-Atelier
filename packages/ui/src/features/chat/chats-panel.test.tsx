@@ -73,6 +73,7 @@ function renderPanel(
     searchResults: handlers.searchResults ?? [],
     swipeGroups: [],
     markdownToggles: {},
+    draftChatId: undefined,
   };
   const view = render(
     <ChatsPanel

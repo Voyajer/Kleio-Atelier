@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 
 import type { SwipeGroup } from '@kleio/protocol';
 
@@ -81,6 +81,22 @@ export interface ChatViewProps {
    * message's STORED row id.
    */
   onSetMarkdownToggle?: (rowId: string, showRaw: boolean) => void;
+  /**
+   * Stage 3b fix pass (item 5): the id of the DRAFT chat the view is showing,
+   * when it is one (a chat "+ New" created that has stored nothing yet). The
+   * view renders a visible empty-state affordance for it and focuses the
+   * composer, so the switch is SEEABLE — the bug report was that "+ New"
+   * appeared to do nothing. Absent for a stored chat.
+   */
+  draftChatId?: string;
+  /**
+   * Stage 3b fix pass (item 5): focus the composer. Bumped by the caller
+   * (App) every time the visible chat becomes a draft, so the focus lands even
+   * when the composer element itself did not change identity — a `key` on the
+   * textarea would be the alternative, but a counter keeps the draft text and
+   * the scroll position of a stored chat untouched.
+   */
+  focusComposerNonce?: number;
 }
 
 /**
@@ -632,6 +648,8 @@ function ErrorBanner({
 
 export function ChatView({
   state,
+  draftChatId,
+  focusComposerNonce = 0,
   onSend,
   onRetry,
   onStop,
@@ -653,6 +671,11 @@ export function ChatView({
   onSetMarkdownToggle,
 }: ChatViewProps): React.ReactNode {
   const [draft, setDraft] = useState('');
+  // Stage 3b fix pass (item 5): the composer element, so "+ New" can put the
+  // caret in it. A ref (not `autoFocus`) is deliberate: `autoFocus` fires on
+  // MOUNT only, and the composer is already mounted when the user clicks
+  // "+ New" — the focus has to be an explicit effect on the switch.
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const bannerRef = useRef<HTMLDivElement | null>(null);
   const lastCount = useRef(0);
@@ -765,6 +788,17 @@ export function ChatView({
     setSlashIndex(0);
   }, [draft]);
 
+  // Stage 3b fix pass (item 5): "+ New" focuses the composer. The effect runs
+  // on the nonce the caller bumps for every switch TO a draft chat, so the
+  // caret lands in the input even though the element was already mounted. It
+  // is a deliberate focus (the user asked for a new chat), never a steal: no
+  // other path bumps the nonce, so a stored chat's composer is left alone
+  // (decision 029(c) — no focus stealing).
+  useLayoutEffect(() => {
+    if (draftChatId === undefined) return;
+    composerRef.current?.focus();
+  }, [draftChatId, focusComposerNonce]);
+
   const submit = (): void => {
     const text = draft.trim();
     if (text.length === 0 || state.running) return;
@@ -861,10 +895,27 @@ export function ChatView({
           calls of each step, interleaved as they happened. The store keeps one
           ordered list; the view renders it, so the transcript reads as a
           conversation instead of three separate blocks. */}
+      {/* Stage 3b fix pass (item 5): the DRAFT chat's visible identity. A
+          chat "+ New" created has stored nothing, so its transcript is empty —
+          and an empty transcript with no marker is exactly why the user
+          reported "+ New appears to do nothing". This affordance says what
+          happened: a new, unsaved chat, with the composer focused and ready.
+          It renders NOTHING for a stored chat. */}
+      {draftChatId !== undefined && (
+        <div className="draft-chat-notice" data-testid={`draft-chat-${draftChatId}`} role="status">
+          New chat — nothing is stored until you send the first message.
+        </div>
+      )}
+
       <div className="messages" ref={scrollRef} onScroll={handleScroll}>
-        {state.transcript.length === 0 && (
+        {state.transcript.length === 0 && draftChatId === undefined && (
           <p className="empty">
             No messages yet. Configure a server in Settings, then say something.
+          </p>
+        )}
+        {state.transcript.length === 0 && draftChatId !== undefined && (
+          <p className="empty empty-draft" data-testid="draft-empty-transcript">
+            This chat is empty. Type below to start it.
           </p>
         )}
         {state.transcript.map((entry, index) =>
@@ -1057,9 +1108,11 @@ export function ChatView({
           </div>
         )}
         <textarea
+          ref={composerRef}
           value={draft}
           placeholder="Message Kleio…"
           aria-label="Message"
+          data-testid="composer"
           onChange={(event) => setDraft(event.target.value)}
           onKeyDown={(event) => {
             if (slashMatches.length > 0) {

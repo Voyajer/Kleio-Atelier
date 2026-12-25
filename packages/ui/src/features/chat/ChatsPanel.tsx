@@ -137,6 +137,44 @@ export function ChatsPanel({
   const childrenOf = (chatId: string): ChatInfo[] =>
     active.filter((chat) => chat.parentId === chatId);
 
+  /**
+   * Stage 3b fix pass (item 5): the DRAFT row — the visible identity of the
+   * not-yet-stored chat "+ New" switched to. It is a real row (highlighted,
+   * with a stable testid) so the user can SEE that something changed even
+   * though the transcript is empty; the bug report was exactly that nothing
+   * appeared to change.
+   *
+   * It is rendered ONLY while `state.draftChatId` names a chat that is not in
+   * the core's list yet (decision 034(b): a created chat has no row until its
+   * first stored write). The moment the list catches up — the first message
+   * stored, the `chats-changed` event — the core's own row takes over and this
+   * one disappears, so there is never two rows for one chat.
+   */
+  const renderDraftRow = (): React.ReactNode => {
+    const draftChatId = state.draftChatId;
+    if (draftChatId === undefined) return null;
+    if (state.chats.some((chat) => chat.id === draftChatId)) return null;
+    return (
+      <div className="chats-tree-node" data-chat-id={draftChatId}>
+        <div
+          className="chat-row chat-row-draft chat-row-active"
+          data-testid={`draft-chat-row-${draftChatId}`}
+          aria-current="true"
+        >
+          <span className="chat-title chat-draft-title">New chat</span>
+          <span className="chat-badges">
+            <span
+              className="chat-badge chat-badge-draft"
+              title="Not saved yet — nothing is stored until the first message"
+            >
+              ✎
+            </span>
+          </span>
+        </div>
+      </div>
+    );
+  };
+
   const renderChatRow = (chat: ChatInfo, depth: number): React.ReactNode => {
     const children = childrenOf(chat.id);
     const isActive = chat.id === activeChatId;
@@ -419,6 +457,7 @@ export function ChatsPanel({
         </section>
       )}
       <div className="chats-list">
+        {renderDraftRow()}
         {roots.map((chat) => renderChatRow(chat, 0))}
         {roots.length === 0 && archived.length === 0 && trashed.length === 0 && (
           <p className="chats-empty">No chats yet. Create one to begin.</p>

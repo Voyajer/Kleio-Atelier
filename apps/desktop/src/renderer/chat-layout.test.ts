@@ -122,6 +122,14 @@ const CHAT_SELECTORS = [
   '.error-banner button',
   '.error-hint',
   '.status',
+  // Stage 3b fix pass (item 5): the DRAFT chat's visible identity — the notice
+  // above the transcript and the draft empty state. Both render only for a
+  // chat "+ New" created that has stored nothing yet, which is exactly the
+  // case the user reported as "appears to do nothing".
+  '.draft-chat-notice',
+  // The compound selector the draft empty state actually uses
+  // (`.empty.empty-draft`), which is how the stylesheet states it.
+  '.empty.empty-draft',
   // Stage 1.6 item 8: the last turn's token counts, in the header. It renders
   // NOTHING when the server reported no usage, so it has no empty or placeholder
   // state to style — but when it does render it must be styled like the other

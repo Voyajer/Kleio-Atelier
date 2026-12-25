@@ -75,6 +75,10 @@ export function App({ store, doctor, konsoleImport, exportChat }: AppProps): Rea
   // Stage 3a item 5 (decision 034): the chat the view shows. The store's own
   // chatId is the anchor; the panel opens other chats through the store.
   const [activeChatId, setActiveChatId] = useState<string>('chat-1');
+  // Stage 3b fix pass (item 5): bumped every time the visible chat becomes a
+  // DRAFT, so ChatView focuses its composer even though the element is
+  // already mounted (an `autoFocus` attribute would fire on mount only).
+  const [composerNonce, setComposerNonce] = useState(0);
 
   useEffect(() => {
     store.attach();
@@ -123,18 +127,45 @@ export function App({ store, doctor, konsoleImport, exportChat }: AppProps): Rea
   // Stage 3a item 5: the chats panel actions. Each one is a command through
   // the store; the list itself arrives via `chats-changed` events (full list).
   const loadChats = useCallback(() => void store.loadChats(), [store]);
+  /**
+   * Stage 3b fix pass (item 5): "+ New" — switch to a VISIBLY EMPTY chat.
+   *
+   * The core allocates the id and writes NOTHING (decision 034(b): creation
+   * writes no row; the row appears through `ensureChat` on the first append),
+   * so this cannot store anything by itself. What it does do is make the empty
+   * chat VISIBLE: the store's `draftChatId` marks it, the panel renders a
+   * highlighted draft row for it, and the view renders an empty transcript
+   * with a draft affordance — the visible proof that something changed, which
+   * is the bug report ("'+ New' appears to do nothing").
+   *
+   * An ABANDONED draft vanishes: nothing was written, so there is no row to
+   * clean up, and `openChat` (or another "+ New") drops the draft marker.
+   * Running chats are untouched — a turn in flight belongs to its own chat and
+   * keeps running (the core owns the turn, not this component).
+   */
   const createChat = useCallback(() => {
     void store
       .createChat(`chat-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`)
       .then((result) => {
         if (result.ok && 'chatId' in result) {
           setActiveChatId(result.chatId);
+          store.setDraftChat(result.chatId);
+          setComposerNonce((nonce) => nonce + 1);
         }
       });
   }, [store]);
+  /**
+   * Open a chat: the store loads it AND puts its transcript in the store
+   * (amendment to decision 034, stage 3b fix pass item 5), so the rendered
+   * view follows the visible chat — the old chat's transcript, approvals,
+   * notices and terminal tabs leave the view and come back intact.
+   */
   const openChat = useCallback(
     (chatId: string) => {
-      void store.openChat(chatId).then(() => setActiveChatId(chatId));
+      void store.openChat(chatId).then(() => {
+        setActiveChatId(chatId);
+        store.setDraftChat(undefined);
+      });
     },
     [store],
   );
@@ -206,6 +237,10 @@ export function App({ store, doctor, konsoleImport, exportChat }: AppProps): Rea
         />
         <ChatView
           state={state}
+          // Stage 3b fix pass (item 5): the draft chat's visible identity and
+          // the composer focus. Only set while the visible chat is a draft.
+          draftChatId={state.draftChatId === activeChatId ? state.draftChatId : undefined}
+          focusComposerNonce={composerNonce}
           onSend={(text) => void store.send(text)}
           onExport={
             exportChat === undefined ? undefined : (format) => void exportChat(activeChatId, format)

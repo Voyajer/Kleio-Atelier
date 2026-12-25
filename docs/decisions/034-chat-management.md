@@ -153,3 +153,53 @@ honestly.
   panel shows "New chat" as the placeholder.
 - Search (item 7), trash purge (item 8), doctor checks (item 9).
 - Cross-chat global search or a chat archive view beyond the section list.
+
+## Amendment (stage 3b fix pass item 5, 2026-12-25): the store DOES swap the transcript on open
+
+The rule from Decision (f) — "The store does NOT swap the transcript on
+`openChat` — the caller (App) decides when the visible chat changes" — and the
+rejected alternative "Store-owned transcript swap on open" are SUPERSEDED by
+the stage 3b fix pass item 5 (the "+ New" contract).
+
+The carried-over gap: `ChatStore.openChat()` sent the `open-chat` command but
+never hydrated the transcript, and `App.openChat` never called `load()`, so
+switching chats left the OLD chat's transcript on screen. The user's report,
+verbatim: "'+ New' appears to do nothing. It must switch to a visibly empty
+chat (transcript, approvals, notices, terminal tabs of the old chat leave the
+view and return when I switch back)…"
+
+What changed:
+
+- `ChatStore.openChat()` now calls `hydrateFromHistory(result.history,
+  incomplete)` and sets the rest of the get-state shape (running, config,
+  connectionState, models, probeStatus, recoveryNotice, workingFolder,
+  swipeGroups, markdownToggles), then clears `draftChatId`. The store owns the
+  swap; App no longer needs to call `load()`.
+- `hydrateFromHistory` gained a `local_note` branch: a stored slash-command
+  reply (role `local_note`) hydrates as a `UiMessage` with role `local_note`
+  (matching the live `message-completed` path), NOT dropped and NOT a note
+  transcript entry. This was a real store gap — the note vanished on reload.
+- `ChatStore.createChat()` gained `clearVisibleChat()` (clears messages,
+  toolCalls, transcript, pendingApprovals, terminals, activeTerminalId,
+  workingFolder, recoveryNotice, swipeGroups, markdownToggles, lastUsage) and
+  sets `draftChatId`, so "+ New" shows a visibly empty chat.
+- `ChatStore.setDraftChat(chatId | undefined)` marks/clears the draft.
+
+The rejected alternative's objection ("the store would need to know about
+terminal tabs, working folders and recovery notices at open time") is answered:
+those fields ARE part of the get-state result the core already returns, and the
+store simply carries them. The swap is the store's job because the store owns
+the visible chat's state; leaving it to App produced the bug.
+
+Decision (b) is UNAFFECTED: creation still writes NOTHING; the draft row in
+the panel is rendered from `state.draftChatId`, not from a database row. An
+abandoned draft leaves no trace (proven by the SQL assertions in
+`new-chat-draft.test.ts`).
+
+Tests: the store-level proof is in `packages/ui/src/state/chat-store.test.ts`
+(three new tests: hydration of user+assistant, hydration of `local_note`, and
+the draft-marker clear). The end-to-end proof (real core over a temp sqlite
+database, all seven clauses of item 5) is in
+`apps/desktop/src/core-host/new-chat-draft.test.ts` (7 tests). The DOM proof
+(composer focus, highlighted draft row) is in
+`packages/ui/src/features/chat/new-chat.test.tsx` (6 tests).
