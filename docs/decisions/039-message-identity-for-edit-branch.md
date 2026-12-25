@@ -68,3 +68,36 @@ is recorded so the trade-off is explicit rather than accidental.
   active one to the model, discarding the rest when the user sends the next
   message). That needs its own storage shape and is tracked separately.
 - It does not change the `get-state` result shape or the UI id scheme.
+
+## Amendment (fix pass item 1, 2026-12-25): the position rule is superseded
+
+The addressing rule in Decision above — "use **position (`seq`)** as the
+addressing mechanism … the core resolves a target by the message's ORDER index
+within the chat (`ROW_NUMBER()` over `ORDER BY seq`)" — is SUPERSEDED by
+decision 043 (`docs/decisions/043-message-addressing-by-row-id.md`).
+
+Durable identity is now the stored database row id (`messages.id`, the UUIDv7).
+The core sends the row id with every message to the UI, on history load AND on
+every live event that introduces a message, and every message operation
+(`edit-message`, `delete-message`, `regenerate-from`, `branch-from`,
+`swipe-regenerate`, `swipe-switch`, `set-markdown-toggle`) is addressed by that
+id. Position addressing is REMOVED, not merely supplemented. This is exactly
+option 1 of the "Options considered" section above, which the closing paragraph
+of Decision predicted ("if a later stage needs durable cross-device message
+identity, the right fix is option 1 (expose the core id), and this decision
+should be revisited then").
+
+What is NOT superseded: the group semantics recorded in the bullet list of
+Decision above still hold — `edit-message` replaces the addressed row's parts and
+discards later rows, `delete-message` removes whole tool-call groups so no call
+or result is orphaned, `regenerate-from` is delete-then-re-run with its
+confirmation and its "rewinding does not undo anything on the computer" warning,
+and `branch-from` copies rows up to and including the addressed one. Only the way
+the target is FOUND changes: a `messages.id` lookup instead of an index into a
+row list. Decision 043 records why the positional schemes had to go (three
+competing counts over different row populations, so delete could destroy more
+than asked) and defines the unknown-id rule (the command fails, the transaction
+rolls back, no rows change, the UI keeps its optimistic state).
+
+The original text above is left intact as the record of what was decided at
+stage 3b and why.
