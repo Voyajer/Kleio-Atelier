@@ -814,10 +814,12 @@ async function checkSlashHelpNoChat(ctx) {
 }
 
 /**
- * Check 2 — swipe-candidates: send a turn, swipe-regenerate to create a
- * candidate, switch via the arrows, send the next message; assert the other
- * candidates are gone from storage (the fake server's request log carries only
- * the active candidate's text in the next turn's history).
+ * Check 2 — swipe-candidates: send a turn, swipe-regenerate to create the
+ * FIRST candidate (the entry point on the latest no-tool reply), switch via
+ * the ‹ n/m › arrows, send the next message; assert the other candidates are
+ * gone from STORAGE. The storage proof reads the fake server's request log:
+ * it logs the history the app sent, so the second turn's request carries the
+ * ACTIVE candidate's row count — not the discarded one.
  */
 async function checkSwipeCandidates(ctx) {
   const { send, baseUrl, base } = ctx;
@@ -832,24 +834,30 @@ async function checkSwipeCandidates(ctx) {
   );
   const shotTurn1 = await screenshot(send, 'swipe-1-turn1');
 
-  // --- Swipe-regenerate: create a candidate. ---
-  const atRegen = await state(send);
-  const lastAssistant = atRegen.messages
-    .map((m, i) => ({ m, i }))
-    .filter((entry) => entry.m.role === 'assistant')
-    .at(-1);
-  const regenPosition = lastAssistant === undefined ? null : lastAssistant.i + 1;
-  if (regenPosition === null) {
-    record('swipe-candidates', 'FAIL', { reason: 'no assistant message to swipe' });
+  // --- The entry point: the latest no-tool reply carries the Regenerate
+  // button (the UI's entry point to the swipe flow, commit 6c9a7e4). ---
+  const atRegen = await waitFor(
+    send,
+    (s) => s.swipeArrows !== null && s.swipeArrows.hasRegenerate,
+    15000,
+  );
+  const entryVisible = atRegen.swipeArrows !== null && atRegen.swipeArrows.hasRegenerate;
+  if (!entryVisible) {
+    record('swipe-candidates', 'FAIL', { reason: 'no swipe entry point on the latest reply' });
     return;
   }
+  const regenPosition = atRegen.swipeArrows.position;
+
+  // --- Swipe-regenerate: create the FIRST candidate. ---
   await rawClick(send, `[data-testid="swipe-regenerate-${String(regenPosition)}"]`, null);
-  await sleep(1500);
+  // The core re-runs the model; wait for the turn to finish (Stop gone).
+  await waitFor(send, (s) => !s.hasStop && s.status === 'Ready', 30000);
   const shotAfterRegen = await screenshot(send, 'swipe-2-after-regen');
 
-  // The arrows should now be visible (the reply has candidates).
-  const atArrows = await state(send);
+  // The ‹ n/m › arrows should now be visible (the reply has 2 candidates).
+  const atArrows = await waitFor(send, (s) => s.swipeArrows !== null, 15000);
   const arrowsVisible = atArrows.swipeArrows !== null;
+  const counter = atArrows.swipeArrows?.counter ?? null;
 
   // --- Switch via the arrows (click next). ---
   if (atArrows.swipeArrows?.hasNext) {
@@ -868,33 +876,51 @@ async function checkSwipeCandidates(ctx) {
   const shotTurn2 = await screenshot(send, 'swipe-4-turn2');
 
   // The proof: the fake server's request log for the SECOND turn's request
-  // should carry only the ACTIVE candidate's text, not the other candidates.
-  // (The server logs the history it received; we check that the log does not
-  // carry the text of the candidate that was switched away from.)
+  // should carry only the ACTIVE candidate's row, not the discarded one. The
+  // log carries one line per message of the history the app sent, so the
+  // turn-2 request's assistant rows count how many candidates the app
+  // included: 1 (the active one) proves the inactive candidate was dropped
+  // from storage before the request.
   let log = '';
   try {
     log = readFileSync(join(base, 'server.log'), 'utf-8');
   } catch {
     /* no log */
   }
-  // The fake server's plain scenario replies with "fake reply" for every ask.
-  // After the swipe, the active candidate is the second one. The next turn's
-  // request carries the history up to that point. We cannot easily distinguish
-  // candidates in the log (they have the same text), so we check that the log
-  // carries the second turn's request and that the arrows are gone (the
-  // candidates were cleaned up).
-  const turn2RequestLogged = /chat request #\d+/.test(log);
+  // The chat-model request for the second turn is the LAST request whose
+  // scenario line carries the plain scenario (the title call is a separate
+  // request; the swipe-regenerate re-run is an earlier one). Take the last
+  // request number that is NOT the title call: the history lines of that
+  // request carry the turn-2 conversation.
+  const requestNumbers = [];
+  for (const match of log.matchAll(/chat request #(\d+): scenario=/g)) {
+    requestNumbers.push(Number(match[1]));
+  }
+  const lastChatRequest = requestNumbers.at(-1) ?? null;
+  let turn2AssistantRows = 0;
+  if (lastChatRequest !== null) {
+    const lines = log
+      .split('\n')
+      .filter((line) => line.startsWith(`chat request #${lastChatRequest} message[`));
+    turn2AssistantRows = lines.filter((line) => /assistant/.test(line)).length;
+  }
+  const turn2RequestLogged = lastChatRequest !== null;
   const arrowsGone = (await state(send)).swipeArrows === null;
 
-  const passed = arrowsVisible && turn2RequestLogged && arrowsGone;
+  const passed = arrowsVisible && turn2RequestLogged && arrowsGone && turn2AssistantRows === 1;
   record('swipe-candidates', passed ? 'PASS' : 'FAIL', {
+    entryVisible,
     arrowsVisible,
+    counter,
     turn2RequestLogged,
+    turn2AssistantRows,
     arrowsGoneAfterNextMessage: arrowsGone,
     screenshots: [shotTurn1, shotAfterRegen, shotAfterSwitch, shotTurn2],
     note:
-      'PASS requires: the arrows appear after swipe-regenerate, switching works, and after ' +
-      'the next message the candidates are cleaned up (the arrows are gone).',
+      'PASS requires: the entry point is on the latest no-tool reply, the arrows appear ' +
+      "(2/2) after swipe-regenerate, switching works, the second turn's request carries " +
+      'exactly ONE assistant row (the active candidate — the inactive one was dropped from ' +
+      'storage), and the arrows are gone after the next message.',
   });
 }
 
@@ -1002,6 +1028,10 @@ const CHECKS = {
   },
   'swipe-candidates': {
     scenario: 'plain',
+    // The check reads the request log's message lines to count the assistant
+    // rows of the second turn's history (the stored-rows proof); the default
+    // truncation would cut the candidate texts it must distinguish.
+    serverArgs: ['--full-log-content'],
     drive: checkSwipeCandidates,
   },
   'markdown-toggle-db': {
