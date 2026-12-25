@@ -180,7 +180,12 @@ const STATE_EXPRESSION = `JSON.stringify({
     var title = node.querySelector('.chat-title');
     var input = node.querySelector('.chat-rename-input');
     var section = node.closest('section');
-    var menu = node.querySelector('.chat-context-menu');
+    // Fix pass item 6: the menu is a PORTAL on document.body (it must escape
+    // the panel's clipping), so it is no longer a descendant of the tree node.
+    // It carries data-chat-id, so it is found globally BY ID — the assertions
+    // are unchanged, only the lookup moved with the rendered DOM.
+    var menu = document.querySelector('.chat-context-menu[data-chat-id="' +
+      node.getAttribute('data-chat-id') + '"]');
     return {
       chatId: node.getAttribute('data-chat-id'),
       title: title ? title.textContent : null,
@@ -719,9 +724,12 @@ async function menuAction(send, chatId, label) {
   if (!row.menuItems.includes(label)) {
     throw new Error(`menu item "${label}" not in [${row.menuItems.join(', ')}] for ${chatId}`);
   }
+  // Fix pass item 6: the menu is a portal on document.body carrying
+  // data-chat-id, so it is queried globally by id (it is no longer a
+  // descendant of the tree node).
   const box = await evaluate(
     send,
-    `(function(){ var menu = document.querySelector('.chats-tree-node[data-chat-id="${chatId}"] .chat-context-menu');` +
+    `(function(){ var menu = document.querySelector('.chat-context-menu[data-chat-id="${chatId}"]');` +
       ` if (!menu) return null;` +
       ` var items = menu.querySelectorAll('[role="menuitem"]');` +
       ` for (var i = 0; i < items.length; i++) {` +
@@ -1499,6 +1507,12 @@ async function checkRulesImport(ctx) {
     if (current.overlay > 0) break;
     await sleep(150);
   }
+  // Fix pass item 1: the Settings form is a two-pane layout with a section
+  // nav; the Rules section renders only when its nav entry is active (the
+  // form opens on Connection). Click the Rules nav button first — the
+  // assertion below is unchanged.
+  await rawClick(send, '.settings-nav-button[data-section-id="rules"]', 'Rules');
+  await sleep(200);
   const atRules = await waitFor(send, (s) => s.rules !== null && s.rules.rows.length > 0, 10000);
   const shotRules = await screenshot(send, '61-rules-list');
   const row = atRules.rules?.rows[0];

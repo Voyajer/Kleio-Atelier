@@ -1376,8 +1376,41 @@ export class ChatStore {
   }
 
   private finishMessage(event: MessageCompletedEvent): void {
-    const existing = this.state.messages.some((message) => message.id === event.message.id);
+    // Decision 043: a completion whose id IS a stored row id addresses the
+    // message by its ROW, not by the store's optimistic id. The core emits the
+    // user message's completion with `id = rowId` (the row was just stored),
+    // and the optimistic bubble carries a store-generated id — matching by id
+    // alone would append a SECOND bubble for the same message. When no message
+    // carries the id but one carries the ROW id, stamp that bubble instead.
+    const byId = this.state.messages.some((message) => message.id === event.message.id);
+    const byRowId =
+      event.message.rowId !== undefined &&
+      this.state.messages.some((message) => message.rowId === event.message.rowId);
+    const existing = byId || byRowId;
+    // Decision 043: a USER completion carrying a rowId addresses the optimistic
+    // bubble `send()` appended. The store cannot know the row id before the
+    // event — that is the whole point of the event — so the optimistic bubble
+    // is matched by ROLE and CONTENT (the text `send()` just put on screen),
+    // not by id. Without this, the completion appends a SECOND bubble for the
+    // same message.
+    const optimisticUserIndex =
+      !existing && event.message.role === 'user' && event.message.rowId !== undefined
+        ? (() => {
+            let index = -1;
+            this.state.messages.forEach((message, i) => {
+              if (
+                message.role === 'user' &&
+                message.rowId === undefined &&
+                message.content === event.message.content
+              ) {
+                index = i;
+              }
+            });
+            return index;
+          })()
+        : -1;
     if (
+      optimisticUserIndex === -1 &&
       !existing &&
       (event.message.role === 'user' ||
         event.message.role === 'assistant' ||
@@ -1407,8 +1440,10 @@ export class ChatStore {
       });
       return;
     }
-    const messages = this.state.messages.map((message) =>
-      message.id === event.message.id
+    const messages = this.state.messages.map((message, index) =>
+      message.id === event.message.id ||
+      (event.message.rowId !== undefined && message.rowId === event.message.rowId) ||
+      index === optimisticUserIndex
         ? {
             ...message,
             // Decision 043: the completion is the moment the row exists in the

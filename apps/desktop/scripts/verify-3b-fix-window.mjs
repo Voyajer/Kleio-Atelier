@@ -1069,7 +1069,11 @@ async function checkMarkdownToggleDb(ctx) {
   const persistedInWindow = afterLabel === 'Rendered' && afterPressed === true;
   session.close();
 
-  const passed = flippedInWindow && persistedInWindow && storedToggle === 'stored-raw';
+  // The stored proof names THE toggle row (decision 043): the markdown_toggle
+  // column reads 1 on exactly the row the DOM's toggle testid carries — not
+  // "some row happened to be 1" and not "the row exists somewhere".
+  const passed =
+    flippedInWindow && persistedInWindow && storedToggle === 'stored-raw-on-the-toggle-row';
   record('markdown-toggle-db', passed ? 'PASS' : 'FAIL', {
     toggleRowId,
     toggleLabel,

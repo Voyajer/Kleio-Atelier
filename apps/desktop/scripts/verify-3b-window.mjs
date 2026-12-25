@@ -911,17 +911,29 @@ async function checkEditDeleteRegenerate(ctx) {
   const { send, baseUrl, base } = ctx;
   await configureFakeServer(send, baseUrl);
   await sendAndWait(send, 'first question');
-  const afterTurn = await waitFor(
+  // Decision 043: the action bar renders ONLY once the core has STORED the
+  // reply — the live `message-completed` carries the row id and the store
+  // stamps it on the bubble. "Ready" alone is not enough: wait for the action
+  // bar itself so the check cannot race the completion event.
+  await waitFor(
     send,
-    (s) => s.messages.filter((m) => m.role === 'user').length === 1 && !s.hasStop,
+    (s) =>
+      s.messages.filter((m) => m.role === 'user').length === 1 &&
+      !s.hasStop &&
+      (s.actions ?? []).length > 0,
     30000,
   );
   const shotTurn = await screenshot(send, 'edit-1-turn');
 
   // --- Edit the user message. ---
   // Decision 043: the action testids end in the message's STORED row id, so the
-  // driver reads the id off the DOM instead of computing a position.
-  const editId = rowIdOfAction(afterTurn, 'edit-message-');
+  // driver reads the id off the DOM instead of computing a position. The USER
+  // bubble learns its row id the same way the assistant's does — from the
+  // core's stored history — so the wait is on the user bubble's OWN edit
+  // action, never on the assistant's (the check must not pass while the user
+  // row is still un-addressable).
+  const atEdit = await waitFor(send, (s) => rowIdOfAction(s, 'edit-message-') !== null, 15000);
+  const editId = rowIdOfAction(atEdit, 'edit-message-');
   const hasEdit = editId !== null;
   if (editId === null) throw new Error('no edit-message action with a row id in the DOM');
   await rawClick(send, `[data-testid="edit-message-${editId}"]`, null);

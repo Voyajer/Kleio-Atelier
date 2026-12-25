@@ -1320,7 +1320,26 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         cleanupSwipeCandidates(options.database, chatId);
       }
       const userMeta: HistoryAppendMeta = { turnId };
-      chat.history.append({ role: 'user', content: replayedText }, userMeta);
+      const userRowId = chat.history.append({ role: 'user', content: replayedText }, userMeta);
+      // Decision 043: the user message IS a stored row from the moment it is
+      // appended, so its `message-completed` carries the row id and the
+      // optimistic bubble learns its address immediately — Edit and Delete are
+      // offered on it the moment it appears, with no reload. The event id IS
+      // the stored row id: the store's optimistic bubble (its own id scheme)
+      // is replaced by the stored message carrying the id, so there is exactly
+      // one user bubble and it is addressable. Absent on a history with no
+      // rows (the in-memory path) — the honest "not addressable".
+      if (userRowId !== undefined) {
+        emitFor(chatId, {
+          type: 'message-completed',
+          message: {
+            id: userRowId,
+            role: 'user',
+            content: replayedText,
+            rowId: userRowId,
+          },
+        });
+      }
     }
 
     const messageId = `msg-${chat.turns}`;

@@ -3442,6 +3442,54 @@ describe('ChatStore slash-command reply (stage 3b item 9 integration fix)', () =
     expect(messages[0]?.content).toBe('hello world');
   });
 
+  it('decision 043: a USER completion with a rowId stamps the optimistic bubble (no duplicate)', async () => {
+    const { store, emit } = storeWithEventSink();
+    // `send()` puts the optimistic bubble on screen with a store-generated id.
+    await store.send('first question');
+    expect(store.getState().messages).toHaveLength(1);
+    expect(store.getState().messages[0]?.rowId).toBeUndefined();
+    // The core answers the same message with ONE completion carrying the
+    // stored row id (`id = rowId`, decision 043). The store must stamp the
+    // OPTIMISTIC bubble with it — not append a second one.
+    emit({
+      type: 'message-completed',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 1,
+      message: {
+        id: '01a2ac9a-b119-7d5e-8a19-23760552c08',
+        role: 'user',
+        content: 'first question',
+        rowId: '01a2ac9a-b119-7d5e-8a19-23760552c08',
+      },
+    });
+    const messages = store.getState().messages;
+    expect(messages).toHaveLength(1);
+    // The optimistic bubble keeps its store-generated id; the completion
+    // stamps the ROW id onto it (decision 043: the row id is the address).
+    expect(messages[0]?.rowId).toBe('01a2ac9a-b119-7d5e-8a19-23760552c08');
+    expect(messages[0]?.content).toBe('first question');
+  });
+
+  it('decision 043: a USER completion with a rowId and a DIFFERENT optimistic id still stamps the bubble', async () => {
+    const { store, emit } = storeWithEventSink();
+    await store.send('hello');
+    // The optimistic bubble carries a store-generated id, NOT the row id. The
+    // completion carries the row id as both `id` and `rowId`. Matching by id
+    // alone would append a duplicate; the store must match by content+role.
+    emit({
+      type: 'message-completed',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 1,
+      message: { id: 'row-abc', role: 'user', content: 'hello', rowId: 'row-abc' },
+    });
+    const messages = store.getState().messages;
+    expect(messages).toHaveLength(1);
+    expect(messages[0]?.rowId).toBe('row-abc');
+    expect(messages[0]?.content).toBe('hello');
+  });
+
   it('turn-finished clears the running flag the send() set (the slash turn ends)', async () => {
     const { store, emit } = storeWithEventSink();
     await store.send('/help');

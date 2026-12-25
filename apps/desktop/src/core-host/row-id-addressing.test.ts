@@ -640,6 +640,60 @@ describe('row-id addressing on a realistic chat (stage 3b fix pass item 2)', () 
     assertNoOrphans(h.db);
   });
 
+  /**
+   * Decision 043 (fix pass item 1, the live-row-id gap): the user message is a
+   * STORED row from the moment it is appended, so its `message-completed`
+   * carries the row id and the optimistic bubble learns its address WITHOUT a
+   * reload — Edit and Delete are addressable the moment the bubble appears.
+   * Proven through the UI store against the real core, with the stored rows
+   * read by SQL before and after.
+   */
+  it('the user bubble carries its row id live (no reload) and is editable immediately', async () => {
+    const h = harness({});
+    await connect(h);
+    await sendAndSettle(h, 'first question');
+
+    // The store's transcript user message carries the stored row id — the id
+    // the completion event delivered, stamped on the optimistic bubble.
+    const userRow = h.store
+      .getState()
+      .transcript.filter((entry) => entry.kind === 'message')
+      .map((entry) => entry.message)
+      .find((message) => message.role === 'user');
+    expect(userRow).toBeDefined();
+    const userRowId = userRow!.rowId;
+    expect(typeof userRowId).toBe('string');
+
+    // The id IS the stored row's id: the database agrees, by SQL.
+    const stored = storedRows(h.db).find((row) => row.role === 'user');
+    expect(stored).toBeDefined();
+    expect(stored!.id).toBe(userRowId);
+
+    // Exactly ONE user bubble: the completion stamped the optimistic one, it
+    // did not append a duplicate.
+    const userBubbles = h.store
+      .getState()
+      .transcript.filter((entry) => entry.kind === 'message')
+      .map((entry) => entry.message)
+      .filter((message) => message.role === 'user');
+    expect(userBubbles).toHaveLength(1);
+
+    // The bubble is editable WITHOUT any reload: the edit lands on the row.
+    const before = table(h.db);
+    const result = await h.store.editMessage(userRowId!, 'edited question');
+    expect(result.ok).toBe(true);
+    const after = table(h.db);
+    const diff = diffTables(before, after);
+    expect(diff.changed).toHaveLength(1);
+    expect(diff.changed[0]?.row.id).toBe(userRowId);
+    const edited = storedRows(h.db).find((row) => row.id === userRowId);
+    expect(JSON.parse(edited!.partsJson)).toContainEqual(
+      expect.objectContaining({ kind: 'text', text: 'edited question' }),
+    );
+
+    assertNoOrphans(h.db);
+  });
+
   it('edit-message changes exactly the intended row and nothing else', async () => {
     // Target a message AFTER a tool turn: build the chat with a tool turn first.
     const toolClient = createFakeModel({
