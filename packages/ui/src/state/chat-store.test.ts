@@ -1,6 +1,13 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi } from 'vitest';
-import type { ChatInfo, ChatMessage, Command, CommandResult, CoreEvent } from '@kleio/protocol';
+import type {
+  ChatInfo,
+  ChatMessage,
+  Command,
+  CommandResult,
+  CoreEvent,
+  SwipeGroup,
+} from '@kleio/protocol';
 
 import { createFakeConnection } from '../connection/fake-connection.js';
 import { ChatStore, type TranscriptEntry } from './chat-store.js';
@@ -3247,5 +3254,125 @@ describe('ChatStore slash-command reply (stage 3b item 9 integration fix)', () =
       reason: 'done',
     });
     expect(store.getState().running).toBe(false);
+  });
+});
+
+describe('ChatStore swipe candidates (stage 3b fix pass, decision 042)', () => {
+  /**
+   * A store whose connection answers get-state with the given swipe groups
+   * and swipe commands with a result carrying the groups (the shape the core
+   * reports after a swipe).
+   */
+  function storeWithSwipes(swipeGroups: SwipeGroup[]) {
+    const listeners = new Set<(event: CoreEvent) => void>();
+    const sent: Command[] = [];
+    const connection = {
+      ready: true,
+      sent,
+      send: async (command: Command): Promise<CommandResult> => {
+        sent.push(command);
+        if (command.type === 'get-state') {
+          return {
+            ok: true,
+            history: [],
+            running: false,
+            config: {
+              provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://x/v1' },
+              model: 'fake-model',
+            },
+            state: { reachable: true, models: ['fake-model'] },
+            swipeGroups,
+          };
+        }
+        if (command.type === 'swipe-regenerate' || command.type === 'swipe-switch') {
+          return { ok: true, swipeGroups };
+        }
+        return { ok: true };
+      },
+      onEvent: (listener: (event: CoreEvent) => void): (() => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, { agentId: 'main', chatId: 'chat-1' });
+    store.attach();
+    return { store, sent };
+  }
+
+  const GROUP = {
+    groupId: 'group-1',
+    position: 2,
+    candidates: [
+      { id: 'candidate-1', isActive: false, content: 'first reply' },
+      { id: 'candidate-2', isActive: true, content: 'second reply' },
+    ],
+    activeId: 'candidate-2',
+  };
+
+  it('load() carries the swipe groups from get-state', async () => {
+    const { store } = storeWithSwipes([GROUP]);
+    await store.load();
+    expect(store.getState().swipeGroups).toEqual([GROUP]);
+  });
+
+  it('swipeRegenerate sends the command with the position and applies the groups', async () => {
+    const { store, sent } = storeWithSwipes([GROUP]);
+    await store.load();
+    const result = await store.swipeRegenerate(2);
+    expect(result.ok).toBe(true);
+    const command = sent.find((entry) => entry.type === 'swipe-regenerate');
+    expect(command).toMatchObject({ type: 'swipe-regenerate', messageId: '2' });
+    expect(store.getState().swipeGroups).toEqual([GROUP]);
+  });
+
+  it('swipeSwitch sends the command with the group and target ids', async () => {
+    const { store, sent } = storeWithSwipes([GROUP]);
+    await store.load();
+    const result = await store.swipeSwitch('group-1', 'candidate-1');
+    expect(result.ok).toBe(true);
+    const command = sent.find((entry) => entry.type === 'swipe-switch');
+    expect(command).toMatchObject({
+      type: 'swipe-switch',
+      groupId: 'group-1',
+      targetId: 'candidate-1',
+    });
+    expect(store.getState().swipeGroups).toEqual([GROUP]);
+  });
+
+  it('a failed swipe surfaces the failure, never a silent success', async () => {
+    const listeners = new Set<(event: CoreEvent) => void>();
+    const connection = {
+      ready: true,
+      sent: [] as Command[],
+      send: async (command: Command): Promise<CommandResult> => {
+        if (command.type === 'get-state') {
+          return {
+            ok: true,
+            history: [],
+            running: false,
+            config: {
+              provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://x/v1' },
+              model: 'fake-model',
+            },
+            state: { reachable: true, models: ['fake-model'] },
+            swipeGroups: [],
+          };
+        }
+        return { ok: false, code: 'bad-request', message: 'Only the latest reply can be swiped' };
+      },
+      onEvent: (listener: (event: CoreEvent) => void): (() => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, { agentId: 'main', chatId: 'chat-1' });
+    store.attach();
+    const result = await store.swipeRegenerate(2);
+    expect(result.ok).toBe(false);
+    expect(store.getState().error?.message).toContain('Only the latest reply');
   });
 });

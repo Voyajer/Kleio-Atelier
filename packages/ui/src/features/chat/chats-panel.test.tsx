@@ -71,6 +71,7 @@ function renderPanel(
     chats,
     lastOpenChatId: undefined,
     searchResults: handlers.searchResults ?? [],
+    swipeGroups: [],
   };
   const view = render(
     <ChatsPanel

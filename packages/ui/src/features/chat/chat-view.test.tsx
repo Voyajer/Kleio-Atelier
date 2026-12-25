@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import type { ChatMessage, Command, CommandResult, CoreEvent } from '@kleio/protocol';
+import type { ChatMessage, Command, CommandResult, CoreEvent, SwipeGroup } from '@kleio/protocol';
 
 import { ChatStore } from '../../state/chat-store.js';
 import { createFakeConnection } from '../../connection/fake-connection.js';
@@ -48,6 +48,9 @@ function renderChat(
     onDeleteMessage?: (position: number) => void;
     onRegenerateFrom?: (position: number) => void;
     onBranchFrom?: (position: number) => void;
+    /** Stage 3b fix pass (decision 042): the swipe arrows. */
+    onSwipeRegenerate?: (position: number) => void;
+    onSwipeSwitch?: (groupId: string, targetId: string) => void;
   } = {},
 ) {
   const onSend = handlers.onSend ?? (() => undefined);
@@ -78,6 +81,8 @@ function renderChat(
       onDeleteMessage={handlers.onDeleteMessage}
       onRegenerateFrom={handlers.onRegenerateFrom}
       onBranchFrom={handlers.onBranchFrom}
+      onSwipeRegenerate={handlers.onSwipeRegenerate}
+      onSwipeSwitch={handlers.onSwipeSwitch}
     />,
   );
   const unsubscribe = store.subscribe((state) =>
@@ -100,6 +105,8 @@ function renderChat(
         onDeleteMessage={handlers.onDeleteMessage}
         onRegenerateFrom={handlers.onRegenerateFrom}
         onBranchFrom={handlers.onBranchFrom}
+        onSwipeRegenerate={handlers.onSwipeRegenerate}
+        onSwipeSwitch={handlers.onSwipeSwitch}
       />,
     ),
   );
@@ -2598,5 +2605,193 @@ describe('ChatView slash commands (stage 3b item 9)', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Send' }));
     expect(onSend).toHaveBeenCalledExactlyOnceWith('/help');
     expect(screen.queryByTestId('slash-confirm')).toBeNull();
+  });
+});
+
+describe('ChatView swipe arrows (stage 3b fix pass, decision 042)', () => {
+  afterEach(cleanup);
+
+  /**
+   * A store whose get-state answers with the given history AND swipe groups —
+   * the shape the core's get-state carries after a swipe was created.
+   */
+  function storeWithSwipes(options: {
+    history: ChatMessage[];
+    swipeGroups: SwipeGroup[];
+    onSwipeRegenerate?: (command: Command) => Promise<CommandResult>;
+    onSwipeSwitch?: (command: Command) => Promise<CommandResult>;
+  }) {
+    const listeners = new Set<(event: CoreEvent) => void>();
+    const sent: Command[] = [];
+    const connection = {
+      ready: true,
+      sent,
+      send: async (command: Command): Promise<CommandResult> => {
+        sent.push(command);
+        if (command.type === 'get-state') {
+          return {
+            ok: true,
+            history: options.history,
+            running: false,
+            config: {
+              provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://x/v1' },
+              model: 'fake-model',
+            },
+            state: { reachable: true, models: ['fake-model'] },
+            swipeGroups: options.swipeGroups,
+          };
+        }
+        if (command.type === 'swipe-regenerate' && options.onSwipeRegenerate !== undefined) {
+          return options.onSwipeRegenerate(command);
+        }
+        if (command.type === 'swipe-switch' && options.onSwipeSwitch !== undefined) {
+          return options.onSwipeSwitch(command);
+        }
+        return { ok: true };
+      },
+      onEvent: (listener: (event: CoreEvent) => void): (() => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, { agentId: 'main', chatId: 'chat-1' });
+    store.attach();
+    return { store, sent };
+  }
+
+  const GROUP = {
+    groupId: 'group-1',
+    position: 2,
+    candidates: [
+      { id: 'candidate-1', isActive: false, content: 'first reply' },
+      { id: 'candidate-2', isActive: true, content: 'second reply' },
+    ],
+    activeId: 'candidate-2',
+  };
+
+  it('renders the ‹ n/m › arrows for a swiped reply at its stored position', async () => {
+    const { store } = storeWithSwipes({
+      history: [
+        { role: 'user', content: 'hi' },
+        { role: 'assistant', content: 'second reply' },
+      ],
+      swipeGroups: [GROUP],
+    });
+    await store.load();
+    const { unsubscribe } = renderChat(store);
+
+    const arrows = screen.getByTestId('swipe-arrows-2');
+    expect(arrows.textContent).toContain('2/2');
+    expect(screen.getByTestId('swipe-position-2').textContent).toBe('2/2');
+    unsubscribe();
+  });
+
+  it('no arrows for a chat with no swipe groups', async () => {
+    const { store } = storeWithSwipes({
+      history: [
+        { role: 'user', content: 'hi' },
+        { role: 'assistant', content: 'Hello there.' },
+      ],
+      swipeGroups: [],
+    });
+    await store.load();
+    const { unsubscribe } = renderChat(store);
+
+    expect(screen.queryByTestId(/swipe-arrows-/)).toBeNull();
+    unsubscribe();
+  });
+it('the next arrow sends swipe-switch with the group and target ids', async () => {
+  const { store, sent } = storeWithSwipes({
+    history: [
+      { role: 'user', content: 'hi' },
+      { role: 'assistant', content: 'second reply' },
+    ],
+    swipeGroups: [GROUP],
+  });
+  await store.load();
+  const { unsubscribe } = renderChat(store, {
+    onSwipeSwitch: (groupId, targetId) => void store.swipeSwitch(groupId, targetId),
+  });
+
+  fireEvent.click(screen.getByTestId('swipe-next-2'));
+  await waitFor(() => {
+    const switchCommand = sent.find((command) => command.type === 'swipe-switch');
+    expect(switchCommand).toMatchObject({
+      type: 'swipe-switch',
+      groupId: 'group-1',
+      targetId: 'candidate-1',
+    });
+  });
+  unsubscribe();
+});
+
+it('the previous arrow wraps to the last candidate', async () => {
+  const { store, sent } = storeWithSwipes({
+    history: [
+      { role: 'user', content: 'hi' },
+      { role: 'assistant', content: 'second reply' },
+    ],
+    swipeGroups: [GROUP],
+  });
+  await store.load();
+  const { unsubscribe } = renderChat(store, {
+    onSwipeSwitch: (groupId, targetId) => void store.swipeSwitch(groupId, targetId),
+  });
+
+  fireEvent.click(screen.getByTestId('swipe-prev-2'));
+  await waitFor(() => {
+    const switchCommand = sent.find((command) => command.type === 'swipe-switch');
+    expect(switchCommand).toMatchObject({
+      type: 'swipe-switch',
+      groupId: 'group-1',
+      targetId: 'candidate-1',
+    });
+  });
+  unsubscribe();
+});
+
+it('the Regenerate button sends swipe-regenerate with the reply position', async () => {
+  const { store, sent } = storeWithSwipes({
+    history: [
+      { role: 'user', content: 'hi' },
+      { role: 'assistant', content: 'second reply' },
+    ],
+    swipeGroups: [GROUP],
+  });
+  await store.load();
+  const { unsubscribe } = renderChat(store, {
+    onSwipeRegenerate: (position) => void store.swipeRegenerate(position),
+  });
+
+  fireEvent.click(screen.getByTestId('swipe-regenerate-2'));
+  await waitFor(() => {
+    const regenerateCommand = sent.find((command) => command.type === 'swipe-regenerate');
+    expect(regenerateCommand).toMatchObject({ type: 'swipe-regenerate', messageId: '2' });
+  });
+  unsubscribe();
+});
+
+  it('a single-candidate group shows NO arrows (nothing to switch to)', async () => {
+    const { store } = storeWithSwipes({
+      history: [
+        { role: 'user', content: 'hi' },
+        { role: 'assistant', content: 'Hello there.' },
+      ],
+      swipeGroups: [
+        {
+          groupId: 'group-1',
+          position: 2,
+          candidates: [{ id: 'candidate-1', isActive: true, content: 'Hello there.' }],
+          activeId: 'candidate-1',
+        },
+      ],
+    });
+    await store.load();
+    const { unsubscribe } = renderChat(store);
+
+    expect(screen.queryByTestId('swipe-arrows-2')).toBeNull();
+    unsubscribe();
   });
 });

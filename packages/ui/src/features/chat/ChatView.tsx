@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 
+import type { SwipeGroup } from '@kleio/protocol';
+
 import type { ChatStoreState, UiMessage } from '../../state/chat-store.js';
 import { ApprovalBanner } from './ApprovalBanner.js';
 import { MarkdownRenderer, hasMarkdown } from './MarkdownRenderer.js';
@@ -59,6 +61,18 @@ export interface ChatViewProps {
   onRegenerateFrom?: (position: number) => void;
   /** Stage 3b item 7: branch from a message into a new chat. */
   onBranchFrom?: (position: number) => void;
+  /**
+   * Stage 3b fix pass (decision 042): swipe a reply — regenerate it as a new
+   * candidate. Only the LAST assistant reply of a no-tools turn swipes; the
+   * view hides the arrows when the core refuses (a tool turn keeps the
+   * "Regenerate from here" flow).
+   */
+  onSwipeRegenerate?: (position: number) => void;
+  /**
+   * Stage 3b fix pass (decision 042): switch the active candidate of a swipe
+   * group (the `‹ n/m ›` arrows). `groupId`/`targetId` are the core's ids.
+   */
+  onSwipeSwitch?: (groupId: string, targetId: string) => void;
 }
 
 /**
@@ -420,6 +434,75 @@ function isLastAssistantMessage(transcript: ChatStoreState['transcript'], index:
 }
 
 /**
+ * Stage 3b fix pass (decision 042): the `‹ n/m ›` arrows under a swiped
+ * assistant reply. Shown only for the group whose `position` matches the
+ * message's stored position; the arrows send `swipe-switch` with the group's
+ * ids, and the Regenerate button sends `swipe-regenerate` for the position.
+ * A group with a single candidate shows no arrows (nothing to switch to).
+ */
+function SwipeArrows({
+  group,
+  position,
+  onSwipeRegenerate,
+  onSwipeSwitch,
+}: {
+  group: SwipeGroup;
+  position: number;
+  onSwipeRegenerate?: (position: number) => void;
+  onSwipeSwitch?: (groupId: string, targetId: string) => void;
+}): React.ReactNode {
+  const activeIndex = group.candidates.findIndex((candidate) => candidate.id === group.activeId);
+  const total = group.candidates.length;
+  if (total <= 1) return null;
+  const previous =
+    activeIndex > 0 ? group.candidates[activeIndex - 1] : group.candidates[total - 1];
+  const next =
+    activeIndex < total - 1 ? group.candidates[activeIndex + 1] : group.candidates[0];
+  return (
+    <div className="swipe-arrows" data-testid={`swipe-arrows-${position}`}>
+      <button
+        type="button"
+        className="swipe-prev"
+        data-testid={`swipe-prev-${position}`}
+        aria-label="Previous candidate"
+        disabled={onSwipeSwitch === undefined || previous === undefined}
+        onClick={() => {
+          if (previous !== undefined) onSwipeSwitch?.(group.groupId, previous.id);
+        }}
+      >
+        ‹
+      </button>
+      <span className="swipe-position" data-testid={`swipe-position-${position}`}>
+        {String(activeIndex + 1)}/{String(total)}
+      </span>
+      <button
+        type="button"
+        className="swipe-next"
+        data-testid={`swipe-next-${position}`}
+        aria-label="Next candidate"
+        disabled={onSwipeSwitch === undefined || next === undefined}
+        onClick={() => {
+          if (next !== undefined) onSwipeSwitch?.(group.groupId, next.id);
+        }}
+      >
+        ›
+      </button>
+      {onSwipeRegenerate !== undefined && (
+        <button
+          type="button"
+          className="swipe-regenerate"
+          data-testid={`swipe-regenerate-${position}`}
+          title="Regenerate this reply as a new candidate"
+          onClick={() => onSwipeRegenerate(position)}
+        >
+          Regenerate
+        </button>
+      )}
+    </div>
+  );
+}
+
+/**
  * The last turn's token counts, or nothing at all (stage 1.6 item 8).
  *
  * DESIGN.md §4: "Unknown is shown as unknown, not zero." Decision 003 records
@@ -506,6 +589,8 @@ export function ChatView({
   onDeleteMessage,
   onRegenerateFrom,
   onBranchFrom,
+  onSwipeRegenerate,
+  onSwipeSwitch,
 }: ChatViewProps): React.ReactNode {
   const [draft, setDraft] = useState('');
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -739,6 +824,22 @@ export function ChatView({
                 onRegenerateFrom={onRegenerateFrom}
                 onBranchFrom={onBranchFrom}
               />
+              {/* Stage 3b fix pass (decision 042): the swipe arrows for a
+                  swiped reply. The group whose `position` matches this
+                  message's stored position renders the `‹ n/m ›` arrows. */}
+              {(() => {
+                const position = positionOfMessage(state.transcript, index);
+                const group = state.swipeGroups.find((candidate) => candidate.position === position);
+                if (group === undefined) return null;
+                return (
+                  <SwipeArrows
+                    group={group}
+                    position={position}
+                    onSwipeRegenerate={onSwipeRegenerate}
+                    onSwipeSwitch={onSwipeSwitch}
+                  />
+                );
+              })()}
             </div>
           ) : entry.kind === 'note' ? (
             // Stage 3a item 2: an approval note restored from the stored

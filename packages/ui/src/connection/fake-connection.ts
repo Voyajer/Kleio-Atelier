@@ -8,6 +8,7 @@ import {
   type CoreEvent,
   type ErrorCode,
   type SearchHit,
+  type SwipeGroup,
   type TerminalInfoResult,
 } from '@kleio/protocol';
 
@@ -60,6 +61,13 @@ export interface FakeConnectionOptions {
    * `list-models` and `terminal-list`.
    */
   searchHits?: SearchHit[];
+  /**
+   * Stage 3b fix pass (decision 042): the swipe groups `get-state` answers
+   * with. Absent by default — an empty list is the honest "nothing swiped",
+   * the same rule as `list-models`. A test that needs the arrows drives the
+   * real core in `apps/desktop/src/core-host/swipe-candidates.test.ts`.
+   */
+  swipeGroups?: SwipeGroup[];
 }
 
 export interface FakeConnection {
@@ -352,7 +360,19 @@ export function createFakeConnection(options: FakeConnectionOptions = {}): FakeC
         case 'list-models':
           return { ok: true, models: options.models ?? ['fake-model'] };
         case 'get-state':
-          return { ok: true, history: [], running, config, state };
+          return { ok: true, history: [], running, config, state, swipeGroups: options.swipeGroups ?? [] };
+        case 'swipe-regenerate': {
+          // The fake has no stored rows of its own: it answers with the
+          // scripted groups (the UI's job is only to SEND the command and
+          // render what comes back), mirroring the search case above.
+          return { ok: true, swipeGroups: options.swipeGroups ?? [] };
+        }
+        case 'swipe-switch': {
+          // Same shape as swipe-regenerate: the command is recorded and the
+          // scripted groups come back. A test that needs the real switch
+          // drives the real core.
+          return { ok: true, swipeGroups: options.swipeGroups ?? [] };
+        }
         case 'reset-history':
           return { ok: true };
         case 'apply-settings':

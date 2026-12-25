@@ -7,6 +7,7 @@ import type {
   CoreEvent,
   MessageCompletedEvent,
   SearchHit,
+  SwipeGroup,
   TerminalClosedEvent,
   TerminalCreatedEvent,
   TerminalOutputEvent,
@@ -491,6 +492,15 @@ export interface ChatStoreState {
    * holder (the FTS5 index is the source), so every search is a command.
    */
   searchResults: SearchHit[];
+  /**
+   * Stage 3b fix pass (decision 042): the stored swipe groups of this chat —
+   * the assistant replies that were swiped (regenerated as candidates) and
+   * still have siblings. The view renders the `‹ n/m ›` arrows for the group
+   * whose `position` matches a transcript message; the core is the single
+   * holder (the stored rows are the source), so every swipe is a command and
+   * the groups arrive on `get-state` / `open-chat` / the swipe results.
+   */
+  swipeGroups: SwipeGroup[];
 }
 
 /**
@@ -531,6 +541,8 @@ export class ChatStore {
     lastOpenChatId: undefined,
     // Stage 3a item 7: no search results until the user searches.
     searchResults: [],
+    // Stage 3b fix pass: nothing swiped yet (the honest empty state).
+    swipeGroups: [],
   };
 
   private readonly listeners = new Set<(state: ChatStoreState) => void>();
@@ -1640,6 +1652,57 @@ export class ChatStore {
     return result;
   }
 
+  /**
+   * Stage 3b fix pass (decision 042): regenerate the latest assistant reply
+   * as a NEW swipe candidate. The core stores the old reply as an inactive
+   * candidate and the new one as the active one; the groups arrive on the
+   * command result and are applied to the state (the view re-renders the
+   * `‹ n/m ›` arrows from them). The transcript reloads from the core so the
+   * reply text matches what is stored.
+   */
+  async swipeRegenerate(position: number): Promise<CommandResult> {
+    const result = await this.connection.send({
+      type: 'swipe-regenerate',
+      agentId: this.agentId,
+      chatId: this.chatId,
+      messageId: String(position),
+    });
+    if (!result.ok) {
+      this.recordFailure(result);
+      return result;
+    }
+    if ('swipeGroups' in result) {
+      this.set({ swipeGroups: result.swipeGroups });
+    }
+    await this.load();
+    return result;
+  }
+
+  /**
+   * Stage 3b fix pass (decision 042): switch the active candidate of a swipe
+   * group. The target becomes active, the others inactive; the groups arrive
+   * on the command result. The transcript reloads from the core so the
+   * rendered reply matches the active candidate.
+   */
+  async swipeSwitch(groupId: string, targetId: string): Promise<CommandResult> {
+    const result = await this.connection.send({
+      type: 'swipe-switch',
+      agentId: this.agentId,
+      chatId: this.chatId,
+      groupId,
+      targetId,
+    });
+    if (!result.ok) {
+      this.recordFailure(result);
+      return result;
+    }
+    if ('swipeGroups' in result) {
+      this.set({ swipeGroups: result.swipeGroups });
+    }
+    await this.load();
+    return result;
+  }
+
   /** Load settings and current state from the core. */
   async load(): Promise<CommandResult> {
     const result = await this.connection.send({
@@ -1678,9 +1741,14 @@ export class ChatStore {
       // the same result. Applied ONLY when present — an absent field means
       // the chat never set one, and the store keeps showing nothing (never a
       // guessed default). The event path keeps its own announcement.
+      //
+      // Stage 3b fix pass (decision 042): the stored swipe groups ride the
+      // same result — the honest "nothing swiped" state when the field is
+      // absent (an older core). The view renders the arrows from them.
       this.set({
         recoveryNotice: 'recovery' in result ? result.recovery : undefined,
         ...('workingFolder' in result ? { workingFolder: result.workingFolder } : {}),
+        swipeGroups: 'swipeGroups' in result ? result.swipeGroups : [],
       });
     } else if (!result.ok) {
       this.recordFailure(result);
