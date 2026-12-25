@@ -1,32 +1,39 @@
 # Stage 3 Fix Pass Report
 
 **Date:** 2026-12-25
-**Status:** COMPLETE — all 8 items implemented, tested, real-window-verified, and committed. `pnpm check` green (1847 tests). The new real-window driver `apps/desktop/scripts/verify-3-fix-window.mjs` passes 8/8 checks.
+**Status:** COMPLETE — all 9 items implemented, tested, real-window-verified, and committed.
+`pnpm check` green (1847 tests, 79 files). The new real-window driver
+`apps/desktop/scripts/verify-3-fix-window.mjs` passes 8/8 checks.
 
 ## Summary
 
-This fix pass closes eight items found after the Stage 3B completion and fix pass. The central
-change is **decision 043: messages are addressed by their stored database row id** (`messages.id`),
-never by a 1-based position. Position addressing (decision 039) survived every rename, pin,
-branch and swipe because it re-derived the row each time; the row id is the stable identity, and
-with it the UI can address a message **live** — the moment it appears, not after a reload.
+This fix pass closes NINE items found after the Stage 3B completion and fix pass. Items 1–8 are
+behavioural fixes; item 9 is the verification item itself (the new window driver plus the re-run of
+the three existing ones), recorded here as its own row so every one of the nine has a commit and a
+proof. The central behavioural change is **decision 043: messages are addressed by their stored
+database row id** (`messages.id`), never by a 1-based position. Position addressing (decision 039)
+survived every rename, pin, branch and swipe because it re-derived the row each time; the row id is
+the stable identity, and with it the UI can address a message **live** — the moment it appears, not
+after a reload.
 
 Commits, oldest → newest:
 
-| Commit | Item(s) | What |
-|---|---|---|
-| `263e4b4` | 1 | protocol: `rowId` optional on every message, `message-completed` carries it, swipe group loses `position` |
-| `2f538e8` | 1 | core: `resolveRow` is the one addressing primitive; positional indexing DELETED |
-| `3841812` | — | repo formatter applied to the row-id commits |
-| `58dd1ab` | 1 | UI/desktop: every operation takes and sends the row id; action testids end in the row id |
-| `830c6ea` | 2 | 14 end-to-end tests over a realistic chat through the real core + UI store, SQL before/after every operation |
-| `0feea2e` | 3 | 5 tests: local_note survives restart and chat switch, never reaches the model |
-| `c19fa98` | 4 | branch copies only visible rows (no inactive candidates), keeps markdown toggle and notes |
-| `bdb1e7c` | 6 | context menus render in a body portal, placed by a pure flip/clamp function |
-| `178b5cb` | 5 | "+ New" switches to a visibly empty chat, hydrates on open, stores nothing |
-| `25230fe` | 7, 8 | replace-a-typed-title with confirmation; search input row; `/model` show; stage labels |
-| `4190afb` | 1 | assistant `message-completed` carries the stored row id (the live-action-bar gap) |
-| `7b97ced` | 1 | user bubble learns its row id live; the two verify-3b-fix window FAILs were this gap |
+| Commit    | Item(s) | What                                                                                                                                                     |
+| --------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `58bfb42` | 1       | decisions: 043 (new) + the 039 amendment — address by row id, not by position                                                                            |
+| `263e4b4` | 1       | protocol: `rowId` optional on every message, `message-completed` carries it, swipe group loses `position`                                                |
+| `2f538e8` | 1       | core: `resolveRow` is the one addressing primitive; positional indexing DELETED                                                                          |
+| `3841812` | —       | repo formatter applied to the row-id commits                                                                                                             |
+| `58dd1ab` | 1       | UI/desktop: every operation takes and sends the row id; action testids end in the row id                                                                 |
+| `830c6ea` | 2       | 14 end-to-end tests over a realistic chat through the real core + UI store, SQL before/after every operation                                             |
+| `0feea2e` | 3       | 5 tests: local_note survives restart and chat switch, never reaches the model                                                                            |
+| `c19fa98` | 4       | branch copies only visible rows (no inactive candidates), keeps markdown toggle and notes                                                                |
+| `bdb1e7c` | 6       | context menus render in a body portal, placed by a pure flip/clamp function                                                                              |
+| `178b5cb` | 5       | "+ New" switches to a visibly empty chat, hydrates on open, stores nothing                                                                               |
+| `25230fe` | 7, 8    | replace-a-typed-title with confirmation; search input row; `/model` show; stage labels                                                                   |
+| `4190afb` | 1       | assistant `message-completed` carries the stored row id (the live-action-bar gap)                                                                        |
+| `7b97ced` | 1       | user bubble learns its row id live; the two verify-3b-fix window FAILs were this gap                                                                     |
+| `78876fa` | 9       | the new `verify-3-fix-window.mjs` driver (8/8), the three existing drivers re-run green, this report, `docs/PROGRESS.md`, 19 screenshots + 8 server logs |
 
 An item without proof is not done. Every item below lists its commits and the tests plus real-window
 evidence that prove it, all run against real implementations (no placeholders, no skipped tests).
@@ -74,9 +81,10 @@ evidence that prove it, all run against real implementations (no placeholders, n
   branch/swipe/markdown-toggle change exactly the intended rows (SQL diff by row id), the
   no-orphan invariant runs after EVERY operation, the incomplete message is covered, and the two
   history reads (`snapshot` vs `snapshotForUi`) are distinct and independently correct.
-- `apps/desktop/src/core-host/db-history.test.ts`, `chat-store.test.ts` (two optimistic-bubble
-  stamp tests), `run-turn.test.ts` (a row-naming history carries the id, an in-memory history
-  carries none).
+- `apps/desktop/src/core-host/db-history.test.ts`,
+  `packages/ui/src/state/chat-store.test.ts` (two optimistic-bubble stamp tests),
+  `packages/core/src/agent/run-turn.test.ts` (a row-naming history carries the id, an in-memory
+  history carries none).
 - **Real-window proof:** `verify-3-fix-window.mjs` check `item-1-live-row-id` PASSES (below): a
   delete on a row AFTER a tool turn and an edit on the user bubble BEFORE it, with SQL before/after
   proving no orphaned `tool_call`/`tool_result`.
@@ -196,7 +204,23 @@ slash result); `/tasks` and `/timers` say stage 4, not 3e.
 labelled checkboxes), `packages/ui` slash-command tests for `show-model`.
 
 **Real-window proof:** `item-8-search-model-labels` PASS — the search row finds the distinctive
-message, `/model show` answers with the model, and the stage labels render.
+message, `/model` show answers with the model, and the stage labels render.
+
+### Item 9: Real-Window Verification (the new driver + the three re-runs)
+
+**Commits:** `78876fa` (the driver, its screenshots/server logs, this report and `docs/PROGRESS.md`);
+the driver fixes that made the three pre-existing drivers green again are in `7b97ced`.
+
+**What was implemented:** a new raw-CDP driver `apps/desktop/scripts/verify-3-fix-window.mjs` with
+eight checks (one per behavioural item), and the three existing drivers re-run after the row-id
+change. Raw `Input.dispatchMouseEvent`/`Input.dispatchKeyEvent` only — never `element.click()` —
+fake model only, fresh temp HOME/XDG_RUNTIME_DIR/KLEIO_DATA_DIR per scenario, server logs copied
+into the shot dir before each `rm`. Added to `tsconfig.tools.json` so the typecheck covers it.
+
+**Proof:** 8 checks, all PASS (see "Verification Run Results" below for the raw summary and the
+per-check detail). 19 screenshots + 8 server logs in `docs/screenshots/stage-3-fix/`.
+Pre-existing drivers re-run: `verify-3a-window.mjs` 6/6, `verify-3b-window.mjs` 9/9,
+`verify-3b-fix-window.mjs` 3/3.
 
 ## Test Results
 
@@ -319,14 +343,37 @@ Per-check detail (all values read from the run's own output):
    deletes first and edits second, and asserts the earlier tool group survived the delete.
 2. **Item-4 branch proof shape:** copied rows get fresh UUIDs (by design — a branch is a new
    conversation, not a pointer), so the driver proves the copy by row count, the note's role/seq,
-   the absence of the inactive candidate, and the orphan check — not by id-set equality.
+   the absence of the inactive candidate, and the orphan check — NOT by id-set equality. The proof
+   is count/role/orphan-based; exact set identity is not asserted and could not be, since the copied
+   rows are new rows by definition.
 3. The export check in `verify-3b-window.mjs` still does not observe the native OS save dialog or
    the file write (a native dialog cannot be driven over CDP); the write path is proven by the unit
    tests. Unchanged from the 3B fix pass; out of scope for this pass.
+4. **Item-7's quiet title notice is PER-STORE, not per-chat:** `titleNotice` lives on the single
+   `ChatStore` state (`packages/ui/src/state/chat-store.ts`), not on the per-chat record, so a
+   failure notice raised while chat A is open is still there if the user switches to chat B (it is
+   cleared only by a new notice, a successful run, or the dismiss button). This is the deliberate
+   "one quiet inline notice" shape, not a per-chat queue.
+5. **The "no overflow" assertions are CSS-rule checks in jsdom, not a painted layout:**
+   `chat-layout.test.ts` parses `styles.css` and asserts the declarations exist (for example
+   `overflow-x: hidden`, `overflow-y: auto`, `overflow-wrap: anywhere`), and
+   `context-menu.test.tsx` stubs `getBoundingClientRect()` with hand-written rects because jsdom
+   computes no layout. Nothing in the unit suite measures real painted geometry; the real geometry
+   comes only from the window driver's `Runtime.evaluate` measurements (item 6's in-viewport box)
+   and the screenshots.
+6. **The three pre-existing window drivers and the new one were NOT re-run during the final
+   documentation audit.** Their PASS records are the 2026-12-25 runs against the built app; the
+   audit re-verified the check NAMES and COUNTS in each driver's `CHECKS` table (3a 6, 3b 9,
+   3b-fix 3, 3-fix 8 — all match this report) and re-ran the unit suite and `pnpm check`, but did
+   not relaunch the app. A green driver record is therefore "observed once on 2026-12-25", not
+   re-observed by the audit.
+7. **The recorded `pnpm check` output in this report is a partial excerpt** (the biome diagnostic
+   block and the per-file test lines are elided). The full verbatim output is pasted in the final
+   completion message, per the user's request.
 
 ## Conclusion
 
-All eight items are complete, each with named commits, tests that read the real stored state back,
+All nine items are complete, each with named commits, tests that read the real stored state back,
 and real-window evidence:
 
 - ✅ Item 1: row-id addressing end to end — `263e4b4`, `2f538e8`, `3841812`, `58dd1ab`, `4190afb`, `7b97ced`; proven by 7 protocol + 9 message-operations + 14 row-id-addressing + 2 chat-store tests; real-window `item-1-live-row-id` PASS with three empty orphan lists.
@@ -337,6 +384,12 @@ and real-window evidence:
 - ✅ Item 6: context-menu portal — `bdb1e7c`; portal tests + real-window `item-6-menu-portal` PASS (numerically in-viewport, Escape + outside close).
 - ✅ Item 7: replace-a-typed-title — `25230fe`; db-history/agent-service/UI tests + real-window `item-7-title-replace` PASS (DB read-back `title_source='auto'`).
 - ✅ Item 8: search row, `/model` show, stage labels — `25230fe`; layout tests + real-window `item-8-search-model-labels` PASS.
+- ✅ Item 9: real-window verification — `78876fa` (driver fixes in `7b97ced`); the new `verify-3-fix-window.mjs` at 8/8 plus the three existing drivers re-run 6/6, 9/9, 3/3; 19 screenshots + 8 server logs in `docs/screenshots/stage-3-fix/`.
+
+**Decisions touched by this pass:** 043 (NEW, `58bfb42`), 039 (amended, `58bfb42`), 034 (amended,
+`178b5cb`), 035 (amended, `25230fe`). All three amendments are purely ADDITIVE — each is an
+"## Amendment (…, 2026-12-25)" section appended to the file with zero deleted lines, so the
+original decision text is intact in every case.
 
 `pnpm check` green (1847 tests, 79 files). The three pre-existing window drivers re-run green
 (6/6, 9/9, 3/3), including the two previously failing 3b-fix checks whose root cause was fixed by
