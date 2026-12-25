@@ -572,6 +572,69 @@ describe('runTurn event sequence (characterisation)', () => {
     );
   });
 
+  /**
+   * Decision 043 (fix pass item 1): the completion carries the STORED row id
+   * when the history has one to give. The DB-backed history names its rows;
+   * an in-memory one cannot, and that is the honest "not addressable" case.
+   */
+  it('decision 043: the completed message carries the stored row id from a DB-backed history', async () => {
+    // A minimal row-naming history: the same interface the DB history
+    // implements, handing back a fixed id so the assertion is about the
+    // CARRY, not about the id generation.
+    const ROW_ID = 'row-0193f2c4-aaaa-7abc-8def-001122334455';
+    const rows: Array<{ role: string; content: string }> = [];
+    const namingHistory = {
+      snapshot: (): ChatMessage[] =>
+        rows.map((row) => ({ role: 'assistant', content: row.content })),
+      append: (): string | undefined => {
+        rows.push({ role: 'assistant', content: 'ok' });
+        return ROW_ID;
+      },
+      replaceAll: (): void => undefined,
+      clear: (): void => {
+        rows.length = 0;
+      },
+      get length(): number {
+        return rows.length;
+      },
+      popLastAssistant: (): boolean => rows.pop() !== undefined,
+    };
+    const client = createFakeModel({ textChunks: ['ok'] });
+    const { events, sink } = collector();
+
+    await runTurn({
+      client,
+      history: namingHistory,
+      model: 'fake-model',
+      ...base,
+      sink,
+      signal: new AbortController().signal,
+    });
+
+    const completed = events.find((event) => event.type === 'message-completed');
+    expect(completed?.type === 'message-completed' ? completed.message.rowId : null).toBe(ROW_ID);
+  });
+
+  it('decision 043: an in-memory history carries NO row id — the bubble is not addressable', async () => {
+    const client = createFakeModel({ textChunks: ['ok'] });
+    const history = createInMemoryHistory([{ role: 'user', content: 'hi' }]);
+    const { events, sink } = collector();
+
+    await runTurn({
+      client,
+      history,
+      model: 'fake-model',
+      ...base,
+      sink,
+      signal: new AbortController().signal,
+    });
+
+    const completed = events.find((event) => event.type === 'message-completed');
+    expect(completed?.type === 'message-completed' ? 'rowId' in completed.message : true).toBe(
+      false,
+    );
+  });
+
   it('an empty reply appends nothing and emits no message-completed', async () => {
     const client = createFakeModel({});
     const history = createInMemoryHistory([{ role: 'user', content: 'hi' }]);
@@ -754,7 +817,17 @@ describe('runTurn event sequence (characterisation)', () => {
     // generator's first `sleep` rejects, so nothing was delivered and nothing
     // was stored. (The existing "stops mid-reply" test covers the racy
     // mid-stream case and asserts only what is stable there.)
+    //
+    // The abort is armed SYNCHRONOUSLY (no `setTimeout(0)` in between): a
+    // timer-yield lets the fake's chunk loop advance past its first chunk on a
+    // busy machine — the generator awaits a 5 ms sleep whose timer can fire
+    // before a later-scheduled 0 ms timer — which made this characterisation
+    // racy. Aborting before the turn starts still exercises the pinned
+    // contract: the first sleep rejects, the outcome is `stopped`, nothing is
+    // stored. The sibling "a stop after some chunks" test covers the racy
+    // mid-stream case and asserts only what is stable there.
     const controller = new AbortController();
+    controller.abort();
     const client = createFakeModel({
       textChunks: ['one', 'two', 'three', 'four'],
       chunkDelayMs: 5,
@@ -762,7 +835,7 @@ describe('runTurn event sequence (characterisation)', () => {
     const history = createInMemoryHistory([{ role: 'user', content: 'go' }]);
     const { events, sink } = collector();
 
-    const running = runTurn({
+    const result = await runTurn({
       client,
       history,
       model: 'fake-model',
@@ -770,9 +843,6 @@ describe('runTurn event sequence (characterisation)', () => {
       sink,
       signal: controller.signal,
     });
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    controller.abort();
-    const result = await running;
 
     expect(result).toBe('stopped');
     // The abort path emits a `stopped` status and a `turn-finished` with

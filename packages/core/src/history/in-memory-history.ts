@@ -52,8 +52,17 @@ export interface History {
    * final row and the "exactly one assistant message per step" invariant
    * survives the crash-safety path. An in-memory history has nothing to
    * promote and behaves as a plain append.
+   *
+   * Decision 043 (fix pass item 1): the return value is the STORED row id
+   * (`messages.id`) when the append produced one, `undefined` when the
+   * history has no rows to name (the in-memory history — memory dies with
+   * the process, so there is no row and no identity to hand back). The
+   * caller that just stored a message needs its durable identity NOW: the
+   * `message-completed` event that introduces the message must carry it, so
+   * the bubble is addressable (edit / delete / regenerate / branch / swipe /
+   * markdown toggle) the moment it appears, without a reload.
    */
-  append(message: ChatMessage, meta?: HistoryAppendMeta): void;
+  append(message: ChatMessage, meta?: HistoryAppendMeta): string | undefined;
   /**
    * Stage 3a item 3 (decision 032): insert-or-update the ONE in-progress
    * assistant row for the meta's (turn, step), stored `incomplete`. The
@@ -124,8 +133,11 @@ export function createInMemoryHistory(initial: ChatMessage[] = []): History {
         .filter((message) => message.role !== 'local_note')
         .map((message) => ({ ...message }));
     },
-    append(message: ChatMessage): void {
+    append(message: ChatMessage): string | undefined {
       messages = [...messages, { ...message }];
+      // Decision 043: no rows, no identity — an in-memory message has no
+      // stored row to name, so the caller learns nothing addressable.
+      return undefined;
     },
     replaceAll(next: ChatMessage[]): void {
       messages = next.map((message) => ({ ...message }));

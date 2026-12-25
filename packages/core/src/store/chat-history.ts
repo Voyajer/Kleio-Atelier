@@ -105,9 +105,12 @@ export function createDbHistory(
    * only ever writes rows that carry both (see partial-writer.ts), and a
    * plain append without meta must stay a plain append.
    */
-  const promoteIfPartial = (message: ChatMessage, meta: HistoryAppendMeta | undefined): boolean => {
+  const promoteIfPartial = (
+    message: ChatMessage,
+    meta: HistoryAppendMeta | undefined,
+  ): string | undefined => {
     if (message.role !== 'assistant' || meta?.turnId === undefined || meta.step === undefined) {
-      return false;
+      return undefined;
     }
     const existing = db
       .prepare(
@@ -115,9 +118,9 @@ export function createDbHistory(
          AND role = 'assistant' AND status = 'incomplete' LIMIT 1`,
       )
       .get(chatId, meta.turnId, meta.step);
-    if (existing === undefined) return false;
+    if (existing === undefined) return undefined;
     const id = existing.id;
-    if (typeof id !== 'string') return false;
+    if (typeof id !== 'string') return undefined;
     const parts = partsFromMessage(message, meta);
     db.prepare(`UPDATE messages SET parts_json = ?, status = ?, usage_json = ? WHERE id = ?`).run(
       serialiseParts(parts),
@@ -126,17 +129,28 @@ export function createDbHistory(
       id,
     );
     touchChat();
-    return true;
+    return id;
   };
 
-  const insertMessage = (message: ChatMessage, meta: HistoryAppendMeta | undefined): void => {
-    if (promoteIfPartial(message, meta)) return;
+  /**
+   * Decision 043: the row id an insert produced. `insertMessage` RETURNS it
+   * (the promote path hands back the promoted row's id) so a caller that just
+   * stored a message can put its durable identity on the event that
+   * introduces it — the `message-completed` path is why this exists.
+   */
+  const insertMessage = (
+    message: ChatMessage,
+    meta: HistoryAppendMeta | undefined,
+  ): string | undefined => {
+    const promoted = promoteIfPartial(message, meta);
+    if (promoted !== undefined) return promoted;
+    const id = makeId();
     const parts = partsFromMessage(message, meta);
     db.prepare(
       `INSERT INTO messages (id, chat_id, seq, role, agent_id, turn_id, step, status, usage_json, parts_json, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
-      makeId(),
+      id,
       chatId,
       nextSeq(),
       message.role,
@@ -149,6 +163,7 @@ export function createDbHistory(
       now(),
     );
     touchChat();
+    return id;
   };
 
   /**
@@ -191,9 +206,11 @@ export function createDbHistory(
       return messages;
     },
 
-    append(message: ChatMessage, meta?: HistoryAppendMeta): void {
+    append(message: ChatMessage, meta?: HistoryAppendMeta): string | undefined {
       ensureChat();
-      insertMessage(message, meta);
+      // Decision 043: the stored row id comes BACK so the caller can put it on
+      // the `message-completed` event that introduces this message.
+      return insertMessage(message, meta);
     },
 
     upsertPartial(message: ChatMessage, meta: HistoryAppendMeta): void {

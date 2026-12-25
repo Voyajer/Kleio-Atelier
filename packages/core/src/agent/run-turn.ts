@@ -105,6 +105,15 @@ interface CompletedMessage {
    * tool lines. Display-only: it never changes what is stored or sent.
    */
   step?: number;
+  /**
+   * Decision 043 (fix pass item 1): the STORED row id (`messages.id`) of the
+   * message this event introduces, so the bubble is addressable (edit /
+   * delete / regenerate / branch / swipe / markdown toggle) the moment it
+   * appears, with no reload. ABSENT when the history has no row to name (the
+   * in-memory history) — exactly how the UI knows the message is not yet
+   * addressable.
+   */
+  rowId?: string;
 }
 
 /** What the model produced during one step, plus what the server said about it. */
@@ -426,6 +435,13 @@ function recordReply(
   if (output.text.length === 0 && output.reasoning.length === 0) {
     return;
   }
+  /**
+   * Decision 043: the stored row id of the reply this step just appended, so
+   * the completion event can carry it. Undefined when the history has no row
+   * to name (the in-memory path) — the event then honestly carries none and
+   * the UI offers no operations for the bubble.
+   */
+  let rowId: string | undefined;
   if (!toolPhaseRan) {
     // Stage 3a item 2: the append carries the metadata the wire message
     // does not — the turn id, the step, the reasoning (ALWAYS stored; the
@@ -433,7 +449,7 @@ function recordReply(
     // usage the server reported. A stopped turn's partial is real content
     // but was cut short: recorded `incomplete` so a recovery layer (item 3)
     // can tell it apart from a finished reply.
-    history.append(
+    rowId = history.append(
       { role: 'assistant', content: output.text },
       {
         ...(turnId !== undefined ? { turnId } : {}),
@@ -459,6 +475,9 @@ function recordReply(
     // Stage 2g item 11: one assistant message per model step — the completion
     // carries the step it belongs to, so the UI groups a step's own lines.
     step,
+    // Decision 043: the row the append just produced (or promoted in place),
+    // absent on a history with no rows.
+    ...(rowId !== undefined ? { rowId } : {}),
   });
 }
 
