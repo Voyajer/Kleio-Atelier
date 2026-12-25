@@ -296,6 +296,63 @@ describe('ChatsPanel (stage 3a item 5, decision 034)', () => {
     renderPanel([]);
     expect(screen.getByText('No chats yet. Create one to begin.')).toBeDefined();
   });
+
+  /**
+   * Stage 3b fix pass (item 6): the user's report was "The '...' menu sticks
+   * out of the window." The menu is now rendered through a PORTAL into
+   * `document.body` and placed by the pure `placeMenu()`, so no
+   * `overflow: hidden` ancestor (the panel is one) can clip it.
+   */
+  it('the context menu renders through a portal on document.body, not inside the panel (item 6)', () => {
+    renderPanel([chatInfo({ id: 'chat-1', title: 'Alpha' })]);
+    expect(document.querySelector('.chat-context-menu')).toBeNull();
+    fireEvent.click(screen.getByLabelText('Actions for Alpha'));
+
+    const menu = document.body.querySelector<HTMLElement>('.chat-context-menu');
+    expect(menu).not.toBeNull();
+    // A direct child of <body>: outside the panel, outside the render
+    // container, so nothing can clip it.
+    expect(menu?.parentElement).toBe(document.body);
+    expect(menu?.getAttribute('data-chat-id')).toBe('chat-1');
+    // It is positioned (fixed) with coordinates the pure function produced.
+    expect(menu?.style.position).toBe('fixed');
+    expect(menu?.style.overflowY).toBe('auto');
+  });
+
+  it('the menu closes on Escape, on an outside click and on a window blur (item 6)', () => {
+    renderPanel([chatInfo({ id: 'chat-1', title: 'Alpha' })]);
+    const open = (): HTMLElement | null => document.body.querySelector('.chat-context-menu');
+
+    fireEvent.click(screen.getByLabelText('Actions for Alpha'));
+    expect(open()).not.toBeNull();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(open()).toBeNull();
+
+    fireEvent.click(screen.getByLabelText('Actions for Alpha'));
+    expect(open()).not.toBeNull();
+    const outside = document.createElement('div');
+    document.body.append(outside);
+    fireEvent.mouseDown(outside, { bubbles: true });
+    expect(open()).toBeNull();
+
+    fireEvent.click(screen.getByLabelText('Actions for Alpha'));
+    expect(open()).not.toBeNull();
+    fireEvent(window, new Event('blur'));
+    expect(open()).toBeNull();
+  });
+
+  it('a menu-item click still runs the action through the portal (item 6)', () => {
+    // The stage-3a item-10 regression, re-proved for the portal menu: an item
+    // click must reach its handler even though the portal listens for outside
+    // clicks in the capture phase.
+    const onArchive = vi.fn();
+    renderPanel([chatInfo({ id: 'chat-1', title: 'Alpha' })], { onArchive });
+    fireEvent.click(screen.getByLabelText('Actions for Alpha'));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Archive' }));
+    expect(onArchive).toHaveBeenCalledWith('chat-1', true);
+    // The item closed the menu itself after its action.
+    expect(document.querySelector('.chat-context-menu')).toBeNull();
+  });
 });
 
 describe('ChatsPanel search (stage 3a item 7, decision 036)', () => {

@@ -1,6 +1,16 @@
 export { App, type AppProps } from './App.js';
 export { ChatView, type ChatViewProps } from './features/chat/ChatView.js';
 export { ChatsPanel, type ChatsPanelProps } from './features/chat/ChatsPanel.js';
+export { ContextMenu, type ContextMenuProps } from './features/chat/ContextMenu.js';
+export {
+  MENU_MARGIN,
+  MENU_MAX_FRACTION,
+  availableHeight,
+  placeMenu,
+  type MenuBox,
+  type MenuPlacement,
+  type MenuViewport,
+} from './features/chat/menu-position.js';
 export { TerminalView, type TerminalViewProps } from './features/terminal/TerminalView.js';
 export {
   applyTerminalCreated,

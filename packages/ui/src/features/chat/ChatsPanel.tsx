@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ChatInfo, SearchHit } from '@kleio/protocol';
 
 import type { ChatStoreState } from '../../state/chat-store.js';
+import { ContextMenu } from './ContextMenu.js';
 
 export interface ChatsPanelProps {
   state: ChatStoreState;
@@ -66,7 +67,38 @@ export function ChatsPanel({
     onLoad();
   }, [onLoad]);
 
+  /**
+   * Stage 3b fix pass (item 6): the chat whose context menu is open. The menu
+   * itself renders through a portal (`ContextMenu`), placed by the PURE
+   * `placeMenu()` so it cannot stick out of the window. The close rules live
+   * there too — the panel no longer installs a document capture listener of
+   * its own, so the stage-3a item-10 race (a competing unmount re-render
+   * swallowing the item's onClick) cannot happen: the item's handler runs
+   * before the portal's own outside-click check.
+   */
   const [menuFor, setMenuFor] = useState<string | undefined>(undefined);
+  const closeMenu = useCallback(() => setMenuFor(undefined), []);
+  /**
+   * One anchor element per chat, in a MAP rather than a hook per row: rows are
+   * rendered from a closure (`renderChatRow`), so a `useRef` inside it would
+   * break the rules of hooks (biome `useHookAtTopLevel`). The map is keyed by
+   * chat id, holds only the rows that are on screen, and is written from the
+   * button's ref callback — the same pattern the rename input above uses.
+   */
+  const menuAnchors = useRef(new Map<string, HTMLElement>());
+  const setMenuAnchor = useCallback((chatId: string, node: HTMLElement | null): void => {
+    if (node === null) {
+      menuAnchors.current.delete(chatId);
+      return;
+    }
+    menuAnchors.current.set(chatId, node);
+  }, []);
+  /** The anchor of the open menu, for the portal's placement. */
+  const menuAnchorRef = {
+    get current(): HTMLElement | null {
+      return menuFor === undefined ? null : (menuAnchors.current.get(menuFor) ?? null);
+    },
+  };
   const [renamingId, setRenamingId] = useState<string | undefined>(undefined);
   const [renameDraft, setRenameDraft] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | undefined>(undefined);
@@ -76,36 +108,6 @@ export function ChatsPanel({
   const [includeToolOutput, setIncludeToolOutput] = useState(false);
   const [includeArchived, setIncludeArchived] = useState(false);
   const [searched, setSearched] = useState(false);
-
-  // Close the context menu on a click anywhere ELSE.
-  //
-  // Stage 3a item 10 bug fix: the listener must NOT close the menu when the
-  // click lands inside it. Closing on a menu-item click scheduled a competing
-  // re-render (the menu unmounting) in the SAME click's capture phase; React
-  // then skipped the item's own onClick during the bubble dispatch, so Archive
-  // / Pin / Trash never ran in the real browser (jsdom's fireEvent masked it —
-  // no competing update flushed mid-dispatch there). The item handlers already
-  // close the menu themselves after their action, so ignoring in-menu clicks
-  // keeps every flow working: item click -> action -> item closes the menu;
-  // outside click -> document closes the menu.
-  useEffect(() => {
-    if (menuFor === undefined) return undefined;
-    const close = (event: MouseEvent): void => {
-      const target = event.target;
-      if (target instanceof Element) {
-        // Clicks on the menu button itself TOGGLE the menu (the row handler
-        // does that), so the close listener must not fight it: skip the
-        // button and anything inside this chat's menu (data-chat-id).
-        const insideMenu = target.closest(
-          `.chat-context-menu[data-chat-id=${JSON.stringify(menuFor)}]`,
-        );
-        if (target.closest('.chat-menu-button') !== null || insideMenu !== null) return;
-      }
-      setMenuFor(undefined);
-    };
-    document.addEventListener('click', close, true);
-    return () => document.removeEventListener('click', close, true);
-  }, [menuFor]);
 
   const startRename = (chat: ChatInfo): void => {
     setMenuFor(undefined);
@@ -139,6 +141,7 @@ export function ChatsPanel({
     const children = childrenOf(chat.id);
     const isActive = chat.id === activeChatId;
     const isRenaming = renamingId === chat.id;
+    const ownsMenu = menuFor === chat.id;
     return (
       <div key={chat.id} className="chats-tree-node" data-chat-id={chat.id}>
         <button
@@ -196,6 +199,7 @@ export function ChatsPanel({
             type="button"
             className="chat-menu-button"
             aria-label={`Actions for ${chat.title || 'chat'}`}
+            ref={(node) => setMenuAnchor(chat.id, node)}
             onClick={(event) => {
               event.stopPropagation();
               setMenuFor(menuFor === chat.id ? undefined : chat.id);
@@ -204,8 +208,8 @@ export function ChatsPanel({
             ⋮
           </button>
         </button>
-        {menuFor === chat.id && (
-          <div className="chat-context-menu" role="menu" data-chat-id={chat.id}>
+        {ownsMenu && (
+          <ContextMenu anchorRef={menuAnchorRef} chatId={chat.id} onClose={closeMenu}>
             <button
               type="button"
               role="menuitem"
@@ -310,7 +314,7 @@ export function ChatsPanel({
                 Trash
               </button>
             )}
-          </div>
+          </ContextMenu>
         )}
         {children.map((child) => renderChatRow(child, depth + 1))}
       </div>
