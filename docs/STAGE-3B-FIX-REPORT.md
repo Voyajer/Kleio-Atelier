@@ -1,7 +1,7 @@
 # Stage 3B Fix Pass Report
 
-**Date:** 2026-12-24 (initial) / 2026-12-25 (completion pass)
-**Status:** COMPLETE — all 4 items implemented, tested end-to-end, and committed
+**Date:** 2026-12-24 (initial) / 2026-12-25 (completion pass + swipe UI fix pass)
+**Status:** COMPLETE — all 4 items implemented, tested end-to-end, real-window-verified, and committed
 
 ## Summary
 
@@ -45,7 +45,10 @@ no skipped tests).
 ### Item 2: Swipe Candidates — Storage AND UI, End-to-End
 
 **Commits:** `b0ebd42` (storage + decision 042), `11b68fc` (core/protocol
-commands, e2e tests, real store unit tests), `7b297d1` (the UI).
+commands, e2e tests, real store unit tests), `7b297d1` (the UI),
+`6c9a7e4` (the swipe entry point on the latest no-tool reply — the UI gap
+that blocked the first candidate), `12ee4ef` + `3dd0861` (the driver and the
+swipe-group position fix — the real-window proof).
 
 **What was implemented:**
 
@@ -67,20 +70,49 @@ commands, e2e tests, real store unit tests), `7b297d1` (the UI).
 
 **Proof:**
 
-- `apps/desktop/src/core-host/swipe-candidates.test.ts`: 8 end-to-end tests
+- `apps/desktop/src/core-host/swipe-candidates.test.ts`: 10 end-to-end tests
   against `node:sqlite` on temp files — regenerate creates candidates,
   switching changes the active one, the next message deletes the inactive
   ones, candidates survive a restart, export contains only the active one,
-  search indexes only the active one, the tool-turn refusal, and the
-  no-database refusal. All assertions read the STORED rows back with SQL.
+  search indexes only the active one, the tool-turn refusal, the
+  no-database refusal, AND the two position regression tests (the group
+  position follows the rendered reply — decision 039 — over the
+  snapshot-visible rows; both fail on the old filtered-rows computation).
+  All assertions read the STORED rows back with SQL.
 - `packages/core/src/store/swipe-candidates.test.ts`: 7 unit tests against a
   recording fake database, pinning the SQL contract of each store function.
 - `packages/ui/src/state/chat-store.test.ts`: 4 swipe tests (load carries the
   groups, regenerate/switch send the commands, a failure surfaces honestly).
-- `packages/ui/src/features/chat/chat-view.test.tsx`: 6 swipe-arrow tests
-  (arrows at the stored position, none without groups, next/prev send the
-  command with the right ids, wrapping, regenerate button, single candidate
-  shows nothing).
+- `packages/ui/src/features/chat/chat-view.test.tsx`: 10 swipe tests (arrows
+  at the stored position, the entry point on the latest no-tool reply,
+  entry point only there, next/prev send the command with the right ids,
+  wrapping, regenerate button, single candidate shows nothing, the click
+  sends swipe-regenerate, the tool-turn reply keeps the regenerate-from-here
+  warning and shows no swipe control).
+- **Real-window proof (2026-12-25, re-run after the fixes):** the
+  `swipe-candidates` check PASSES against the built app: the entry point
+  (Regenerate only) is on the latest no-tool reply, clicking it creates the
+  candidate and the `‹ 2/2 ›` arrows appear, the next arrow switches, the
+  second turn's request carries exactly ONE assistant row (the fake server's
+  request log proves the inactive candidate was dropped from storage), and
+  the arrows are gone after the next message. Screenshots:
+  `docs/screenshots/stage-3b-fix/kleio-3b-fix-swipe-{1,2,3,4}-*.png`.
+- **Bugs found and fixed during the real-window run (this pass):**
+  1. **UI gap (commit `6c9a7e4`):** no UI entry point existed to create the
+     FIRST swipe candidate — the `swipe-regenerate-<position>` button lived
+     inside `SwipeArrows`, which rendered nothing for a group with ≤1
+     candidate. Fixed: `SwipeControl` renders the control (Regenerate only,
+     no arrows) on the LATEST assistant reply of a turn that ran NO tools;
+     tool-call replies keep the existing "Regenerate from here" warning
+     flow and are refused by the core anyway.
+  2. **Swipe-group position (commit `3dd0861`):** `swipeGroupsFor` computed
+     each group's position over the group's OWN rows (always 1 for a
+     one-candidate group) while the UI and the handlers address a reply by
+     its position over the snapshot-visible rows — the UI never matched the
+     group to the rendered reply, so the arrows never appeared after the
+     first swipe. Fixed: the position is now the ACTIVE candidate's position
+     among the snapshot-visible rows (the row the transcript renders), and
+     two regression tests pin it.
 
 ### Item 3: Markdown/Raw Toggle Persisted in the Database — Fully Wired
 
@@ -159,12 +191,12 @@ only be honest once run — run it with
 
 ## Test Results
 
-**Final run (`pnpm check`, 2026-12-25):** typecheck, lint and the full
-suite all pass:
+**Final run (`pnpm check`, 2026-12-25, after the swipe fixes):** typecheck,
+lint and the full suite all pass:
 
 ```
 Test Files  71 passed (71)
-     Tests  1716 passed (1716)
+     Tests  1722 passed (1722)
 ```
 
 No skipped tests. No disabled lint rules. TypeScript strict throughout; no
@@ -182,27 +214,28 @@ Two migrations, forward-only, tested in `packages/core/src/store/migrations.test
 - `docs/decisions/042-swipe-candidates-storage.md` — the swipe candidates
   storage shape; supersedes the deferral in decision 039.
 
-## Verification Run Results (2026-12-25)
+## Verification Run Results (2026-12-25, final re-run)
 
-The verification script was executed against the built app with a display.
-Results:
+The verification script was executed against the built app with a display,
+after the swipe UI entry point (`6c9a7e4`) and the swipe-group position fix
+(`3dd0861`) landed. Final results — ALL THREE CHECKS PASS:
 
 - ✅ **slash-help-no-chat: PASS** — /help answered by the core, no chat request
   in the fake server's log, exactly one chat request for the normal message,
   transcript alternates correctly (user, local_note, user, assistant).
-- ❌ **swipe-candidates: FAIL** — the driver tries to click
-  `swipe-regenerate-2` but that button only exists inside the SwipeArrows
-  component, which renders only when a swipe group already has 2+ candidates.
-  There is no UI button to create the FIRST swipe candidate. This is a UI gap:
-  the storage/protocol/core layers are complete and tested (8 e2e + 7 store +
-  10 UI tests), but the end-to-end flow cannot be driven from the UI without
-  a pre-existing swipe group.
+- ✅ **swipe-candidates: PASS** — the entry point (Regenerate only) is on the
+  latest no-tool reply; clicking it creates the first candidate and the
+  `‹ 2/2 ›` arrows appear; the next arrow switches; the second turn's request
+  carries exactly ONE assistant row (the fake server's request log proves the
+  inactive candidate was dropped from storage before the request); the arrows
+  are gone after the next message. Screenshots and the server log are in
+  `docs/screenshots/stage-3b-fix/`.
 - ✅ **markdown-toggle-db: PASS** — the toggle flips to "Rendered" with
   `aria-pressed=true` after the click. The DB persistence (survives a restart)
   is proven by the unit tests; a full restart-in-driver proof is NOT OBSERVED
-  (single-app harness limitation).
+  (single-app harness limitation — the driver says so itself).
 
-**Bugs found and fixed during the verification run:**
+**Bugs found and fixed during the verification runs (both passes):**
 
 1. **chat-store.ts: local_note role not appended in finishMessage** — the
    `finishMessage` method only appended messages with role `'user'` or
@@ -216,31 +249,45 @@ Results:
 3. **Driver: transcript order check used stale state** — the check used
    `atHelp.messages` (state captured before sending "hello") instead of the
    final state. Fixed by using `afterTurn.messages`.
+4. **UI: no entry point for the first swipe candidate** — the
+   `swipe-regenerate-<position>` button lived inside `SwipeArrows`, which
+   rendered nothing for a group with ≤1 candidate. Fixed in `6c9a7e4`:
+   `SwipeControl` renders the control on the latest no-tool assistant reply
+   (Regenerate only, no arrows); tool-turn replies keep the regenerate-from-
+   here warning and are refused by the core anyway.
+5. **Core: swipe-group position did not follow the rendered reply** —
+   `swipeGroupsFor` computed the position over the group's own rows (always
+   1 for a one-candidate group) instead of over the snapshot-visible rows the
+   UI addresses. Fixed in `3dd0861`: the position is now the ACTIVE
+   candidate's position among the snapshot-visible rows, with two regression
+   tests (they fail on the old computation).
+6. **Driver: swipe check race conditions** — waiting for "Ready" after the
+   click returned before the re-run even started (the state is Ready until
+   the core emits `connecting`); the log lines carry a `[fake-tools] ` prefix
+   and are truncated without `--full-log-content`; after the cleanup the
+   control div legitimately remains (the entry point on the old reply), so
+   "arrows gone" is checked as counter/prev/next absent, not the div. Fixed
+   in `12ee4ef` and the follow-up driver edits.
 
 ## Known Limitations
 
-1. **The swipe-candidates check cannot be fully tested end-to-end from the UI.**
-   The storage/protocol/core layers are complete and tested, but there is no UI
-   button to create the first swipe candidate. The SwipeArrows component (which
-   contains the swipe-regenerate button) only renders when a swipe group already
-   has 2+ candidates. This is a UI gap that needs a separate fix: either a
-   "Swipe" button on assistant messages, or the SwipeArrows component should
-   render even with 1 candidate (showing only the regenerate button, no
-   prev/next arrows).
+1. ~~**The swipe-candidates check cannot be fully tested end-to-end from the
+   UI.**~~ RESOLVED in `6c9a7e4`: the swipe control (Regenerate only, no
+   arrows) now renders on the latest no-tool assistant reply as the entry
+   point to the swipe flow, and the real-window check PASSES end-to-end
+   (entry point → click → `‹ 2/2 ›` arrows → switch → storage cleanup).
 2. **Check 3's restart persistence is NOT OBSERVED in the driver** by design
    (single-app harness). The DB-level restart proof is the core-host test.
 
 ## Conclusion
 
-Items 1, 3 and 4 are complete, each with named commits and passing tests that
-read the real stored state back. Item 2 (swipe candidates) is complete at the
-storage/protocol/core layers with 25 passing tests, but the end-to-end UI flow
-has a gap: no button exists to create the FIRST swipe candidate (the
-swipe-regenerate button lives inside SwipeArrows, which only renders when a
-group already has 2+ candidates). This is documented as a Known Limitation and
-needs a separate UI fix.
+All four items are complete, each with named commits and passing tests that
+read the real stored state back, and the real-window verification now PASSES
+all three checks. Item 2 (swipe candidates) is complete end-to-end: storage,
+protocol, core, the UI entry point (`6c9a7e4`), the position fix (`3dd0861`),
+and the real-window proof (2026-12-25 re-run: all three checks PASS).
 
 - ✅ Item 1: Slash replies as local notes — `cd44f3d`, proven by agent-service tests + real-window check PASS
-- ⚠️ Item 2: Swipe candidates — `b0ebd42`, `11b68fc`, `7b297d1`, proven by 8 e2e + 7 store + 10 UI tests; real-window check FAILS due to a UI gap (no button to create the first candidate)
+- ✅ Item 2: Swipe candidates — `b0ebd42`, `11b68fc`, `7b297d1`, `6c9a7e4`, `12ee4ef`, `3dd0861`; proven by 10 e2e + 7 store + 10 UI tests; real-window check PASS (entry point → arrows → switch → storage cleanup)
 - ✅ Item 3: Markdown toggle in the DB, whole stack — `f791519`, `3e7a725`, proven by 5 real-DB + 3 store + 6 UI tests + real-window check PASS
-- ✅ Item 4: Real-window verification script — `7fc77fb` + this pass's fixes, executed 2026-12-25: 2 PASS, 1 FAIL (swipe UI gap)
+- ✅ Item 4: Real-window verification script — `7fc77fb` + this pass's fixes, executed 2026-12-25: 3/3 PASS

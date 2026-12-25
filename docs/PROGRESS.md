@@ -12,26 +12,30 @@ addressed edit/delete/regenerate/branch over the DB history (decision 039), main
 and a 9-check real-window harness — all 9 checks PASS against the built app, with two integration
 bugs found and fixed along the way.
 
-**Stage 3B Fix Pass** is COMPLETE as of 2026-12-25 (commits `cd44f3d` → `7fc77fb`; report
+**Stage 3B Fix Pass** is COMPLETE as of 2026-12-25 (commits `cd44f3d` → `3dd0861`; report
 `docs/STAGE-3B-FIX-REPORT.md`): slash replies as local notes (never sent to model), swipe candidates
 for assistant replies (decision 042 — storage, protocol commands, the `‹ n/m ›` swipe UI with
-wrapping arrows and per-reply regenerate, cleanup on the next message, tool-turn refusal, 8
-stored-row e2e tests + 7 store unit tests + 10 UI tests), markdown/raw toggle persisted in the
-database WHOLE-STACK (`set-markdown-toggle` command, `markdownToggles` on get-state/open-chat keyed
-by position, the UI reads the store — localStorage removed; 5 real-DB tests prove the column write,
-restart read-back and backup carry), and the real-window verification script
-`apps/desktop/scripts/verify-3b-fix-window.mjs` (3 checks, decision 019 pattern). 1717 tests
-passing, `pnpm check` clean.
+wrapping arrows, the swipe ENTRY POINT on the latest no-tool reply, cleanup on the next message,
+tool-turn refusal, 10 stored-row e2e tests + 7 store unit tests + 10 UI tests), markdown/raw toggle
+persisted in the database WHOLE-STACK (`set-markdown-toggle` command, `markdownToggles` on
+get-state/open-chat keyed by position, the UI reads the store — localStorage removed; 5 real-DB
+tests prove the column write, restart read-back and backup carry), and the real-window verification
+script `apps/desktop/scripts/verify-3b-fix-window.mjs` (3 checks, decision 019 pattern). 1722
+tests passing, `pnpm check` clean (typecheck + lint + suite).
 
-**Verification run (2026-12-25):** the script was executed against the built app. Results:
-slash-help-no-chat PASS, markdown-toggle-db PASS, swipe-candidates FAIL (UI gap: no button to
-create the first swipe candidate — the swipe-regenerate button lives inside SwipeArrows, which
-only renders when a group already has 2+ candidates). Three bugs found and fixed during the run:
-(1) chat-store.ts `finishMessage` did not append `local_note` messages (the /help reply was never
-shown); (2) driver over-counted chat requests (the server logs "chat request #N" on multiple lines
-per request); (3) driver used stale state for the transcript order check. Screenshots and server
-logs are in `docs/screenshots/stage-3b-fix/`. The swipe UI gap is documented as a Known Limitation
-and needs a separate fix.
+**Verification run (2026-12-25, final re-run after the swipe fixes):** the script was executed
+against the built app. Results: ALL THREE CHECKS PASS — slash-help-no-chat PASS, swipe-candidates
+PASS (entry point on the latest no-tool reply → click → `‹ 2/2 ›` arrows → switch → the second
+turn's request carries exactly ONE assistant row: the inactive candidate was dropped from storage),
+markdown-toggle-db PASS. Bugs found and fixed during the runs: (1) chat-store.ts `finishMessage`
+did not append `local_note` messages (the /help reply was never shown); (2) driver over-counted
+chat requests; (3) driver used stale state for the transcript order check; (4) UI gap: no entry
+point to create the FIRST swipe candidate — fixed with `SwipeControl` (Regenerate only, no arrows)
+on the latest no-tool reply (`6c9a7e4`); (5) core bug: `swipeGroupsFor` computed the group position
+over the group's own rows (always 1) instead of over the snapshot-visible rows the UI addresses —
+fixed to follow the ACTIVE candidate among the snapshot-visible rows (`3dd0861`, two regression
+tests); (6) driver race conditions (Ready-wait, log prefix, arrows-gone semantics). Screenshots and
+server logs are in `docs/screenshots/stage-3b-fix/`.
 
 Parts 3c and 3d of stage 3 are NOT started. Keep this file
 updated after every working step so work can resume after a context condense. Rule reminder: read
