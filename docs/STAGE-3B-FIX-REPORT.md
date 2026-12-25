@@ -224,7 +224,7 @@ observes the same persistence through the actual app.
 `5bf6268`):** typecheck, lint and the full suite all pass:
 
 ```
-Checked 274 files in 65ms. No fixes applied.
+Checked 274 files in 69ms. No fixes applied.
 Found 52 warnings.
 Found 104 infos.
  Test Files  71 passed (71)
