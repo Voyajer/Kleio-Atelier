@@ -2,10 +2,26 @@
  * Stage 3b items 6 and 7: edit, delete, regenerate-truncate and branch
  * operations over the `messages` table.
  *
- * Decision 039: messages are addressed by their POSITION (order index within
- * the chat, `ROW_NUMBER()` over `ORDER BY seq`), NOT by a `messages.id`
- * lookup — the UI mints ephemeral ids that never meet the core's row ids, and
- * the transcript order is the stable identity a single-writer desktop app has.
+ * Decision 043 (fix pass item 1): messages are addressed by their STORED ROW
+ * ID (`messages.id`, the UUIDv7 the core mints on insert), NOT by a position.
+ * This REVERSES decision 039, which addressed them by `ROW_NUMBER()` over
+ * `ORDER BY seq`. Three position-counting schemes disagreed over which rows to
+ * count (the UI's transcript count, this module's unfiltered row list, and the
+ * swipe helper's snapshot-visible list), so an operation could resolve to the
+ * WRONG row — and `delete-message`, which removes the target and everything
+ * after it, would destroy more than the user asked for. Resolving by id makes
+ * the row-population filter irrelevant to correctness: there is nothing left
+ * to disagree about.
+ *
+ * The GROUP semantics decided in 039 still hold (only the addressing changed):
+ * edit/delete/regenerate act on whole tool-call groups so no call or result is
+ * orphaned, branch copies rows up to and including the addressed one, and
+ * delete removes the addressed message and everything after it.
+ *
+ * UNKNOWN ID IS AN ERROR AND CHANGES NOTHING: every function here returns
+ * false (or -1 for branch) when the id does not resolve to a row IN THIS CHAT.
+ * Nothing is written, no transaction is opened, and the caller reports a
+ * readable bad-request. A partial application would be a bug.
  *
  * The core owns the SQL (decision 008); the connection is the injected
  * `Database` seam. Every operation here is written against that seam so the
@@ -23,7 +39,14 @@ interface MessageRow {
   parts_json: string;
 }
 
-/** Read every row of a chat in transcript order, with a 1-based position. */
+/**
+ * Read every row of a chat in transcript order.
+ *
+ * Used for the GROUP walk (a tool call's counterpart can sit anywhere in the
+ * chat, so the walk needs the whole list) and for branch. It is NOT an
+ * addressing mechanism: the target is always resolved by id, so which rows
+ * this returns can never change what an operation acts on.
+ */
 function listRows(db: Database, chatId: string): MessageRow[] {
   const rows = db
     .prepare(`SELECT id, seq, role, parts_json FROM messages WHERE chat_id = ? ORDER BY seq`)
@@ -48,45 +71,31 @@ function listRows(db: Database, chatId: string): MessageRow[] {
 }
 
 /**
- * Resolve a 1-based position to a row id. Returns undefined when the position
- * is out of range (the caller reports a bad-request).
- */
-function rowIdAtPosition(db: Database, chatId: string, position: number): string | undefined {
-  const rows = listRows(db, chatId);
-  const row = rows[position - 1];
-  return row?.id;
-}
-
-/**
- * Edit a user message in place (stage 3b item 6).
+ * Decision 043: does this id resolve to a row OF THIS CHAT?
  *
- * Replaces the addressed row's parts with a single text part carrying `content`
- * and DELETES every row after it — the spec: "The core replaces the message
- * content and any subsequent messages are discarded." Editing is only valid on
- * a USER message (an assistant reply is regenerated, not edited); the caller
- * enforces the role, this just performs the write.
- *
- * Returns true when a row was edited.
+ * The one addressing primitive. Scoped to `chatId` on purpose: an id that
+ * belongs to a row in a DIFFERENT chat is unknown here, never a target. The
+ * row's `seq` comes back with it because every operation below needs it for
+ * the group walk.
  */
-export function editMessageAtPosition(
-  db: Database,
-  chatId: string,
-  position: number,
-  content: string,
-): boolean {
-  const id = rowIdAtPosition(db, chatId, position);
-  if (id === undefined) return false;
-  const parts: MessagePart[] = [{ kind: 'text', text: content }];
-  db.transaction(() => {
-    db.prepare(`UPDATE messages SET parts_json = ? WHERE id = ?`).run(serialiseParts(parts), id);
-    // Discard everything after the edited message.
-    const target = db.prepare(`SELECT seq FROM messages WHERE id = ?`).get(id);
-    const seq = target?.seq;
-    if (typeof seq === 'number') {
-      db.prepare(`DELETE FROM messages WHERE chat_id = ? AND seq > ?`).run(chatId, seq);
-    }
-  });
-  return true;
+function resolveRow(db: Database, chatId: string, messageId: string): MessageRow | undefined {
+  const row = db
+    .prepare(`SELECT id, seq, role, parts_json FROM messages WHERE id = ? AND chat_id = ?`)
+    .get(messageId, chatId);
+  if (row === undefined) return undefined;
+  const id = row.id;
+  const seq = row.seq;
+  const role = row.role;
+  const partsJson = row.parts_json;
+  if (
+    typeof id !== 'string' ||
+    typeof seq !== 'number' ||
+    typeof role !== 'string' ||
+    typeof partsJson !== 'string'
+  ) {
+    return undefined;
+  }
+  return { id, seq, role, parts_json: partsJson };
 }
 
 /**
@@ -98,9 +107,10 @@ export function editMessageAtPosition(
  * one half, so the caller expands the deletion to the whole group: every row
  * whose parts reference a call id that any deleted-or-kept row references.
  *
- * This helper computes, for a given cut position, the LOWEST seq that must be
- * kept so no group is split: it walks forward from the cut and pulls in any
- * row that shares a call id with a row being deleted.
+ * This helper computes, for a given cut seq, the LOWEST seq that must be kept
+ * so no group is split: it walks forward from the cut and pulls in any row that
+ * shares a call id with a row being deleted. Unchanged from 039 — only the way
+ * the cut is FOUND changed (by id, not by position).
  */
 function expandDeletionToToolGroups(db: Database, chatId: string, keepThroughSeq: number): number {
   const rows = listRows(db, chatId);
@@ -142,23 +152,52 @@ function expandDeletionToToolGroups(db: Database, chatId: string, keepThroughSeq
 }
 
 /**
+ * Edit a user message in place (stage 3b item 6).
+ *
+ * Replaces the addressed row's parts with a single text part carrying `content`
+ * and DELETES every row after it — the spec: "The core replaces the message
+ * content and any subsequent messages are discarded." Editing is only valid on
+ * a USER message (an assistant reply is regenerated, not edited); the caller
+ * enforces the role, this just performs the write.
+ *
+ * Decision 043: addressed by the stored row ID. Returns false when the id
+ * resolves to no row in this chat — and in that case NOTHING is written, not
+ * even the transaction is opened.
+ */
+export function editMessageById(
+  db: Database,
+  chatId: string,
+  messageId: string,
+  content: string,
+): boolean {
+  const target = resolveRow(db, chatId, messageId);
+  if (target === undefined) return false;
+  const parts: MessagePart[] = [{ kind: 'text', text: content }];
+  db.transaction(() => {
+    db.prepare(`UPDATE messages SET parts_json = ? WHERE id = ?`).run(serialiseParts(parts), target.id);
+    // Discard everything after the edited message.
+    db.prepare(`DELETE FROM messages WHERE chat_id = ? AND seq > ?`).run(chatId, target.seq);
+  });
+  return true;
+}
+
+/**
  * Delete a message and everything after it (stage 3b item 6).
  *
  * Removes whole tool-call groups so no call or result is left orphaned: the
  * deletion cut is expanded forward over any row that shares a call id with a
  * kept row (see {@link expandDeletionToToolGroups}).
  *
- * Returns true when at least one row was deleted.
+ * Decision 043: addressed by the stored row ID. Returns false when the id
+ * resolves to no row in this chat, and nothing is deleted in that case — this
+ * is the "delete destroyed more than asked" bug this decision exists to remove.
  */
-export function deleteMessageAtPosition(db: Database, chatId: string, position: number): boolean {
-  const id = rowIdAtPosition(db, chatId, position);
-  if (id === undefined) return false;
-  const target = db.prepare(`SELECT seq FROM messages WHERE id = ?`).get(id);
-  const cutSeq = target?.seq;
-  if (typeof cutSeq !== 'number') return false;
+export function deleteMessageById(db: Database, chatId: string, messageId: string): boolean {
+  const target = resolveRow(db, chatId, messageId);
+  if (target === undefined) return false;
   // Keep everything up to and including the message BEFORE the cut; delete the
   // cut row and everything after, expanded over tool groups.
-  const keepThrough = expandDeletionToToolGroups(db, chatId, cutSeq - 1);
+  const keepThrough = expandDeletionToToolGroups(db, chatId, target.seq - 1);
   db.transaction(() => {
     db.prepare(`DELETE FROM messages WHERE chat_id = ? AND seq > ?`).run(chatId, keepThrough);
   });
@@ -170,15 +209,20 @@ export function deleteMessageAtPosition(db: Database, chatId: string, position: 
  *
  * Discards every message AFTER the addressed one, keeping the addressed message
  * (a user turn) so the turn can be re-run from it. Tool groups are kept whole
- * with the same expansion as deletion. Returns true when anything was removed.
+ * with the same expansion as deletion.
+ *
+ * Decision 043: addressed by the stored row ID. Returns true only when
+ * something was actually removed; false when the id resolves to no row in this
+ * chat (nothing changed) or there was nothing after it to remove.
  */
-export function truncateAfterPosition(db: Database, chatId: string, position: number): boolean {
-  const id = rowIdAtPosition(db, chatId, position);
-  if (id === undefined) return false;
-  const target = db.prepare(`SELECT seq FROM messages WHERE id = ?`).get(id);
-  const seq = target?.seq;
-  if (typeof seq !== 'number') return false;
-  const keepThrough = expandDeletionToToolGroups(db, chatId, seq);
+export function truncateAfterMessageId(
+  db: Database,
+  chatId: string,
+  messageId: string,
+): boolean {
+  const target = resolveRow(db, chatId, messageId);
+  if (target === undefined) return false;
+  const keepThrough = expandDeletionToToolGroups(db, chatId, target.seq);
   const removed = db
     .prepare(`DELETE FROM messages WHERE chat_id = ? AND seq > ?`)
     .run(chatId, keepThrough);
@@ -188,28 +232,28 @@ export function truncateAfterPosition(db: Database, chatId: string, position: nu
 /**
  * Branch a chat (stage 3b item 7).
  *
- * Copies every message with `seq <=` the addressed position into `newChatId`,
+ * Copies every message with `seq <=` the addressed row into `newChatId`,
  * re-sequencing from 0 and stamping the new chat id with fresh UUIDv7 ids. A
  * "branched from" note is prepended so the new chat records its origin
  * (STAGE-3.md item 7: "top-level, with a 'branched from' note"). Approvals and
  * terminals do not carry over (they live outside the messages table).
  *
- * Returns the number of messages copied (including the note), or -1 when the
- * position is out of range.
+ * Decision 043: addressed by the stored row ID. Returns the number of messages
+ * copied (including the note), or -1 when the id resolves to no row in this
+ * chat — in which case the new chat row is NOT created and nothing is copied.
  */
-export function branchChatAtPosition(
+export function branchChatFromMessageId(
   db: Database,
   chatId: string,
   newChatId: string,
-  position: number,
+  messageId: string,
   now: () => number,
   idOptions: Uuidv7Options = {},
 ): number {
+  const target = resolveRow(db, chatId, messageId);
+  if (target === undefined) return -1;
   const rows = listRows(db, chatId);
-  const cut = rows[position - 1];
-  if (cut === undefined) return -1;
-  const cutSeq = cut.seq;
-  const toCopy = rows.filter((row) => row.seq <= cutSeq);
+  const toCopy = rows.filter((row) => row.seq <= target.seq);
   const makeId = (): string => newUuidv7({ ...idOptions, now });
 
   db.transaction(() => {

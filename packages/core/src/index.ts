@@ -76,10 +76,10 @@ export {
   type ToolOutputClassification,
 } from './store/chat-history.js';
 export {
-  branchChatAtPosition,
-  deleteMessageAtPosition,
-  editMessageAtPosition,
-  truncateAfterPosition,
+  branchChatFromMessageId,
+  deleteMessageById,
+  editMessageById,
+  truncateAfterMessageId,
 } from './store/message-operations.js';
 export {
   formatChatExport,

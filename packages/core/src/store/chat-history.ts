@@ -262,6 +262,56 @@ export function createDbHistory(
       db.prepare(`DELETE FROM messages WHERE chat_id = ?`).run(chatId);
     },
 
+    /**
+     * Decision 043 (fix pass item 1): the conversation as the UI sees it, with
+     * every message carrying its stored `rowId`.
+     *
+     * Two deliberate differences from `snapshot()` (which stays the MODEL view):
+     *
+     * 1. It carries the `rowId` on every message, so a bubble the user is
+     *    looking at can be addressed for edit / delete / regenerate / branch /
+     *    swipe / markdown toggle. Before this the UI had no id to send and fell
+     *    back to counting positions — three different ways, over three
+     *    different row populations, which is how an operation could hit the
+     *    wrong row (decision 043).
+     * 2. It does NOT filter `local_note` rows. A slash-command reply is a real
+     *    stored row the user can see, edit and delete, so the UI must show it;
+     *    the model view keeps excluding it because the model never sees a note.
+     *
+     * Inactive swipe candidates are still excluded — they are not what the
+     * transcript renders (only the active candidate is), and showing a sibling
+     * would put a non-addressable duplicate bubble on screen.
+     */
+    snapshotForUi(): ChatMessage[] {
+      const rows = db
+        .prepare(
+          `SELECT id, role, parts_json FROM messages
+           WHERE chat_id = ?
+             AND (is_active IS NULL OR is_active = 1)
+           ORDER BY seq`,
+        )
+        .all(chatId);
+      const keepReasoning = preserveReasoning();
+      const messages: ChatMessage[] = [];
+      for (const row of rows) {
+        const id = row.id;
+        const role = row.role;
+        const partsJson = row.parts_json;
+        if (typeof id !== 'string' || typeof role !== 'string' || typeof partsJson !== 'string') {
+          continue;
+        }
+        const parts = parseParts(partsJson);
+        if (parts === undefined) continue;
+        const message = messageFromParts(role, parts, keepReasoning);
+        if (message === undefined) continue;
+        // The stored row id is the durable identity every operation is
+        // addressed by (decision 043). It is stamped HERE, on the read the UI
+        // uses, and never on the model view.
+        messages.push({ ...message, rowId: id });
+      }
+      return messages;
+    },
+
     get length(): number {
       const row = db
         .prepare(`SELECT COUNT(*) AS count FROM messages WHERE chat_id = ?`)

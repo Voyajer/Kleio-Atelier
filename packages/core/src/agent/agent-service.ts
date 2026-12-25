@@ -71,10 +71,10 @@ import {
 import { createDbChatStore, type DbChatStore } from '../store/db-chats.js';
 import type { Database } from '../store/database.js';
 import {
-  branchChatAtPosition,
-  deleteMessageAtPosition,
-  editMessageAtPosition,
-  truncateAfterPosition,
+  branchChatFromMessageId,
+  deleteMessageById,
+  editMessageById,
+  truncateAfterMessageId,
 } from '../store/message-operations.js';
 import { createDbSearchStore, type DbSearchStore } from '../store/db-search.js';
 import { preserveReasoningFor, type ModelProfiles } from '../store/model-profiles.js';
@@ -1397,6 +1397,23 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     return applySlashResult(chatId, dispatch.result);
   };
 
+  /**
+   * Decision 043: the row id of the newest stored row of one role in a chat.
+   *
+   * Used to put the durable identity on a `message-completed` event for a
+   * message the core itself just stored but whose id it did not mint (the
+   * history's `append` generates the id internally). Returns undefined when
+   * there is no such row, which the caller reads as "no row yet — not
+   * addressable" (decision 043's rule for a message with no row).
+   */
+  const latestRowIdFor = (db: Database, chatId: string, role: string): string | undefined => {
+    const row = db
+      .prepare(`SELECT id FROM messages WHERE chat_id = ? AND role = ? ORDER BY seq DESC LIMIT 1`)
+      .get(chatId, role);
+    const id = row?.id;
+    return typeof id === 'string' ? id : undefined;
+  };
+
   /** Carry out one resolved slash-command result. */
   const applySlashResult = (chatId: string, result: SlashCommandResult): CommandResult => {
     const slashMessageId = (): string => `slash-${chatId}-${Date.now()}`;
@@ -1411,9 +1428,23 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         // This ensures the history never has an assistant message without a user turn before it.
         const messageId = slashMessageId();
         chatState(chatId).history.append({ role: 'local_note', content: text });
+        // Decision 043: the note IS a stored row, so the event carries its row
+        // id — the user can delete or edit the note the moment it appears, with
+        // no reload. Read back by (chat, role, seq) because the append mints the
+        // id internally; undefined when there is no database (an in-memory
+        // chat), which is exactly the "no row yet, not addressable" case.
+        const noteRowId =
+          options.database !== undefined
+            ? latestRowIdFor(options.database, chatId, 'local_note')
+            : undefined;
         emitFor(chatId, {
           type: 'message-completed',
-          message: { id: messageId, role: 'local_note', content: text },
+          message: {
+            id: messageId,
+            role: 'local_note',
+            content: text,
+            ...(noteRowId !== undefined ? { rowId: noteRowId } : {}),
+          },
         });
         // The turn is over: emit turn-finished so the UI clears its running
         // flag (the UI's send() set running: true before the command).
@@ -1936,7 +1967,11 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     chatStore.rememberLastOpen(command.chatId);
     chatStore.markOpened(command.chatId);
     emitChatsChanged(command.chatId, 'opened');
-    const history = chat.history.snapshot();
+    // Decision 043: the UI's read carries the stored row id on every message
+    // (and includes local_note rows, which the model never sees). Falls back to
+    // the model snapshot for a history that implements no row ids, so an
+    // in-memory chat still answers — with no ids, hence nothing addressable.
+    const history = chat.history.snapshotForUi?.() ?? chat.history.snapshot();
     const incomplete =
       options.database !== undefined ? incompleteIndices(options.database, command.chatId) : [];
     // Stage 3b fix pass (item 3): the per-message markdown/raw toggles,
@@ -2127,7 +2162,10 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       }
       case 'get-state': {
         const chat = chatState(chatId);
-        const history = chat.history.snapshot();
+        // Decision 043: the UI's read carries the stored row id on every
+        // message (and includes local_note rows, which the model never sees).
+        // Falls back to the model snapshot for a history with no row ids.
+        const history = chat.history.snapshotForUi?.() ?? chat.history.snapshot();
         // Stage 3a item 3 (decision 032): the indices of the messages whose
         // stored row is `incomplete` (read straight from the messages table —
         // the stored truth), and the per-chat recovery notice. Both are
@@ -2376,82 +2414,78 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     return { ok: true };
   };
   // Stage 3b items 6 and 7: message editing, deletion, regenerate-truncate and
-  // branch, over the DB history (decision 039: messages are addressed by their
-  // transcript POSITION, carried here as the `messageId` string — the UI sends
-  // the index of the bubble it is pointing at, because the renderer's message
-  // ids are ephemeral and never meet the core's row ids).
+  // branch, over the DB history.
+  //
+  // Decision 043 (fix pass item 1): messages are addressed by their STORED ROW
+  // ID, carried here as the `messageId` string — the UI learns the id from
+  // get-state/open-chat and from every live event that introduces a message,
+  // and sends it back. This REVERSES decision 039's position rule, which the
+  // codebase implemented three different ways over three different row
+  // populations; an operation could resolve to the wrong row and delete
+  // destroyed more than asked. See docs/decisions/043-message-addressing-by-row-id.md.
+  //
+  // AN UNKNOWN ID IS AN ERROR AND CHANGES NOTHING: a `messageId` that resolves
+  // to no row of THIS chat fails with a readable bad-request, the store layer
+  // opens no transaction and writes nothing, and no `chats-changed` is emitted
+  // (so the UI keeps its optimistic state instead of reloading into a change
+  // that never happened).
   //
   // Every handler requires a database (the fail-closed shape of the pty/fs
   // conditions) and emits `chats-changed` after a mutation so the UI reloads
   // the stored history it just changed.
 
-  /** Parse a position from the `messageId` field; undefined when not a number. */
-  const positionFromMessageId = (messageId: string): number | undefined => {
-    const n = Number.parseInt(messageId, 10);
-    return Number.isFinite(n) && n >= 1 ? n : undefined;
-  };
+  /**
+   * Decision 043: the readable refusal for an id that resolves to no row of
+   * this chat. Names the problem (an unknown id) rather than silently doing
+   * nothing, which is the whole point of the rule.
+   */
+  const unknownMessageIdResult = (): CommandResult => ({
+    ok: false,
+    code: 'bad-request',
+    message: 'No message with that id in this chat',
+  });
 
   const handleEditMessage = (command: EditMessageCommand): CommandResult => {
     if (options.database === undefined) return noDatabaseResult();
-    const position = positionFromMessageId(command.messageId);
-    if (position === undefined) {
-      return { ok: false, code: 'bad-request', message: 'messageId must be a message position' };
-    }
-    const ok = editMessageAtPosition(options.database, command.chatId, position, command.content);
-    if (!ok) {
-      return { ok: false, code: 'bad-request', message: 'No message at that position' };
-    }
+    const ok = editMessageById(options.database, command.chatId, command.messageId, command.content);
+    if (!ok) return unknownMessageIdResult();
     emitChatsChanged(command.chatId, 'activity');
     return { ok: true };
   };
 
   const handleDeleteMessage = (command: DeleteMessageCommand): CommandResult => {
     if (options.database === undefined) return noDatabaseResult();
-    const position = positionFromMessageId(command.messageId);
-    if (position === undefined) {
-      return { ok: false, code: 'bad-request', message: 'messageId must be a message position' };
-    }
-    const ok = deleteMessageAtPosition(options.database, command.chatId, position);
-    if (!ok) {
-      return { ok: false, code: 'bad-request', message: 'No message at that position' };
-    }
+    const ok = deleteMessageById(options.database, command.chatId, command.messageId);
+    if (!ok) return unknownMessageIdResult();
     emitChatsChanged(command.chatId, 'activity');
     return { ok: true };
   };
 
   const handleRegenerateFrom = (command: RegenerateFromCommand): CommandResult => {
     if (options.database === undefined) return noDatabaseResult();
-    const position = positionFromMessageId(command.messageId);
-    if (position === undefined) {
-      return { ok: false, code: 'bad-request', message: 'messageId must be a message position' };
-    }
     // Truncate everything after the addressed message so the turn can be re-run
     // from it. Re-running the turn itself is the caller's next `send`; this only
     // rewinds the stored history (rewinding never undoes actions on the computer).
-    const ok = truncateAfterPosition(options.database, command.chatId, position);
-    if (!ok) {
-      return { ok: false, code: 'bad-request', message: 'No message at that position' };
-    }
+    const removed = truncateAfterMessageId(
+      options.database,
+      command.chatId,
+      command.messageId,
+    );
+    if (!removed) return unknownMessageIdResult();
     emitChatsChanged(command.chatId, 'activity');
     return { ok: true };
   };
 
   const handleBranchFrom = (command: BranchFromCommand): CommandResult => {
     if (options.database === undefined) return noDatabaseResult();
-    const position = positionFromMessageId(command.messageId);
-    if (position === undefined) {
-      return { ok: false, code: 'bad-request', message: 'messageId must be a message position' };
-    }
-    const copied = branchChatAtPosition(
+    const copied = branchChatFromMessageId(
       options.database,
       command.chatId,
       command.newChatId,
-      position,
+      command.messageId,
       options.now ?? Date.now,
     );
-    if (copied < 0) {
-      return { ok: false, code: 'bad-request', message: 'No message at that position' };
-    }
+    if (copied < 0) return unknownMessageIdResult();
     emitChatsChanged(command.chatId, 'created');
     return { ok: true };
   };
@@ -2459,57 +2493,34 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
   /**
    * Stage 3b fix pass (decision 042): the stored swipe groups of a chat,
    * as the UI renders them — one entry per group, each with its candidates
-   * (oldest first) and the position of the reply in the stored history.
+   * (oldest first) and the row id of the reply the transcript renders.
    *
-   * The position is computed the same way the UI computes it (decision 039):
-   * the number of message ROWS up to and including the group's first
-   * candidate. The active candidate is the one the model sees; the others
-   * stay stored until the next user message (then they are deleted).
+   * Decision 043: a group is matched to a rendered reply by the ACTIVE
+   * candidate's ROW ID (`activeId`), NOT by a position. The old positional
+   * walk is gone: it had to mirror the snapshot's row filter exactly (the
+   * `3dd0861` bug — counting the full row list instead of the
+   * snapshot-visible rows gave the group a position one past the rendered
+   * reply, so the UI never matched it and the ‹ n/m › arrows never appeared).
+   * With an id there is no filter to mirror and nothing to disagree about.
+   *
+   * The active candidate is the one the model sees; the others stay stored
+   * until the next user message (then they are deleted).
    */
   const swipeGroupsFor = (chatId: string): SwipeGroup[] => {
     if (options.database === undefined) return [];
     const db = options.database;
-    // Every row of the chat, in seq order. The group positions MUST be
-    // computed the way the UI computes them (decision 039): the position of
-    // the reply is the count of SNAPSHOT-VISIBLE rows up to and including it
-    // — the DB history snapshot filters local_note rows and inactive swipe
-    // candidates (only the active candidate is rendered), so a candidate's
-    // position counts exactly the rows the transcript shows. Counting the
-    // full row list instead would give the group a position one past the
-    // rendered reply whenever an inactive candidate precedes it — the UI
-    // would never match its reply position to a group (the real-window
-    // failure: the ‹ n/m › arrows never appeared after the first swipe).
+    // Every row that belongs to a swipe group, in seq order. No row-population
+    // filter is needed any more: only rows WITH a parent_id are candidates, so
+    // the query itself selects exactly the group membership.
     const rows = db
       .prepare(
-        `SELECT id, role, parent_id, is_active, parts_json FROM messages
-          WHERE chat_id = ?
+        `SELECT id, parent_id, is_active, parts_json FROM messages
+          WHERE chat_id = ? AND parent_id IS NOT NULL
           ORDER BY seq`,
       )
       .all(chatId);
     if (rows.length === 0) return [];
-    // Snapshot-visible rows: what the transcript renders (chat-history.ts
-    // snapshot filter, mirrored here).
-    const visibleIndexByRow = new Map<string, number>();
-    let visible = 0;
-    rows.forEach((row, index) => {
-      const role = row.role;
-      const isActive = row.is_active;
-      if (typeof role === 'string' && role === 'local_note') return;
-      if (typeof isActive === 'number' && isActive !== 1) return;
-      const id = row.id;
-      if (typeof id === 'string') {
-        visible += 1;
-        visibleIndexByRow.set(id, visible);
-      }
-      void index;
-    });
     const groups = new Map<string, SwipeGroup>();
-    // The visible position of each group's ACTIVE row, resolved after the
-    // walk: the position of a group is the position of its ACTIVE candidate —
-    // the row the transcript renders. The active candidate survives the
-    // cleanup after the next user message, so this stays the row the UI can
-    // address the group by (decision 039).
-    const activeVisibleIndexByGroup = new Map<string, number>();
     rows.forEach((row) => {
       const parentId = row.parent_id;
       const id = row.id;
@@ -2526,27 +2537,18 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       if (existing === undefined) {
         groups.set(parentId, {
           groupId: parentId,
-          position: 0, // resolved below: the active row's visible position
           candidates: [{ id, isActive: isActive === 1, content }],
           activeId: isActive === 1 ? id : '',
         });
-        if (isActive === 1) activeVisibleIndexByGroup.set(parentId, visibleIndexByRow.get(id) ?? 0);
         return;
       }
       existing.candidates.push({ id, isActive: isActive === 1, content });
-      if (isActive === 1) {
-        existing.activeId = id;
-        activeVisibleIndexByGroup.set(parentId, visibleIndexByRow.get(id) ?? 0);
-      }
+      if (isActive === 1) existing.activeId = id;
     });
     // A group with no active candidate (a corrupt state) is dropped: the UI
-    // cannot render arrows for a group it cannot point the model at.
-    return [...groups.values()].flatMap((group) => {
-      if (group.activeId.length === 0) return [];
-      const position = activeVisibleIndexByGroup.get(group.groupId);
-      if (position === undefined) return [];
-      return [{ ...group, position }];
-    });
+    // cannot render arrows for a group it cannot point the model at, and an
+    // empty `activeId` is not an address it could ever send back.
+    return [...groups.values()].filter((group) => group.activeId.length > 0);
   };
 
   /**
@@ -2562,11 +2564,16 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
    */
   const handleSwipeRegenerate = async (command: SwipeRegenerateCommand): Promise<CommandResult> => {
     if (options.database === undefined) return noDatabaseResult();
-    const position = positionFromMessageId(command.messageId);
-    if (position === undefined) {
-      return { ok: false, code: 'bad-request', message: 'messageId must be a message position' };
-    }
     const db = options.database;
+    // Decision 043: the command carries the STORED row id of the reply, so the
+    // "is this the latest reply?" check is a direct id comparison — no position
+    // to resolve and no row population to filter. An id that resolves to no row
+    // of this chat is an unknown id: the refusal says so and nothing changes.
+    const addressed = db
+      .prepare(`SELECT id, role FROM messages WHERE id = ? AND chat_id = ?`)
+      .get(command.messageId, command.chatId);
+    const addressedId = addressed?.id;
+    if (typeof addressedId !== 'string') return unknownMessageIdResult();
     // The addressed row must be the last assistant reply of a no-tools turn.
     const last = db
       .prepare(`SELECT id, role FROM messages WHERE chat_id = ? ORDER BY seq DESC LIMIT 1`)
@@ -2575,11 +2582,7 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       return { ok: false, code: 'bad-request', message: 'Only the latest reply can be swiped' };
     }
     const lastId = last.id;
-    if (typeof lastId !== 'string') {
-      return { ok: false, code: 'bad-request', message: 'Only the latest reply can be swiped' };
-    }
-    const addressedId = rowIdAtPositionFor(db, command.chatId, position);
-    if (addressedId === undefined || addressedId !== lastId) {
+    if (typeof lastId !== 'string' || addressedId !== lastId) {
       return { ok: false, code: 'bad-request', message: 'Only the latest reply can be swiped' };
     }
     // A turn that ran tool calls does not swipe (decision 042). The tool calls
@@ -2729,68 +2732,45 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     return { ok: true, swipeGroups: swipeGroupsFor(command.chatId) };
   };
 
-  /** Resolve a 1-based position to a row id for the swipe handlers. */
-  const rowIdAtPositionFor = (
-    db: Database,
-    chatId: string,
-    position: number,
-  ): string | undefined => {
-    const rows = db.prepare(`SELECT id FROM messages WHERE chat_id = ? ORDER BY seq`).all(chatId);
-    const row = rows[position - 1];
-    const id = row?.id;
-    return typeof id === 'string' ? id : undefined;
-  };
-
   /**
    * Stage 3b fix pass (item 3): set the markdown/raw toggle for a message.
-   * The command carries a 1-based position; the store layer works by row id,
-   * so we resolve position → row id, then delegate to setMarkdownToggle.
+   * Decision 043: the command carries the STORED row id, which IS the store
+   * layer's own addressing key — there is nothing to resolve any more. An id
+   * that resolves to no row of this chat is an error and writes nothing.
    */
   const handleSetMarkdownToggle = (command: SetMarkdownToggleCommand): CommandResult => {
     if (options.database === undefined) return noDatabaseResult();
     const db = options.database;
-    const position = positionFromMessageId(command.messageId);
-    if (position === undefined) {
-      return { ok: false, code: 'bad-request', message: 'messageId must be a message position' };
-    }
-    const rowId = rowIdAtPositionFor(db, command.chatId, position);
-    if (rowId === undefined) {
-      return { ok: false, code: 'bad-request', message: 'No message at that position' };
-    }
-    setMarkdownToggle(db, command.chatId, rowId, command.showRaw);
+    const addressed = db
+      .prepare(`SELECT id FROM messages WHERE id = ? AND chat_id = ?`)
+      .get(command.messageId, command.chatId);
+    if (typeof addressed?.id !== 'string') return unknownMessageIdResult();
+    setMarkdownToggle(db, command.chatId, command.messageId, command.showRaw);
     emitChatsChanged(command.chatId, 'activity');
     return { ok: true };
   };
 
   /**
-   * Stage 3b fix pass (item 3): gather all markdown toggles for a chat, keyed by
-   * 1-based message position (not row id — the UI speaks positions, decision 039).
+   * Stage 3b fix pass (item 3): gather all markdown toggles for a chat.
+   *
+   * Decision 043: keyed by the STORED ROW ID (`messages.id`), NOT by a
+   * position. The old positional walk is gone — it re-derived a 1-based index
+   * over the unfiltered row list, which is the third competing count decision
+   * 043 removes. The UI reads `toggles[message.rowId]`, so the key it needs is
+   * the key the database already has.
    */
-  const markdownTogglesFor = (db: Database, chatId: string): Record<number, boolean> => {
+  const markdownTogglesFor = (db: Database, chatId: string): Record<string, boolean> => {
     const rows = db
       .prepare(
         `SELECT id, markdown_toggle FROM messages WHERE chat_id = ? AND markdown_toggle IS NOT NULL ORDER BY seq`,
       )
       .all(chatId);
-    const byId = new Map<string, number>();
+    const result: Record<string, boolean> = {};
     for (const row of rows) {
       const id = row.id;
       const toggle = row.markdown_toggle;
       if (typeof id === 'string' && typeof toggle === 'number') {
-        byId.set(id, toggle);
-      }
-    }
-    if (byId.size === 0) return {};
-    const allRows = db
-      .prepare(`SELECT id FROM messages WHERE chat_id = ? ORDER BY seq`)
-      .all(chatId);
-    const result: Record<number, boolean> = {};
-    for (let i = 0; i < allRows.length; i += 1) {
-      const id = allRows[i]?.id;
-      if (typeof id !== 'string') continue;
-      const toggle = byId.get(id);
-      if (toggle !== undefined) {
-        result[i + 1] = toggle === 1;
+        result[id] = toggle === 1;
       }
     }
     return result;

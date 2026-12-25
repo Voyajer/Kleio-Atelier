@@ -90,6 +90,28 @@ export interface History {
    * assistant reply, so a mistaken rollback can never eat the user's message.
    */
   popLastAssistant(): boolean;
+  /**
+   * Decision 043 (fix pass item 1): the conversation as the UI sees it, with
+   * each message carrying its durable `rowId`.
+   *
+   * This is the READ THE UI USES, and it is deliberately NOT `snapshot()`:
+   * `snapshot()` builds the exact model request (the filters and field choices
+   * the server needs), while this one answers "what should the transcript
+   * show, and what row does each of those messages live in?" The two questions
+   * have different answers today — the UI shows `local_note` rows and the
+   * active swipe candidate, the model sees neither notes nor inactive
+   * candidates — so one method cannot serve both without a filter parameter
+   * that every caller has to get right.
+   *
+   * Every message that HAS a stored row carries its `rowId`; a message with no
+   * row (an in-memory history, or a message not yet flushed) carries none, and
+   * the UI treats that as "not addressable yet" (decision 043).
+   *
+   * OPTIONAL on the interface: the in-memory history has no rows to name, and
+   * a caller that only needs the model view keeps using `snapshot()`. The DB
+   * history implements this.
+   */
+  snapshotForUi?(): ChatMessage[];
 }
 
 export function createInMemoryHistory(initial: ChatMessage[] = []): History {
