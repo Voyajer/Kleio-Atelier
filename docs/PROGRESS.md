@@ -14,16 +14,24 @@ bugs found and fixed along the way.
 
 **Stage 3B Fix Pass** is COMPLETE as of 2026-12-25 (commits `cd44f3d` → `7fc77fb`; report
 `docs/STAGE-3B-FIX-REPORT.md`): slash replies as local notes (never sent to model), swipe candidates
-for assistant replies END-TO-END (decision 042 — storage, protocol commands, the `‹ n/m ›` swipe UI
-with wrapping arrows and per-reply regenerate, cleanup on the next message, tool-turn refusal,
-8 stored-row e2e tests + 7 store unit tests + 10 UI tests), markdown/raw toggle persisted in the
+for assistant replies (decision 042 — storage, protocol commands, the `‹ n/m ›` swipe UI with
+wrapping arrows and per-reply regenerate, cleanup on the next message, tool-turn refusal, 8
+stored-row e2e tests + 7 store unit tests + 10 UI tests), markdown/raw toggle persisted in the
 database WHOLE-STACK (`set-markdown-toggle` command, `markdownToggles` on get-state/open-chat keyed
 by position, the UI reads the store — localStorage removed; 5 real-DB tests prove the column write,
 restart read-back and backup carry), and the real-window verification script
-`apps/desktop/scripts/verify-3b-fix-window.mjs` (3 checks, decision 019 pattern; written and
-lint-clean, execution pending a built app + display). 1716 tests passing, `pnpm check` clean.
-The completion pass commits: `11b68fc` (swipe core+protocol+e2e), `7b297d1` (swipe UI),
-`3e7a725` (markdown toggle whole stack), `7fc77fb` (verification script) + this docs commit.
+`apps/desktop/scripts/verify-3b-fix-window.mjs` (3 checks, decision 019 pattern). 1717 tests
+passing, `pnpm check` clean.
+
+**Verification run (2026-12-25):** the script was executed against the built app. Results:
+slash-help-no-chat PASS, markdown-toggle-db PASS, swipe-candidates FAIL (UI gap: no button to
+create the first swipe candidate — the swipe-regenerate button lives inside SwipeArrows, which
+only renders when a group already has 2+ candidates). Three bugs found and fixed during the run:
+(1) chat-store.ts `finishMessage` did not append `local_note` messages (the /help reply was never
+shown); (2) driver over-counted chat requests (the server logs "chat request #N" on multiple lines
+per request); (3) driver used stale state for the transcript order check. Screenshots and server
+logs are in `docs/screenshots/stage-3b-fix/`. The swipe UI gap is documented as a Known Limitation
+and needs a separate fix.
 
 Parts 3c and 3d of stage 3 are NOT started. Keep this file
 updated after every working step so work can resume after a context condense. Rule reminder: read

@@ -1,0 +1,22 @@
+[fake-tools] Kleio e2e TOOLS fake server on http://127.0.0.1:9614
+[fake-tools]   base URL for the app:  http://127.0.0.1:9614/v1
+[fake-tools]   scenario: plain
+[fake-tools]   echo text: "hello from the fake model"
+[fake-tools]   routes served: both; 40ms between chunks
+[fake-tools] GET /v1/models
+[fake-tools] GET /v1/models
+[fake-tools] GET /props
+[fake-tools] GET /v1/models
+[fake-tools] GET /props
+[fake-tools] POST /v1/chat/completions
+[fake-tools] chat request #1 message[0] system: "You are an AI agent working for the user inside Kleio Atelier, a personal assistant program running locally on the user's computer. Your name, voice and role come from your character; follow them. ..."
+[fake-tools] chat request #1 message[1] system: "You are Kleio, the user's main assistant."
+[fake-tools] chat request #1 message[2] user: "first question"
+[fake-tools] chat request #1: scenario=plain freshTurn=true toolResults=0 sawRefusal=false tools=[terminal,file_read,file_edit]
+[fake-tools] POST /v1/chat/completions
+[fake-tools] chat request #2 message[0] system: "You name chats. From the first user message, write a short title: at most 6 words, no quotes, no trailing punctuation. If the message gives nothing nameable, reply with exactly NONE."
+[fake-tools] chat request #2 message[1] user: "first question"
+[fake-tools] chat request #2: scenario=plain freshTurn=true toolResults=0 sawRefusal=false tools=[]
+[fake-tools] chat request #2: title call answered with "Kleio Fake Title"
+[fake-tools] plain stream finished: sent=7 disconnected=true
+[fake-tools] title stream finished: sent=5 disconnected=true

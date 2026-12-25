@@ -758,7 +758,7 @@ async function checkSlashHelpNoChat(ctx) {
 
   // --- A normal message: exactly one chat request, history alternates. ---
   await sendAndWait(send, 'hello');
-  await waitFor(
+  const afterTurn = await waitFor(
     send,
     (s) => s.messages.filter((m) => m.role === 'user').length === 1 && !s.hasStop,
     30000,
@@ -771,26 +771,39 @@ async function checkSlashHelpNoChat(ctx) {
   } catch {
     /* no log */
   }
-  // Count the chat requests: exactly one for the normal message.
-  const chatRequestMatches = logAfterNormal.match(/chat request #\d+/g) ?? [];
-  const exactlyOneChatRequest = chatRequestMatches.length === 1;
+  // Count the DISTINCT chat request numbers. The server logs "chat request #N"
+  // on several lines per request (one per message line, the scenario line, the
+  // title-answer line), so counting matches would over-count. The utility-model
+  // title request (decision 035) is a legitimate SECOND request; exclude it by
+  // checking the title line. The chat-model request is the one whose scenario
+  // line carries the user's "hello".
+  const requestNumbers = new Set();
+  for (const match of logAfterNormal.matchAll(/chat request #(\d+)/g)) {
+    requestNumbers.add(Number(match[1]));
+  }
+  const titleRequest = /title call answered/.test(logAfterNormal);
+  const chatRequestCount = requestNumbers.size - (titleRequest ? 1 : 0);
+  const exactlyOneChatRequest = chatRequestCount === 1;
 
-  // The history alternates: user, assistant, user, assistant (the /help note
-  // is a local_note, not a chat message, so it does not count).
-  const roles = atHelp.messages.map((m) => m.role);
+  // The history alternates: user, local_note, user, assistant. The /help
+  // reply is a local_note (renders as 'unknown' role in the DOM), not a chat
+  // message, so it does not count toward the model's view. Check the FINAL
+  // state (after the normal message), not the state captured before.
+  const roles = afterTurn.messages.map((m) => m.role);
   // After the normal message, the transcript should be:
-  // [local_note (/help), user (hello), assistant (reply)]
+  // [user (/help), local_note (help reply), user (hello), assistant (reply)]
   const alternatesCorrectly =
-    roles.length >= 3 &&
-    roles[0] === 'unknown' && // the local_note renders as unknown role
-    roles[1] === 'user' &&
-    roles[2] === 'assistant';
+    roles.length >= 4 &&
+    roles[0] === 'user' && // the /help command message
+    roles[1] === 'unknown' && // the local_note help reply
+    roles[2] === 'user' && // the normal message
+    roles[3] === 'assistant'; // the model's reply
 
   const passed = noChatRequestForHelp && exactlyOneChatRequest && alternatesCorrectly;
   record('slash-help-no-chat', passed ? 'PASS' : 'FAIL', {
     helpAnswered: helpText,
     noChatRequestForHelp,
-    chatRequestCount: chatRequestMatches.length,
+    chatRequestCount,
     transcriptRoles: roles,
     alternatesCorrectly,
     screenshots: [shotHelp, shotAfterTurn],

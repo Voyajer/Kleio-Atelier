@@ -3219,6 +3219,21 @@ describe('ChatStore slash-command reply (stage 3b item 9 integration fix)', () =
     expect(messages[0]?.content).toBe('Available commands:');
   });
 
+  it('a local_note message-completed (the /help reply) is APPENDED', () => {
+    const { store, emit } = storeWithEventSink();
+    emit({
+      type: 'message-completed',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 0,
+      message: { id: 'slash-chat-1-1', role: 'local_note', content: 'Available commands:' },
+    });
+    const messages = store.getState().messages;
+    expect(messages).toHaveLength(1);
+    expect(messages[0]?.role).toBe('local_note');
+    expect(messages[0]?.content).toBe('Available commands:');
+  });
+
   it('a message-completed for an existing id still UPDATES it, never duplicates', () => {
     const { store, emit } = storeWithEventSink();
     emit({

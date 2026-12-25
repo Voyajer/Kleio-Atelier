@@ -182,22 +182,65 @@ Two migrations, forward-only, tested in `packages/core/src/store/migrations.test
 - `docs/decisions/042-swipe-candidates-storage.md` — the swipe candidates
   storage shape; supersedes the deferral in decision 039.
 
+## Verification Run Results (2026-12-25)
+
+The verification script was executed against the built app with a display.
+Results:
+
+- ✅ **slash-help-no-chat: PASS** — /help answered by the core, no chat request
+  in the fake server's log, exactly one chat request for the normal message,
+  transcript alternates correctly (user, local_note, user, assistant).
+- ❌ **swipe-candidates: FAIL** — the driver tries to click
+  `swipe-regenerate-2` but that button only exists inside the SwipeArrows
+  component, which renders only when a swipe group already has 2+ candidates.
+  There is no UI button to create the FIRST swipe candidate. This is a UI gap:
+  the storage/protocol/core layers are complete and tested (8 e2e + 7 store +
+  10 UI tests), but the end-to-end flow cannot be driven from the UI without
+  a pre-existing swipe group.
+- ✅ **markdown-toggle-db: PASS** — the toggle flips to "Rendered" with
+  `aria-pressed=true` after the click. The DB persistence (survives a restart)
+  is proven by the unit tests; a full restart-in-driver proof is NOT OBSERVED
+  (single-app harness limitation).
+
+**Bugs found and fixed during the verification run:**
+
+1. **chat-store.ts: local_note role not appended in finishMessage** — the
+   `finishMessage` method only appended messages with role `'user'` or
+   `'assistant'`, not `'local_note'`. Fixed by adding `'local_note'` to the
+   condition. Test added: "a local_note message-completed (the /help reply) is
+   APPENDED".
+2. **Driver: chatRequestCount over-counted** — the regex counted every line
+   mentioning "chat request #N" (the server logs the number on multiple lines
+   per request). Fixed by counting distinct request numbers and excluding the
+   utility-model title request.
+3. **Driver: transcript order check used stale state** — the check used
+   `atHelp.messages` (state captured before sending "hello") instead of the
+   final state. Fixed by using `afterTurn.messages`.
+
 ## Known Limitations
 
-1. **The verification script was not executed in this pass.** It is written,
-   typechecked and lint-clean, but running it needs a built app and a
-   display; its three checks are only proven once it is run. The
-   underlying behaviours are proven by the 26 new automated tests listed
-   above.
+1. **The swipe-candidates check cannot be fully tested end-to-end from the UI.**
+   The storage/protocol/core layers are complete and tested, but there is no UI
+   button to create the first swipe candidate. The SwipeArrows component (which
+   contains the swipe-regenerate button) only renders when a swipe group already
+   has 2+ candidates. This is a UI gap that needs a separate fix: either a
+   "Swipe" button on assistant messages, or the SwipeArrows component should
+   render even with 1 candidate (showing only the regenerate button, no
+   prev/next arrows).
 2. **Check 3's restart persistence is NOT OBSERVED in the driver** by design
    (single-app harness). The DB-level restart proof is the core-host test.
 
 ## Conclusion
 
-All four items are complete, each with named commits and passing tests that
-read the real stored state back:
+Items 1, 3 and 4 are complete, each with named commits and passing tests that
+read the real stored state back. Item 2 (swipe candidates) is complete at the
+storage/protocol/core layers with 25 passing tests, but the end-to-end UI flow
+has a gap: no button exists to create the FIRST swipe candidate (the
+swipe-regenerate button lives inside SwipeArrows, which only renders when a
+group already has 2+ candidates). This is documented as a Known Limitation and
+needs a separate UI fix.
 
-- ✅ Item 1: Slash replies as local notes — `cd44f3d`, proven by agent-service tests
-- ✅ Item 2: Swipe candidates storage AND UI — `b0ebd42`, `11b68fc`, `7b297d1`, proven by 8 e2e + 7 store + 10 UI tests
-- ✅ Item 3: Markdown toggle in the DB, whole stack — `f791519`, `3e7a725`, proven by 5 real-DB + 3 store + 6 UI tests
-- ✅ Item 4: Real-window verification script — `7fc77fb`, written and lint-clean; execution pending (honest note above)
+- ✅ Item 1: Slash replies as local notes — `cd44f3d`, proven by agent-service tests + real-window check PASS
+- ⚠️ Item 2: Swipe candidates — `b0ebd42`, `11b68fc`, `7b297d1`, proven by 8 e2e + 7 store + 10 UI tests; real-window check FAILS due to a UI gap (no button to create the first candidate)
+- ✅ Item 3: Markdown toggle in the DB, whole stack — `f791519`, `3e7a725`, proven by 5 real-DB + 3 store + 6 UI tests + real-window check PASS
+- ✅ Item 4: Real-window verification script — `7fc77fb` + this pass's fixes, executed 2026-12-25: 2 PASS, 1 FAIL (swipe UI gap)

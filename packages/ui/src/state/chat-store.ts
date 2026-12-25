@@ -1314,11 +1314,17 @@ export class ChatStore {
 
   private finishMessage(event: MessageCompletedEvent): void {
     const existing = this.state.messages.some((message) => message.id === event.message.id);
-    if (!existing && (event.message.role === 'user' || event.message.role === 'assistant')) {
+    if (
+      !existing &&
+      (event.message.role === 'user' ||
+        event.message.role === 'assistant' ||
+        event.message.role === 'local_note')
+    ) {
       // A completion for a message the UI never streamed (a slash-command
       // reply: the core answers it with one `message-completed`, no deltas).
       // Append it so the reply shows in the transcript. A tool/system role is
-      // never appended here (the UI list only carries user and assistant).
+      // never appended here (the UI list only carries user, assistant and
+      // local_note — the slash-command reply role).
       const appended: UiMessage = {
         id: event.message.id,
         role: event.message.role,
