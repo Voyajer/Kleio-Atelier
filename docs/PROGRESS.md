@@ -12,7 +12,7 @@ addressed edit/delete/regenerate/branch over the DB history (decision 039), main
 and a 9-check real-window harness — all 9 checks PASS against the built app, with two integration
 bugs found and fixed along the way.
 
-**Stage 3B Fix Pass** is COMPLETE as of 2026-12-25 (commits `cd44f3d` → `3dd0861`; report
+**Stage 3B Fix Pass** is COMPLETE as of 2026-12-25 (commits `cd44f3d` → `5bf6268`; report
 `docs/STAGE-3B-FIX-REPORT.md`): slash replies as local notes (never sent to model), swipe candidates
 for assistant replies (decision 042 — storage, protocol commands, the `‹ n/m ›` swipe UI with
 wrapping arrows, the swipe ENTRY POINT on the latest no-tool reply, cleanup on the next message,
@@ -21,7 +21,11 @@ persisted in the database WHOLE-STACK (`set-markdown-toggle` command, `markdownT
 get-state/open-chat keyed by position, the UI reads the store — localStorage removed; 5 real-DB
 tests prove the column write, restart read-back and backup carry), and the real-window verification
 script `apps/desktop/scripts/verify-3b-fix-window.mjs` (3 checks, decision 019 pattern). 1722
-tests passing, `pnpm check` clean (typecheck + lint + suite).
+tests passing, `pnpm check` clean (typecheck + lint + suite). The LAST honest gap of the fix pass —
+the markdown toggle persisting across a REAL app restart — is now OBSERVED in the real window:
+the harness gained a `restart` handle (kill, relaunch on the same temp data dir, reconnect) and
+check 3 asserts the relaunched window still shows the raw toggle (`persistedInWindow: true`,
+commit `5bf6268`).
 
 **Verification run (2026-12-25, final re-run after the swipe fixes):** the script was executed
 against the built app. Results: ALL THREE CHECKS PASS — slash-help-no-chat PASS, swipe-candidates
@@ -36,6 +40,18 @@ over the group's own rows (always 1) instead of over the snapshot-visible rows t
 fixed to follow the ACTIVE candidate among the snapshot-visible rows (`3dd0861`, two regression
 tests); (6) driver race conditions (Ready-wait, log prefix, arrows-gone semantics). Screenshots and
 server logs are in `docs/screenshots/stage-3b-fix/`.
+
+**Restart observation (2026-12-25, commit `5bf6268`):** the single honest gap left by the fix pass
+was check 3's "the markdown toggle persists across an app restart" — previously recorded as NOT
+OBSERVED because the single-app harness could not relaunch. The harness now exposes a `restart`
+handle (same pattern as the 2d `rules-restart` / 3a `kill-midstream-restart` checks): it kills the
+app, relaunches it with the SAME temp HOME/data env and reconnects over CDP. Running
+`node apps/desktop/scripts/verify-3b-fix-window.mjs check markdown-toggle-db` against the built
+app (`DISPLAY=:1`, fake model only, temp dirs) now shows: toggle flips to Rendered
+(`aria-pressed=true`), the stored `markdown_toggle` column reads 1 (node:sqlite on the temp
+`kleio.db`), and after the KILL + RELAUNCH the window STILL shows Rendered with
+`aria-pressed=true` — `persistedInWindow: true`, verdict PASS. Evidence screenshots:
+`docs/screenshots/stage-3b-fix/kleio-3b-fix-toggle-{1-before,2-after,3-after-restart}.png`.
 
 Parts 3c and 3d of stage 3 are NOT started. Keep this file
 updated after every working step so work can resume after a context condense. Rule reminder: read

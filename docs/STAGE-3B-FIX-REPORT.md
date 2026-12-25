@@ -155,11 +155,23 @@ swipe-group position fix — the real-window proof).
 
 ### Item 4: Real-Window Verification
 
-**Commit:** `7fc77fb`
+**Commits:** `7fc77fb`, plus the verification-pass driver fixes and the
+restart-observation harness change (`5bf6268`).
+
+**Verification run commands (2026-12-25):**
+
+```
+pnpm run build   # (apps/desktop) build the app the driver launches
+node apps/desktop/scripts/verify-3b-fix-window.mjs check markdown-toggle-db
+```
+
+Run against the built app with `DISPLAY=:1`, the fake model server, and a
+temp HOME/XDG_RUNTIME_DIR/KLEIO_DATA_DIR; screenshots into
+`KLEIO_3B_FIX_SHOT_DIR`.
 
 **What was implemented:**
 
-`apps/desktop/scripts/verify-3b-fix-window.mjs` (1031 lines), following
+`apps/desktop/scripts/verify-3b-fix-window.mjs`, following
 `verify-3b-window.mjs` and decision 019 exactly: builds, launches the BUILT
 app with `--remote-debugging-port`, temp HOME/XDG_RUNTIME_DIR/KLEIO_DATA_DIR,
 the fake model server (`scripts/e2e-fake-tools-server.ts`), raw CDP
@@ -175,28 +187,48 @@ PASS/FAIL/NOT-OBSERVED verdicts. Three checks:
    appear), the next arrow switches, the next message cleans the group up
    (the arrows are gone afterwards).
 3. `markdown-toggle-db` — the toggle flips to Rendered with
-   `aria-pressed=true`.
+   `aria-pressed=true`, the stored `markdown_toggle` column reads 1, and —
+   after the app is KILLED and RELAUNCHED on the SAME temp data dir — the
+   toggle is STILL "Rendered" with `aria-pressed=true` in the real window.
 
-**Honest limitation, stated in the script itself:** check 3's
-across-RESTART persistence cannot be proven inside the single-app-per-
-scenario harness (a restart needs a second app launch on the same data dir,
-which `runScenario` does not support). The driver records that as NOT
-OBSERVED and points at the proof that does exist: the restart test in
-`apps/desktop/src/core-host/markdown-toggle.test.ts` runs a FRESH agent
-service over the SAME database file and reads the toggle back. The script
-has NOT been executed in this pass (it requires a built app and a display);
-it is typechecked and lint-clean under `pnpm check`, and its verdicts will
-only be honest once run — run it with
-`node apps/desktop/scripts/verify-3b-fix-window.mjs all`.
+**The restart check (check 3) — OBSERVED in the real window (2026-12-25,
+commit `5bf6268`).** The earlier honest limitation ("a full restart-in-driver
+proof requires a second app launch, which the single-app harness does not
+support") is RESOLVED: `runScenario` now exposes a `restart` handle (the
+same pattern as the 2d `rules-restart` and 3a `kill-midstream-restart`
+checks) — it kills the app, relaunches it with the SAME temp HOME/data env,
+and reconnects over CDP. Check 3 uses it:
+
+- Command: `node apps/desktop/scripts/verify-3b-fix-window.mjs check markdown-toggle-db`
+  against the built app (`pnpm run build` first), `DISPLAY=:1`, fake model
+  only, temp HOME/XDG_RUNTIME_DIR/KLEIO_DATA_DIR.
+- Observed: `toggleLabel: Rendered`, `togglePressed: true` after the click;
+  the stored DB read with `node:sqlite` returned
+  `[{"seq":0,"role":"user","markdown_toggle":null},{"seq":1,"role":"assistant","markdown_toggle":1}]`;
+  after `restart()` the relaunched window showed
+  `afterRestart: {"toggleLabel":"Rendered","togglePressed":true}` —
+  `persistedInWindow: true`. Verdict: **PASS**.
+- Screenshots: `docs/screenshots/stage-3b-fix/kleio-3b-fix-toggle-1-before.png`,
+  `kleio-3b-fix-toggle-2-after.png`, `kleio-3b-fix-toggle-3-after-restart.png`
+  (the after-restart shot shows the raw markdown and the "Rendered" button in
+  the freshly launched app).
+
+The DB-level proof remains the unit test in
+`apps/desktop/src/core-host/markdown-toggle.test.ts` (a fresh agent service
+on the SAME database file reads the toggle back); the real-window run now
+observes the same persistence through the actual app.
 
 ## Test Results
 
-**Final run (`pnpm check`, 2026-12-25, after the swipe fixes):** typecheck,
-lint and the full suite all pass:
+**Final run (`pnpm check`, 2026-12-25, after the restart-observation change
+`5bf6268`):** typecheck, lint and the full suite all pass:
 
 ```
-Test Files  71 passed (71)
-     Tests  1722 passed (1722)
+Checked 274 files in 65ms. No fixes applied.
+Found 52 warnings.
+Found 104 infos.
+ Test Files  71 passed (71)
+      Tests  1722 passed (1722)
 ```
 
 No skipped tests. No disabled lint rules. TypeScript strict throughout; no
@@ -231,9 +263,13 @@ after the swipe UI entry point (`6c9a7e4`) and the swipe-group position fix
   are gone after the next message. Screenshots and the server log are in
   `docs/screenshots/stage-3b-fix/`.
 - ✅ **markdown-toggle-db: PASS** — the toggle flips to "Rendered" with
-  `aria-pressed=true` after the click. The DB persistence (survives a restart)
-  is proven by the unit tests; a full restart-in-driver proof is NOT OBSERVED
-  (single-app harness limitation — the driver says so itself).
+  `aria-pressed=true` after the click; the stored `markdown_toggle` column
+  reads 1 (node:sqlite on the temp database file); and after the app is
+  KILLED and RELAUNCHED on the SAME temp data dir, the toggle is STILL
+  "Rendered" with `aria-pressed=true` IN THE REAL WINDOW
+  (`persistedInWindow: true`). The restart is OBSERVED, not inferred.
+  Screenshots: `docs/screenshots/stage-3b-fix/kleio-3b-fix-toggle-{1-before,
+  2-after,3-after-restart}.png`.
 
 **Bugs found and fixed during the verification runs (both passes):**
 
@@ -276,8 +312,12 @@ after the swipe UI entry point (`6c9a7e4`) and the swipe-group position fix
    arrows) now renders on the latest no-tool assistant reply as the entry
    point to the swipe flow, and the real-window check PASSES end-to-end
    (entry point → click → `‹ 2/2 ›` arrows → switch → storage cleanup).
-2. **Check 3's restart persistence is NOT OBSERVED in the driver** by design
-   (single-app harness). The DB-level restart proof is the core-host test.
+2. ~~**Check 3's restart persistence is NOT OBSERVED in the driver.**~~
+   RESOLVED in `5bf6268`: the harness gained a `restart` handle (kill,
+   relaunch on the same temp data dir, reconnect), and check 3 now observes
+   the toggle persisting across a REAL app restart in the window
+   (`persistedInWindow: true`), plus the stored column read with
+   `node:sqlite`. Verdict: PASS.
 
 ## Conclusion
 
@@ -289,5 +329,5 @@ and the real-window proof (2026-12-25 re-run: all three checks PASS).
 
 - ✅ Item 1: Slash replies as local notes — `cd44f3d`, proven by agent-service tests + real-window check PASS
 - ✅ Item 2: Swipe candidates — `b0ebd42`, `11b68fc`, `7b297d1`, `6c9a7e4`, `12ee4ef`, `3dd0861`; proven by 10 e2e + 7 store + 10 UI tests; real-window check PASS (entry point → arrows → switch → storage cleanup)
-- ✅ Item 3: Markdown toggle in the DB, whole stack — `f791519`, `3e7a725`, proven by 5 real-DB + 3 store + 6 UI tests + real-window check PASS
-- ✅ Item 4: Real-window verification script — `7fc77fb` + this pass's fixes, executed 2026-12-25: 3/3 PASS
+- ✅ Item 3: Markdown toggle in the DB, whole stack — `f791519`, `3e7a725`, proven by 5 real-DB + 3 store + 6 UI tests + real-window check PASS (toggle flip, stored column, and — in `5bf6268` — persistence across a REAL app restart observed in the window)
+- ✅ Item 4: Real-window verification script — `7fc77fb` + this pass's fixes + `5bf6268` (restart handle), executed 2026-12-25: 3/3 PASS, including the restart check OBSERVED in the real window
