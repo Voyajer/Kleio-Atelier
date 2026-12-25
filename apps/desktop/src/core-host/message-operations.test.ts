@@ -3,12 +3,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
-  branchChatAtPosition,
+  branchChatFromMessageId,
   createDbHistory,
-  deleteMessageAtPosition,
-  editMessageAtPosition,
+  deleteMessageById,
+  editMessageById,
   migrate,
-  truncateAfterPosition,
+  truncateAfterMessageId,
   type Database,
   type SqlValue,
 } from '@kleio/core';
@@ -22,6 +22,12 @@ import { backupDatabase, createNodeSqliteDatabase } from './node-sqlite-host.js'
  * rule). Every assertion reads the STORED history back out of the `messages`
  * table after the operation — the spec's "Tests read the stored history after
  * each operation" — never an in-memory mirror.
+ *
+ * Decision 043 (fix pass item 1): every operation is addressed by the message's
+ * STORED row id (`messages.id`, a UUIDv7 the database mints). Position
+ * addressing is gone, so these tests read the row ids back out of the table and
+ * address by them — and prove that an id that resolves to no row in this chat
+ * changes NOTHING.
  */
 
 const tempDirs: string[] = [];
@@ -54,6 +60,7 @@ function openDb(): Database {
 }
 
 interface StoredRow {
+  id: string;
   role: string;
   partsJson: string;
 }
@@ -61,9 +68,10 @@ interface StoredRow {
 /** Read the stored history back, in transcript order — the stored truth. */
 function storedRows(db: Database, chatId: string): StoredRow[] {
   const rows = db
-    .prepare(`SELECT role, parts_json FROM messages WHERE chat_id = ? ORDER BY seq`)
+    .prepare(`SELECT id, role, parts_json FROM messages WHERE chat_id = ? ORDER BY seq`)
     .all(chatId);
   return rows.map((row) => ({
+    id: String(row['id']),
     role: String(row['role']),
     partsJson: String(row['parts_json']),
   }));
@@ -79,6 +87,11 @@ function contents(db: Database, chatId: string): string[] {
   return storedRows(db, chatId).map(textOf);
 }
 
+/** The stored row ids of a chat, in transcript order. */
+function rowIds(db: Database, chatId: string): string[] {
+  return storedRows(db, chatId).map((row) => row.id);
+}
+
 /** Seed a chat with a fixed conversation through the real DB history. */
 function seed(db: Database, chatId: string): void {
   const history = createDbHistory(db, chatId);
@@ -88,8 +101,8 @@ function seed(db: Database, chatId: string): void {
   history.append({ role: 'assistant', content: 'second answer' });
 }
 
-describe('message operations (stage 3b items 6, 7) against real sqlite', () => {
-  it('edit-message replaces the content and discards later messages', () => {
+describe('message operations (stage 3b items 6, 7, decision 043) against real sqlite', () => {
+  it('edit-message by ROW ID replaces the content and discards later messages', () => {
     const db = openDb();
     seed(db, 'chat-1');
     expect(contents(db, 'chat-1')).toEqual([
@@ -99,66 +112,123 @@ describe('message operations (stage 3b items 6, 7) against real sqlite', () => {
       'second answer',
     ]);
 
-    // Edit position 1 (the first user message).
-    const ok = editMessageAtPosition(db, 'chat-1', 1, 'edited question');
+    // Decision 043: address by the STORED row id the database minted.
+    const firstRowId = rowIds(db, 'chat-1')[0] as string;
+    const ok = editMessageById(db, 'chat-1', firstRowId, 'edited question');
     expect(ok).toBe(true);
 
     // Stored truth: the first message changed, everything after is gone.
     expect(contents(db, 'chat-1')).toEqual(['edited question']);
   });
 
-  it('edit-message on an out-of-range position changes nothing', () => {
+  it('edit-message on an UNKNOWN id changes nothing and opens no transaction', () => {
     const db = openDb();
     seed(db, 'chat-1');
-    const ok = editMessageAtPosition(db, 'chat-1', 99, 'nope');
+    const before = contents(db, 'chat-1');
+    const ok = editMessageById(db, 'chat-1', '00000000-0000-7000-8000-000000000099', 'nope');
     expect(ok).toBe(false);
-    expect(contents(db, 'chat-1')).toHaveLength(4);
+    // Byte-identical: an unknown id is an error, never a guess at a neighbour.
+    expect(contents(db, 'chat-1')).toEqual(before);
+    expect(rowIds(db, 'chat-1')).toHaveLength(4);
   });
 
-  it('delete-message removes the message and everything after it', () => {
+  it('delete-message by ROW ID removes the message and everything after it', () => {
     const db = openDb();
     seed(db, 'chat-1');
-    const ok = deleteMessageAtPosition(db, 'chat-1', 3);
+    // The third stored row is "second question".
+    const thirdRowId = rowIds(db, 'chat-1')[2] as string;
+    const ok = deleteMessageById(db, 'chat-1', thirdRowId);
     expect(ok).toBe(true);
-    // Position 3 is "second question"; it and the answer after it are gone.
+    // It and the answer after it are gone; the first pair stays.
     expect(contents(db, 'chat-1')).toEqual(['first question', 'first answer']);
   });
 
-  it('truncate-after keeps the addressed message and drops later ones', () => {
+  it('delete-message on an UNKNOWN id deletes nothing', () => {
     const db = openDb();
     seed(db, 'chat-1');
-    const ok = truncateAfterPosition(db, 'chat-1', 2);
+    const before = contents(db, 'chat-1');
+    const ok = deleteMessageById(db, 'chat-1', 'no-such-row');
+    expect(ok).toBe(false);
+    expect(contents(db, 'chat-1')).toEqual(before);
+  });
+
+  it('truncate-after keeps the addressed row and drops later ones', () => {
+    const db = openDb();
+    seed(db, 'chat-1');
+    // The second stored row is "first answer": it is KEPT, the rest goes.
+    const secondRowId = rowIds(db, 'chat-1')[1] as string;
+    const ok = truncateAfterMessageId(db, 'chat-1', secondRowId);
     expect(ok).toBe(true);
-    // Position 2 ("first answer") is kept; everything after is discarded.
     expect(contents(db, 'chat-1')).toEqual(['first question', 'first answer']);
   });
 
-  it('branch copies messages up to the position into a new chat with a note', () => {
+  it('truncate-after on an UNKNOWN id removes nothing', () => {
     const db = openDb();
     seed(db, 'chat-1');
-    const copied = branchChatAtPosition(db, 'chat-1', 'chat-2', 2, () => 1_000_000);
+    const before = contents(db, 'chat-1');
+    const ok = truncateAfterMessageId(db, 'chat-1', 'no-such-row');
+    expect(ok).toBe(false);
+    expect(contents(db, 'chat-1')).toEqual(before);
+  });
+
+  it('branch copies messages up to the ROW ID into a new chat with a note', () => {
+    const db = openDb();
+    seed(db, 'chat-1');
+    // Address the SECOND stored row ("first answer").
+    const secondRowId = rowIds(db, 'chat-1')[1] as string;
+    const copied = branchChatFromMessageId(db, 'chat-1', 'chat-2', secondRowId, () => 1_000_000);
     // The note plus the first two messages.
     expect(copied).toBe(3);
 
     const branchRows = storedRows(db, 'chat-2');
     expect(branchRows).toHaveLength(3);
     // First row is the "branched from" note.
-    expect(textOf(branchRows[0]!)).toContain('Branched from chat chat-1');
+    expect(textOf(branchRows[0] as StoredRow)).toContain('Branched from chat chat-1');
     // Then the copied conversation.
     expect(contents(db, 'chat-2')).toEqual([
       'Branched from chat chat-1.',
       'first question',
       'first answer',
     ]);
+    // Decision 043: the copy gets its OWN fresh row ids — the branch is a new
+    // set of rows, not a set of aliases to the source.
+    expect(rowIds(db, 'chat-2')).not.toEqual(rowIds(db, 'chat-1'));
     // The source chat is untouched.
     expect(contents(db, 'chat-1')).toHaveLength(4);
   });
 
-  it('branch on an out-of-range position copies nothing', () => {
+  it('branch on an UNKNOWN id copies nothing and creates no chat', () => {
     const db = openDb();
     seed(db, 'chat-1');
-    const copied = branchChatAtPosition(db, 'chat-1', 'chat-2', 99, () => 1_000_000);
+    const copied = branchChatFromMessageId(
+      db,
+      'chat-1',
+      'chat-2',
+      '00000000-0000-7000-8000-000000000099',
+      () => 1_000_000,
+    );
     expect(copied).toBe(-1);
     expect(storedRows(db, 'chat-2')).toHaveLength(0);
+  });
+
+  it('an id from ANOTHER chat is unknown here: the operation changes nothing', () => {
+    // Decision 043's scoping rule: the id must resolve WITHIN the chat the
+    // command names. A real row id from a different chat is still an unknown id
+    // for this chat, and an operation must not reach across.
+    const db = openDb();
+    seed(db, 'chat-1');
+    seed(db, 'chat-2');
+    const otherChatRowId = rowIds(db, 'chat-2')[0] as string;
+    const before = contents(db, 'chat-1');
+
+    expect(editMessageById(db, 'chat-1', otherChatRowId, 'nope')).toBe(false);
+    expect(deleteMessageById(db, 'chat-1', otherChatRowId)).toBe(false);
+    expect(truncateAfterMessageId(db, 'chat-1', otherChatRowId)).toBe(false);
+    expect(branchChatFromMessageId(db, 'chat-1', 'chat-3', otherChatRowId, () => 1_000_000)).toBe(
+      -1,
+    );
+
+    expect(contents(db, 'chat-1')).toEqual(before);
+    expect(storedRows(db, 'chat-3')).toHaveLength(0);
   });
 });

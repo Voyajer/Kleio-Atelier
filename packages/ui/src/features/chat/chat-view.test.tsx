@@ -43,16 +43,21 @@ function renderChat(
     }) => void;
     /** Stage 3b item 8: export the chat. */
     onExport?: (format: 'markdown' | 'json') => void;
-    /** Stage 3b items 6, 7: the message action bar. */
-    onEditMessage?: (position: number, content: string) => void;
-    onDeleteMessage?: (position: number) => void;
-    onRegenerateFrom?: (position: number) => void;
-    onBranchFrom?: (position: number) => void;
+    /**
+     * Stage 3b items 6, 7: the message action bar.
+     *
+     * Decision 043: every handler carries the message's STORED row id
+     * (`messages.id`), never a position — position addressing is gone.
+     */
+    onEditMessage?: (rowId: string, content: string) => void;
+    onDeleteMessage?: (rowId: string) => void;
+    onRegenerateFrom?: (rowId: string) => void;
+    onBranchFrom?: (rowId: string) => void;
     /** Stage 3b fix pass (decision 042): the swipe arrows. */
-    onSwipeRegenerate?: (position: number) => void;
+    onSwipeRegenerate?: (rowId: string) => void;
     onSwipeSwitch?: (groupId: string, targetId: string) => void;
     /** Stage 3b fix pass (item 3): the per-message markdown/raw toggle. */
-    onSetMarkdownToggle?: (position: number, showRaw: boolean) => void;
+    onSetMarkdownToggle?: (rowId: string, showRaw: boolean) => void;
   } = {},
 ) {
   const onSend = handlers.onSend ?? (() => undefined);
@@ -276,78 +281,130 @@ describe('ChatView', () => {
 });
 
 /**
- * Stage 3b items 6 and 7: the per-message action bar. The buttons call the
- * store methods with the message's 1-based position in the stored history
- * (decision 039); regenerate and delete confirm in place first.
+ * Stage 3b items 6 and 7: the per-message action bar.
+ *
+ * Decision 043: the buttons address the message by its STORED row id, which the
+ * test scripts through the fake connection's `rowIds`. Regenerate and delete
+ * still confirm in place first.
  */
 describe('ChatView message actions (stage 3b items 6, 7)', () => {
   afterEach(cleanup);
 
   it('shows no action bar when the shell supplies no handlers', async () => {
-    const { store } = setup({ replyChunks: ['Sure.'] });
+    const { store } = setup({ replyChunks: ['Sure.'], rowIds: ['row-1'] });
     renderChat(store, {});
     await store.send('hello');
     await waitFor(() => expect(screen.getByText('Sure.')).toBeTruthy());
-    expect(screen.queryByTestId('edit-message-1')).toBeNull();
-    expect(screen.queryByTestId('delete-message-1')).toBeNull();
+    expect(screen.queryByTestId('edit-message-row-1')).toBeNull();
+    expect(screen.queryByTestId('delete-message-row-1')).toBeNull();
   });
 
-  it('a user message offers Edit and Delete; Edit saves through onEditMessage (position 1)', async () => {
-    const { store } = setup({ replyChunks: ['Sure.'] });
-    const onEditMessage = vi.fn();
-    const onDeleteMessage = vi.fn();
-    renderChat(store, { onEditMessage, onDeleteMessage });
-    await store.send('hello');
-    await waitFor(() => expect(screen.getByText('Sure.')).toBeTruthy());
-
-    fireEvent.click(screen.getByTestId('edit-message-1'));
-    const form = screen.getByTestId('edit-form-1');
-    fireEvent.change(form.querySelector('textarea') as Element, {
-      target: { value: 'hello again' },
-    });
-    fireEvent.click(screen.getByTestId('edit-save-1'));
-    expect(onEditMessage).toHaveBeenCalledExactlyOnceWith(1, 'hello again');
-  });
-
-  it('Delete asks for confirmation first, then calls onDeleteMessage', async () => {
-    const { store } = setup({ replyChunks: ['Sure.'] });
+  it('a stored message offers Delete, keyed by its ROW ID (decision 043)', async () => {
+    // Decision 043: the fake reports ONE row id per scripted reply, and the
+    // assistant reply is the one that carries it — so the ADDRESSABLE bubble is
+    // the reply. Delete is offered on any stored message, and the address it is
+    // offered under is the row id, never a position.
+    const { store } = setup({ replyChunks: ['Sure.'], rowIds: ['row-assistant-1'] });
     const onDeleteMessage = vi.fn();
     renderChat(store, { onDeleteMessage });
     await store.send('hello');
     await waitFor(() => expect(screen.getByText('Sure.')).toBeTruthy());
 
-    fireEvent.click(screen.getByTestId('delete-message-1'));
+    fireEvent.click(screen.getByTestId('delete-message-row-assistant-1'));
     expect(onDeleteMessage).not.toHaveBeenCalled();
     expect(screen.getByTestId('confirm-delete')).toBeTruthy();
     fireEvent.click(screen.getByTestId('confirm-yes-delete'));
-    expect(onDeleteMessage).toHaveBeenCalledExactlyOnceWith(1);
+    expect(onDeleteMessage).toHaveBeenCalledExactlyOnceWith('row-assistant-1');
+  });
+
+  it('Edit on a user message saves through onEditMessage with the ROW ID', async () => {
+    // A user bubble carries a row id only when the core sent one back with it,
+    // which is what this drives: the stored history answers get-state with both
+    // rows carrying ids, so the user bubble is addressable and Edit works.
+    const { store } = setup({
+      history: [
+        { role: 'user', content: 'hello', rowId: 'row-user-1' },
+        { role: 'assistant', content: 'Sure.', rowId: 'row-assistant-1' },
+      ],
+    });
+    const onEditMessage = vi.fn();
+    renderChat(store, { onEditMessage });
+    await store.load();
+
+    fireEvent.click(screen.getByTestId('edit-message-row-user-1'));
+    const form = screen.getByTestId('edit-form-row-user-1');
+    fireEvent.change(form.querySelector('textarea') as Element, {
+      target: { value: 'hello again' },
+    });
+    fireEvent.click(screen.getByTestId('edit-save-row-user-1'));
+    // The stored row id, verbatim — NOT a position (decision 043).
+    expect(onEditMessage).toHaveBeenCalledExactlyOnceWith('row-user-1', 'hello again');
+  });
+
+  it('Delete asks for confirmation first, then calls onDeleteMessage with the row id', async () => {
+    const { store } = setup({ replyChunks: ['Sure.'], rowIds: ['row-user-2'] });
+    const onDeleteMessage = vi.fn();
+    renderChat(store, { onDeleteMessage });
+    await store.send('hello');
+    await waitFor(() => expect(screen.getByText('Sure.')).toBeTruthy());
+
+    fireEvent.click(screen.getByTestId('delete-message-row-user-2'));
+    expect(onDeleteMessage).not.toHaveBeenCalled();
+    expect(screen.getByTestId('confirm-delete')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('confirm-yes-delete'));
+    expect(onDeleteMessage).toHaveBeenCalledExactlyOnceWith('row-user-2');
   });
 
   it('the LAST assistant message offers Regenerate with the rewind warning', async () => {
-    const { store } = setup({ replyChunks: ['Sure.'] });
+    const { store } = setup({ replyChunks: ['Sure.'], rowIds: ['row-assistant-1'] });
     const onRegenerateFrom = vi.fn();
     renderChat(store, { onRegenerateFrom });
     await store.send('hello');
     await waitFor(() => expect(screen.getByText('Sure.')).toBeTruthy());
 
-    // The assistant reply is the last message: position 2 in the stored history.
-    fireEvent.click(screen.getByTestId('regenerate-message-2'));
+    // The assistant reply carries the row id the core reported on completion.
+    fireEvent.click(screen.getByTestId('regenerate-message-row-assistant-1'));
     const dialog = screen.getByTestId('confirm-regenerate');
     expect(dialog.textContent).toContain('does NOT undo');
     expect(onRegenerateFrom).not.toHaveBeenCalled();
     fireEvent.click(screen.getByTestId('confirm-yes-regenerate'));
-    expect(onRegenerateFrom).toHaveBeenCalledExactlyOnceWith(2);
+    expect(onRegenerateFrom).toHaveBeenCalledExactlyOnceWith('row-assistant-1');
   });
 
-  it('Branch asks the store to branch from the message position', async () => {
-    const { store } = setup({ replyChunks: ['Sure.'] });
+  it('Branch asks the store to branch from the message row id', async () => {
+    const { store } = setup({ replyChunks: ['Sure.'], rowIds: ['row-user-3'] });
     const onBranchFrom = vi.fn();
     renderChat(store, { onBranchFrom });
     await store.send('hello');
     await waitFor(() => expect(screen.getByText('Sure.')).toBeTruthy());
 
-    fireEvent.click(screen.getByTestId('branch-message-1'));
-    expect(onBranchFrom).toHaveBeenCalledExactlyOnceWith(1);
+    fireEvent.click(screen.getByTestId('branch-message-row-user-3'));
+    expect(onBranchFrom).toHaveBeenCalledExactlyOnceWith('row-user-3');
+  });
+
+  it('a message with NO stored row id offers no operation at all (decision 043)', async () => {
+    // No scripted row ids: the fake reports none, which is what a message the
+    // core has not stored looks like. There is no row to address, so the view
+    // offers nothing rather than a positional guess.
+    const { store } = setup({ replyChunks: ['Sure.'] });
+    renderChat(store, {
+      onEditMessage: vi.fn(),
+      onDeleteMessage: vi.fn(),
+      onRegenerateFrom: vi.fn(),
+      onBranchFrom: vi.fn(),
+      onSetMarkdownToggle: vi.fn(),
+      onSwipeRegenerate: vi.fn(),
+    });
+    await store.send('hello');
+    await waitFor(() => expect(screen.getByText('Sure.')).toBeTruthy());
+
+    expect(screen.queryAllByTestId(/^edit-message-/)).toHaveLength(0);
+    expect(screen.queryAllByTestId(/^delete-message-/)).toHaveLength(0);
+    expect(screen.queryAllByTestId(/^regenerate-message-/)).toHaveLength(0);
+    expect(screen.queryAllByTestId(/^branch-message-/)).toHaveLength(0);
+    expect(screen.queryAllByTestId(/^markdown-toggle-/)).toHaveLength(0);
+    expect(screen.queryAllByTestId(/^swipe-arrows-/)).toHaveLength(0);
+    expect(screen.queryAllByTestId(/^swipe-regenerate-/)).toHaveLength(0);
   });
 });
 
@@ -2445,7 +2502,9 @@ describe('ChatView markdown rendering and toggle (stage 3b items 1, 2, 5)', () =
 
   it('the raw/markdown toggle flips rendering and sends the command (stage 3b fix pass item 3)', async () => {
     const toggleSpy = vi.fn();
-    const { store } = setup({ replyChunks: ['**bold text**'] });
+    // Decision 043: the toggle is addressed by the reply's STORED row id, which
+    // the fake reports on `message-completed`.
+    const { store } = setup({ replyChunks: ['**bold text**'], rowIds: ['row-assistant-1'] });
     const { unsubscribe } = renderChat(store, { onSetMarkdownToggle: toggleSpy });
 
     await store.send('hi');
@@ -2453,30 +2512,55 @@ describe('ChatView markdown rendering and toggle (stage 3b items 1, 2, 5)', () =
       expect(document.querySelector('.message-content strong')).toBeTruthy();
     });
 
-    // Toggle to raw: the button click sends the command with the position.
-    const toggle = screen.getByRole('button', { name: 'Show raw markdown' });
+    // Toggle to raw: the button click sends the command with the ROW ID.
+    const toggle = screen.getByTestId('markdown-toggle-row-assistant-1');
     fireEvent.click(toggle);
-    expect(toggleSpy).toHaveBeenCalledWith(2, true); // position 2 is the assistant message
+    expect(toggleSpy).toHaveBeenCalledWith('row-assistant-1', true);
     unsubscribe();
   });
 
-  it('a stored toggle from the core is applied on hydration (stage 3b fix pass item 3)', async () => {
-    // The core answers get-state with a stored toggle at position 2 (the assistant reply).
+  it('a stored toggle from the core is applied on hydration by ROW ID (stage 3b fix pass item 3)', async () => {
+    // Decision 043: the core answers get-state with a stored toggle keyed by the
+    // message's STORED row id — the same id the hydrated bubble carries. The
+    // positional key is gone from the wire.
     const { store } = setup({
-      replyChunks: ['**bold text**'],
-      markdownToggles: { '2': true },
+      history: [
+        { role: 'user', content: 'hi', rowId: 'row-user-1' },
+        { role: 'assistant', content: '**bold text**', rowId: 'row-assistant-1' },
+      ],
+      markdownToggles: { 'row-assistant-1': true },
     });
     // Load the state (which carries the stored toggle) BEFORE rendering.
     await store.load();
     const { unsubscribe } = renderChat(store);
 
-    await store.send('hi');
     await waitFor(() => {
       // The toggle was applied from the core: the raw text shows as literal.
-      const rawTextElements = screen.getAllByText('**bold text**');
-      expect(rawTextElements.length).toBeGreaterThan(0);
+      expect(screen.getAllByText('**bold text**').length).toBeGreaterThan(0);
       expect(document.querySelector('.message-content strong')).toBeNull();
     });
+    // And the toggle button reports the stored preference.
+    expect(screen.getByTestId('markdown-toggle-row-assistant-1').getAttribute('aria-pressed')).toBe(
+      'true',
+    );
+    unsubscribe();
+  });
+
+  it('a message with no stored row id gets NO markdown toggle (decision 043)', async () => {
+    // No scripted row ids: the assistant bubble has no row, so there is no row
+    // to write a preference to — the toggle is not offered rather than guessed.
+    // The message RENDERS (as markdown, the honest default), it just cannot be
+    // addressed.
+    const toggleSpy = vi.fn();
+    const { store } = setup({ replyChunks: ['**bold text**'] });
+    const { unsubscribe } = renderChat(store, { onSetMarkdownToggle: toggleSpy });
+
+    await store.send('hi');
+    await waitFor(() => {
+      expect(document.querySelector('.message-content strong')).toBeTruthy();
+    });
+    expect(screen.queryAllByTestId(/^markdown-toggle-/)).toHaveLength(0);
+    expect(toggleSpy).not.toHaveBeenCalled();
     unsubscribe();
   });
 
@@ -2504,8 +2588,12 @@ describe('ChatView markdown rendering and toggle (stage 3b items 1, 2, 5)', () =
   });
 
   it('hostile markdown never produces script, event handlers or javascript: links', async () => {
+    // Decision 043: the test scripts a row id so the toggle button appears (the
+    // toggle is only offered on a message the core has stored). The security
+    // properties below are what this test is about, not the toggle.
     const { store } = setup({
       replyChunks: ['<script>alert(1)</script> [x](javascript:alert(2))'],
+      rowIds: ['row-assistant-1'],
     });
     const { unsubscribe } = renderChat(store);
 
@@ -2623,6 +2711,9 @@ describe('ChatView swipe arrows (stage 3b fix pass, decision 042)', () => {
   /**
    * A store whose get-state answers with the given history AND swipe groups —
    * the shape the core's get-state carries after a swipe was created.
+   *
+   * Decision 043: the history rows carry their STORED row ids, and a group's
+   * `activeId` IS one of those ids — that is the only link between the two.
    */
   function storeWithSwipes(options: {
     history: ChatMessage[];
@@ -2670,9 +2761,14 @@ describe('ChatView swipe arrows (stage 3b fix pass, decision 042)', () => {
     return { store, sent };
   }
 
-  const GROUP = {
+  /**
+   * The stored group, addressed the way decision 043 addresses it: by the
+   * ACTIVE candidate's row id. There is no `position` field on a group any
+   * more — the id in `activeId` is what the view matches against a rendered
+   * reply.
+   */
+  const GROUP: SwipeGroup = {
     groupId: 'group-1',
-    position: 2,
     candidates: [
       { id: 'candidate-1', isActive: false, content: 'first reply' },
       { id: 'candidate-2', isActive: true, content: 'second reply' },
@@ -2680,52 +2776,52 @@ describe('ChatView swipe arrows (stage 3b fix pass, decision 042)', () => {
     activeId: 'candidate-2',
   };
 
-  it('renders the ‹ n/m › arrows for a swiped reply at its stored position', async () => {
+  /** The two-row history with the assistant row carrying the group's active id. */
+  const HISTORY_WITH_GROUP: ChatMessage[] = [
+    { role: 'user', content: 'hi', rowId: 'row-user-1' },
+    { role: 'assistant', content: 'second reply', rowId: 'candidate-2' },
+  ];
+
+  it('renders the ‹ n/m › arrows for a swiped reply, matched by its row id', async () => {
     const { store } = storeWithSwipes({
-      history: [
-        { role: 'user', content: 'hi' },
-        { role: 'assistant', content: 'second reply' },
-      ],
+      history: HISTORY_WITH_GROUP,
       swipeGroups: [GROUP],
     });
     await store.load();
     const { unsubscribe } = renderChat(store);
 
-    const arrows = screen.getByTestId('swipe-arrows-2');
+    const arrows = screen.getByTestId('swipe-arrows-candidate-2');
     expect(arrows.textContent).toContain('2/2');
-    expect(screen.getByTestId('swipe-position-2').textContent).toBe('2/2');
+    expect(screen.getByTestId('swipe-position-candidate-2').textContent).toBe('2/2');
     unsubscribe();
   });
 
   it('the latest no-tool reply shows the swipe ENTRY POINT (Regenerate only) before any swipe', async () => {
     const { store } = storeWithSwipes({
       history: [
-        { role: 'user', content: 'hi' },
-        { role: 'assistant', content: 'Hello there.' },
+        { role: 'user', content: 'hi', rowId: 'row-user-1' },
+        { role: 'assistant', content: 'Hello there.', rowId: 'row-assistant-1' },
       ],
       swipeGroups: [],
     });
     await store.load();
     const { unsubscribe } = renderChat(store, {
-      onSwipeRegenerate: (position) => void store.swipeRegenerate(position),
+      onSwipeRegenerate: (rowId) => void store.swipeRegenerate(rowId),
     });
 
     // The entry point renders: the Regenerate button (the ONLY control — no
     // ‹ n/m › arrows, there is nothing to switch to yet).
-    const control = screen.getByTestId('swipe-arrows-2');
+    const control = screen.getByTestId('swipe-arrows-row-assistant-1');
     expect(control.textContent).not.toContain('‹');
-    expect(screen.getByTestId('swipe-regenerate-2')).toBeTruthy();
-    expect(screen.queryByTestId('swipe-prev-2')).toBeNull();
-    expect(screen.queryByTestId('swipe-next-2')).toBeNull();
-    expect(screen.queryByTestId('swipe-position-2')).toBeNull();
+    expect(screen.getByTestId('swipe-regenerate-row-assistant-1')).toBeTruthy();
+    expect(screen.queryByTestId('swipe-prev-row-assistant-1')).toBeNull();
+    expect(screen.queryByTestId('swipe-next-row-assistant-1')).toBeNull();
+    expect(screen.queryByTestId('swipe-position-row-assistant-1')).toBeNull();
     unsubscribe();
   });
   it('the next arrow sends swipe-switch with the group and target ids', async () => {
     const { store, sent } = storeWithSwipes({
-      history: [
-        { role: 'user', content: 'hi' },
-        { role: 'assistant', content: 'second reply' },
-      ],
+      history: HISTORY_WITH_GROUP,
       swipeGroups: [GROUP],
     });
     await store.load();
@@ -2733,7 +2829,7 @@ describe('ChatView swipe arrows (stage 3b fix pass, decision 042)', () => {
       onSwipeSwitch: (groupId, targetId) => void store.swipeSwitch(groupId, targetId),
     });
 
-    fireEvent.click(screen.getByTestId('swipe-next-2'));
+    fireEvent.click(screen.getByTestId('swipe-next-candidate-2'));
     await waitFor(() => {
       const switchCommand = sent.find((command) => command.type === 'swipe-switch');
       expect(switchCommand).toMatchObject({
@@ -2747,10 +2843,7 @@ describe('ChatView swipe arrows (stage 3b fix pass, decision 042)', () => {
 
   it('the previous arrow wraps to the last candidate', async () => {
     const { store, sent } = storeWithSwipes({
-      history: [
-        { role: 'user', content: 'hi' },
-        { role: 'assistant', content: 'second reply' },
-      ],
+      history: HISTORY_WITH_GROUP,
       swipeGroups: [GROUP],
     });
     await store.load();
@@ -2758,7 +2851,7 @@ describe('ChatView swipe arrows (stage 3b fix pass, decision 042)', () => {
       onSwipeSwitch: (groupId, targetId) => void store.swipeSwitch(groupId, targetId),
     });
 
-    fireEvent.click(screen.getByTestId('swipe-prev-2'));
+    fireEvent.click(screen.getByTestId('swipe-prev-candidate-2'));
     await waitFor(() => {
       const switchCommand = sent.find((command) => command.type === 'swipe-switch');
       expect(switchCommand).toMatchObject({
@@ -2770,23 +2863,24 @@ describe('ChatView swipe arrows (stage 3b fix pass, decision 042)', () => {
     unsubscribe();
   });
 
-  it('the Regenerate button sends swipe-regenerate with the reply position', async () => {
+  it('the Regenerate button sends swipe-regenerate with the reply ROW ID', async () => {
     const { store, sent } = storeWithSwipes({
-      history: [
-        { role: 'user', content: 'hi' },
-        { role: 'assistant', content: 'second reply' },
-      ],
+      history: HISTORY_WITH_GROUP,
       swipeGroups: [GROUP],
     });
     await store.load();
     const { unsubscribe } = renderChat(store, {
-      onSwipeRegenerate: (position) => void store.swipeRegenerate(position),
+      onSwipeRegenerate: (rowId) => void store.swipeRegenerate(rowId),
     });
 
-    fireEvent.click(screen.getByTestId('swipe-regenerate-2'));
+    fireEvent.click(screen.getByTestId('swipe-regenerate-candidate-2'));
     await waitFor(() => {
       const regenerateCommand = sent.find((command) => command.type === 'swipe-regenerate');
-      expect(regenerateCommand).toMatchObject({ type: 'swipe-regenerate', messageId: '2' });
+      // The stored row id, NOT a position: decision 043.
+      expect(regenerateCommand).toMatchObject({
+        type: 'swipe-regenerate',
+        messageId: 'candidate-2',
+      });
     });
     unsubscribe();
   });
@@ -2794,13 +2888,12 @@ describe('ChatView swipe arrows (stage 3b fix pass, decision 042)', () => {
   it('a single-candidate group shows NO arrows (nothing to switch to)', async () => {
     const { store } = storeWithSwipes({
       history: [
-        { role: 'user', content: 'hi' },
-        { role: 'assistant', content: 'Hello there.' },
+        { role: 'user', content: 'hi', rowId: 'row-user-1' },
+        { role: 'assistant', content: 'Hello there.', rowId: 'candidate-1' },
       ],
       swipeGroups: [
         {
           groupId: 'group-1',
-          position: 2,
           candidates: [{ id: 'candidate-1', isActive: true, content: 'Hello there.' }],
           activeId: 'candidate-1',
         },
@@ -2808,15 +2901,15 @@ describe('ChatView swipe arrows (stage 3b fix pass, decision 042)', () => {
     });
     await store.load();
     const { unsubscribe } = renderChat(store, {
-      onSwipeRegenerate: (position) => void store.swipeRegenerate(position),
+      onSwipeRegenerate: (rowId) => void store.swipeRegenerate(rowId),
     });
 
     // No ‹ n/m › arrows — but the control RENDERS as the entry point: the
     // Regenerate button stays clickable so a second swipe can be created.
-    expect(screen.queryByTestId('swipe-prev-2')).toBeNull();
-    expect(screen.queryByTestId('swipe-next-2')).toBeNull();
-    expect(screen.queryByTestId('swipe-position-2')).toBeNull();
-    expect(screen.getByTestId('swipe-regenerate-2')).toBeTruthy();
+    expect(screen.queryByTestId('swipe-prev-candidate-1')).toBeNull();
+    expect(screen.queryByTestId('swipe-next-candidate-1')).toBeNull();
+    expect(screen.queryByTestId('swipe-position-candidate-1')).toBeNull();
+    expect(screen.getByTestId('swipe-regenerate-candidate-1')).toBeTruthy();
     unsubscribe();
   });
 
@@ -2859,42 +2952,46 @@ describe('ChatView swipe arrows (stage 3b fix pass, decision 042)', () => {
   it('the entry point renders ONLY on the latest no-tool assistant reply', async () => {
     const { store } = storeForEntry({
       history: [
-        { role: 'user', content: 'hi' },
-        { role: 'assistant', content: 'first reply' },
-        { role: 'user', content: 'again' },
-        { role: 'assistant', content: 'second reply' },
+        { role: 'user', content: 'hi', rowId: 'row-user-1' },
+        { role: 'assistant', content: 'first reply', rowId: 'row-assistant-1' },
+        { role: 'user', content: 'again', rowId: 'row-user-2' },
+        { role: 'assistant', content: 'second reply', rowId: 'row-assistant-2' },
       ],
     });
     await store.load();
     const { unsubscribe } = renderChat(store, {
-      onSwipeRegenerate: (position) => void store.swipeRegenerate(position),
+      onSwipeRegenerate: (rowId) => void store.swipeRegenerate(rowId),
     });
 
-    // The LATEST assistant reply (position 4) carries the entry point.
-    expect(screen.getByTestId('swipe-regenerate-4')).toBeTruthy();
-    // The EARLIER assistant reply (position 2) carries NOTHING — swipes apply
-    // to the latest reply of a turn only.
-    expect(screen.queryByTestId('swipe-regenerate-2')).toBeNull();
+    // The LATEST assistant reply carries the entry point, keyed by its row id.
+    expect(screen.getByTestId('swipe-regenerate-row-assistant-2')).toBeTruthy();
+    // The EARLIER assistant reply carries NOTHING — swipes apply to the latest
+    // reply of a turn only.
+    expect(screen.queryByTestId('swipe-regenerate-row-assistant-1')).toBeNull();
     expect(screen.queryAllByTestId(/^swipe-arrows-/)).toHaveLength(1);
     unsubscribe();
   });
 
-  it('clicking the entry point sends swipe-regenerate for that reply position', async () => {
+  it('clicking the entry point sends swipe-regenerate for that reply ROW ID', async () => {
     const { store, sent } = storeForEntry({
       history: [
-        { role: 'user', content: 'hi' },
-        { role: 'assistant', content: 'Hello there.' },
+        { role: 'user', content: 'hi', rowId: 'row-user-1' },
+        { role: 'assistant', content: 'Hello there.', rowId: 'row-assistant-1' },
       ],
     });
     await store.load();
     const { unsubscribe } = renderChat(store, {
-      onSwipeRegenerate: (position) => void store.swipeRegenerate(position),
+      onSwipeRegenerate: (rowId) => void store.swipeRegenerate(rowId),
     });
 
-    fireEvent.click(screen.getByTestId('swipe-regenerate-2'));
+    fireEvent.click(screen.getByTestId('swipe-regenerate-row-assistant-1'));
     await waitFor(() => {
       const regenerateCommand = sent.find((command) => command.type === 'swipe-regenerate');
-      expect(regenerateCommand).toMatchObject({ type: 'swipe-regenerate', messageId: '2' });
+      // The stored row id, NOT a position: decision 043.
+      expect(regenerateCommand).toMatchObject({
+        type: 'swipe-regenerate',
+        messageId: 'row-assistant-1',
+      });
     });
     unsubscribe();
   });
@@ -2913,8 +3010,8 @@ describe('ChatView swipe arrows (stage 3b fix pass, decision 042)', () => {
           return {
             ok: true,
             history: [
-              { role: 'user', content: 'hi' },
-              { role: 'assistant', content: 'the first step' },
+              { role: 'user', content: 'hi', rowId: 'row-user-1' },
+              { role: 'assistant', content: 'the first step', rowId: 'row-assistant-1' },
             ],
             running: false,
             config: {
@@ -2962,7 +3059,14 @@ describe('ChatView swipe arrows (stage 3b fix pass, decision 042)', () => {
       agentId: 'main',
       chatId: 'chat-1',
       seq: 2,
-      message: { id: 'm2', role: 'assistant', content: 'the final reply after the tool' },
+      message: {
+        id: 'm2',
+        role: 'assistant',
+        content: 'the final reply after the tool',
+        // Decision 043: the completion carries the row id, so the tool-turn
+        // reply is addressable for "regenerate from here" — and only for that.
+        rowId: 'row-assistant-2',
+      },
     });
 
     // NO swipe control on the tool-turn reply: the entry point is for
@@ -2971,7 +3075,7 @@ describe('ChatView swipe arrows (stage 3b fix pass, decision 042)', () => {
     expect(screen.queryByTestId(/^swipe-regenerate-/)).toBeNull();
     // The tool-turn reply keeps the existing "regenerate from here" flow
     // with its warning (MessageActions), which still confirms in place.
-    const regenerateButton = screen.getByTestId('regenerate-message-3');
+    const regenerateButton = screen.getByTestId('regenerate-message-row-assistant-2');
     fireEvent.click(regenerateButton);
     const dialog = screen.getByTestId('confirm-regenerate');
     expect(dialog.textContent).toContain('does NOT undo');

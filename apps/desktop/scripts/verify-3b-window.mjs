@@ -888,6 +888,19 @@ async function checkSecurity(ctx) {
 }
 
 /**
+ * The stored row id behind an action testid (decision 043). The action bar's
+ * testids are `edit-message-<rowId>`, `delete-message-<rowId>` and so on, so
+ * the id is READ off the DOM — the driver never computes a position. `null`
+ * means the action is not on screen (or carries no id).
+ */
+function rowIdOfAction(snapshot, prefix) {
+  const found = (snapshot.actions ?? []).find(
+    (testid) => typeof testid === 'string' && testid.startsWith(prefix),
+  );
+  return found === undefined ? null : found.slice(prefix.length);
+}
+
+/**
  * Check 6 — edit, delete, regenerate: send a turn, edit the user message
  * (the store sends edit-message and reloads from the core), delete a message
  * with the confirm, regenerate from the last assistant message. Each step
@@ -905,13 +918,17 @@ async function checkEditDeleteRegenerate(ctx) {
   );
   const shotTurn = await screenshot(send, 'edit-1-turn');
 
-  // --- Edit the user message (position 1). ---
-  const hasEdit = afterTurn.actions.includes('edit-message-1');
-  await rawClick(send, '[data-testid="edit-message-1"]', null);
+  // --- Edit the user message. ---
+  // Decision 043: the action testids end in the message's STORED row id, so the
+  // driver reads the id off the DOM instead of computing a position.
+  const editId = rowIdOfAction(afterTurn, 'edit-message-');
+  const hasEdit = editId !== null;
+  if (editId === null) throw new Error('no edit-message action with a row id in the DOM');
+  await rawClick(send, `[data-testid="edit-message-${editId}"]`, null);
   await sleep(200);
   // The edit form opens; replace the text and save.
-  await typeInto(send, '[data-testid="edit-form-1"] textarea', null, 'edited question');
-  await rawClick(send, '[data-testid="edit-save-1"]', null);
+  await typeInto(send, `[data-testid="edit-form-${editId}"] textarea`, null, 'edited question');
+  await rawClick(send, `[data-testid="edit-save-${editId}"]`, null);
   await sleep(600);
   const afterEdit = await waitFor(
     send,
@@ -920,8 +937,10 @@ async function checkEditDeleteRegenerate(ctx) {
   );
   const shotEdit = await screenshot(send, 'edit-2-edited');
 
-  // --- Delete the user message (position 1) with the confirm. ---
-  await rawClick(send, '[data-testid="delete-message-1"]', null);
+  // --- Delete the user message with the confirm. ---
+  const deleteId = rowIdOfAction(afterEdit, 'delete-message-');
+  if (deleteId === null) throw new Error('no delete-message action with a row id in the DOM');
+  await rawClick(send, `[data-testid="delete-message-${deleteId}"]`, null);
   await sleep(200);
   const confirmUp = (await state(send)).slashConfirm === null; // dialog is inline, not slash-confirm
   const hasDeleteConfirm = await evaluate(
@@ -941,14 +960,10 @@ async function checkEditDeleteRegenerate(ctx) {
   await sendAndWait(send, 'second question');
   await waitFor(send, (s) => s.messages.filter((m) => m.role === 'assistant').length >= 1, 30000);
   const atRegen = await state(send);
-  const lastAssistant = atRegen.messages
-    .map((m, i) => ({ m, i }))
-    .filter((entry) => entry.m.role === 'assistant')
-    .at(-1);
-  const regenPosition = lastAssistant === undefined ? null : lastAssistant.i + 1;
+  const regenId = rowIdOfAction(atRegen, 'regenerate-message-');
   let regenerated = false;
-  if (regenPosition !== null) {
-    await rawClick(send, `[data-testid="regenerate-message-${String(regenPosition)}"]`, null);
+  if (regenId !== null) {
+    await rawClick(send, `[data-testid="regenerate-message-${regenId}"]`, null);
     await sleep(200);
     const confirmShown = await evaluate(
       send,
@@ -1000,15 +1015,17 @@ async function checkBranch(ctx) {
   const { send, baseUrl } = ctx;
   await configureFakeServer(send, baseUrl);
   await sendAndWait(send, 'branch me');
-  await waitFor(
+  const afterTurn = await waitFor(
     send,
     (s) => s.messages.filter((m) => m.role === 'user').length === 1 && !s.hasStop,
     30000,
   );
   const shotBefore = await screenshot(send, 'branch-1-before');
 
-  // Branch from the user message (position 1).
-  await rawClick(send, '[data-testid="branch-message-1"]', null);
+  // Branch from the user message, addressed by its stored row id (decision 043).
+  const branchId = rowIdOfAction(afterTurn, 'branch-message-');
+  if (branchId === null) throw new Error('no branch-message action with a row id in the DOM');
+  await rawClick(send, `[data-testid="branch-message-${branchId}"]`, null);
   await sleep(1200);
   const shotAfter = await screenshot(send, 'branch-2-after');
 

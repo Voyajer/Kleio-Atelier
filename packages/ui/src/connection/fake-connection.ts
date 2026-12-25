@@ -1,6 +1,7 @@
 import {
   coreEventSchema,
   type ApplySettingsCommand,
+  type ChatMessage,
   type Command,
   type CommandResult,
   type ConnectionConfig,
@@ -70,12 +71,39 @@ export interface FakeConnectionOptions {
   swipeGroups?: SwipeGroup[];
   /**
    * Stage 3b fix pass (item 3): the per-message markdown/raw toggles
-   * `get-state` answers with, keyed by 1-based position. Absent by default —
-   * an empty record is the honest "no preference set", the same rule as
-   * `list-models`. A test that needs the real persistence drives the real
-   * core in `apps/desktop/src/core-host/`.
+   * `get-state` answers with.
+   *
+   * Decision 043: keyed by the message's STORED row id (`messages.id`), NOT by
+   * a position — the positional key is gone from the wire and from the store.
+   * Absent by default — an empty record is the honest "no preference set", the
+   * same rule as `list-models`. A test that needs the real persistence drives
+   * the real core in `apps/desktop/src/core-host/`.
    */
   markdownToggles?: Record<string, boolean>;
+  /**
+   * Decision 043: the row ids the fake reports for its OWN scripted messages,
+   * in the order they appear. A scripted reply's `message-completed` carries
+   * the row id at this index (and the `get-state` history carries them too),
+   * so a test can address a rendered bubble by the id the core would have sent.
+   *
+   * ABSENT by default, which is the honest "not stored yet" case: the fake then
+   * reports NO row id and the view offers no message operation for those
+   * bubbles — exactly what a message the core has not stored looks like.
+   */
+  rowIds?: string[];
+  /**
+   * Decision 043: the stored history `get-state` answers with. Absent by
+   * default — an empty history is the honest "nothing stored". A test that
+   * needs a hydrated transcript with row ids drives this.
+   */
+  history?: ChatMessage[];
+  /**
+   * Decision 043: message-operation commands the fake REFUSES with this
+   * message, mirroring the core's "unknown id is an error and changes nothing"
+   * rule. Absent by default: the fake accepts the command (its job in a UI test
+   * is to record what was sent).
+   */
+  unknownMessageId?: string;
 }
 
 export interface FakeConnection {
@@ -148,6 +176,26 @@ function infoOf(chatId: string, terminal: FakeTerminal): TerminalInfoResult {
 export function createFakeConnection(options: FakeConnectionOptions = {}): FakeConnection {
   const listeners = new Set<(event: CoreEvent) => void>();
   const sent: Command[] = [];
+  /**
+   * Decision 043: how many scripted messages the fake has already given a row
+   * id to. The counter is per-connection and monotonic, so the ids a test sees
+   * are stable for the run of a turn — the same property a real database gives
+   * a row.
+   */
+  let rowIdCursor = 0;
+  /**
+   * The row id for the next scripted assistant message, or `undefined` when the
+   * fake scripted none (the honest "no row yet" case). The counter advances only
+   * when an id is handed out, so the ids stay in the order they were scripted.
+   */
+  const nextRowId = (): string | undefined => {
+    const scripted = options.rowIds;
+    if (scripted === undefined) return undefined;
+    const id = scripted[rowIdCursor];
+    if (id === undefined) return undefined;
+    rowIdCursor += 1;
+    return id;
+  };
   let config: ConnectionConfig = options.config ?? DEFAULT_CONFIG;
   let state: ConnectionState = options.state ?? { reachable: false, models: [] };
   let seq = 0;
@@ -195,6 +243,17 @@ export function createFakeConnection(options: FakeConnectionOptions = {}): FakeC
   };
 
   /**
+   * Decision 043: the refusal the REAL core answers an unknown message id
+   * with (`agent-service.ts`'s `unknownMessageIdResult`) — the same code and
+   * shape, so a UI test that drives a refusal sees exactly what the core sends.
+   */
+  const unknownMessageIdResult = (): CommandResult => ({
+    ok: false,
+    code: 'bad-request',
+    message: 'No message with that id in this chat',
+  });
+
+  /**
    * The success half: reasoning, then text, then the two closing events.
    * `messageId` is the id the caller already announced, so the deltas and the
    * completion agree on one message.
@@ -205,6 +264,9 @@ export function createFakeConnection(options: FakeConnectionOptions = {}): FakeC
   ): Promise<{ text: string; stopped: boolean }> => {
     emitFor({ type: 'status', status: 'streaming' });
     let text = '';
+    // Decision 043: the row id this reply will carry, taken ONCE so the
+    // completion cannot disagree with the deltas about which row it is.
+    const rowId = nextRowId();
 
     for (const chunk of options.reasoningChunks ?? []) {
       if (stopped()) break;
@@ -220,7 +282,15 @@ export function createFakeConnection(options: FakeConnectionOptions = {}): FakeC
 
     emitFor({
       type: 'message-completed',
-      message: { id: messageId, role: 'assistant', content: text },
+      message: {
+        id: messageId,
+        role: 'assistant',
+        content: text,
+        // Decision 043: the completion is where a streamed bubble learns its
+        // stored row id. Absent when the scripted row ids run out (or when the
+        // test scripted none), which is the "no row yet" case.
+        ...(rowId === undefined ? {} : { rowId }),
+      },
     });
     return { text, stopped: stopped() };
   };
@@ -370,29 +440,39 @@ export function createFakeConnection(options: FakeConnectionOptions = {}): FakeC
         case 'get-state':
           return {
             ok: true,
-            history: [],
+            history: options.history ?? [],
             running,
             config,
             state,
             swipeGroups: options.swipeGroups ?? [],
             markdownToggles: options.markdownToggles ?? {},
           };
-        case 'swipe-regenerate': {
+        case 'swipe-regenerate':
+        case 'swipe-switch': {
           // The fake has no stored rows of its own: it answers with the
           // scripted groups (the UI's job is only to SEND the command and
-          // render what comes back), mirroring the search case above.
-          return { ok: true, swipeGroups: options.swipeGroups ?? [] };
-        }
-        case 'swipe-switch': {
-          // Same shape as swipe-regenerate: the command is recorded and the
-          // scripted groups come back. A test that needs the real switch
-          // drives the real core.
+          // render what comes back), mirroring the search case above. An
+          // unknown id is refused the way the core refuses it (decision 043).
+          if (options.unknownMessageId !== undefined) return unknownMessageIdResult();
           return { ok: true, swipeGroups: options.swipeGroups ?? [] };
         }
         case 'set-markdown-toggle': {
           // Stage 3b fix pass (item 3): the fake accepts the command (the UI's
           // job here is only to SEND it and render what the core reports back).
           // A test that needs the real persistence drives the real core.
+          // Decision 043: the id is the stored row id, and an unknown one is an
+          // error that changes nothing.
+          if (options.unknownMessageId !== undefined) return unknownMessageIdResult();
+          return { ok: true };
+        }
+        case 'edit-message':
+        case 'delete-message':
+        case 'regenerate-from':
+        case 'branch-from': {
+          // Decision 043: the fake has no stored rows, so it records the
+          // command (which is what a UI test asserts — the id it SENT) and,
+          // when the test asked for a refusal, refuses it like the core does.
+          if (options.unknownMessageId !== undefined) return unknownMessageIdResult();
           return { ok: true };
         }
         case 'reset-history':

@@ -25,6 +25,12 @@ import { backupDatabase, createNodeSqliteDatabase } from './node-sqlite-host.js'
  * `messages` table after the operation — the spec's "Tests read the stored
  * candidates after each operation" — never an in-memory mirror.
  *
+ * Decision 043 (fix pass item 1): a reply is addressed by its STORED row id
+ * (`messages.id`) and a group is matched to the rendered reply by the ACTIVE
+ * candidate's row id (`activeId`). Position addressing is gone from the wire
+ * (`swipeGroupSchema` has no `position`), so every swipe command here reads a
+ * row id out of the table first — the way the UI does.
+ *
  * The six scenarios the fix report demands, each with its own proof:
  *  1. switch: regenerate creates a candidate, the arrows switch the active one;
  *  2. regenerate again: a second swipe adds another candidate, still one active;
@@ -156,7 +162,11 @@ function wireHistory(harness: Harness): unknown[] {
 
 interface StateResult {
   history: unknown[];
-  swipeGroups?: Array<{ groupId: string; position: number; activeId: string }>;
+  /**
+   * Decision 043: a group carries the ACTIVE candidate's row id and NO
+   * position — the id is the only link to the rendered reply.
+   */
+  swipeGroups?: Array<{ groupId: string; candidates: Array<{ id: string }>; activeId: string }>;
 }
 
 function asState(result: CommandResult): StateResult {
@@ -171,14 +181,16 @@ async function send(harness: Harness, text: string): Promise<CommandResult> {
   return harness.service.handle({ ...base, type: 'send-message', text });
 }
 
-/** The position of the last assistant reply (decision 039: 1-based rows). */
-function lastAssistantPosition(db: Database, chatId = 'chat-1'): number {
-  const rows = storedRows(db, chatId);
-  let position = 0;
-  for (const [index, row] of rows.entries()) {
-    if (row.role === 'assistant') position = index + 1;
-  }
-  return position;
+/**
+ * Decision 043: the stored row id of the LAST assistant reply — the row a
+ * swipe command addresses. Read with SQL, the way the UI learns it (from the
+ * history the core sends).
+ */
+function lastAssistantRowId(db: Database, chatId = 'chat-1'): string {
+  const rows = assistantRows(db, chatId);
+  const id = rows.at(-1)?.id;
+  if (id === undefined) throw new Error('expected an assistant reply');
+  return id;
 }
 
 /**
@@ -218,12 +230,12 @@ describe('swipe candidates end-to-end (decision 042, stage 3b fix pass)', () => 
     expect(first).toHaveLength(1);
     expect(first[0]?.partsJson).toContain('first reply');
 
-    // Swipe: regenerate the latest reply as a new candidate.
-    const position = lastAssistantPosition(db);
+    // Swipe: regenerate the latest reply as a new candidate — addressed by its
+    // stored row id (decision 043).
     const swiped = await service.handle({
       ...base,
       type: 'swipe-regenerate',
-      messageId: String(position),
+      messageId: lastAssistantRowId(db),
     });
     expect(swiped.ok).toBe(true);
 
@@ -286,13 +298,16 @@ describe('swipe candidates end-to-end (decision 042, stage 3b fix pass)', () => 
     const first = await service.handle({
       ...base,
       type: 'swipe-regenerate',
-      messageId: String(lastAssistantPosition(db)),
+      messageId: lastAssistantRowId(db),
     });
     expect(first.ok).toBe(true);
+    // The SECOND swipe addresses the newly active reply — a DIFFERENT row id
+    // from the first (decision 043: the address follows the active candidate).
+    const secondRowId = lastAssistantRowId(db);
     const second = await service.handle({
       ...base,
       type: 'swipe-regenerate',
-      messageId: String(lastAssistantPosition(db)),
+      messageId: secondRowId,
     });
     expect(second.ok).toBe(true);
 
@@ -324,7 +339,7 @@ describe('swipe candidates end-to-end (decision 042, stage 3b fix pass)', () => 
     await service.handle({
       ...base,
       type: 'swipe-regenerate',
-      messageId: String(lastAssistantPosition(db)),
+      messageId: lastAssistantRowId(db),
     });
     const activeBefore = activeCandidates(db);
     expect(activeBefore).toHaveLength(1);
@@ -356,7 +371,7 @@ describe('swipe candidates end-to-end (decision 042, stage 3b fix pass)', () => 
     await first.service.handle({
       ...base,
       type: 'swipe-regenerate',
-      messageId: String(lastAssistantPosition(first.db)),
+      messageId: lastAssistantRowId(first.db),
     });
     const db = first.db;
     const before = assistantRows(db);
@@ -395,7 +410,7 @@ describe('swipe candidates end-to-end (decision 042, stage 3b fix pass)', () => 
     await service.handle({
       ...base,
       type: 'swipe-regenerate',
-      messageId: String(lastAssistantPosition(db)),
+      messageId: lastAssistantRowId(db),
     });
 
     const state = asState(await service.handle({ ...base, type: 'get-state' }));
@@ -424,7 +439,7 @@ describe('swipe candidates end-to-end (decision 042, stage 3b fix pass)', () => 
     await service.handle({
       ...base,
       type: 'swipe-regenerate',
-      messageId: String(lastAssistantPosition(db)),
+      messageId: lastAssistantRowId(db),
     });
 
     // The search runs over the FTS5 index (kept in step by the triggers) and
@@ -475,11 +490,12 @@ describe('swipe candidates end-to-end (decision 042, stage 3b fix pass)', () => 
     // The tool-call row and the final reply: neither is a swipe candidate yet.
     expect(rows.every((row) => row.parentId === null)).toBe(true);
 
-    // Swiping the last reply of a TOOL turn is refused (decision 042).
+    // Swiping the last reply of a TOOL turn is refused (decision 042), and it
+    // is refused for the ROW ID the reply carries (decision 043).
     const refused = await service.handle({
       ...base,
       type: 'swipe-regenerate',
-      messageId: String(lastAssistantPosition(db)),
+      messageId: lastAssistantRowId(db),
     });
     expect(refused.ok).toBe(false);
     if (refused.ok) throw new Error('expected a refusal');
@@ -500,7 +516,7 @@ describe('swipe candidates end-to-end (decision 042, stage 3b fix pass)', () => 
     await service.handle({
       ...base,
       type: 'swipe-regenerate',
-      messageId: String(lastAssistantPosition(db)),
+      messageId: lastAssistantRowId(db),
     });
 
     // The stored wire history (what the next request carries) holds the
@@ -514,15 +530,13 @@ describe('swipe candidates end-to-end (decision 042, stage 3b fix pass)', () => 
     expect(wireHistory({ service, client, events: [], db })).toBeDefined();
   });
 
-  it('get-state carries the group at the UI position of the reply (decision 039)', async () => {
-    // The UI looks the stored group up by the rendered reply's position
-    // (positionOfMessage over the transcript, which the DB snapshot filters:
-    // local_note rows and inactive candidates never render). The core must
-    // report the SAME position — the position of its ACTIVE candidate among
-    // the SNAPSHOT-VISIBLE rows, not the index inside the group rows (always
-    // 1) and not the raw row index (which counts the inactive candidate).
-    // This is the real-window failure: the group reported position 1 while
-    // the UI asked for 2, so the ‹ n/m › arrows never rendered.
+  it('get-state carries the group keyed by the ACTIVE candidate ROW ID (decision 043)', async () => {
+    // The UI looks the stored group up by the rendered reply's STORED ROW ID:
+    // `swipeGroups.find((group) => group.activeId === message.rowId)`. There is
+    // no position to keep in step any more, which is exactly the class of bug
+    // decision 043 removes — the old scheme reported a positional count over
+    // one row population while the UI counted over another, so the group never
+    // matched and the ‹ n/m › arrows never rendered.
     const client = createFakeModel({
       steps: [{ textChunks: ['first reply'] }, { textChunks: ['second reply'] }],
       utilitySteps: [{ textChunks: ['NONE'] }],
@@ -531,11 +545,11 @@ describe('swipe candidates end-to-end (decision 042, stage 3b fix pass)', () => 
     await connect({ service, client, events: [], db });
 
     await send({ service, client, events: [], db }, 'hello');
-    const position = lastAssistantPosition(db);
+    const swipedRowId = lastAssistantRowId(db);
     const swiped = await service.handle({
       ...base,
       type: 'swipe-regenerate',
-      messageId: String(position),
+      messageId: swipedRowId,
     });
     expect(swiped.ok).toBe(true);
 
@@ -544,13 +558,61 @@ describe('swipe candidates end-to-end (decision 042, stage 3b fix pass)', () => 
     const group = state.swipeGroups?.[0];
     expect(group).toBeDefined();
     if (group === undefined) throw new Error('expected a swipe group on the state');
-    // The ACTIVE candidate is the re-run reply; the snapshot shows it at the
-    // same visible position as the swiped reply (the inactive first candidate
-    // is filtered out, so the rendered reply keeps its position).
-    expect(group.position).toBe(position);
+    // The ACTIVE candidate is the re-run reply, and its row id IS the address.
+    expect(group.activeId).toBe(lastAssistantRowId(db));
+    expect(group.activeId).not.toBe(swipedRowId);
+    // The group carries no positional field at all (decision 043).
+    expect('position' in group).toBe(false);
+    // And the id the UI renders (the hydrated history) is the same id.
+    const rendered = (state.history as Array<{ role: string; rowId?: string }>)
+      .filter((message) => message.role === 'assistant')
+      .map((message) => message.rowId);
+    expect(rendered).toEqual([group.activeId]);
   });
 
-  it('a second group keeps its own position (both groups visible on the state)', async () => {
+  it('an UNKNOWN row id is refused and nothing is swiped', async () => {
+    const client = createFakeModel({
+      steps: [{ textChunks: ['first reply'] }, { textChunks: ['second reply'] }],
+      utilitySteps: [{ textChunks: ['NONE'] }],
+    });
+    const { service, db } = harness({ client });
+    await connect({ service, client, events: [], db });
+    await send({ service, client, events: [], db }, 'hello');
+    const before = assistantRows(db);
+
+    const refused = await service.handle({
+      ...base,
+      type: 'swipe-regenerate',
+      messageId: '00000000-0000-7000-8000-000000000099',
+    });
+    expect(refused.ok).toBe(false);
+    if (refused.ok) throw new Error('expected a refusal');
+    // Byte-identical: no candidate was created, no row was re-parented.
+    expect(assistantRows(db)).toEqual(before);
+  });
+
+  it('an id from ANOTHER chat is unknown here: the reply is not swiped', async () => {
+    const client = createFakeModel({
+      steps: [{ textChunks: ['first reply'] }, { textChunks: ['second reply'] }],
+      utilitySteps: [{ textChunks: ['NONE'] }],
+    });
+    const { service, db } = harness({ client });
+    await connect({ service, client, events: [], db });
+    await send({ service, client, events: [], db }, 'hello');
+    await service.handle({ ...base, chatId: 'chat-2', type: 'send-message', text: 'hello too' });
+    const otherChatRow = assistantRows(db, 'chat-2')[0]?.id as string;
+    const before = assistantRows(db, 'chat-1');
+
+    const refused = await service.handle({
+      ...base,
+      type: 'swipe-regenerate',
+      messageId: otherChatRow,
+    });
+    expect(refused.ok).toBe(false);
+    expect(assistantRows(db, 'chat-1')).toEqual(before);
+  });
+
+  it('two groups each carry their own active ROW ID (both visible on the state)', async () => {
     const client = createFakeModel({
       steps: [
         { textChunks: ['first reply'] },
@@ -563,55 +625,48 @@ describe('swipe candidates end-to-end (decision 042, stage 3b fix pass)', () => 
     const { service, db } = harness({ client });
     await connect({ service, client, events: [], db });
 
-    // Two turns: each reply swiped once — two groups, each with 2 candidates.
+    // Two turns, each swiped once. A swipe of turn N makes turn N-1's group the
+    // PREVIOUS one, so the two groups coexist on the state. What this test
+    // proves is decision 043's point: the groups are distinct and each points at
+    // a REAL stored row id — there is no positional count to disagree about.
     await send({ service, client, events: [], db }, 'hello');
     await service.handle({
       ...base,
       type: 'swipe-regenerate',
-      messageId: String(lastAssistantPosition(db)),
+      messageId: lastAssistantRowId(db),
     });
+    const firstTurnActive = activeCandidates(db)[0]?.id as string;
     await send({ service, client, events: [], db }, 'again');
     await service.handle({
       ...base,
       type: 'swipe-regenerate',
-      messageId: String(lastAssistantPosition(db)),
+      messageId: lastAssistantRowId(db),
     });
 
     const state = asState(await service.handle({ ...base, type: 'get-state' }));
     const groups = state.swipeGroups ?? [];
     expect(groups).toHaveLength(2);
-    // The positions differ and match the replies' UI positions — never two
-    // groups at the same position (the filtered-rows bug gave every group
-    // position 1).
-    expect(groups[0]?.position).not.toBe(groups[1]?.position);
+    // The two groups point at DIFFERENT rows, and each id IS a stored assistant
+    // row's id — there is no count to disagree about any more.
+    expect(groups[0]?.activeId).not.toBe(groups[1]?.activeId);
+    const storedIds = new Set(assistantRows(db).map((row) => row.id));
     for (const group of groups) {
-      // The position is the 1-based index of the group's ACTIVE candidate row
-      // among the SNAPSHOT-VISIBLE rows (decision 039): the DB history snapshot
-      // filters local_note rows and inactive candidates, so only the active
-      // candidate renders. NOT seq + 1 (the cleanup after the next message
-      // deletes inactive candidates, so seq values are not contiguous) and not
-      // the raw row index (which counts the inactive candidate before it).
-      const rows = db
-        .prepare(
-          `SELECT id, role, parent_id, is_active FROM messages WHERE chat_id = 'chat-1' ORDER BY seq`,
-        )
-        .all() as Array<{
-        id: string;
-        role: string;
-        parent_id: string | null;
-        is_active: number | null;
-      }>;
-      let visible = 0;
-      let expected = -1;
-      for (const row of rows) {
-        if (row.role === 'local_note') continue;
-        if (typeof row.is_active === 'number' && row.is_active !== 1) continue;
-        visible += 1;
-        if (row.parent_id === group.groupId && row.is_active === 1) expected = visible;
-      }
-      expect(expected).toBeGreaterThan(0);
-      // Position = the active candidate's visible position.
-      expect(group.position).toBe(expected);
+      expect(storedIds.has(group.activeId)).toBe(true);
+      expect(group.candidates.length).toBeGreaterThan(0);
+      // The active candidate is among the group's candidates: the id the UI
+      // renders is one the core reported.
+      expect(group.candidates.map((candidate) => candidate.id)).toContain(group.activeId);
     }
+    // Every group's active id is a row the UI renders (it is in the hydrated
+    // history), and the earlier turn's active reply is still among them.
+    const renderedIds = new Set(
+      (state.history as Array<{ role: string; rowId?: string }>)
+        .filter((message) => message.role === 'assistant')
+        .map((message) => message.rowId),
+    );
+    for (const group of groups) {
+      expect(renderedIds.has(group.activeId)).toBe(true);
+    }
+    expect(groups.map((group) => group.activeId)).toContain(firstTurnActive);
   });
 });

@@ -200,20 +200,26 @@ const STATE_EXPRESSION = `JSON.stringify({
   swipeArrows: (function () {
     var el = document.querySelector('[data-testid^="swipe-arrows-"]');
     if (!el) return null;
-    var position = el.getAttribute('data-testid').replace('swipe-arrows-', '');
-    var posEl = document.querySelector('[data-testid="swipe-position-' + position + '"]');
+    // Decision 043: the arrows are keyed by the ACTIVE candidate's stored row
+    // id, so the id is read off the DOM — never computed from a position.
+    var rowId = el.getAttribute('data-testid').replace('swipe-arrows-', '');
+    var posEl = document.querySelector('[data-testid="swipe-position-' + rowId + '"]');
     return {
-      position: position,
+      rowId: rowId,
       counter: posEl ? posEl.textContent : null,
-      hasPrev: !!document.querySelector('[data-testid="swipe-prev-' + position + '"]'),
-      hasNext: !!document.querySelector('[data-testid="swipe-next-' + position + '"]'),
-      hasRegenerate: !!document.querySelector('[data-testid="swipe-regenerate-' + position + '"]'),
+      hasPrev: !!document.querySelector('[data-testid="swipe-prev-' + rowId + '"]'),
+      hasNext: !!document.querySelector('[data-testid="swipe-next-' + rowId + '"]'),
+      hasRegenerate: !!document.querySelector('[data-testid="swipe-regenerate-' + rowId + '"]'),
     };
   })(),
   markdownToggle: (function () {
     var el = document.querySelector('button.markdown-toggle');
     if (!el) return null;
+    // Decision 043: the toggle is keyed by the message's stored row id, so the
+    // id is read off the DOM too.
+    var testid = el.getAttribute('data-testid') || '';
     return {
+      rowId: testid.indexOf('markdown-toggle-') === 0 ? testid.slice('markdown-toggle-'.length) : null,
       label: el.textContent,
       pressed: el.getAttribute('aria-pressed') === 'true',
     };
@@ -866,10 +872,10 @@ async function checkSwipeCandidates(ctx) {
     record('swipe-candidates', 'FAIL', { reason: 'no swipe entry point on the latest reply' });
     return;
   }
-  const regenPosition = atRegen.swipeArrows.position;
+  const regenRowId = atRegen.swipeArrows.rowId;
 
   // --- Swipe-regenerate: create the FIRST candidate. ---
-  await rawClick(send, `[data-testid="swipe-regenerate-${String(regenPosition)}"]`, null);
+  await rawClick(send, `[data-testid="swipe-regenerate-${regenRowId}"]`, null);
   // The core re-runs the model, then the store reloads with the 2-candidate
   // group. WAIT FOR THE COUNTER, not for "Ready": right after the click the
   // state is still Ready (the core has not emitted `connecting` yet), so a
@@ -883,7 +889,7 @@ async function checkSwipeCandidates(ctx) {
 
   // --- Switch via the arrows (click next). ---
   if (atArrows.swipeArrows?.hasNext) {
-    await rawClick(send, `[data-testid="swipe-next-${atArrows.swipeArrows.position}"]`, null);
+    await rawClick(send, `[data-testid="swipe-next-${atArrows.swipeArrows.rowId}"]`, null);
     await sleep(800);
   }
   const shotAfterSwitch = await screenshot(send, 'swipe-3-after-switch');
@@ -974,6 +980,11 @@ async function checkMarkdownToggleDb(ctx) {
   );
   const shotBeforeToggle = await screenshot(send, 'toggle-1-before');
 
+  // Decision 043: the toggle only exists on a message the core has STORED, so
+  // read the row id it carries off the DOM and use it to click.
+  const beforeToggle = await state(send);
+  const toggleRowId = beforeToggle.markdownToggle?.rowId ?? null;
+
   // --- Toggle the markdown/raw preference (a real mouse click). ---
   const toggleButton = await evaluate(
     send,
@@ -1020,13 +1031,20 @@ async function checkMarkdownToggleDb(ctx) {
     const db = new DatabaseSync(dbPath, { readOnly: true });
     const rows = db
       .prepare(
-        'SELECT seq, role, markdown_toggle FROM messages ' +
+        'SELECT id, seq, role, markdown_toggle FROM messages ' +
           'WHERE chat_id = (SELECT id FROM chats ORDER BY created_at DESC LIMIT 1) ORDER BY seq',
       )
       .all();
     db.close();
+    // Decision 043: the preference is written against ONE row id, so the proof
+    // names that row — not "some row happened to be 1".
     const toggled = rows.filter((row) => row.markdown_toggle === 1);
-    storedToggle = toggled.length > 0 ? 'stored-raw' : 'not-stored';
+    storedToggle =
+      toggleRowId !== null && toggled.some((row) => row.id === toggleRowId)
+        ? 'stored-raw-on-the-toggle-row'
+        : toggled.length > 0
+          ? 'stored-raw-elsewhere'
+          : 'not-stored';
     storedDetail = JSON.stringify(rows);
   } catch (error) {
     storedToggle = 'unread';
@@ -1053,6 +1071,7 @@ async function checkMarkdownToggleDb(ctx) {
 
   const passed = flippedInWindow && persistedInWindow && storedToggle === 'stored-raw';
   record('markdown-toggle-db', passed ? 'PASS' : 'FAIL', {
+    toggleRowId,
     toggleLabel,
     togglePressed,
     flippedInWindow,

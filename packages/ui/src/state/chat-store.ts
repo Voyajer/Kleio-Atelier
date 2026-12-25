@@ -89,24 +89,21 @@ function readUsage(usage: WireUsage | undefined): WireUsage | undefined {
 }
 
 /**
- * Stage 3b fix pass (item 3): normalise the wire's markdownToggles record
- * (string keys) into the store's position-keyed record (number keys). An
- * absent or empty field means no message has a preference — the honest
- * default (rendered as markdown).
+ * Stage 3b fix pass (item 3): the wire's markdownToggles record, keyed by the
+ * message's STORED row id (decision 043). An absent or empty field means no
+ * message has a preference — the honest default (rendered as markdown).
+ *
+ * The core's own map is already keyed by row id (`Record<string, boolean>`),
+ * so this is an identity normalisation: absent becomes `{}`, and a non-string
+ * key can never arrive (the schema is `Record<string, boolean>`), so no
+ * filtering is needed here. An empty key is refused by the core's own schema.
  */
 function normalizeMarkdownToggles(result: {
   markdownToggles?: Record<string, boolean>;
-}): Record<number, boolean> {
+}): Record<string, boolean> {
   const wire = result.markdownToggles;
   if (wire === undefined) return {};
-  const out: Record<number, boolean> = {};
-  for (const [key, value] of Object.entries(wire)) {
-    const position = Number.parseInt(key, 10);
-    if (Number.isFinite(position) && position >= 1) {
-      out[position] = value;
-    }
-  }
-  return out;
+  return { ...wire };
 }
 
 /**
@@ -192,7 +189,19 @@ function restoredToolNote(output: string): string | undefined {
 
 /** One message as the chat view shows it. */
 export interface UiMessage {
+  /**
+   * The UI's OWN id for this bubble (a per-store counter). Never an address.
+   */
   id: string;
+  /**
+   * Decision 043: the message's STORED row id (`messages.id`), the durable
+   * identity every message operation is addressed by — edit, delete,
+   * regenerate, branch, swipe and the markdown toggle. Absent on a message the
+   * UI holds but the core has not stored yet (an echoed local message), and on
+   * such a message the view offers NO operation: an unknown id is an error and
+   * changes nothing, so an operation must never be sent without one.
+   */
+  rowId?: string;
   role: 'user' | 'assistant' | 'local_note';
   content: string;
   /** Reasoning text, shown collapsed. Empty when the model sent none. */
@@ -516,21 +525,22 @@ export interface ChatStoreState {
   /**
    * Stage 3b fix pass (decision 042): the stored swipe groups of this chat —
    * the assistant replies that were swiped (regenerated as candidates) and
-   * still have siblings. The view renders the `‹ n/m ›` arrows for the group
-   * whose `position` matches a transcript message; the core is the single
-   * holder (the stored rows are the source), so every swipe is a command and
-   * the groups arrive on `get-state` / `open-chat` / the swipe results.
+   * still have siblings. Decision 043: a group is matched to a rendered reply
+   * by the ACTIVE candidate's row id (`activeId`) — the group carries no
+   * position. The core is the single holder (the stored rows are the source),
+   * so every swipe is a command and the groups arrive on `get-state` /
+   * `open-chat` / the swipe results.
    */
   swipeGroups: SwipeGroup[];
   /**
    * Stage 3b fix pass (item 3): the per-message markdown/raw toggle states,
-   * keyed by 1-based message position (decision 039). The core is the single
-   * holder (the `markdown_toggle` column is the source), so every toggle is a
-   * `set-markdown-toggle` command and the states arrive on `get-state` /
-   * `open-chat`. Absent (or empty) means no message has a preference — the
-   * honest default (rendered as markdown).
+   * keyed by the message's STORED row id (decision 043 — the position key is
+   * gone). The core is the single holder (the `markdown_toggle` column is the
+   * source), so every toggle is a `set-markdown-toggle` command and the states
+   * arrive on `get-state` / `open-chat`. Absent (or empty) means no message has
+   * a preference — the honest default (rendered as markdown).
    */
-  markdownToggles: Record<number, boolean>;
+  markdownToggles: Record<string, boolean>;
 }
 
 /**
@@ -1123,6 +1133,10 @@ export class ChatStore {
         }
         const message_: UiMessage = {
           id: this.newId('user'),
+          // Decision 043: the stored row id, so the bubble the view renders can
+          // be addressed for edit/delete. Absent on a message the core sent
+          // without one (an older core) — such a bubble offers no operation.
+          ...(message.rowId !== undefined ? { rowId: message.rowId } : {}),
           role: 'user',
           content: message.content,
           reasoning: '',
@@ -1178,6 +1192,9 @@ export class ChatStore {
   ): void {
     const message_: UiMessage = {
       id: this.newId('assistant'),
+      // Decision 043: the stored row id, so the bubble the view renders can be
+      // addressed for delete/regenerate/branch/swipe and the markdown toggle.
+      ...(message.rowId !== undefined ? { rowId: message.rowId } : {}),
       role: 'assistant',
       content: message.content,
       reasoning: message.reasoning ?? '',
@@ -1327,6 +1344,10 @@ export class ChatStore {
       // local_note — the slash-command reply role).
       const appended: UiMessage = {
         id: event.message.id,
+        // Decision 043: the completion carries the stored row id, so a message
+        // the UI never streamed (a slash-command reply) is addressable as soon
+        // as it appears. Absent stays absent (an older core sends no id).
+        ...(event.message.rowId !== undefined ? { rowId: event.message.rowId } : {}),
         role: event.message.role,
         content: event.message.content,
         reasoning: event.message.reasoning ?? '',
@@ -1344,6 +1365,11 @@ export class ChatStore {
       message.id === event.message.id
         ? {
             ...message,
+            // Decision 043: the completion is the moment the row exists in the
+            // database, so it is where the streamed bubble LEARNS its address.
+            // Absent stays absent (an older core sends no id), and a message
+            // with no id offers no operation rather than a guess.
+            ...(event.message.rowId !== undefined ? { rowId: event.message.rowId } : {}),
             content: event.message.content,
             reasoning: event.message.reasoning ?? message.reasoning,
             streaming: false,
@@ -1600,19 +1626,22 @@ export class ChatStore {
 
   /**
    * Stage 3b item 6: edit a USER message in place. The core replaces the
-   * message and DELETES every row after it (decision 039), so the local view
-   * must drop everything after the edited message too. Addressing is by
-   * transcript position (decision 039): the `messageId` the core receives is
-   * the 1-based position of the message in the stored history.
+   * message and DELETES every row after it (decision 039's group semantics,
+   * superseded by decision 043 on ADDRESSING), so the local view must drop
+   * everything after the edited message too.
+   *
+   * Decision 043: addressing is by the message's STORED row id. `rowId` is
+   * `messages.id`; an unknown id is an error the core returns and this store
+   * records — nothing changes. There is no position addressing left anywhere.
    *
    * Returns the command result so a caller can react to a refusal.
    */
-  async editMessage(position: number, content: string): Promise<CommandResult> {
+  async editMessage(rowId: string, content: string): Promise<CommandResult> {
     const result = await this.connection.send({
       type: 'edit-message',
       agentId: this.agentId,
       chatId: this.chatId,
-      messageId: String(position),
+      messageId: rowId,
       content,
     });
     if (!result.ok) {
@@ -1626,15 +1655,19 @@ export class ChatStore {
   /**
    * Stage 3b item 6: delete a message. The core removes the addressed row and
    * every row after it, expanding to whole tool-call groups so no call or
-   * result is orphaned (decision 039). The local view reloads from the core —
-   * the core is the source of truth for what the deletion removed.
+   * result is orphaned (decision 039's group semantics). The local view reloads
+   * from the core — the core is the source of truth for what the deletion
+   * removed.
+   *
+   * Decision 043: addressed by the message's STORED row id; an unknown id is
+   * an error and changes nothing.
    */
-  async deleteMessage(position: number): Promise<CommandResult> {
+  async deleteMessage(rowId: string): Promise<CommandResult> {
     const result = await this.connection.send({
       type: 'delete-message',
       agentId: this.agentId,
       chatId: this.chatId,
-      messageId: String(position),
+      messageId: rowId,
     });
     if (!result.ok) {
       this.recordFailure(result);
@@ -1650,13 +1683,16 @@ export class ChatStore {
    * VIEW's job (the store only performs what the user confirmed); the core
    * truncates, and this re-sends the addressed message so the model replies
    * again. Rewinding never undoes anything on the computer.
+   *
+   * Decision 043: addressed by the message's STORED row id; an unknown id is
+   * an error and changes nothing.
    */
-  async regenerateFrom(position: number): Promise<CommandResult> {
+  async regenerateFrom(rowId: string): Promise<CommandResult> {
     const result = await this.connection.send({
       type: 'regenerate-from',
       agentId: this.agentId,
       chatId: this.chatId,
-      messageId: String(position),
+      messageId: rowId,
     });
     if (!result.ok) {
       this.recordFailure(result);
@@ -1673,14 +1709,17 @@ export class ChatStore {
    * chat's id is allocated by the core through `create-chat` semantics; this
    * store generates a fresh id and lets the panel list the new chat through
    * the `chats-changed` event the core emits.
+   *
+   * Decision 043: addressed by the message's STORED row id; an unknown id is
+   * an error and changes nothing (no branch is created).
    */
-  async branchFrom(position: number): Promise<CommandResult> {
+  async branchFrom(rowId: string): Promise<CommandResult> {
     const newChatId = this.newId('branch');
     const result = await this.connection.send({
       type: 'branch-from',
       agentId: this.agentId,
       chatId: this.chatId,
-      messageId: String(position),
+      messageId: rowId,
       newChatId,
     });
     if (!result.ok) {
@@ -1697,13 +1736,16 @@ export class ChatStore {
    * command result and are applied to the state (the view re-renders the
    * `‹ n/m ›` arrows from them). The transcript reloads from the core so the
    * reply text matches what is stored.
+   *
+   * Decision 043: the reply is addressed by its STORED row id; an unknown id
+   * is an error and changes nothing.
    */
-  async swipeRegenerate(position: number): Promise<CommandResult> {
+  async swipeRegenerate(rowId: string): Promise<CommandResult> {
     const result = await this.connection.send({
       type: 'swipe-regenerate',
       agentId: this.agentId,
       chatId: this.chatId,
-      messageId: String(position),
+      messageId: rowId,
     });
     if (!result.ok) {
       this.recordFailure(result);
@@ -1746,22 +1788,28 @@ export class ChatStore {
    * The core is the single holder (the `markdown_toggle` column), so this
    * sends the `set-markdown-toggle` command and reloads from the core so the
    * rendered state matches what is stored.
+   *
+   * Decision 043: the message is addressed by its STORED row id, and the local
+   * map is keyed by that same id — there is no position key anywhere. An
+   * unknown id is an error the core returns and this store records; the local
+   * map is left untouched.
    */
-  async setMarkdownToggle(position: number, showRaw: boolean): Promise<CommandResult> {
+  async setMarkdownToggle(rowId: string, showRaw: boolean): Promise<CommandResult> {
     const result = await this.connection.send({
       type: 'set-markdown-toggle',
       agentId: this.agentId,
       chatId: this.chatId,
-      messageId: String(position),
+      messageId: rowId,
       showRaw,
     });
     if (!result.ok) {
       this.recordFailure(result);
       return result;
     }
-    // Optimistically apply the toggle locally, then reload from the core so
-    // the state matches what is stored (the core is the single source).
-    this.set({ markdownToggles: { ...this.state.markdownToggles, [position]: showRaw } });
+    // Optimistically apply the toggle locally under the SAME row id the command
+    // carried, then reload from the core so the state matches what is stored
+    // (the core is the single source).
+    this.set({ markdownToggles: { ...this.state.markdownToggles, [rowId]: showRaw } });
     await this.load();
     return result;
   }

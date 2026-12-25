@@ -3105,12 +3105,15 @@ describe('ChatStore chat management (stage 3a item 5, decision 034)', () => {
 });
 
 /**
- * Stage 3b items 6, 7 (decision 039): the store's message-operation methods.
- * They address by transcript POSITION (the `messageId` carries the position as
- * a string) and reload from the core afterwards, so the view and the stored
- * history cannot disagree.
+ * Stage 3b items 6, 7: the store's message-operation methods.
+ *
+ * Decision 043: they address by the message's STORED row id — the `messageId`
+ * the command carries IS `messages.id`, verbatim, with no position anywhere —
+ * and reload from the core afterwards, so the view and the stored history
+ * cannot disagree. An unknown id is an error the store records and nothing
+ * else changes.
  */
-describe('ChatStore message operations (stage 3b items 6, 7)', () => {
+describe('ChatStore message operations (stage 3b items 6, 7, decision 043)', () => {
   function recordingSetup() {
     const commandsSent: Command[] = [];
     const connection = {
@@ -3125,37 +3128,61 @@ describe('ChatStore message operations (stage 3b items 6, 7)', () => {
     return { store, commandsSent };
   }
 
-  it('editMessage sends edit-message with the position and the new content', async () => {
+  it('editMessage sends edit-message with the ROW ID and the new content', async () => {
     const { store, commandsSent } = recordingSetup();
-    await store.editMessage(2, 'corrected text');
+    await store.editMessage('01940000-0000-7000-8000-000000000001', 'corrected text');
     const command = commandsSent[0];
     expect(command?.type).toBe('edit-message');
-    expect((command as { messageId?: string }).messageId).toBe('2');
+    // The stored row id, verbatim — NOT a position (decision 043).
+    expect((command as { messageId?: string }).messageId).toBe(
+      '01940000-0000-7000-8000-000000000001',
+    );
     expect((command as { content?: string }).content).toBe('corrected text');
   });
 
-  it('deleteMessage sends delete-message with the position', async () => {
+  it('deleteMessage sends delete-message with the ROW ID', async () => {
     const { store, commandsSent } = recordingSetup();
-    await store.deleteMessage(3);
+    await store.deleteMessage('row-user-3');
     expect(commandsSent[0]?.type).toBe('delete-message');
-    expect((commandsSent[0] as { messageId?: string }).messageId).toBe('3');
+    expect((commandsSent[0] as { messageId?: string }).messageId).toBe('row-user-3');
   });
 
-  it('regenerateFrom sends regenerate-from with the position', async () => {
+  it('regenerateFrom sends regenerate-from with the ROW ID', async () => {
     const { store, commandsSent } = recordingSetup();
-    await store.regenerateFrom(1);
+    await store.regenerateFrom('row-user-1');
     expect(commandsSent[0]?.type).toBe('regenerate-from');
-    expect((commandsSent[0] as { messageId?: string }).messageId).toBe('1');
+    expect((commandsSent[0] as { messageId?: string }).messageId).toBe('row-user-1');
   });
 
-  it('branchFrom sends branch-from with the position and a fresh chat id', async () => {
+  it('branchFrom sends branch-from with the ROW ID and a fresh chat id', async () => {
     const { store, commandsSent } = recordingSetup();
-    await store.branchFrom(2);
+    await store.branchFrom('row-user-2');
     const command = commandsSent[0] as { type?: string; messageId?: string; newChatId?: string };
     expect(command.type).toBe('branch-from');
-    expect(command.messageId).toBe('2');
+    expect(command.messageId).toBe('row-user-2');
     expect(command.newChatId).toBeTruthy();
     expect(command.newChatId).not.toBe('chat-1');
+  });
+
+  it('an unknown row id is an ERROR: the command is sent, nothing changes', async () => {
+    // The core answers an id it cannot resolve with a refusal (decision 043);
+    // the store records the refusal and does NOT pretend the message went away.
+    const commandsSent: Command[] = [];
+    const connection = {
+      ...createFakeConnection(),
+      send: async (command: Command): Promise<CommandResult> => {
+        commandsSent.push(command);
+        if (command.type === 'get-state') return { ok: true, history: [], running: false };
+        return { ok: false, code: 'bad-request', message: 'No message with that id in this chat' };
+      },
+    };
+    const store = new ChatStore(connection, ids);
+    store.attach();
+    const result = await store.deleteMessage('no-such-row');
+    expect(result.ok).toBe(false);
+    expect(store.getState().error?.message).toBe('No message with that id in this chat');
+    // Only the refused command was sent — no get-state reload followed.
+    expect(commandsSent.map((command) => command.type)).toEqual(['delete-message']);
   });
 
   it('a refused operation surfaces via state.error and does NOT reload', async () => {
@@ -3170,7 +3197,7 @@ describe('ChatStore message operations (stage 3b items 6, 7)', () => {
     };
     const store = new ChatStore(connection, ids);
     store.attach();
-    await store.deleteMessage(9);
+    await store.deleteMessage('row-9');
     expect(store.getState().error?.message).toBe('no such message');
     // Only the refused command was sent — no get-state reload followed.
     expect(commandsSent.map((command) => command.type)).toEqual(['delete-message']);
@@ -3272,7 +3299,7 @@ describe('ChatStore slash-command reply (stage 3b item 9 integration fix)', () =
   });
 });
 
-describe('ChatStore swipe candidates (stage 3b fix pass, decision 042)', () => {
+describe('ChatStore swipe candidates (stage 3b fix pass, decision 042 + 043)', () => {
   /**
    * A store whose connection answers get-state with the given swipe groups
    * and swipe commands with a result carrying the groups (the shape the core
@@ -3316,9 +3343,12 @@ describe('ChatStore swipe candidates (stage 3b fix pass, decision 042)', () => {
     return { store, sent };
   }
 
-  const GROUP = {
+  /**
+   * Decision 043: a group carries NO position. It is matched to a rendered
+   * reply by the ACTIVE candidate's row id, which is what `activeId` holds.
+   */
+  const GROUP: SwipeGroup = {
     groupId: 'group-1',
-    position: 2,
     candidates: [
       { id: 'candidate-1', isActive: false, content: 'first reply' },
       { id: 'candidate-2', isActive: true, content: 'second reply' },
@@ -3332,13 +3362,14 @@ describe('ChatStore swipe candidates (stage 3b fix pass, decision 042)', () => {
     expect(store.getState().swipeGroups).toEqual([GROUP]);
   });
 
-  it('swipeRegenerate sends the command with the position and applies the groups', async () => {
+  it('swipeRegenerate sends the command with the ROW ID and applies the groups', async () => {
     const { store, sent } = storeWithSwipes([GROUP]);
     await store.load();
-    const result = await store.swipeRegenerate(2);
+    const result = await store.swipeRegenerate('candidate-2');
     expect(result.ok).toBe(true);
     const command = sent.find((entry) => entry.type === 'swipe-regenerate');
-    expect(command).toMatchObject({ type: 'swipe-regenerate', messageId: '2' });
+    // The stored row id, NOT a position (decision 043).
+    expect(command).toMatchObject({ type: 'swipe-regenerate', messageId: 'candidate-2' });
     expect(store.getState().swipeGroups).toEqual([GROUP]);
   });
 
@@ -3386,13 +3417,17 @@ describe('ChatStore swipe candidates (stage 3b fix pass, decision 042)', () => {
     };
     const store = new ChatStore(connection, { agentId: 'main', chatId: 'chat-1' });
     store.attach();
-    const result = await store.swipeRegenerate(2);
+    const result = await store.swipeRegenerate('candidate-2');
     expect(result.ok).toBe(false);
     expect(store.getState().error?.message).toContain('Only the latest reply');
   });
 });
 
-describe('ChatStore markdown toggles (stage 3b fix pass item 3)', () => {
+/**
+ * Decision 043: the toggles are keyed by the message's STORED row id, both on
+ * the wire and in the store. The positional key is gone.
+ */
+describe('ChatStore markdown toggles (stage 3b fix pass item 3, decision 043)', () => {
   function connectionWithToggles(toggles: Record<string, boolean>) {
     const listeners = new Set<(event: CoreEvent) => void>();
     const sent: Command[] = [];
@@ -3426,12 +3461,19 @@ describe('ChatStore markdown toggles (stage 3b fix pass item 3)', () => {
     return { connection, sent };
   }
 
-  it('load() carries the markdown toggles from get-state', async () => {
-    const { connection } = connectionWithToggles({ '2': true, '4': false });
+  it('load() carries the markdown toggles from get-state, keyed by ROW ID', async () => {
+    const { connection } = connectionWithToggles({
+      '01940000-0000-7000-8000-000000000002': true,
+      '01940000-0000-7000-8000-000000000004': false,
+    });
     const store = new ChatStore(connection, { agentId: 'main', chatId: 'chat-1' });
     store.attach();
     await store.load();
-    expect(store.getState().markdownToggles).toEqual({ 2: true, 4: false });
+    // The keys are the row ids, verbatim — no positional re-encoding.
+    expect(store.getState().markdownToggles).toEqual({
+      '01940000-0000-7000-8000-000000000002': true,
+      '01940000-0000-7000-8000-000000000004': false,
+    });
   });
 
   it('an absent field marks nothing — the honest default', async () => {
@@ -3467,18 +3509,35 @@ describe('ChatStore markdown toggles (stage 3b fix pass item 3)', () => {
     expect(store.getState().markdownToggles).toEqual({});
   });
 
-  it('setMarkdownToggle sends the command with the position and showRaw', async () => {
+  it('setMarkdownToggle sends the command with the ROW ID and showRaw', async () => {
     const { connection, sent } = connectionWithToggles({});
     const store = new ChatStore(connection, { agentId: 'main', chatId: 'chat-1' });
     store.attach();
-    await store.setMarkdownToggle(2, true);
+    await store.setMarkdownToggle('01940000-0000-7000-8000-000000000002', true);
     const toggleCommand = sent.find((c) => c.type === 'set-markdown-toggle');
     expect(toggleCommand).toBeDefined();
     expect(toggleCommand?.type).toBe('set-markdown-toggle');
     if (toggleCommand?.type === 'set-markdown-toggle') {
-      expect(toggleCommand.messageId).toBe('2');
+      // The stored row id, verbatim — NOT a position (decision 043).
+      expect(toggleCommand.messageId).toBe('01940000-0000-7000-8000-000000000002');
       expect(toggleCommand.showRaw).toBe(true);
     }
+  });
+
+  it('a successful toggle is written under the SAME row id, never a position', async () => {
+    // The fake's get-state answers with a stored toggle keyed by the row id the
+    // command carried, so this proves the round trip: the id sent is the id the
+    // core reports back and the id the store keys the map by.
+    const { connection, sent } = connectionWithToggles({ 'row-assistant-1': true });
+    const store = new ChatStore(connection, { agentId: 'main', chatId: 'chat-1' });
+    store.attach();
+    const result = await store.setMarkdownToggle('row-assistant-1', true);
+    expect(result.ok).toBe(true);
+    const toggleCommand = sent.find((entry) => entry.type === 'set-markdown-toggle');
+    if (toggleCommand?.type !== 'set-markdown-toggle') throw new Error('no toggle command sent');
+    expect(toggleCommand.messageId).toBe('row-assistant-1');
+    // The store's map is keyed by the row id, and the value is the one stored.
+    expect(store.getState().markdownToggles).toEqual({ 'row-assistant-1': true });
   });
 
   it('a failed toggle surfaces the failure, never a silent success', async () => {
@@ -3499,7 +3558,7 @@ describe('ChatStore markdown toggles (stage 3b fix pass item 3)', () => {
             state: { reachable: true, models: ['fake-model'] },
           };
         }
-        return { ok: false, code: 'bad-request', message: 'No message at that position' };
+        return { ok: false, code: 'bad-request', message: 'No message with that id in this chat' };
       },
       onEvent: (listener: (event: CoreEvent) => void): (() => void) => {
         listeners.add(listener);
@@ -3510,8 +3569,11 @@ describe('ChatStore markdown toggles (stage 3b fix pass item 3)', () => {
     };
     const store = new ChatStore(connection, { agentId: 'main', chatId: 'chat-1' });
     store.attach();
-    const result = await store.setMarkdownToggle(99, true);
+    // An id the core cannot resolve (decision 043): an error, and the local map
+    // is left exactly as it was.
+    const result = await store.setMarkdownToggle('no-such-row', true);
     expect(result.ok).toBe(false);
-    expect(store.getState().error?.message).toContain('No message at that position');
+    expect(store.getState().error?.message).toContain('No message with that id');
+    expect(store.getState().markdownToggles).toEqual({});
   });
 });

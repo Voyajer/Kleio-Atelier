@@ -51,23 +51,24 @@ export interface ChatViewProps {
    */
   onExport?: (format: 'markdown' | 'json') => void;
   /**
-   * Stage 3b item 6: edit a user message in place. `position` is the 1-based
-   * position of the message in the stored history (decision 039).
+   * Stage 3b item 6: edit a user message in place. Decision 043: `rowId` is the
+   * message's STORED row id (`messages.id`) — the durable identity every
+   * operation is addressed by. A message with no row has no id and no operations.
    */
-  onEditMessage?: (position: number, content: string) => void;
-  /** Stage 3b item 6: delete a message (whole tool groups, decision 039). */
-  onDeleteMessage?: (position: number) => void;
-  /** Stage 3b item 6: regenerate from a user message (confirmation in view). */
-  onRegenerateFrom?: (position: number) => void;
+  onEditMessage?: (rowId: string, content: string) => void;
+  /** Stage 3b item 6: delete a message (whole tool groups, decision 043). */
+  onDeleteMessage?: (rowId: string) => void;
+  /** Stage 3b item 6: regenerate from a message (confirmation in view). */
+  onRegenerateFrom?: (rowId: string) => void;
   /** Stage 3b item 7: branch from a message into a new chat. */
-  onBranchFrom?: (position: number) => void;
+  onBranchFrom?: (rowId: string) => void;
   /**
    * Stage 3b fix pass (decision 042): swipe a reply — regenerate it as a new
    * candidate. Only the LAST assistant reply of a no-tools turn swipes; the
    * view hides the arrows when the core refuses (a tool turn keeps the
-   * "Regenerate from here" flow).
+   * "Regenerate from here" flow). Decision 043: addressed by the row id.
    */
-  onSwipeRegenerate?: (position: number) => void;
+  onSwipeRegenerate?: (rowId: string) => void;
   /**
    * Stage 3b fix pass (decision 042): switch the active candidate of a swipe
    * group (the `‹ n/m ›` arrows). `groupId`/`targetId` are the core's ids.
@@ -76,10 +77,10 @@ export interface ChatViewProps {
   /**
    * Stage 3b fix pass (item 3): set the per-message markdown/raw toggle.
    * The core is the single holder (the `markdown_toggle` column), so this
-   * sends the `set-markdown-toggle` command. `position` is the 1-based
-   * stored position (decision 039).
+   * sends the `set-markdown-toggle` command. Decision 043: `rowId` is the
+   * message's STORED row id.
    */
-  onSetMarkdownToggle?: (position: number, showRaw: boolean) => void;
+  onSetMarkdownToggle?: (rowId: string, showRaw: boolean) => void;
 }
 
 /**
@@ -97,27 +98,33 @@ export interface ChatViewProps {
  */
 /**
  * Stage 3b fix pass (item 3): the per-message markdown/raw toggle is now
- * DB-backed (the `markdown_toggle` column, decision 043). The store owns the
- * state (`markdownToggles` keyed by 1-based position); the view reads from
- * `state.markdownToggles[position]` and sends the `set-markdown-toggle`
- * command on click. The core is the single holder — the DB is the source of
- * truth, not localStorage.
+ * DB-backed (the `markdown_toggle` column, migration v5 — the column itself is
+ * item 3's work and was never given a decision number of its own; this file
+ * used to cite "decision 043" for it, which was wrong, because 043 is the
+ * ADDRESSING decision, see
+ * docs/decisions/043-message-addressing-by-row-id.md). The store owns the
+ * state (`markdownToggles` keyed by the message's STORED row id); the view
+ * reads from `state.markdownToggles[message.rowId]` and sends the
+ * `set-markdown-toggle` command on click. The core is the single holder — the
+ * DB is the source of truth, not localStorage.
+ *
+ * Decision 043: the toggle is addressed by the stored row id and NOT by
+ * position. A message with no row id (an echoed local bubble the core has not
+ * stored) gets no toggle at all, because there is no row to write a preference
+ * to.
  */
 
 function MessageBubble({
   message,
-  position,
   showRaw,
   onRetry,
   onSetMarkdownToggle,
 }: {
   message: UiMessage;
-  /** The 1-based stored position (decision 039), for the DB-backed toggle. */
-  position: number;
   /** The stored markdown/raw preference (stage 3b fix pass item 3). */
   showRaw: boolean;
   onRetry: () => void;
-  onSetMarkdownToggle: (position: number, showRaw: boolean) => void;
+  onSetMarkdownToggle: (rowId: string, showRaw: boolean) => void;
 }): React.ReactNode {
   const [open, setOpen] = useState(false);
   const failed = message.failed;
@@ -169,18 +176,22 @@ function MessageBubble({
           </>
         )}
         {/* Stage 3b item 1: Per-message "render as markdown / show raw" toggle for assistant messages */}
-        {isAssistant && !message.streaming && onSetMarkdownToggle && (
-          <button
-            type="button"
-            className="markdown-toggle"
-            onClick={() => onSetMarkdownToggle(position, !showRaw)}
-            aria-label={showRaw ? 'Show rendered markdown' : 'Show raw markdown'}
-            title={showRaw ? 'Show rendered markdown' : 'Show raw markdown'}
-            aria-pressed={showRaw}
-          >
-            {showRaw ? 'Rendered' : 'Raw'}
-          </button>
-        )}
+        {isAssistant &&
+          !message.streaming &&
+          onSetMarkdownToggle !== undefined &&
+          message.rowId !== undefined && (
+            <button
+              type="button"
+              className="markdown-toggle"
+              data-testid={`markdown-toggle-${message.rowId}`}
+              onClick={() => onSetMarkdownToggle(message.rowId ?? '', !showRaw)}
+              aria-label={showRaw ? 'Show rendered markdown' : 'Show raw markdown'}
+              title={showRaw ? 'Show rendered markdown' : 'Show raw markdown'}
+              aria-pressed={showRaw}
+            >
+              {showRaw ? 'Rendered' : 'Raw'}
+            </button>
+          )}
       </div>
       {failed && (
         // The failed marker and the Retry button live ON the message (stage 1.6
@@ -220,10 +231,15 @@ function MessageBubble({
  * regenerate/delete actions confirm in place — the spec asks for a
  * confirmation, and an inline dialog keeps the user's place in the transcript.
  * Hidden entirely when the shell supplies no message-operation handlers.
+ *
+ * Decision 043: every action is addressed by the message's STORED row id and
+ * is rendered ONLY when that id exists. A bubble the core has not stored yet
+ * (an echoed local message) therefore offers NO action bar, because there is
+ * no row to address — an unknown id is an error and changes nothing, so the
+ * view never sends one.
  */
 function MessageActions({
   message,
-  position,
   isLastAssistant,
   onEditMessage,
   onDeleteMessage,
@@ -231,17 +247,20 @@ function MessageActions({
   onBranchFrom,
 }: {
   message: UiMessage;
-  position: number;
   isLastAssistant: boolean;
-  onEditMessage?: (position: number, content: string) => void;
-  onDeleteMessage?: (position: number) => void;
-  onRegenerateFrom?: (position: number) => void;
-  onBranchFrom?: (position: number) => void;
+  onEditMessage?: (rowId: string, content: string) => void;
+  onDeleteMessage?: (rowId: string) => void;
+  onRegenerateFrom?: (rowId: string) => void;
+  onBranchFrom?: (rowId: string) => void;
 }): React.ReactNode {
   const [editing, setEditing] = useState(false);
   const [editDraft, setEditDraft] = useState(message.content);
   const [confirming, setConfirming] = useState<'regenerate' | 'delete' | null>(null);
 
+  // Decision 043: no stored row, no operations. Read ONCE into a local so the
+  // JSX below narrows the optional id and the handlers below it can use it.
+  const rowId = message.rowId;
+  if (rowId === undefined) return null;
   if (
     onEditMessage === undefined &&
     onDeleteMessage === undefined &&
@@ -254,7 +273,7 @@ function MessageActions({
   const saveEdit = (): void => {
     const next = editDraft.trim();
     if (next.length > 0 && next !== message.content) {
-      onEditMessage?.(position, next);
+      onEditMessage?.(rowId, next);
     }
     setEditing(false);
   };
@@ -264,7 +283,7 @@ function MessageActions({
       {message.role === 'user' && !message.streaming && onEditMessage !== undefined && (
         <button
           type="button"
-          data-testid={`edit-message-${position}`}
+          data-testid={`edit-message-${rowId}`}
           onClick={() => {
             setEditDraft(message.content);
             setEditing(true);
@@ -276,7 +295,7 @@ function MessageActions({
       {onDeleteMessage !== undefined && (
         <button
           type="button"
-          data-testid={`delete-message-${position}`}
+          data-testid={`delete-message-${rowId}`}
           onClick={() => setConfirming('delete')}
         >
           Delete
@@ -288,7 +307,7 @@ function MessageActions({
         onRegenerateFrom !== undefined && (
           <button
             type="button"
-            data-testid={`regenerate-message-${position}`}
+            data-testid={`regenerate-message-${rowId}`}
             onClick={() => setConfirming('regenerate')}
           >
             Regenerate
@@ -297,20 +316,20 @@ function MessageActions({
       {onBranchFrom !== undefined && (
         <button
           type="button"
-          data-testid={`branch-message-${position}`}
-          onClick={() => onBranchFrom(position)}
+          data-testid={`branch-message-${rowId}`}
+          onClick={() => onBranchFrom(rowId)}
         >
           Branch
         </button>
       )}
       {editing && (
-        <div className="message-edit" data-testid={`edit-form-${position}`}>
+        <div className="message-edit" data-testid={`edit-form-${rowId}`}>
           <textarea
             value={editDraft}
             aria-label="Edit message"
             onChange={(event) => setEditDraft(event.target.value)}
           />
-          <button type="button" data-testid={`edit-save-${position}`} onClick={saveEdit}>
+          <button type="button" data-testid={`edit-save-${rowId}`} onClick={saveEdit}>
             Save
           </button>
           <button type="button" onClick={() => setEditing(false)}>
@@ -332,8 +351,8 @@ function MessageActions({
             type="button"
             data-testid={`confirm-yes-${confirming}`}
             onClick={() => {
-              if (confirming === 'regenerate') onRegenerateFrom?.(position);
-              else onDeleteMessage?.(position);
+              if (confirming === 'regenerate') onRegenerateFrom?.(rowId);
+              else onDeleteMessage?.(rowId);
               setConfirming(null);
             }}
           >
@@ -346,21 +365,6 @@ function MessageActions({
       )}
     </div>
   );
-}
-
-/**
- * Stage 3b items 6,7 (decision 039): the 1-based position of a transcript
- * message in the STORED history. The core counts only message ROWS (user,
- * assistant, tool) — tool-call LINES and notes are not rows — so the position
- * is the number of message entries up to and including this one.
- */
-function positionOfMessage(transcript: ChatStoreState['transcript'], index: number): number {
-  let position = 0;
-  for (let i = 0; i <= index && i < transcript.length; i += 1) {
-    const entry = transcript[i];
-    if (entry !== undefined && entry.kind === 'message') position += 1;
-  }
-  return position;
 }
 
 /**
@@ -411,8 +415,12 @@ function turnRanToolCalls(transcript: ChatStoreState['transcript'], index: numbe
  * and clicking it sends `swipe-regenerate`, which creates the group. Once
  * the group has 2+ candidates the SAME control becomes the `‹ n/m ›` arrows
  * (with the Regenerate button kept for further candidates). The Regenerate
- * button's testid (`swipe-regenerate-<position>`) is stable across both
+ * button's testid (`swipe-regenerate-<rowId>`) is stable across both
  * shapes, so a driver that clicks it works before and after the first swipe.
+ *
+ * Decision 043: the control is keyed by the reply's STORED row id, and no
+ * control is rendered for a reply the core has not stored (there is no row to
+ * swipe).
  *
  * A tool-turn reply never reaches this component: the view renders it only
  * for the latest assistant reply of a turn that ran no tools, and the core
@@ -421,14 +429,15 @@ function turnRanToolCalls(transcript: ChatStoreState['transcript'], index: numbe
  */
 function SwipeArrows({
   group,
-  position,
+  rowId,
   onSwipeRegenerate,
   onSwipeSwitch,
 }: {
   /** The stored group when one exists; undefined before the first swipe. */
   group: SwipeGroup | undefined;
-  position: number;
-  onSwipeRegenerate?: (position: number) => void;
+  /** The rendered reply's stored row id (decision 043). */
+  rowId: string;
+  onSwipeRegenerate?: (rowId: string) => void;
   onSwipeSwitch?: (groupId: string, targetId: string) => void;
 }): React.ReactNode {
   // A single-candidate group and "no group yet" render the SAME shape: the
@@ -453,13 +462,13 @@ function SwipeArrows({
         ? group.candidates[0]
         : undefined;
   return (
-    <div className="swipe-arrows" data-testid={`swipe-arrows-${position}`}>
+    <div className="swipe-arrows" data-testid={`swipe-arrows-${rowId}`}>
       {showArrows && (
         <>
           <button
             type="button"
             className="swipe-prev"
-            data-testid={`swipe-prev-${position}`}
+            data-testid={`swipe-prev-${rowId}`}
             aria-label="Previous candidate"
             disabled={onSwipeSwitch === undefined || previous === undefined}
             onClick={() => {
@@ -470,13 +479,13 @@ function SwipeArrows({
           >
             ‹
           </button>
-          <span className="swipe-position" data-testid={`swipe-position-${position}`}>
+          <span className="swipe-position" data-testid={`swipe-position-${rowId}`}>
             {String(activeIndex + 1)}/{String(total)}
           </span>
           <button
             type="button"
             className="swipe-next"
-            data-testid={`swipe-next-${position}`}
+            data-testid={`swipe-next-${rowId}`}
             aria-label="Next candidate"
             disabled={onSwipeSwitch === undefined || next === undefined}
             onClick={() => {
@@ -493,9 +502,9 @@ function SwipeArrows({
         <button
           type="button"
           className="swipe-regenerate"
-          data-testid={`swipe-regenerate-${position}`}
+          data-testid={`swipe-regenerate-${rowId}`}
           title="Regenerate this reply as a new candidate"
-          onClick={() => onSwipeRegenerate(position)}
+          onClick={() => onSwipeRegenerate(rowId)}
         >
           Regenerate
         </button>
@@ -515,30 +524,37 @@ function SwipeArrows({
  *  - the latest reply of a turn that ran tool calls → nothing: the reply
  *    keeps the existing "Regenerate from here" flow with its warning
  *    (MessageActions), and the core refuses a swipe on a tool turn;
+ *  - a reply with no stored row id → nothing (decision 043: there is no row
+ *    to swipe, so the entry point is not offered);
  *  - otherwise → the control, wired to the stored group when one exists.
+ *
+ * Decision 043: the group is found by the ACTIVE candidate's row id
+ * (`activeId`), never by a position — the group carries no position field.
  */
 function SwipeControl({
+  message,
   transcript,
   index,
-  position,
   swipeGroups,
   onSwipeRegenerate,
   onSwipeSwitch,
 }: {
+  message: UiMessage;
   transcript: ChatStoreState['transcript'];
   index: number;
-  position: number;
   swipeGroups: SwipeGroup[];
-  onSwipeRegenerate?: (position: number) => void;
+  onSwipeRegenerate?: (rowId: string) => void;
   onSwipeSwitch?: (groupId: string, targetId: string) => void;
 }): React.ReactNode {
+  const rowId = message.rowId;
+  if (rowId === undefined) return null;
   if (!isLastAssistantMessage(transcript, index)) return null;
   if (turnRanToolCalls(transcript, index)) return null;
-  const group = swipeGroups.find((candidate) => candidate.position === position);
+  const group = swipeGroups.find((candidate) => candidate.activeId === rowId);
   return (
     <SwipeArrows
       group={group}
-      position={position}
+      rowId={rowId}
       onSwipeRegenerate={onSwipeRegenerate}
       onSwipeSwitch={onSwipeSwitch}
     />
@@ -854,20 +870,24 @@ export function ChatView({
         {state.transcript.map((entry, index) =>
           entry.kind === 'message' ? (
             <div key={entry.message.id}>
+              {/* Decision 043: the toggle is read by the message's STORED row
+                  id; a message with no row id reads as "not set" (rendered),
+                  which is the honest default. */}
               <MessageBubble
                 message={entry.message}
-                position={positionOfMessage(state.transcript, index)}
-                showRaw={state.markdownToggles[positionOfMessage(state.transcript, index)] ?? false}
+                showRaw={
+                  entry.message.rowId === undefined
+                    ? false
+                    : (state.markdownToggles[entry.message.rowId] ?? false)
+                }
                 onRetry={onRetry}
                 onSetMarkdownToggle={onSetMarkdownToggle ?? (() => undefined)}
               />
-              {/* Stage 3b items 6,7: the per-message action bar. The position is
-                  the 1-based position in the stored history (decision 039): the
-                  core counts only user/assistant/tool ROWS, so the position is
-                  the count of message entries up to and including this one. */}
+              {/* Stage 3b items 6,7: the per-message action bar. Decision 043:
+                  every action is addressed by the message's STORED row id; a
+                  message with no row id renders no action bar at all. */}
               <MessageActions
                 message={entry.message}
-                position={positionOfMessage(state.transcript, index)}
                 isLastAssistant={isLastAssistantMessage(state.transcript, index)}
                 onEditMessage={onEditMessage}
                 onDeleteMessage={onDeleteMessage}
@@ -876,15 +896,16 @@ export function ChatView({
               />
               {/* Stage 3b fix pass (decision 042): the swipe control. Rendered
                   ONLY for the latest assistant reply of a turn that ran no
-                  tools: before the first swipe it is the lone Regenerate
+                  tools, and only when the reply has a stored row id (decision
+                  043): before the first swipe it is the lone Regenerate
                   button (the entry point that creates the group), after it
                   the `‹ n/m ›` arrows with the Regenerate button kept. A
                   tool-turn reply shows nothing here — it keeps the
                   "Regenerate from here" flow (MessageActions) instead. */}
               <SwipeControl
+                message={entry.message}
                 transcript={state.transcript}
                 index={index}
-                position={positionOfMessage(state.transcript, index)}
                 swipeGroups={state.swipeGroups}
                 onSwipeRegenerate={onSwipeRegenerate}
                 onSwipeSwitch={onSwipeSwitch}

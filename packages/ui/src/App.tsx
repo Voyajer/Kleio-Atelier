@@ -210,15 +210,16 @@ export function App({ store, doctor, konsoleImport, exportChat }: AppProps): Rea
           onExport={
             exportChat === undefined ? undefined : (format) => void exportChat(activeChatId, format)
           }
-          onEditMessage={(position, content) => void store.editMessage(position, content)}
-          onDeleteMessage={(position) => void store.deleteMessage(position)}
-          onRegenerateFrom={(position) => void store.regenerateFrom(position)}
-          onBranchFrom={(position) => void store.branchFrom(position)}
-          onSwipeRegenerate={(position) => void store.swipeRegenerate(position)}
+          // Decision 043: every message operation is addressed by the message's
+          // STORED row id (`messages.id`). The view only offers an operation on
+          // a message that HAS one, so no id is ever invented here.
+          onEditMessage={(rowId, content) => void store.editMessage(rowId, content)}
+          onDeleteMessage={(rowId) => void store.deleteMessage(rowId)}
+          onRegenerateFrom={(rowId) => void store.regenerateFrom(rowId)}
+          onBranchFrom={(rowId) => void store.branchFrom(rowId)}
+          onSwipeRegenerate={(rowId) => void store.swipeRegenerate(rowId)}
           onSwipeSwitch={(groupId, targetId) => void store.swipeSwitch(groupId, targetId)}
-          onSetMarkdownToggle={(position, showRaw) =>
-            void store.setMarkdownToggle(position, showRaw)
-          }
+          onSetMarkdownToggle={(rowId, showRaw) => void store.setMarkdownToggle(rowId, showRaw)}
           onRetry={() => void store.retry()}
           onStop={() => void store.stop()}
           onOpenSettings={() => setSettingsOpen(true)}
