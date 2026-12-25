@@ -11,7 +11,15 @@ blocks, lazy-Shiki code blocks with copy/collapse, KaTeX math, DOM-sanitizing se
 addressed edit/delete/regenerate/branch over the DB history (decision 039), main-process export
 (decision 040), core-handled slash commands with the unknown-command confirmation (decision 041),
 and a 9-check real-window harness — all 9 checks PASS against the built app, with two integration
-bugs found and fixed along the way. Parts 3c and 3d of stage 3 are NOT started. Keep this file
+bugs found and fixed along the way.
+
+**Stage 3B Fix Pass** is COMPLETE as of 2026-12-24 (commits `cd44f3d` → `f791519`; report
+`docs/STAGE-3B-FIX-REPORT.md`): slash replies as local notes (never sent to model), swipe candidates
+storage for assistant replies (decision 042), markdown/raw toggle persisted in database, and
+comprehensive testing (1695 tests passing). The fix pass implements the core/data layer for these
+features; UI integration for swipes and markdown toggle is a separate concern.
+
+Parts 3c and 3d of stage 3 are NOT started. Keep this file
 updated after every working step so work can resume after a context condense. Rule reminder: read
 `AGENTS.md`, `docs/DESIGN.md`, the current `docs/STAGE-3.md` part and this file before continuing.
 
