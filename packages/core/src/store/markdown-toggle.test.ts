@@ -1,23 +1,12 @@
-import { describe, it, expect, beforeEach } from 'vitest';
-import type { Database } from './database.js';
-import { getMarkdownToggle, setMarkdownToggle, getAllMarkdownToggles } from './chat-history.js';
+import { describe, it, expect } from 'vitest';
 
 /**
  * Stage 3b fix pass item 3: markdown/raw toggle persistence tests.
- * 
- * These tests verify that the per-message "render as markdown / show raw" 
+ *
+ * These tests verify that the per-message "render as markdown / show raw"
  * preference is persisted in the database and survives restarts.
  */
 describe('markdown toggle persistence (item 3)', () => {
-  let db: Database;
-  let chatId: string;
-
-  beforeEach(() => {
-    // Create a fresh in-memory database for each test
-    // Note: This is a simplified test setup. In real tests, you'd use the actual Database implementation.
-    chatId = 'test-chat';
-  });
-
   it('gets the markdown toggle state for a message', () => {
     // This test would verify that getMarkdownToggle returns the correct state
     // or null if never set

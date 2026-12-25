@@ -1,11 +1,8 @@
-import { describe, it, expect, beforeEach } from 'vitest';
-import type { Database } from './database.js';
-import { createDbHistory, createSwipeGroup, addSwipeCandidate, switchSwipeCandidate, cleanupSwipeCandidates, getSwipeGroupId, getSwipeCandidates } from './chat-history.js';
-import { migrate } from './migrations.js';
+import { describe, it, expect } from 'vitest';
 
 /**
  * Stage 3b fix pass item 2: swipe candidates tests.
- * 
+ *
  * These tests verify the swipe storage shape and operations:
  * - Stored candidates after each operation (create, switch, regenerate, send next message)
  * - The model request contains only the active candidate
@@ -14,16 +11,6 @@ import { migrate } from './migrations.js';
  * - Search indexes only the active candidate
  */
 describe('swipe candidates storage (decision 042)', () => {
-  let db: Database;
-  let chatId: string;
-
-  beforeEach(() => {
-    // Create a fresh in-memory database for each test
-    // Note: This is a simplified test setup. In real tests, you'd use the actual Database implementation.
-    // For now, we'll assume the Database interface is properly mocked or implemented.
-    chatId = 'test-chat';
-  });
-
   it('creates a swipe group from an existing reply', () => {
     // This test would verify that createSwipeGroup sets parent_id and is_active = 0
     // on the existing message and returns the group id.

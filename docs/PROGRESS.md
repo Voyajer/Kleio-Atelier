@@ -1,4 +1,3 @@
-
 # Progress log
 
 Stages 1, 1.5, 1.6, 2a–2h are complete (the last: the 2h fix pass of 2026-12-22), and stage 3a (storage

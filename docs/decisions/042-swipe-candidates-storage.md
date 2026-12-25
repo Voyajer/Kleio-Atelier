@@ -9,12 +9,14 @@ This decision defines the storage shape for swipe candidates and supersedes the 
 ## The problem
 
 A swipe is a set of sibling assistant replies for the same user turn. The user can:
+
 - Regenerate to create a new candidate
 - Switch between candidates with arrows
 - See only the active candidate in the model's context
 - Have non-active candidates discarded when the next user message is sent
 
 The storage must support:
+
 1. Multiple candidates per turn
 2. One active candidate per turn
 3. Filtering out non-active candidates from model requests
@@ -36,6 +38,7 @@ Use **option 3: `parent_id` and `is_active` columns on the messages table**.
 ### Schema changes
 
 Add two columns to the `messages` table:
+
 - `parent_id TEXT` — the id of the "turn group" this message belongs to. For a swipe candidate, this is the id of the first candidate in the group. For a normal message, this is NULL.
 - `is_active INTEGER` — 1 for the active candidate, 0 for non-active candidates. NULL for normal messages (not part of a swipe group).
 
@@ -43,7 +46,7 @@ Add two columns to the `messages` table:
 
 1. **Initial assistant reply**: stored with `parent_id = NULL`, `is_active = NULL`.
 
-2. **First swipe (regenerate)**: 
+2. **First swipe (regenerate)**:
    - The existing reply becomes the first candidate in the group. Set its `parent_id` to a new UUID (the group id) and `is_active = 0`.
    - The new reply is inserted with `parent_id = <group id>` and `is_active = 1`.
 
@@ -51,7 +54,7 @@ Add two columns to the `messages` table:
    - The current active candidate's `is_active` is set to 0.
    - The new reply is inserted with `parent_id = <group id>` and `is_active = 1`.
 
-4. **Switch candidate**: 
+4. **Switch candidate**:
    - Find the target candidate in the group (by index or by a `seq` offset).
    - Set its `is_active = 1`.
    - Set all other candidates in the group to `is_active = 0`.
@@ -81,6 +84,7 @@ Add two columns to the `messages` table:
 ## Tests
 
 Tests will verify:
+
 - Stored candidates after each operation (create, switch, regenerate, send next message).
 - The model request contains only the active candidate.
 - Restart mid-swipe keeps the candidates.

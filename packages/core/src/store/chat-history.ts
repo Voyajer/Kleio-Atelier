@@ -541,9 +541,11 @@ function messageFromParts(
  */
 export function createSwipeGroup(db: Database, chatId: string, messageId: string): string {
   const groupId = newUuidv7({});
-  db.prepare(
-    `UPDATE messages SET parent_id = ?, is_active = 0 WHERE id = ? AND chat_id = ?`,
-  ).run(groupId, messageId, chatId);
+  db.prepare(`UPDATE messages SET parent_id = ?, is_active = 0 WHERE id = ? AND chat_id = ?`).run(
+    groupId,
+    messageId,
+    chatId,
+  );
   return groupId;
 }
 
@@ -598,7 +600,11 @@ export function addSwipeCandidate(
   );
 
   // Touch the chat
-  db.prepare(`UPDATE chats SET updated_at = ?, last_message_at = ? WHERE id = ?`).run(now, now, chatId);
+  db.prepare(`UPDATE chats SET updated_at = ?, last_message_at = ? WHERE id = ?`).run(
+    now,
+    now,
+    chatId,
+  );
 
   return messageId;
 }
@@ -613,9 +619,10 @@ export function switchSwipeCandidate(
   groupId: string,
   targetMessageId: string,
 ): void {
-  db.prepare(
-    `UPDATE messages SET is_active = 0 WHERE parent_id = ? AND chat_id = ?`,
-  ).run(groupId, chatId);
+  db.prepare(`UPDATE messages SET is_active = 0 WHERE parent_id = ? AND chat_id = ?`).run(
+    groupId,
+    chatId,
+  );
   db.prepare(`UPDATE messages SET is_active = 1 WHERE id = ? AND chat_id = ?`).run(
     targetMessageId,
     chatId,
@@ -635,7 +642,11 @@ export function cleanupSwipeCandidates(db: Database, chatId: string): void {
 /**
  * Get the swipe group id for a message, if it belongs to one.
  */
-export function getSwipeGroupId(db: Database, chatId: string, messageId: string): string | undefined {
+export function getSwipeGroupId(
+  db: Database,
+  chatId: string,
+  messageId: string,
+): string | undefined {
   const row = db
     .prepare(`SELECT parent_id FROM messages WHERE id = ? AND chat_id = ?`)
     .get(messageId, chatId);
@@ -646,7 +657,11 @@ export function getSwipeGroupId(db: Database, chatId: string, messageId: string)
 /**
  * Get all candidates in a swipe group, ordered by seq.
  */
-export function getSwipeCandidates(db: Database, chatId: string, groupId: string): Array<{
+export function getSwipeCandidates(
+  db: Database,
+  chatId: string,
+  groupId: string,
+): Array<{
   id: string;
   isActive: boolean;
   content: string;
@@ -706,10 +721,17 @@ export function getMarkdownToggle(db: Database, chatId: string, messageId: strin
  * Set the markdown toggle state for a message.
  * @param showRaw - true to show raw text, false to render as markdown
  */
-export function setMarkdownToggle(db: Database, chatId: string, messageId: string, showRaw: boolean): void {
-  db.prepare(
-    `UPDATE messages SET markdown_toggle = ? WHERE id = ? AND chat_id = ?`,
-  ).run(showRaw ? 1 : 0, messageId, chatId);
+export function setMarkdownToggle(
+  db: Database,
+  chatId: string,
+  messageId: string,
+  showRaw: boolean,
+): void {
+  db.prepare(`UPDATE messages SET markdown_toggle = ? WHERE id = ? AND chat_id = ?`).run(
+    showRaw ? 1 : 0,
+    messageId,
+    chatId,
+  );
 }
 
 /**
@@ -718,7 +740,9 @@ export function setMarkdownToggle(db: Database, chatId: string, messageId: strin
  */
 export function getAllMarkdownToggles(db: Database, chatId: string): Record<string, boolean> {
   const rows = db
-    .prepare(`SELECT id, markdown_toggle FROM messages WHERE chat_id = ? AND markdown_toggle IS NOT NULL`)
+    .prepare(
+      `SELECT id, markdown_toggle FROM messages WHERE chat_id = ? AND markdown_toggle IS NOT NULL`,
+    )
     .all(chatId);
 
   const result: Record<string, boolean> = {};
