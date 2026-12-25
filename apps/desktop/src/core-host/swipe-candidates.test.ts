@@ -154,11 +154,16 @@ function wireHistory(harness: Harness): unknown[] {
   return rows.map((row) => ({ role: row.role, partsJson: row.partsJson }));
 }
 
-function asState(result: CommandResult): { history: unknown[] } {
+interface StateResult {
+  history: unknown[];
+  swipeGroups?: Array<{ groupId: string; position: number; activeId: string }>;
+}
+
+function asState(result: CommandResult): StateResult {
   if (!result.ok || !('history' in result)) {
     throw new Error(`expected a state result, got ${JSON.stringify(result)}`);
   }
-  return result as { history: unknown[] };
+  return result as StateResult;
 }
 
 /** Send one message and wait for the turn to finish (the fake model is fast). */
@@ -507,5 +512,106 @@ describe('swipe candidates end-to-end (decision 042, stage 3b fix pass)', () => 
     expect(assistants).toHaveLength(1);
     expect(assistants[0]?.content).toBe('second reply');
     expect(wireHistory({ service, client, events: [], db })).toBeDefined();
+  });
+
+  it('get-state carries the group at the UI position of the reply (decision 039)', async () => {
+    // The UI looks the stored group up by the rendered reply's position
+    // (positionOfMessage over the transcript, which the DB snapshot filters:
+    // local_note rows and inactive candidates never render). The core must
+    // report the SAME position — the position of its ACTIVE candidate among
+    // the SNAPSHOT-VISIBLE rows, not the index inside the group rows (always
+    // 1) and not the raw row index (which counts the inactive candidate).
+    // This is the real-window failure: the group reported position 1 while
+    // the UI asked for 2, so the ‹ n/m › arrows never rendered.
+    const client = createFakeModel({
+      steps: [{ textChunks: ['first reply'] }, { textChunks: ['second reply'] }],
+      utilitySteps: [{ textChunks: ['NONE'] }],
+    });
+    const { service, db } = harness({ client });
+    await connect({ service, client, events: [], db });
+
+    await send({ service, client, events: [], db }, 'hello');
+    const position = lastAssistantPosition(db);
+    const swiped = await service.handle({
+      ...base,
+      type: 'swipe-regenerate',
+      messageId: String(position),
+    });
+    expect(swiped.ok).toBe(true);
+
+    const state = asState(await service.handle({ ...base, type: 'get-state' }));
+    expect(state.swipeGroups).toBeDefined();
+    const group = state.swipeGroups?.[0];
+    expect(group).toBeDefined();
+    if (group === undefined) throw new Error('expected a swipe group on the state');
+    // The ACTIVE candidate is the re-run reply; the snapshot shows it at the
+    // same visible position as the swiped reply (the inactive first candidate
+    // is filtered out, so the rendered reply keeps its position).
+    expect(group.position).toBe(position);
+  });
+
+  it('a second group keeps its own position (both groups visible on the state)', async () => {
+    const client = createFakeModel({
+      steps: [
+        { textChunks: ['first reply'] },
+        { textChunks: ['second reply'] },
+        { textChunks: ['third reply'] },
+        { textChunks: ['fourth reply'] },
+      ],
+      utilitySteps: [{ textChunks: ['NONE'] }],
+    });
+    const { service, db } = harness({ client });
+    await connect({ service, client, events: [], db });
+
+    // Two turns: each reply swiped once — two groups, each with 2 candidates.
+    await send({ service, client, events: [], db }, 'hello');
+    await service.handle({
+      ...base,
+      type: 'swipe-regenerate',
+      messageId: String(lastAssistantPosition(db)),
+    });
+    await send({ service, client, events: [], db }, 'again');
+    await service.handle({
+      ...base,
+      type: 'swipe-regenerate',
+      messageId: String(lastAssistantPosition(db)),
+    });
+
+    const state = asState(await service.handle({ ...base, type: 'get-state' }));
+    const groups = state.swipeGroups ?? [];
+    expect(groups).toHaveLength(2);
+    // The positions differ and match the replies' UI positions — never two
+    // groups at the same position (the filtered-rows bug gave every group
+    // position 1).
+    expect(groups[0]?.position).not.toBe(groups[1]?.position);
+    for (const group of groups) {
+      // The position is the 1-based index of the group's ACTIVE candidate row
+      // among the SNAPSHOT-VISIBLE rows (decision 039): the DB history snapshot
+      // filters local_note rows and inactive candidates, so only the active
+      // candidate renders. NOT seq + 1 (the cleanup after the next message
+      // deletes inactive candidates, so seq values are not contiguous) and not
+      // the raw row index (which counts the inactive candidate before it).
+      const rows = db
+        .prepare(
+          `SELECT id, role, parent_id, is_active FROM messages WHERE chat_id = 'chat-1' ORDER BY seq`,
+        )
+        .all() as Array<{
+        id: string;
+        role: string;
+        parent_id: string | null;
+        is_active: number | null;
+      }>;
+      let visible = 0;
+      let expected = -1;
+      for (const row of rows) {
+        if (row.role === 'local_note') continue;
+        if (typeof row.is_active === 'number' && row.is_active !== 1) continue;
+        visible += 1;
+        if (row.parent_id === group.groupId && row.is_active === 1) expected = visible;
+      }
+      expect(expected).toBeGreaterThan(0);
+      // Position = the active candidate's visible position.
+      expect(group.position).toBe(expected);
+    }
   });
 });

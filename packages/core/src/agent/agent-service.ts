@@ -2469,20 +2469,48 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
   const swipeGroupsFor = (chatId: string): SwipeGroup[] => {
     if (options.database === undefined) return [];
     const db = options.database;
-    // Every row that belongs to a swipe group, in transcript order, with its
-    // 1-based position.
+    // Every row of the chat, in seq order. The group positions MUST be
+    // computed the way the UI computes them (decision 039): the position of
+    // the reply is the count of SNAPSHOT-VISIBLE rows up to and including it
+    // — the DB history snapshot filters local_note rows and inactive swipe
+    // candidates (only the active candidate is rendered), so a candidate's
+    // position counts exactly the rows the transcript shows. Counting the
+    // full row list instead would give the group a position one past the
+    // rendered reply whenever an inactive candidate precedes it — the UI
+    // would never match its reply position to a group (the real-window
+    // failure: the ‹ n/m › arrows never appeared after the first swipe).
     const rows = db
       .prepare(
-        `SELECT id, parent_id, is_active, parts_json FROM messages
-          WHERE chat_id = ? AND parent_id IS NOT NULL
+        `SELECT id, role, parent_id, is_active, parts_json FROM messages
+          WHERE chat_id = ?
           ORDER BY seq`,
       )
       .all(chatId);
     if (rows.length === 0) return [];
-    // The position of a row: count of rows up to and including it (decision 039).
-    const positionOf = (rowIndex: number): number => rowIndex + 1;
-    const groups = new Map<string, SwipeGroup>();
+    // Snapshot-visible rows: what the transcript renders (chat-history.ts
+    // snapshot filter, mirrored here).
+    const visibleIndexByRow = new Map<string, number>();
+    let visible = 0;
     rows.forEach((row, index) => {
+      const role = row.role;
+      const isActive = row.is_active;
+      if (typeof role === 'string' && role === 'local_note') return;
+      if (typeof isActive === 'number' && isActive !== 1) return;
+      const id = row.id;
+      if (typeof id === 'string') {
+        visible += 1;
+        visibleIndexByRow.set(id, visible);
+      }
+      void index;
+    });
+    const groups = new Map<string, SwipeGroup>();
+    // The visible position of each group's ACTIVE row, resolved after the
+    // walk: the position of a group is the position of its ACTIVE candidate —
+    // the row the transcript renders. The active candidate survives the
+    // cleanup after the next user message, so this stays the row the UI can
+    // address the group by (decision 039).
+    const activeVisibleIndexByGroup = new Map<string, number>();
+    rows.forEach((row) => {
       const parentId = row.parent_id;
       const id = row.id;
       const isActive = row.is_active;
@@ -2498,18 +2526,27 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       if (existing === undefined) {
         groups.set(parentId, {
           groupId: parentId,
-          position: positionOf(index),
+          position: 0, // resolved below: the active row's visible position
           candidates: [{ id, isActive: isActive === 1, content }],
           activeId: isActive === 1 ? id : '',
         });
+        if (isActive === 1) activeVisibleIndexByGroup.set(parentId, visibleIndexByRow.get(id) ?? 0);
         return;
       }
       existing.candidates.push({ id, isActive: isActive === 1, content });
-      if (isActive === 1) existing.activeId = id;
+      if (isActive === 1) {
+        existing.activeId = id;
+        activeVisibleIndexByGroup.set(parentId, visibleIndexByRow.get(id) ?? 0);
+      }
     });
     // A group with no active candidate (a corrupt state) is dropped: the UI
     // cannot render arrows for a group it cannot point the model at.
-    return [...groups.values()].filter((group) => group.activeId.length > 0);
+    return [...groups.values()].flatMap((group) => {
+      if (group.activeId.length === 0) return [];
+      const position = activeVisibleIndexByGroup.get(group.groupId);
+      if (position === undefined) return [];
+      return [{ ...group, position }];
+    });
   };
 
   /**

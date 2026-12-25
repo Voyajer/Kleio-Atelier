@@ -850,13 +850,15 @@ async function checkSwipeCandidates(ctx) {
 
   // --- Swipe-regenerate: create the FIRST candidate. ---
   await rawClick(send, `[data-testid="swipe-regenerate-${String(regenPosition)}"]`, null);
-  // The core re-runs the model; wait for the turn to finish (Stop gone).
-  await waitFor(send, (s) => !s.hasStop && s.status === 'Ready', 30000);
+  // The core re-runs the model, then the store reloads with the 2-candidate
+  // group. WAIT FOR THE COUNTER, not for "Ready": right after the click the
+  // state is still Ready (the core has not emitted `connecting` yet), so a
+  // Ready-wait would return before the re-run even started.
+  const atArrows = await waitFor(send, (s) => s.swipeArrows?.counter !== null, 30000);
   const shotAfterRegen = await screenshot(send, 'swipe-2-after-regen');
 
   // The ‹ n/m › arrows should now be visible (the reply has 2 candidates).
-  const atArrows = await waitFor(send, (s) => s.swipeArrows !== null, 15000);
-  const arrowsVisible = atArrows.swipeArrows !== null;
+  const arrowsVisible = atArrows.swipeArrows?.counter !== null;
   const counter = atArrows.swipeArrows?.counter ?? null;
 
   // --- Switch via the arrows (click next). ---
@@ -874,13 +876,12 @@ async function checkSwipeCandidates(ctx) {
     30000,
   );
   const shotTurn2 = await screenshot(send, 'swipe-4-turn2');
-
   // The proof: the fake server's request log for the SECOND turn's request
   // should carry only the ACTIVE candidate's row, not the discarded one. The
-  // log carries one line per message of the history the app sent, so the
-  // turn-2 request's assistant rows count how many candidates the app
-  // included: 1 (the active one) proves the inactive candidate was dropped
-  // from storage before the request.
+  // log carries one line per message of the history the app sent (prefixed
+  // with "[fake-tools] "), so the turn-2 request's assistant rows count how
+  // many candidates the app included: 1 (the active one) proves the inactive
+  // candidate was dropped from storage before the request.
   let log = '';
   try {
     log = readFileSync(join(base, 'server.log'), 'utf-8');
@@ -890,8 +891,7 @@ async function checkSwipeCandidates(ctx) {
   // The chat-model request for the second turn is the LAST request whose
   // scenario line carries the plain scenario (the title call is a separate
   // request; the swipe-regenerate re-run is an earlier one). Take the last
-  // request number that is NOT the title call: the history lines of that
-  // request carry the turn-2 conversation.
+  // request number: its history lines carry the turn-2 conversation.
   const requestNumbers = [];
   for (const match of log.matchAll(/chat request #(\d+): scenario=/g)) {
     requestNumbers.push(Number(match[1]));
@@ -901,11 +901,20 @@ async function checkSwipeCandidates(ctx) {
   if (lastChatRequest !== null) {
     const lines = log
       .split('\n')
-      .filter((line) => line.startsWith(`chat request #${lastChatRequest} message[`));
-    turn2AssistantRows = lines.filter((line) => /assistant/.test(line)).length;
+      .filter((line) => line.includes(`chat request #${lastChatRequest} message[`));
+    turn2AssistantRows = lines.filter((line) => / assistant: /.test(line)).length;
   }
   const turn2RequestLogged = lastChatRequest !== null;
-  const arrowsGone = (await state(send)).swipeArrows === null;
+  // After the next message the group is cleaned up: the ‹ n/m › arrows are
+  // GONE. The control div itself may legitimately remain on the old reply as
+  // the entry point (the stored row still carries the group), so the check
+  // is on the arrows — the prev/next/counter controls — not the div.
+  const atEnd = await state(send);
+  const arrowsGone =
+    atEnd.swipeArrows === null ||
+    (atEnd.swipeArrows.counter === null &&
+      !atEnd.swipeArrows.hasPrev &&
+      !atEnd.swipeArrows.hasNext);
 
   const passed = arrowsVisible && turn2RequestLogged && arrowsGone && turn2AssistantRows === 1;
   record('swipe-candidates', passed ? 'PASS' : 'FAIL', {
