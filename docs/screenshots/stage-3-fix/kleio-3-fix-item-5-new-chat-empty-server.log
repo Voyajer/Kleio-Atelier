@@ -1,0 +1,10 @@
+[fake-tools] Kleio e2e TOOLS fake server on http://127.0.0.1:9735
+[fake-tools]   base URL for the app:  http://127.0.0.1:9735/v1
+[fake-tools]   scenario: plain
+[fake-tools]   echo text: "hello from the fake model"
+[fake-tools]   routes served: both; 40ms between chunks
+[fake-tools] GET /v1/models
+[fake-tools] GET /v1/models
+[fake-tools] GET /props
+[fake-tools] GET /v1/models
+[fake-tools] GET /props

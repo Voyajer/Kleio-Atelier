@@ -1,0 +1,36 @@
+[fake-tools] Kleio e2e TOOLS fake server on http://127.0.0.1:9749
+[fake-tools]   base URL for the app:  http://127.0.0.1:9749/v1
+[fake-tools]   scenario: title
+[fake-tools]   echo text: "hello from the fake model"
+[fake-tools]   routes served: both; 40ms between chunks
+[fake-tools] GET /v1/models
+[fake-tools] GET /v1/models
+[fake-tools] GET /props
+[fake-tools] GET /v1/models
+[fake-tools] GET /props
+[fake-tools] POST /v1/chat/completions
+[fake-tools] chat request #1 message[0] system: "You are an AI agent working for the user inside Kleio Atelier, a personal assistant program running locally on the user's computer. Your name, voice and role come from your character; follow them. ..."
+[fake-tools] chat request #1 message[1] system: "You are Kleio, the user's main assistant."
+[fake-tools] chat request #1 message[2] user: "what is the airspeed velocity of an unladen swallow"
+[fake-tools] chat request #1: scenario=title freshTurn=true toolResults=0 sawRefusal=false tools=[terminal,file_read,file_edit]
+[fake-tools] tool-call stream finished: sent=10 disconnected=false
+[fake-tools] POST /v1/chat/completions
+[fake-tools] chat request #2 message[0] system: "You are an AI agent working for the user inside Kleio Atelier, a personal assistant program running locally on the user's computer. Your name, voice and role come from your character; follow them. ..."
+[fake-tools] chat request #2 message[1] system: "You are Kleio, the user's main assistant."
+[fake-tools] chat request #2 message[2] user: "what is the airspeed velocity of an unladen swallow"
+[fake-tools] chat request #2 message[3] assistant: "" tool_calls=[call-e2e-echo-1]
+[fake-tools] chat request #2 message[4] tool: "Tool "echo" does not exist. Available tools: terminal, file_read, file_edit."
+[fake-tools] chat request #2: scenario=title freshTurn=false toolResults=1 sawRefusal=false tools=[terminal,file_read,file_edit]
+[fake-tools] POST /v1/chat/completions
+[fake-tools] chat request #3 message[0] system: "You name chats. From the first user message, write a short title: at most 6 words, no quotes, no trailing punctuation. If the message gives nothing nameable, reply with exactly NONE."
+[fake-tools] chat request #3 message[1] user: "what is the airspeed velocity of an unladen swallow"
+[fake-tools] chat request #3: scenario=title freshTurn=true toolResults=0 sawRefusal=false tools=[]
+[fake-tools] chat request #3: title call answered with "Kleio Fake Title"
+[fake-tools] follow-up stream finished: sent=7 disconnected=true
+[fake-tools] title stream finished: sent=5 disconnected=true
+[fake-tools] POST /v1/chat/completions
+[fake-tools] chat request #4 message[0] system: "You name chats. From the first user message, write a short title: at most 6 words, no quotes, no trailing punctuation. If the message gives nothing nameable, reply with exactly NONE."
+[fake-tools] chat request #4 message[1] user: "what is the airspeed velocity of an unladen swallow"
+[fake-tools] chat request #4: scenario=title freshTurn=true toolResults=0 sawRefusal=false tools=[]
+[fake-tools] chat request #4: title call answered with "Kleio Fake Title"
+[fake-tools] title stream finished: sent=5 disconnected=true

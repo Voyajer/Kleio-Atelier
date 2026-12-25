@@ -53,6 +53,25 @@ app (`DISPLAY=:1`, fake model only, temp dirs) now shows: toggle flips to Render
 `aria-pressed=true` — `persistedInWindow: true`, verdict PASS. Evidence screenshots:
 `docs/screenshots/stage-3b-fix/kleio-3b-fix-toggle-{1-before,2-after,3-after-restart}.png`.
 
+**Stage 3 Fix Pass** is COMPLETE as of 2026-12-25 (commits `263e4b4` → `7b97ced`; report
+`docs/STAGE-3-FIX-REPORT.md`): **decision 043 — messages are addressed by their stored database
+row id** (`messages.id`), never by position. Protocol carries an optional `rowId` (stripped before
+the model request), the swipe group loses its positional field, core addressing goes through the
+one primitive `resolveRow()`, and the UI/desktop address every operation by row id with action
+testids ending in it. Two live-identity fixes close the last gap: the assistant `message-completed`
+event carries the stored row id (`4190afb`, via `History.append` returning it) and the user bubble
+learns its row id live (`7b97ced`) — the root cause of the two verify-3b-fix window FAILs
+(swipe-candidates, markdown-toggle-db), both re-run green. The rest of the pass: local_note
+survival e2e (`0feea2e`), branch copies only visible rows with toggle/notes preserved (`c19fa98`),
+context menus in a body portal (`bdb1e7c`), "+ New" visibly-empty draft chat (`178b5cb`),
+replace-a-typed-title with confirmation + search row + `/model` show + stage labels (`25230fe`),
+and the 14-test row-id-addressing e2e (`830c6ea`). The new real-window driver
+`apps/desktop/scripts/verify-3-fix-window.mjs` (raw CDP input only, fake model only, temp dirs)
+passes **8/8** (2026-12-25), including the SQL orphan proof for a delete+edit across a tool turn
+(`beforeOrphans/afterDeleteOrphans/afterOrphans` all `[]`). All three existing window drivers
+re-run green: 3a 6/6, 3b 9/9, 3b-fix 3/3. `pnpm check` green: typecheck + lint + **1847 tests /
+79 files** (verbatim in the report). Screenshots + server logs in `docs/screenshots/stage-3-fix/`.
+
 Parts 3c and 3d of stage 3 are NOT started. Keep this file
 updated after every working step so work can resume after a context condense. Rule reminder: read
 `AGENTS.md`, `docs/DESIGN.md`, the current `docs/STAGE-3.md` part and this file before continuing.
