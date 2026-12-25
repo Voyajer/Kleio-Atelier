@@ -3218,10 +3218,22 @@ describe('ChatStore chat management (stage 3a item 5, decision 034)', () => {
     expect(command?.agentId).toBe('main');
   });
 
-  it('a failed regenerate-title surfaces via state.error (stage 3a item 6)', async () => {
+  it('a failed regenerate-title is a QUIET INLINE NOTICE, not the red banner (fix pass item 7)', async () => {
     const { store } = setup({ failCommands: true });
     await store.regenerateTitle('chat-3');
-    expect(store.getState().error?.message).toBe('the core refused that on purpose');
+    // Fix pass item 7 (decision 035 amendment): the title flow is background
+    // work — a failure lands in `titleNotice` (the muted inline notice with
+    // the stable testid), NEVER in the red `error` banner.
+    expect(store.getState().titleNotice).toBe('the core refused that on purpose');
+    expect(store.getState().error).toBeUndefined();
+  });
+
+  it('dismissTitleNotice clears the quiet notice (fix pass item 7)', async () => {
+    const { store } = setup({ failCommands: true });
+    await store.regenerateTitle('chat-3');
+    expect(store.getState().titleNotice).toBe('the core refused that on purpose');
+    store.dismissTitleNotice();
+    expect(store.getState().titleNotice).toBeUndefined();
   });
 
   it('search sends the search command with the query and the toggles (stage 3a item 7)', async () => {

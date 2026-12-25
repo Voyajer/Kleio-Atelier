@@ -101,6 +101,132 @@ body {
   cursor: pointer;
 }
 
+/*
+ * Fix pass item 8: the chats-panel search box. The defect was that the search
+ * input, its button and the two labelled checkboxes were misaligned — nothing
+ * laid them out, so they flowed as inline boxes in an unpredictable order and
+ * could stick out of the 240 px panel. The markup now states the arrangement
+ * (`.chats-search-row` = input + button on ONE row; `.chats-search-toggles` =
+ * the two labelled checkboxes BELOW it), and these rules make it real:
+ *
+ *  - `.chats-search` is a column: the row first, the toggles below, no wrap;
+ *  - `.chats-search-row` is a flex row: the input takes the remaining width
+ *    (`flex: 1` + `min-width: 0` so it shrinks instead of forcing the row
+ *    wider) and the button stays its natural size (`flex-shrink: 0`);
+ *  - `.chats-search-toggles` is a flex row of the two labels, each on one line;
+ *  - NOTHING overflows: the panel is `overflow: hidden`, the input clips its
+ *    own text (`overflow: hidden` on the search input is the browser default
+ *    for `type="search"`; `min-width: 0` keeps the row inside the panel), and
+ *    the toggle labels wrap their text instead of pushing the row wider.
+ */
+.chats-search {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  min-width: 0;
+  overflow: hidden;
+}
+
+.chats-search-row {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.chats-search-row .chats-search-input {
+  flex: 1;
+  min-width: 0;
+  font: inherit;
+  font-size: 13px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--text);
+  padding: 4px 8px;
+}
+
+.chats-search-row .chats-search-button {
+  flex-shrink: 0;
+  font-size: 12px;
+  padding: 4px 10px;
+}
+
+.chats-search-toggles {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  min-width: 0;
+}
+
+.chats-search-toggles .chats-search-toggle {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--muted);
+  cursor: pointer;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.chats-search-results {
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border);
+  /* NO max-height and NO scroller here: the results box must not become a
+     second chat scroller (chat-layout.test.ts pins `.reasoning-text` as the
+     only chat box with a max-height — two competing scrollers would each
+     claim a slice of the bubble). The list grows; the panel's column lays it
+     out and the hit rows clip their own text, so nothing overflows the panel. */
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.chats-search-empty {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.chats-search-hit {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  text-align: left;
+  border: none;
+  background: transparent;
+  color: inherit;
+  padding: 4px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+  font: inherit;
+  min-width: 0;
+}
+
+.chats-search-hit:hover {
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+}
+
+.chats-search-hit-title {
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.chats-search-hit-snippet {
+  font-size: 12px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
 .chats-list {
   flex: 1;
   min-height: 0;
@@ -1673,4 +1799,60 @@ button.danger {
   border: 1px solid var(--border, #444);
   border-radius: 6px;
   font-size: 12px;
+}
+
+/*
+ * Stage 3b fix pass (item 7, decision 035 amendment): the typed-title
+ * replacement confirmation in the chats panel, and the quiet inline notice
+ * for a failed title regeneration. The confirmation is the panel's inline
+ * alertdialog (the view's `slash-confirm` pattern); the notice is MUTED, not
+ * red — title work is background work and never blocks the chat.
+ */
+.regen-title-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 2px 8px 4px;
+  padding: 6px 8px;
+  border: 1px solid var(--border, #444);
+  border-radius: 6px;
+  font-size: 12px;
+}
+
+/* The two answer buttons inside the confirmation. The class keeps the
+   specificity above the panel's generic `button` rules (the same reason the
+   error-banner dismiss button carries its own class). */
+.regen-title-confirm .regen-title-confirm-button {
+  padding: 2px 8px;
+  border: 1px solid var(--border, #444);
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.title-failure-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 16px;
+  padding: 4px 8px;
+  border: 1px solid var(--border, #444);
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--muted);
+  background: transparent;
+}
+
+.title-failure-notice .title-failure-notice-dismiss-button {
+  background: none;
+  border: none;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0 2px;
 }

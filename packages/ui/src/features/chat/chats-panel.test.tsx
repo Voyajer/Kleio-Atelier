@@ -74,6 +74,7 @@ function renderPanel(
     swipeGroups: [],
     markdownToggles: {},
     draftChatId: undefined,
+    titleNotice: undefined,
   };
   const view = render(
     <ChatsPanel
@@ -251,6 +252,48 @@ describe('ChatsPanel (stage 3a item 5, decision 034)', () => {
     fireEvent.click(screen.getByLabelText('Actions for Alpha'));
     fireEvent.click(screen.getByRole('menuitem', { name: 'Regenerate title' }));
     expect(onRegenerateTitle).toHaveBeenCalledWith('chat-1');
+  });
+
+  // Fix pass item 7 (decision 035 amendment): the explicit command may now
+  // REPLACE a typed title — but only after "Replace your typed title?".
+  it('fix pass item 7: regenerating a TYPED title asks "Replace your typed title?" first', () => {
+    const onRegenerateTitle = vi.fn();
+    renderPanel([chatInfo({ id: 'chat-1', title: 'Typed', titleSource: 'user' })], {
+      onRegenerateTitle,
+    });
+    fireEvent.click(screen.getByLabelText('Actions for Typed'));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Regenerate title' }));
+    // The command is NOT sent until the user confirms.
+    expect(onRegenerateTitle).not.toHaveBeenCalled();
+    const dialog = screen.getByTestId('regen-title-confirm');
+    expect(dialog.textContent).toContain('Replace your typed title?');
+    fireEvent.click(screen.getByTestId('regen-title-confirm-yes'));
+    expect(onRegenerateTitle).toHaveBeenCalledWith('chat-1');
+    // The dialog is gone once answered.
+    expect(screen.queryByTestId('regen-title-confirm')).toBeNull();
+  });
+
+  it('fix pass item 7: "Keep mine" cancels the typed-title replacement', () => {
+    const onRegenerateTitle = vi.fn();
+    renderPanel([chatInfo({ id: 'chat-1', title: 'Typed', titleSource: 'user' })], {
+      onRegenerateTitle,
+    });
+    fireEvent.click(screen.getByLabelText('Actions for Typed'));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Regenerate title' }));
+    fireEvent.click(screen.getByTestId('regen-title-confirm-no'));
+    expect(onRegenerateTitle).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('regen-title-confirm')).toBeNull();
+  });
+
+  it('fix pass item 7: an AUTO title regenerates without a confirmation', () => {
+    const onRegenerateTitle = vi.fn();
+    renderPanel([chatInfo({ id: 'chat-1', title: 'Alpha', titleSource: 'auto' })], {
+      onRegenerateTitle,
+    });
+    fireEvent.click(screen.getByLabelText('Actions for Alpha'));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Regenerate title' }));
+    expect(onRegenerateTitle).toHaveBeenCalledWith('chat-1');
+    expect(screen.queryByTestId('regen-title-confirm')).toBeNull();
   });
 
   it('a pinned chat offers Unpin', () => {
@@ -439,5 +482,27 @@ describe('ChatsPanel search (stage 3a item 7, decision 036)', () => {
   it('no search box without an onSearch handler (the panel stays a list)', () => {
     renderPanel([chatInfo()]);
     expect(screen.queryByLabelText('Search chats and messages')).toBeNull();
+  });
+
+  it('fix pass item 8: the search box is ONE row (input + button) with the checkboxes below', () => {
+    renderPanel([], { onSearch: vi.fn() });
+    // The markup states the arrangement: one `.chats-search-row` holding the
+    // input and its button, and a FOLLOWING `.chats-search-toggles` row
+    // holding the two labelled checkboxes.
+    const row = document.querySelector('.chats-search-row');
+    const toggles = document.querySelector('.chats-search-toggles');
+    expect(row).not.toBeNull();
+    expect(toggles).not.toBeNull();
+    // The input and the button are BOTH in the row — one row, not two.
+    expect(row?.querySelector('.chats-search-input')).not.toBeNull();
+    expect(row?.querySelector('.chats-search-button')).not.toBeNull();
+    // The checkboxes are in the toggles row, NOT in the input row.
+    expect(toggles?.querySelectorAll('input[type="checkbox"]')).toHaveLength(2);
+    expect(row?.querySelector('input[type="checkbox"]')).toBeNull();
+    // And the toggles row comes AFTER the input row in the document — the
+    // checkboxes sit below the input, not beside it.
+    const search = document.querySelector('.chats-search');
+    expect(search?.children[0]).toBe(row);
+    expect(search?.children[1]).toBe(toggles);
   });
 });

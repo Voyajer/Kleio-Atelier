@@ -3292,6 +3292,66 @@ describe('slash commands handled by the core (stage 3b item 9)', () => {
     expect(text).toContain('stage 4');
   });
 
+  it('fix pass item 8: /tasks and /timers say stage 4, never 3e', async () => {
+    const { service, events } = trackingSetup();
+    for (const command of ['/tasks', '/timers']) {
+      const result = await service.handle({ ...base, type: 'send-message', text: command });
+      expect(result.ok).toBe(true);
+      const text = JSON.stringify(events.filter((e) => e.type === 'message-completed'));
+      expect(text).toContain('stage 4');
+      expect(text).not.toContain('3e');
+    }
+  });
+
+  it('fix pass item 8: /model with no name shows the CURRENT model', async () => {
+    // The default config's model is empty, so before any save the honest
+    // answer is "no model chosen yet" — never a usage hint.
+    const { service, events } = trackingSetup();
+    const result = await service.handle({ ...base, type: 'send-message', text: '/model' });
+    expect(result.ok).toBe(true);
+    const text = JSON.stringify(events.filter((e) => e.type === 'message-completed'));
+    expect(text).toContain('No model chosen yet');
+    expect(text).not.toContain('Usage: /model');
+  });
+
+  it('fix pass item 8: /model with no name names the current provider and model', async () => {
+    const { service, events } = trackingSetup();
+    await service.handle({
+      ...base,
+      type: 'set-connection',
+      config: {
+        provider: {
+          id: 'p',
+          name: 'My Provider',
+          type: 'openai-compatible',
+          baseUrl: 'http://x/v1',
+        },
+        model: 'llama-3-8b',
+      },
+    });
+    const result = await service.handle({ ...base, type: 'send-message', text: '/model' });
+    expect(result.ok).toBe(true);
+    const text = JSON.stringify(events.filter((e) => e.type === 'message-completed'));
+    // The actual model string AND the provider name appear in the reply.
+    expect(text).toContain('llama-3-8b');
+    expect(text).toContain('My Provider');
+    expect(text).not.toContain('Usage: /model');
+  });
+
+  it('fix pass item 8: /model <name> still switches the model', async () => {
+    const { service, events } = trackingSetup();
+    const result = await service.handle({
+      ...base,
+      type: 'send-message',
+      text: '/model other-model',
+    });
+    expect(result.ok).toBe(true);
+    const config = asConfig(await service.handle({ ...base, type: 'get-connection' }));
+    expect(config?.model).toBe('other-model');
+    const text = JSON.stringify(events.filter((e) => e.type === 'message-completed'));
+    expect(text).toContain('Model switched to other-model');
+  });
+
   it('an unknown /command is NOT sent — it asks for confirmation', async () => {
     const { service, client } = trackingSetup();
     const result = await service.handle({

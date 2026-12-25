@@ -98,6 +98,20 @@ function selectorsWith(property: string): string[] {
  */
 const CHAT_SELECTORS = [
   '.chat-view',
+  // Fix pass item 8: the chats panel's search box — the input and button on
+  // ONE row (`.chats-search-row`), the two labelled checkboxes BELOW it
+  // (`.chats-search-toggles`), and nothing overflowing the panel.
+  '.chats-search',
+  '.chats-search-row',
+  '.chats-search-toggles',
+  '.chats-search-row .chats-search-input',
+  '.chats-search-row .chats-search-button',
+  '.chats-search-toggles .chats-search-toggle',
+  '.chats-search-results',
+  '.chats-search-empty',
+  '.chats-search-hit',
+  '.chats-search-hit-title',
+  '.chats-search-hit-snippet',
   '.chat-header',
   '.messages',
   '.empty',
@@ -270,5 +284,59 @@ describe('chat wrapping and scrolling (item 5)', () => {
     // signature of a hit-target bug, so it is asserted absent for the whole
     // file rather than only for the chat.
     expect(stylesheet).not.toMatch(/pointer-events:\s*none/);
+  });
+
+  /**
+   * Fix pass item 8: the chats panel's search box was misaligned — the input,
+   * the button and the two labelled checkboxes were laid out by nothing at all,
+   * so they flowed as inline boxes in an unpredictable order and could stick
+   * out of the 240 px panel. The markup now states the arrangement (one row
+   * for input + button, a following row for the two labelled checkboxes) and
+   * the stylesheet makes it real. jsdom computes no geometry, so what is
+   * asserted here is the same thing `chat-layout.test.ts` always asserts: the
+   * DECLARATIONS the arrangement depends on, on the selectors the component
+   * actually renders — so a regression in the CSS fails here even though
+   * nothing in the DOM changed.
+   */
+  it('lays the search box out as one input+button row with the checkboxes below, no overflow', () => {
+    // The container is a column: the row first, the toggles below.
+    expect(has('.chats-search', 'display: flex')).toBe(true);
+    expect(has('.chats-search', 'flex-direction: column')).toBe(true);
+    // Nothing may stick out of the panel: the box clips its own overflow.
+    expect(has('.chats-search', 'overflow: hidden')).toBe(true);
+    expect(has('.chats-search', 'min-width: 0')).toBe(true);
+
+    // The ROW: input and button on ONE line.
+    expect(has('.chats-search-row', 'display: flex')).toBe(true);
+    expect(has('.chats-search-row', 'flex-direction: row')).toBe(true);
+    expect(has('.chats-search-row', 'align-items: center')).toBe(true);
+    // The input takes the remaining width and can shrink; the button keeps its
+    // natural size (it must stay hittable — the item-4 failure mode).
+    expect(has('.chats-search-row .chats-search-input', 'flex: 1')).toBe(true);
+    expect(has('.chats-search-row .chats-search-input', 'min-width: 0')).toBe(true);
+    expect(has('.chats-search-row .chats-search-button', 'flex-shrink: 0')).toBe(true);
+
+    // The TOGGLES row: the two labelled checkboxes BELOW the input row, each
+    // on one line, wrapping only when the panel is genuinely too narrow.
+    expect(has('.chats-search-toggles', 'display: flex')).toBe(true);
+    expect(has('.chats-search-toggles', 'flex-direction: row')).toBe(true);
+    expect(has('.chats-search-toggles', 'flex-wrap: wrap')).toBe(true);
+    expect(has('.chats-search-toggles .chats-search-toggle', 'white-space: nowrap')).toBe(true);
+    // Each label is a flex row so its checkbox and text sit on one line.
+    expect(has('.chats-search-toggles .chats-search-toggle', 'display: flex')).toBe(true);
+    expect(has('.chats-search-toggles .chats-search-toggle', 'align-items: center')).toBe(true);
+  });
+
+  it('keeps the search results inside the panel', () => {
+    // The results box must NOT become a second chat scroller: the layout
+    // contract above pins `.reasoning-text` as the only chat box with a
+    // max-height, and the results list grows instead (the panel's column
+    // lays it out). Every hit clips its title to one line with an ellipsis
+    // and wraps its snippet, so nothing widens the panel.
+    expect(has('.chats-search-results', 'max-height')).toBe(false);
+    expect(has('.chats-search-results', 'display: flex')).toBe(true);
+    expect(has('.chats-search-hit-title', 'overflow: hidden')).toBe(true);
+    expect(has('.chats-search-hit-title', 'text-overflow: ellipsis')).toBe(true);
+    expect(has('.chats-search-hit-snippet', 'overflow-wrap: anywhere')).toBe(true);
   });
 });

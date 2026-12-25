@@ -1601,7 +1601,7 @@ describe('db-backed state: the title flow (stage 3a item 6, decision 035)', () =
     db.close();
   });
 
-  it('regenerate-title yields a NEW title; a typed title refuses', async () => {
+  it('regenerate-title yields a NEW title; a TYPED title is REPLACED (fix pass item 7)', async () => {
     const { db } = openDb();
     const client = createFakeModel({
       steps: [{ textChunks: ['reply'] }],
@@ -1621,13 +1621,81 @@ describe('db-backed state: the title flow (stage 3a item 6, decision 035)', () =
     if (!regenerated.ok || !('title' in regenerated)) throw new Error('unreachable');
     expect(regenerated.title).toBe('Second title');
     expect(chatRow(db, 'chat-1')?.title).toBe('Second title');
-    // A typed title refuses: it is never overwritten.
+    // Fix pass item 7 (decision 035 amendment): the explicit command no longer
+    // refuses a typed title — it replaces it. The new title lands as 'auto'
+    // (machine-generated), so the automatic flow may still write over it.
     await h.service.handle({ ...base, type: 'rename-chat', chatId: 'chat-1', title: 'Typed' });
-    const refused = await h.service.handle({ ...base, type: 'regenerate-title', chatId: 'chat-1' });
-    expect(refused.ok).toBe(false);
-    if (refused.ok) throw new Error('unreachable');
-    expect(refused.message).toContain('typed title');
-    expect(chatRow(db, 'chat-1')?.title).toBe('Typed');
+    expect(chatRow(db, 'chat-1')?.titleSource).toBe('user');
+    const replaced = await h.service.handle({
+      ...base,
+      type: 'regenerate-title',
+      chatId: 'chat-1',
+    });
+    expect(replaced.ok).toBe(true);
+    if (!replaced.ok || !('title' in replaced)) throw new Error('unreachable');
+    expect(replaced.title).toBe('Second title');
+    const row = chatRow(db, 'chat-1');
+    expect(row?.title).toBe('Second title');
+    expect(row?.titleSource).toBe('auto');
+    db.close();
+  });
+
+  it('fix pass item 7: after an explicit replace, NONE x3 still lands the 40-char fallback', async () => {
+    const { db } = openDb();
+    const client = createFakeModel({
+      steps: [{ textChunks: ['reply'] }],
+      utilitySteps: [{ textChunks: ['NONE'] }],
+    });
+    const h = harness({ client, db });
+    await connect(h);
+    // A chat whose automatic flow has not named it yet, carrying a typed title.
+    // The FIRST turn's title call is NONE (try 1); the row stays empty.
+    await turn(h, 'chat-1', 'please help me with a very long first message');
+    await awaitTitleStays(h, 'chat-1', '');
+    await h.service.handle({ ...base, type: 'rename-chat', chatId: 'chat-1', title: 'Typed' });
+    // The explicit command replaces the typed title and re-stamps 'auto'...
+    const replaced = await h.service.handle({
+      ...base,
+      type: 'regenerate-title',
+      chatId: 'chat-1',
+    });
+    expect(replaced.ok).toBe(true);
+    expect(chatRow(db, 'chat-1')?.title).toBe('');
+    expect(chatRow(db, 'chat-1')?.titleSource).toBe('auto');
+    // ...so the automatic flow's three-try NONE path can still land the
+    // fallback (the same 40-char cap + ellipsis as any auto title): the
+    // regenerate consumed a fresh budget, and the two turns below bring the
+    // total to three tries, which settles the flow with the fallback.
+    await turn(h, 'chat-1', 'and again');
+    await awaitTitleStays(h, 'chat-1', '');
+    await turn(h, 'chat-1', 'third time');
+    const row = await awaitTitle(h, 'chat-1', 'please help me with a very long first me…');
+    expect(row.titleSource).toBe('auto');
+    db.close();
+  });
+
+  it('fix pass item 7: the AUTOMATIC flow never overwrites a typed title, NONE x3 or real answer', async () => {
+    const { db } = openDb();
+    const client = createFakeModel({
+      steps: [{ textChunks: ['reply'] }],
+      utilitySteps: [{ textChunks: ['NONE'] }],
+    });
+    const h = harness({ client, db });
+    await connect(h);
+    await turn(h, 'chat-1', 'please help me with a very long first message');
+    await awaitTitleStays(h, 'chat-1', '');
+    // The user types a title before the flow ever settles.
+    await h.service.handle({ ...base, type: 'rename-chat', chatId: 'chat-1', title: 'Typed' });
+    // Three more turns, every title call NONE: the flow's try count settles
+    // and would store the 40-char fallback — but the typed title is never
+    // overwritten by the AUTOMATIC flow.
+    await turn(h, 'chat-1', 'and again');
+    await awaitTitleStays(h, 'chat-1', 'Typed');
+    await turn(h, 'chat-1', 'third time');
+    await awaitTitleStays(h, 'chat-1', 'Typed');
+    const row = chatRow(db, 'chat-1');
+    expect(row?.title).toBe('Typed');
+    expect(row?.titleSource).toBe('user');
     db.close();
   });
 

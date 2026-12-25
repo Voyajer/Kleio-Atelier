@@ -58,6 +58,8 @@ function renderChat(
     onSwipeSwitch?: (groupId: string, targetId: string) => void;
     /** Stage 3b fix pass (item 3): the per-message markdown/raw toggle. */
     onSetMarkdownToggle?: (rowId: string, showRaw: boolean) => void;
+    /** Stage 3b fix pass (item 7): dismiss the quiet title-failure notice. */
+    onDismissTitleNotice?: () => void;
   } = {},
 ) {
   const onSend = handlers.onSend ?? (() => undefined);
@@ -91,6 +93,7 @@ function renderChat(
       onSwipeRegenerate={handlers.onSwipeRegenerate}
       onSwipeSwitch={handlers.onSwipeSwitch}
       onSetMarkdownToggle={handlers.onSetMarkdownToggle}
+      onDismissTitleNotice={handlers.onDismissTitleNotice}
     />,
   );
   const unsubscribe = store.subscribe((state) =>
@@ -116,6 +119,7 @@ function renderChat(
         onSwipeRegenerate={handlers.onSwipeRegenerate}
         onSwipeSwitch={handlers.onSwipeSwitch}
         onSetMarkdownToggle={handlers.onSetMarkdownToggle}
+        onDismissTitleNotice={handlers.onDismissTitleNotice}
       />,
     ),
   );
@@ -3079,6 +3083,82 @@ describe('ChatView swipe arrows (stage 3b fix pass, decision 042)', () => {
     fireEvent.click(regenerateButton);
     const dialog = screen.getByTestId('confirm-regenerate');
     expect(dialog.textContent).toContain('does NOT undo');
+    unsubscribe();
+  });
+});
+
+// Fix pass item 7 (decision 035 amendment): a failed title regeneration is a
+// QUIET INLINE NOTICE — muted, non-blocking, dismissible — never the red
+// error banner.
+describe('ChatView title failure notice (stage 3b fix pass item 7, decision 035 amendment)', () => {
+  afterEach(cleanup);
+
+  /** A store whose regenerate-title answers with a failure carrying `message`. */
+  function storeWithFailingRegenerate(message: string) {
+    const connection = {
+      ready: true,
+      send: async (command: Command): Promise<CommandResult> => {
+        if (command.type === 'get-state') {
+          return {
+            ok: true,
+            history: [],
+            running: false,
+            config: {
+              provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://x/v1' },
+              model: 'fake-model',
+            },
+            state: { reachable: true, models: ['fake-model'] },
+          };
+        }
+        if (command.type === 'regenerate-title') {
+          return { ok: false, code: 'bad-request', message };
+        }
+        return { ok: true };
+      },
+      onEvent: (): (() => void) => () => undefined,
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, { agentId: 'main', chatId: 'chat-1' });
+    store.attach();
+    return store;
+  }
+
+  it('renders the quiet notice with the stable testid and NO red error banner', async () => {
+    const store = storeWithFailingRegenerate('No chat with id chat-1 (it was never written)');
+    await store.load();
+    const { unsubscribe } = renderChat(store);
+
+    await store.regenerateTitle('chat-1');
+
+    const notice = screen.getByTestId('title-failure-notice');
+    expect(notice.getAttribute('role')).toBe('status');
+    expect(notice.textContent).toContain('No chat with id chat-1');
+    // The red banner stays away: title work is background work (035(c)).
+    expect(document.querySelector('.error-banner')).toBeNull();
+    expect(store.getState().error).toBeUndefined();
+    unsubscribe();
+  });
+
+  it('the notice is dismissible through the shell callback', async () => {
+    const onDismissTitleNotice = vi.fn();
+    const store = storeWithFailingRegenerate('the core refused that on purpose');
+    await store.load();
+    const { unsubscribe } = renderChat(store, { onDismissTitleNotice });
+
+    await store.regenerateTitle('chat-1');
+
+    fireEvent.click(screen.getByTestId('title-failure-notice-dismiss'));
+    expect(onDismissTitleNotice).toHaveBeenCalledTimes(1);
+    unsubscribe();
+  });
+
+  it('renders NO notice when no regeneration has failed', async () => {
+    const store = storeWithFailingRegenerate('unreachable');
+    await store.load();
+    const { unsubscribe } = renderChat(store);
+
+    expect(screen.queryByTestId('title-failure-notice')).toBeNull();
     unsubscribe();
   });
 });

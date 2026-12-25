@@ -102,6 +102,14 @@ export function ChatsPanel({
   const [renamingId, setRenamingId] = useState<string | undefined>(undefined);
   const [renameDraft, setRenameDraft] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | undefined>(undefined);
+  /**
+   * Stage 3b fix pass (item 7, decision 035 amendment): the chat whose typed
+   * title is awaiting the "Replace your typed title?" confirmation. The
+   * explicit regenerate command may REPLACE a typed title — but only after
+   * the user says so (decision 041's confirmation pattern, as the panel's
+   * two-step delete-confirm and the view's inline alertdialogs).
+   */
+  const [confirmRegenTitleId, setConfirmRegenTitleId] = useState<string | undefined>(undefined);
   // Stage 3a item 7: the search box state. The draft is local; the RESULTS
   // come from the core (`state.searchResults`) — the panel never filters.
   const [searchDraft, setSearchDraft] = useState('');
@@ -182,6 +190,32 @@ export function ChatsPanel({
     const ownsMenu = menuFor === chat.id;
     return (
       <div key={chat.id} className="chats-tree-node" data-chat-id={chat.id}>
+        {/* Fix pass item 7: the typed-title replacement confirmation, inline
+            under the row (the view's `slash-confirm` alertdialog pattern). */}
+        {confirmRegenTitleId === chat.id && (
+          <div className="regen-title-confirm" role="alertdialog" data-testid="regen-title-confirm">
+            <span>Replace your typed title?</span>
+            <button
+              type="button"
+              className="regen-title-confirm-button"
+              data-testid="regen-title-confirm-yes"
+              onClick={() => {
+                setConfirmRegenTitleId(undefined);
+                onRegenerateTitle?.(chat.id);
+              }}
+            >
+              Replace
+            </button>
+            <button
+              type="button"
+              className="regen-title-confirm-button"
+              data-testid="regen-title-confirm-no"
+              onClick={() => setConfirmRegenTitleId(undefined)}
+            >
+              Keep mine
+            </button>
+          </div>
+        )}
         <button
           type="button"
           className={`chat-row${isActive ? ' chat-row-active' : ''}`}
@@ -275,7 +309,14 @@ export function ChatsPanel({
                 role="menuitem"
                 onClick={(event) => {
                   event.stopPropagation();
-                  onRegenerateTitle(chat.id);
+                  // Fix pass item 7: a typed title is REPLACED only after the
+                  // user confirms ("Replace your typed title?"); an auto title
+                  // regenerates straight away (the old behaviour).
+                  if (chat.titleSource === 'user') {
+                    setConfirmRegenTitleId(chat.id);
+                  } else {
+                    onRegenerateTitle(chat.id);
+                  }
                   setMenuFor(undefined);
                 }}
               >
@@ -398,41 +439,55 @@ export function ChatsPanel({
       </header>
       {onSearch !== undefined && (
         <div className="chats-search">
-          <input
-            type="search"
-            className="chats-search-input"
-            aria-label="Search chats and messages"
-            placeholder="Search…"
-            value={searchDraft}
-            onChange={(event) => setSearchDraft(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === 'Enter') runSearch();
-            }}
-          />
-          <button
-            type="button"
-            className="chats-search-button"
-            aria-label="Search"
-            onClick={runSearch}
-          >
-            Search
-          </button>
-          <label className="chats-search-toggle">
+          {/*
+           * Fix pass item 8: the search box, button and two checkboxes were
+           * misaligned — the input and button sat on one row with the labelled
+           * checkboxes below, and nothing kept them inside the panel. The
+           * markup now states the arrangement explicitly: ONE row
+           * (`.chats-search-row`) holding the input and its button, and a
+           * FOLLOWING row (`.chats-search-toggles`) holding the two labelled
+           * checkboxes. The stylesheet lays both rows out (input and button on
+           * one line, checkboxes below, nothing clipped or sticking out).
+           */}
+          <div className="chats-search-row">
             <input
-              type="checkbox"
-              checked={includeToolOutput}
-              onChange={(event) => setIncludeToolOutput(event.target.checked)}
+              type="search"
+              className="chats-search-input"
+              aria-label="Search chats and messages"
+              placeholder="Search…"
+              value={searchDraft}
+              onChange={(event) => setSearchDraft(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') runSearch();
+              }}
             />
-            Tool output
-          </label>
-          <label className="chats-search-toggle">
-            <input
-              type="checkbox"
-              checked={includeArchived}
-              onChange={(event) => setIncludeArchived(event.target.checked)}
-            />
-            Archived & trash
-          </label>
+            <button
+              type="button"
+              className="chats-search-button"
+              aria-label="Search"
+              onClick={runSearch}
+            >
+              Search
+            </button>
+          </div>
+          <div className="chats-search-toggles">
+            <label className="chats-search-toggle">
+              <input
+                type="checkbox"
+                checked={includeToolOutput}
+                onChange={(event) => setIncludeToolOutput(event.target.checked)}
+              />
+              Tool output
+            </label>
+            <label className="chats-search-toggle">
+              <input
+                type="checkbox"
+                checked={includeArchived}
+                onChange={(event) => setIncludeArchived(event.target.checked)}
+              />
+              Archived & trash
+            </label>
+          </div>
         </div>
       )}
       {onSearch !== undefined && searched && (

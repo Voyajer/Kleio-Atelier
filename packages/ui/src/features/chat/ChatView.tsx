@@ -82,6 +82,12 @@ export interface ChatViewProps {
    */
   onSetMarkdownToggle?: (rowId: string, showRaw: boolean) => void;
   /**
+   * Stage 3b fix pass (item 7, decision 035 amendment): dismiss the quiet
+   * title-failure notice. The notice itself lives in `state.titleNotice`;
+   * this only clears it (the store's `dismissTitleNotice`).
+   */
+  onDismissTitleNotice?: () => void;
+  /**
    * Stage 3b fix pass (item 5): the id of the DRAFT chat the view is showing,
    * when it is one (a chat "+ New" created that has stored nothing yet). The
    * view renders a visible empty-state affordance for it and focuses the
@@ -669,6 +675,7 @@ export function ChatView({
   onSwipeRegenerate,
   onSwipeSwitch,
   onSetMarkdownToggle,
+  onDismissTitleNotice,
 }: ChatViewProps): React.ReactNode {
   const [draft, setDraft] = useState('');
   // Stage 3b fix pass (item 5): the composer element, so "+ New" can put the
@@ -876,6 +883,26 @@ export function ChatView({
           </button>
         )}
       </header>
+
+      {/* Fix pass item 7 (decision 035 amendment): a failed title
+          regeneration is a QUIET INLINE NOTICE — muted, non-blocking,
+          dismissible, with a stable testid. Never the red error banner: the
+          title flow is background work and the log stays loud through the
+          core's onLog. */}
+      {state.titleNotice !== undefined && (
+        <div className="title-failure-notice" data-testid="title-failure-notice" role="status">
+          <span>{state.titleNotice}</span>
+          <button
+            type="button"
+            className="title-failure-notice-dismiss-button"
+            data-testid="title-failure-notice-dismiss"
+            aria-label="Dismiss title notice"
+            onClick={onDismissTitleNotice}
+          >
+            ×
+          </button>
+        </div>
+      )}
 
       {state.error && <ErrorBanner error={state.error} onDismiss={() => undefined} />}
 

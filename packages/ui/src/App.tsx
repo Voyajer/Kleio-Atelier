@@ -255,6 +255,7 @@ export function App({ store, doctor, konsoleImport, exportChat }: AppProps): Rea
           onSwipeRegenerate={(rowId) => void store.swipeRegenerate(rowId)}
           onSwipeSwitch={(groupId, targetId) => void store.swipeSwitch(groupId, targetId)}
           onSetMarkdownToggle={(rowId, showRaw) => void store.setMarkdownToggle(rowId, showRaw)}
+          onDismissTitleNotice={() => store.dismissTitleNotice()}
           onRetry={() => void store.retry()}
           onStop={() => void store.stop()}
           onOpenSettings={() => setSettingsOpen(true)}

@@ -26,6 +26,13 @@ export type SlashCommandResult =
   | { kind: 'set-title'; title: string }
   | { kind: 'set-model'; model: string }
   | { kind: 'show-context' }
+  /**
+   * Fix pass item 8: `/model` with NO name shows the CURRENT model. The
+   * agent-service resolves the live config (provider name + model) and stores
+   * the report as the reply; the handler cannot see the config, so it only
+   * signals the request.
+   */
+  | { kind: 'show-model' }
   | { kind: 'not-available'; name: string; stage: string };
 
 export interface SlashCommand {
@@ -92,10 +99,11 @@ export const slashCommands: SlashCommand[] = [
     handler: (args: string) => {
       const modelName = args.trim();
       if (modelName.length === 0) {
-        return {
-          kind: 'reply',
-          text: 'Usage: /model <model-name> (or /model with no args to show current)',
-        };
+        // Fix pass item 8: `/model` with no name SHOWS the current model
+        // (provider + model), not a usage hint. The agent-service resolves the
+        // current config and fills in the text; the handler only signals that
+        // the reply is the current-model report.
+        return { kind: 'show-model' };
       }
       return { kind: 'set-model', model: modelName };
     },
@@ -143,13 +151,17 @@ export const slashCommands: SlashCommand[] = [
   {
     name: 'tasks',
     description: 'Show or manage tasks',
-    stage: '3e',
+    // Fix pass item 8: tasks is a stage 4 feature (DESIGN.md addendum "Tasks"
+    // is its own section; PROGRESS.md places it in stage 4), not 3e.
+    stage: '4',
     implemented: false,
   },
   {
     name: 'timers',
     description: 'Show or manage timers',
-    stage: '3e',
+    // Fix pass item 8: timers is a stage 4 feature (DESIGN.md addendum
+    // "Timers" is its own section), not 3e.
+    stage: '4',
     implemented: false,
   },
 ];

@@ -842,7 +842,12 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
    * turn) and the `regenerate-title` command. Both go through here so the
    * rules live in exactly one place:
    * - a TYPED title is never touched (the row's `title_source = 'user'`
-   *   guard; the command refuses outright);
+   *   guard below and on `setAutoTitle`). The AUTOMATIC flow never fights a
+   *   typed title — that invariant stands (decision 035 amendment, fix pass
+   *   item 7); only the explicit `regenerate-title` command may replace one,
+   *   and it does so by clearing the row and re-stamping it 'auto' BEFORE
+   *   this flow runs, so the guard here is exactly the automatic flow's
+   *   never-overwrite guarantee;
    * - the call goes through the utility model when one is set, else the
    *   chat's own model (the fallback the UI notices about);
    * - the call has its own short timeout and NEVER blocks the turn;
@@ -928,12 +933,22 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
   };
 
   /**
-   * Stage 3a item 6: the `regenerate-title` command handler. Refuses a typed
-   * title (it is never overwritten, so "regenerate" cannot mean "replace"
-   * there); otherwise clears the stored title, resets the try count and runs
-   * the flow once. The flow writes the new title as an AUTO title, so a later
-   * NONE x3 still lands the fallback — the user asked for a fresh title, not
-   * for none.
+   * Stage 3a item 6: the `regenerate-title` command handler.
+   *
+   * Fix pass item 7 (decision 035 amendment): a TYPED title no longer refuses
+   * the command — the explicit command is the user asking for a fresh title,
+   * so it REPLACES the typed one. The UI asks "Replace your typed title?"
+   * before sending the command (decision 041's confirmation pattern); by the
+   * time it arrives here, the answer is yes.
+   *
+   * The replacement writes the cleared row back as `title_source = 'auto'`:
+   * the regenerated title is MACHINE-generated, and stamping 'auto' keeps the
+   * automatic flow's invariant honest — the next automatic title pass can
+   * write over it (it is no longer user-typed) while a later user rename can
+   * still take it back to 'user' and win forever. It also lets a NONE x3
+   * after an explicit regenerate land the 40-character fallback like any
+   * other auto title, instead of dead-ending on a 'user' stamp over an empty
+   * string.
    */
   const handleRegenerateTitle = async (command: RegenerateTitleCommand): Promise<CommandResult> => {
     if (chatStore === undefined) return noDatabaseResult();
@@ -945,19 +960,20 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         message: `No chat with id ${command.chatId} (it was never written)`,
       };
     }
-    if (info.titleSource === 'user') {
-      return {
-        ok: false,
-        code: 'bad-request',
-        message: 'This chat has a typed title; it is never overwritten',
-      };
-    }
     const chat = chatState(command.chatId);
-    // A fresh budget AND a cleared title: the old title is what is being
-    // replaced, and the flow's "settled" gate reads the row, not memory.
+    // A fresh budget AND a cleared title: the old title (typed or auto) is
+    // what is being replaced, and the flow's "settled" gate reads the row,
+    // not memory.
     chat.titleState = initialTitleState();
-    if (info.title.trim().length > 0) {
-      options.database?.prepare(`UPDATE chats SET title = '' WHERE id = ?`).run(command.chatId);
+    if (options.database !== undefined && info.title.trim().length > 0) {
+      options.database.prepare(`UPDATE chats SET title = '' WHERE id = ?`).run(command.chatId);
+    }
+    if (info.titleSource === 'user' && options.database !== undefined) {
+      // The typed title is gone; the row goes back to the machine's side so
+      // the flow's setAutoTitle guard can write the new title (see above).
+      options.database
+        .prepare(`UPDATE chats SET title_source = 'auto' WHERE id = ?`)
+        .run(command.chatId);
     }
     await runTitleFlow(command.chatId);
     const after = chatStore.get(command.chatId);
@@ -1480,6 +1496,22 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       }
       case 'show-context': {
         const text = contextUsageText(options.database, chatId);
+        emitFor(chatId, {
+          type: 'message-completed',
+          message: { id: slashMessageId(), role: 'assistant', content: text },
+        });
+        return { ok: true };
+      }
+      case 'show-model': {
+        // Fix pass item 8: `/model` with no name SHOWS the model currently in
+        // use — provider name + model id — read from the LIVE config (the same
+        // one a turn uses). An empty model string is answered honestly: no
+        // model has been chosen yet.
+        const model = config.model.trim();
+        const text =
+          model.length > 0
+            ? `Current model: ${config.provider.name} — ${model}`
+            : 'No model chosen yet. Use /model <model-name> to pick one.';
         emitFor(chatId, {
           type: 'message-completed',
           message: { id: slashMessageId(), role: 'assistant', content: text },

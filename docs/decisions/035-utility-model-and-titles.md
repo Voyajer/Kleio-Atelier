@@ -128,6 +128,36 @@ the second title.
   settings form renders the utility section, fills saved values, keeps blanks
   blank, and `draftToConfig` drops a half-filled section.
 
+## Amendment (stage 3b fix pass item 7, 2026-12-25): the explicit command may replace a typed title
+
+Decision (d)'s typed-title REFUSAL and Decision (c)'s TOTAL UI SILENCE are
+superseded by explicit user order (fix pass item 7):
+
+- **The explicit `regenerate-title` command REPLACES a typed title.** The UI
+  asks "Replace your typed title?" first (decision 041's confirmation
+  pattern — the panel's inline alertdialog, like the two-step delete-confirm
+  and the view's `slash-confirm`); on confirmation the core clears the title
+  (`UPDATE chats SET title = ''`), resets the in-memory try state, and
+  re-stamps the row `title_source = 'auto'` before re-running the flow. The
+  regenerated title therefore lands as an **auto** title: it is
+  machine-generated, and 'auto' keeps every later path honest — a subsequent
+  user rename can take it back to 'user' and win forever, and a NONE×3 after
+  the regenerate can still land the 40-character fallback instead of
+  dead-ending on a 'user' stamp over an empty string. The refusals for
+  non-typed conditions (no database, no such chat) are unchanged.
+- **What is NOT superseded:** the AUTOMATIC flow's never-overwrite invariant.
+  `setAutoTitle` stays guarded by `title_source='auto'` and `runTitleFlow`
+  keeps its `titleSource === 'user'` early return, so the background flow
+  still never fights a typed title (proven by the "typed title WINS" test and
+  the new "the AUTOMATIC flow never overwrites a typed title, NONE×3 or real
+  answer" test in `db-history.test.ts`).
+- **A failure of the explicit command is a QUIET INLINE NOTICE, not the red
+  error banner.** The store records the refusal message in
+  `state.titleNotice`; the view renders it as a muted, non-blocking,
+  dismissible notice with the stable testid `title-failure-notice` (near the
+  title, inline in the chat view). The log stays loud through the core's
+  `options.onLog`, exactly as (c) requires for the background flow.
+
 ## What this does NOT do
 
 - Search (item 7), trash purge (item 8), doctor checks (item 9).

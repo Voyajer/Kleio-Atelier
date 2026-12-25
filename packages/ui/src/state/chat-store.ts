@@ -556,6 +556,16 @@ export interface ChatStoreState {
    * database because nothing was ever written there).
    */
   draftChatId: string | undefined;
+  /**
+   * Stage 3b fix pass (item 7, decision 035 amendment): the quiet inline
+   * notice for a failed title regeneration. The title flow is background
+   * work (decision 035(c): silent in the UI, loud in the log) and the
+   * explicit command's refusals are mundane — neither belongs in the red
+   * error banner. The failure lands HERE instead: a muted, non-blocking,
+   * dismissible notice next to the chat, with a stable testid for tests.
+   * `undefined` when there is nothing to say.
+   */
+  titleNotice: string | undefined;
 }
 
 /**
@@ -603,6 +613,8 @@ export class ChatStore {
     // Stage 3b fix pass (item 5): no draft chat yet — the visible chat is a
     // stored one until "+ New" allocates an id.
     draftChatId: undefined,
+    // Stage 3b fix pass (item 7): no title notice until a regeneration fails.
+    titleNotice: undefined,
   };
 
   private readonly listeners = new Set<(state: ChatStoreState) => void>();
@@ -2502,10 +2514,14 @@ export class ChatStore {
   }
 
   /**
-   * Regenerate the auto title (stage 3a item 6, decision 035). The core clears
-   * the stored title and re-runs the title flow; the new title arrives via the
-   * chats-changed event, so the store swaps chats wholesale. A typed title is
-   * refused by the core and recorded as a failure here.
+   * Regenerate the title (stage 3a item 6, decision 035; fix pass item 7,
+   * decision 035 amendment). The core clears the stored title and re-runs the
+   * title flow; the new title arrives via the chats-changed event, so the
+   * store swaps chats wholesale. Fix pass item 7: the core REPLACES a typed
+   * title too (the panel confirms first), and a failure is a QUIET INLINE
+   * NOTICE (`state.titleNotice`), never the red error banner — title work is
+   * background work (decision 035(c)) and the log stays loud through the
+   * core's `onLog`, which the store never sees.
    */
   async regenerateTitle(chatId: string): Promise<CommandResult> {
     const result = await this.connection.send({
@@ -2514,9 +2530,15 @@ export class ChatStore {
       chatId,
     });
     if (!result.ok) {
-      this.recordFailure(result);
+      this.set({ titleNotice: result.message });
     }
     return result;
+  }
+
+  /** Dismiss the quiet title-failure notice (item 7). */
+  dismissTitleNotice(): void {
+    if (this.state.titleNotice === undefined) return;
+    this.set({ titleNotice: undefined });
   }
 
   /** Pin / unpin a chat. */
