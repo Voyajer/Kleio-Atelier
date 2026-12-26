@@ -72,6 +72,24 @@ passes **8/8** (2026-12-25), including the SQL orphan proof for a delete+edit ac
 re-run green: 3a 6/6, 3b 9/9, 3b-fix 3/3. `pnpm check` green: typecheck + lint + **1847 tests /
 79 files** (verbatim in the report). Screenshots + server logs in `docs/screenshots/stage-3-fix/`.
 
+**Independent re-verification (2026-12-26):** every one of the nine items was re-checked against the
+committed code (`resolveRow()` the sole addressing primitive, positional helpers gone, the
+`is_active !== 0` branch filter, the draft-chat path, the portal + `placeMenu()`, the
+replace-typed-title confirmation and quiet notice, the search row and `show-model`) and all four
+window drivers were re-run by hand against a fresh build from HEAD: `verify-3-fix-window.mjs`
+**8/8 PASS** (item-1 detail: `editId`/`deleteId` are real UUIDv7 row ids, `hasToolRows: true`,
+`earlierToolGroupSurvived: true`, `beforeOrphans`/`afterDeleteOrphans`/`afterOrphans` all `[]`),
+`verify-3a-window.mjs` **6/6**, `verify-3b-window.mjs` **9/9**, `verify-3b-fix-window.mjs` **3/3**.
+`pnpm check` exit 0 (**1847 tests / 79 files**). Re-run artefacts went to fresh temp shot dirs
+(`/tmp/kleio-3-fix-verify-rerun`, `/tmp/kleio-3-fix-item1-only`) so the committed evidence under
+`docs/screenshots/stage-3-fix/` (19 PNG + 8 server log = 27 tracked files) is unmodified. Real
+`~/.config/kleio/settings.json` (2026-12-24 14:54) and `~/.local/share/kleio/kleio.db`
+(2026-12-24 21:47) both predate the runs and were untouched; temp HOME/data dirs and the fake model
+only. **No code change was needed** — the tree stayed clean and the report's claims held. One
+honest finding left open: `createDbSearchStore`'s `search()` carries a cognitive complexity of 66
+against the 25 limit (`packages/core/src/store/db-search.ts`), part of the pre-existing 98-warning
+lint budget; it is a refactor candidate for a later pass, not a fix-pass defect.
+
 Parts 3c and 3d of stage 3 are NOT started. Keep this file
 updated after every working step so work can resume after a context condense. Rule reminder: read
 `AGENTS.md`, `docs/DESIGN.md`, the current `docs/STAGE-3.md` part and this file before continuing.

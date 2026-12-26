@@ -366,7 +366,8 @@ Per-check detail (all values read from the run's own output):
    audit re-verified the check NAMES and COUNTS in each driver's `CHECKS` table (3a 6, 3b 9,
    3b-fix 3, 3-fix 8 — all match this report) and re-ran the unit suite and `pnpm check`, but did
    not relaunch the app. A green driver record is therefore "observed once on 2026-12-25", not
-   re-observed by the audit.
+   re-observed by the audit. **RESOLVED 2026-12-26: the independent re-verification below re-ran
+   all four drivers against a fresh build from HEAD — 8/8, 6/6, 9/9, 3/3, all PASS.**
 7. **The recorded `pnpm check` output in this report is a partial excerpt** (the biome diagnostic
    block and the per-file test lines are elided). The full verbatim output is pasted in the final
    completion message, per the user's request.
@@ -394,3 +395,67 @@ original decision text is intact in every case.
 `pnpm check` green (1847 tests, 79 files). The three pre-existing window drivers re-run green
 (6/6, 9/9, 3/3), including the two previously failing 3b-fix checks whose root cause was fixed by
 `4190afb` + `7b97ced`. Nothing pushed; everything committed locally.
+
+## Independent re-verification (2026-12-26)
+
+A later pass re-checked all nine items against the committed code instead of against this report's
+claims, and re-ran every window driver by hand. `git pull` reported "Already up to date"; the tree
+was clean and `HEAD` == `origin/main` == `38fd9b0` (0 ahead / 0 behind).
+
+**Code checks (grep/read, all confirmed present):**
+
+- Item 1: `resolveRow()` is the sole addressing primitive in
+  `packages/core/src/store/message-operations.ts` (defined at line 101, five call sites); the
+  positional helpers `rowIdAtPosition` and `positionOfMessage` are GONE from `packages/` and
+  `apps/`; `swipeGroupsFor` survives only as the group→row-id matcher in `agent-service.ts` (it
+  returns groups keyed by `activeId`, not positions). `rowId` is optional on the protocol message
+  (`messages.ts:72`) and stripped before the model request (`messages.ts:90`). Decision 039 carries
+  its "SUPERSEDED by decision 043" amendment (line 72ff) and 043 exists.
+- Item 3: `snapshotForUi()` is a distinct read at `chat-history.ts:302`, used by the UI paths
+  (`agent-service.ts:2025`, `:2219`) while `snapshot()` feeds the model.
+- Item 4: `toCopy` filters `row.is_active !== 0` (`message-operations.ts:295`) and the copied-row
+  INSERT carries `parent_id`, `is_active` and `markdown_toggle` (line 319, value at line 334).
+- Item 5: `draftChatId` / `clearVisibleChat()` in `chat-store.ts` (line 2432), rendered as the
+  highlighted draft row in `ChatsPanel.tsx`.
+- Item 6: `createPortal` in `ContextMenu.tsx` with the pure `placeMenu()` in `menu-position.ts`;
+  Escape, outside-click (`mousedown` capture), `resize` (re-places) and `blur` listeners all wired.
+- Item 7: the "Replace your typed title?" confirmation at `ChatsPanel.tsx:197`; failures surface as
+  `state.titleNotice`, explicitly documented as never the red error banner; decision 035 carries its
+  amendment at line 131 ("the explicit `regenerate-title` command REPLACES a typed title").
+- Item 8: `show-model` slash result in `packages/core/src/agent/slash-commands.ts:106` handled at
+  `agent-service.ts:1524`; the `/tasks` and `/timers` stage-4 labels at `slash-commands.ts:154`;
+  the search row's `.chats-search-row` / `.chats-search-toggles` structure asserted by
+  `chat-layout.test.ts`.
+
+**What I ran, against a fresh `pnpm run build:core-host && pnpm run build` from HEAD:**
+
+| Driver                         | Result                                     |
+| ------------------------------ | ------------------------------------------ |
+| `verify-3-fix-window.mjs all`  | **8/8 PASS** (item-1 … item-8)             |
+| `verify-3a-window.mjs all`     | **6/6 PASS**                               |
+| `verify-3b-window.mjs all`     | **9/9 PASS**                               |
+| `verify-3b-fix-window.mjs all` | **3/3 PASS**                               |
+| `pnpm check`                   | exit **0** — 1847 tests / 79 files, ~3.0 s |
+
+The item-1 detail, re-read from that run: `editId: 01a2af06-c28e-7cf3-8c7f-576cd1b3e08`,
+`deleteId: 01a2af06-c95b-72da-80fd-37e8a24b108` (real UUIDv7 stored ids, not positions),
+`hasToolRows: true`, `deleteRemoved: true`, `earlierToolGroupSurvived: true`, `editLanded: true`,
+and `beforeOrphans` / `afterDeleteOrphans` / `afterOrphans` all `[]`. I also opened
+`kleio-3-fix-item1-3-after-delete.png` and confirmed the `echo` tool-call lines with their `ok`
+results are intact above the follow-up turn.
+
+**Safety and evidence integrity:** the re-runs wrote to fresh temp shot dirs
+(`/tmp/kleio-3-fix-verify-rerun`, `/tmp/kleio-3-fix-item1-only`) so the committed evidence under
+`docs/screenshots/stage-3-fix/` is unmodified — that directory holds 19 PNG + 8 server logs (27
+tracked files), matching this report's "19 screenshots + 8 server logs" claim. Real
+`~/.config/kleio/settings.json` (mtime 2026-12-24 14:54) and `~/.local/share/kleio/kleio.db`
+(mtime 2026-12-24 21:47) both predate the runs and were untouched; fake model only, temp HOME /
+XDG_RUNTIME_DIR / KLEIO_DATA_DIR per scenario. The working tree stayed clean — **no code change was
+needed; the pass's claims held.**
+
+**One honest finding left open:** `createDbSearchStore`'s `search()` scores cognitive complexity
+**66** against the repo's 25 limit (`packages/core/src/store/db-search.ts:78`), with a second at
+**36** in `packages/ui/src/connection/fake-connection.ts:406`. These are inside the pre-existing
+98-warning lint budget that `pnpm check` exits 0 with, and none were introduced by this pass — but
+the 66 is a genuine refactor candidate for a later stage, recorded here rather than silently
+ignored.
