@@ -12,6 +12,7 @@ import {
 
 import type { RuleUi } from '../../state/chat-store.js';
 import {
+  capabilityBadges,
   contextSizePresentation,
   draftToConfig,
   parseContextSizeOverride,
@@ -1651,5 +1652,77 @@ describe('Rules section (stage 2d fix item 2)', () => {
     fireEvent.click(screen.getByTestId('rule-delete-rule-7'));
     expect(onDeleteRule).toHaveBeenCalledOnce();
     expect(onDeleteRule).toHaveBeenCalledWith('rule-7');
+  });
+});
+
+/**
+ * Stage 3c item 1: the capability badges in the Models section. Detection is
+ * best-effort — "unknown" is the honest state when neither the server nor a
+ * manual switch says anything, never a claim the model lacks the feature.
+ */
+describe('capability badges (stage 3c item 1)', () => {
+  afterEach(cleanup);
+
+  const baseProps = {
+    config: undefined,
+    models: ['qwen3', 'llama'],
+    detectedContextSize: undefined,
+    connectionState: undefined,
+    contextSizeDetectionFailed: undefined,
+    probeStatus: 'unchecked' as const,
+    hasApiKey: false,
+    warning: undefined,
+    onSave: vi.fn(),
+    onTest: vi.fn(),
+    onRefreshModels: vi.fn(),
+    onSetApiKey: vi.fn(),
+    onClearApiKey: vi.fn(),
+    rules: [] as RuleUi[],
+    onClose: vi.fn(),
+  };
+
+  function openModels(): void {
+    fireEvent.click(screen.getByTestId('settings-nav-button-models'));
+  }
+
+  it('says unknown when the server reported nothing', () => {
+    render(<SettingsForm {...baseProps} />);
+    openModels();
+    expect(screen.getByTestId('capability-badge-vision').textContent).toBe('Vision: unknown');
+    expect(screen.getByTestId('capability-badge-audio-input').textContent).toBe(
+      'Audio input: unknown',
+    );
+  });
+
+  it('shows the detected values when the server reports them', () => {
+    render(
+      <SettingsForm
+        {...baseProps}
+        probeStatus="reachable"
+        connectionState={{
+          reachable: true,
+          models: ['qwen3'],
+          detectedCapabilities: { vision: true, audioInput: false },
+        }}
+      />,
+    );
+    openModels();
+    expect(screen.getByTestId('capability-badge-vision').textContent).toBe('Vision: on');
+    expect(screen.getByTestId('capability-badge-audio-input').textContent).toBe('Audio input: off');
+  });
+
+  it('a manual flag wins over detection in the badge list', () => {
+    // The manual layer is not editable yet, but the merge rule is pinned here
+    // so the display and `resolveCapabilities` cannot drift apart.
+    const badges = capabilityBadges({ vision: true }, { vision: false });
+    expect(badges[0]).toEqual({ label: 'Vision', value: 'off', source: 'manual' });
+    expect(badges[1]).toEqual({ label: 'Audio input', value: 'unknown', source: 'unknown' });
+  });
+
+  it('the capability section lives in the Models section', () => {
+    render(<SettingsForm {...baseProps} />);
+    openModels();
+    expect(screen.getByTestId('capability-badges-section')).toBeTruthy();
+    expect(screen.getByTestId('capability-badges')).toBeTruthy();
   });
 });

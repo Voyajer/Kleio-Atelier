@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-import type { ChatMessage } from '@kleio/protocol';
+import type { ChatMessage, DetectedCapabilities } from '@kleio/protocol';
 
 /**
  * One chunk coming off the wire.
@@ -86,6 +86,20 @@ export interface ModelClient {
    * Stage 1 only needs a best-effort probe; a manual field covers the rest.
    */
   detectContextSize(model: string, signal: AbortSignal): Promise<number | undefined>;
+  /**
+   * Stage 3c item 1: the capabilities the server reports for `model`, when it
+   * reports anything at all (llama.cpp's `/props` carries `modalities`
+   * `{ vision, audio }`; most servers say nothing). Best-effort like
+   * `detectContextSize`: undefined fields mean "the server said nothing",
+   * never "the model lacks it" — the manual profile always wins and a
+   * missing flag warns instead of failing. OPTIONAL on the interface so a
+   * client that has no detection path (the fake, the leak-audit stubs) is
+   * still a valid ModelClient; the probe calls it only when present.
+   */
+  detectCapabilities?(
+    model: string,
+    signal: AbortSignal,
+  ): Promise<DetectedCapabilities | undefined>;
   /** Stream one completion. */
   stream(
     request: StreamRequest,

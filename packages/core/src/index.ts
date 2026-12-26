@@ -91,8 +91,11 @@ export {
 } from './store/chat-export.js';
 export {
   preserveReasoningFor,
+  resolveCapabilities,
   type ModelProfile,
   type ModelProfiles,
+  type ResolvedCapabilities,
+  type ThinkingMode,
 } from './store/model-profiles.js';
 export {
   isAbortError,

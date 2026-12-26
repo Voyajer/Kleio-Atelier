@@ -318,6 +318,70 @@ describe('createOpenAiClient', () => {
     }
   });
 
+  // Stage 3c item 1: the capability detection.
+  it('detects the modalities from a realistic llama.cpp /props body', async () => {
+    // llama.cpp serves /props at the SERVER ROOT, so for baseUrl http://x/v1
+    // the probe must try http://x/props first. The fixture carries
+    // `modalities: { vision: false, audio: false }` among the noise.
+    const { impl, calls } = stubFetch({ '/props': { body: llamaCppProps } });
+    const client = createOpenAiClient({ baseUrl: 'http://x/v1', fetchImpl: impl });
+
+    await expect(client.detectCapabilities?.('m', new AbortController().signal)).resolves.toEqual({
+      vision: false,
+      audioInput: false,
+    });
+    expect(calls.map((call) => call.url)).toEqual(['http://x/props']);
+  });
+
+  it('reports a vision modality when the server says so', async () => {
+    const { impl } = stubFetch({
+      '/props': { body: { modalities: { vision: true, audio: false } } },
+    });
+    const client = createOpenAiClient({ baseUrl: 'http://x/v1', fetchImpl: impl });
+
+    await expect(client.detectCapabilities?.('m', new AbortController().signal)).resolves.toEqual({
+      vision: true,
+      audioInput: false,
+    });
+  });
+
+  it('returns undefined when no /props location reports modalities', async () => {
+    // The fixture has no modalities block: detection fails silently
+    // (undefined); the manual profile covers it.
+    const { impl } = stubFetch({ '/props': { status: 404, body: {} } });
+    const client = createOpenAiClient({ baseUrl: 'http://x/v1', fetchImpl: impl });
+    await expect(
+      client.detectCapabilities?.('m', new AbortController().signal),
+    ).resolves.toBeUndefined();
+  });
+
+  it('does not read a non-boolean modality as a claim', async () => {
+    // A modalities block whose fields are not booleans is not a report —
+    // an unrecognised value must never become a false capability claim.
+    const { impl } = stubFetch({
+      '/props': { body: { modalities: { vision: 'yes', audio: 1 } } },
+    });
+    const client = createOpenAiClient({ baseUrl: 'http://x/v1', fetchImpl: impl });
+    await expect(
+      client.detectCapabilities?.('m', new AbortController().signal),
+    ).resolves.toBeUndefined();
+  });
+
+  it('detectCapabilities does not move the address listModels resolved', async () => {
+    // Same rule as detectContextSize: the /props probe is best-effort and
+    // answers at the ROOT; the address the chat is sent to stays the one
+    // that answered /models.
+    const { impl } = stubFetch({
+      '/v1/models': { body: { data: [{ id: 'qwen3' }] } },
+      '/props': { body: { modalities: { vision: true, audio: false } } },
+    });
+    const client = createOpenAiClient({ baseUrl: 'http://x/v1', fetchImpl: impl });
+
+    await client.listModels(new AbortController().signal);
+    await client.detectCapabilities?.('qwen3', new AbortController().signal);
+    expect(client.resolvedBaseUrl()).toBe('http://x/v1');
+  });
+
   it('stops streaming when the signal aborts mid-body', async () => {
     const controller = new AbortController();
     const sse = 'data: {"choices":[{"delta":{"content":"a"}}]}\n\n';

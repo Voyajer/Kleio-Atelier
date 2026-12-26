@@ -1033,6 +1033,58 @@ describe('context size detection failure reporting', () => {
     // Success path: no failure flag, so the UI shows the detected value.
     expect(state.contextSizeDetectionFailed).toBeUndefined();
   });
+  /**
+   * Stage 3c item 1: the probe carries the capabilities the server reports,
+   * when it reports anything. Absent means "the server said nothing" — the
+   * field is left off, never claimed as a negative.
+   */
+  it('carries the detected capabilities on a reachable state', async () => {
+    const events: CoreEvent[] = [];
+    const service = createAgentService({
+      emit: (event) => events.push(event),
+      createClient: () =>
+        createFakeModel({
+          models: ['fake-model'],
+          contextSize: 8192,
+          capabilities: { vision: true, audioInput: false },
+        }),
+    });
+
+    const result = await service.handle({
+      ...base,
+      type: 'set-connection',
+      config: {
+        provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://x/v1' },
+        model: 'm',
+      },
+    });
+
+    expect(result.ok).toBe(true);
+    const state = asSettings(result).state;
+    expect(state.reachable).toBe(true);
+    expect(state.detectedCapabilities).toEqual({ vision: true, audioInput: false });
+  });
+
+  it('has no detected capabilities when the server says nothing', async () => {
+    const events: CoreEvent[] = [];
+    const service = createAgentService({
+      emit: (event) => events.push(event),
+      createClient: () => createFakeModel({ models: ['fake-model'], contextSize: 8192 }),
+    });
+
+    const result = await service.handle({
+      ...base,
+      type: 'set-connection',
+      config: {
+        provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://x/v1' },
+        model: 'm',
+      },
+    });
+
+    expect(result.ok).toBe(true);
+    const state = asSettings(result).state;
+    expect('detectedCapabilities' in state).toBe(false);
+  });
 });
 
 /**

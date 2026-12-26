@@ -7,6 +7,7 @@ import {
   connectionConfigSchema,
   ruleSchema,
   type CoreEvent,
+  type DetectedCapabilities,
   type AnswerApprovalCommand,
   type ApplySettingsCommand,
   type ApplyRulesCommand,
@@ -1176,6 +1177,7 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     detectedContextSize: number | undefined,
     askedFor: string,
     resolved: string | undefined,
+    detectedCapabilities: DetectedCapabilities | undefined,
   ): ConnectionState => ({
     reachable: true,
     models,
@@ -1184,6 +1186,10 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     // Absent when nothing moved, so the field never claims a resolution that
     // did not happen.
     ...(resolved !== undefined && resolved !== askedFor ? { resolvedBaseUrl: resolved } : {}),
+    // Stage 3c item 1: the capabilities the server reported, when it reported
+    // anything. Absent means "the server said nothing" — never "the model
+    // lacks it" — so the field is simply left off.
+    ...(detectedCapabilities !== undefined ? { detectedCapabilities } : {}),
   });
 
   /**
@@ -1224,6 +1230,13 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       const detectedContextSize = await client
         .detectContextSize(cfg.model, controller.signal)
         .catch(() => undefined);
+      // Stage 3c item 1: the capabilities the server reports, best-effort like
+      // the context size. A client with no detection path (the fake in some
+      // tests) simply reports nothing, and the manual profile covers it.
+      const detectedCapabilities =
+        client.detectCapabilities !== undefined
+          ? await client.detectCapabilities(cfg.model, controller.signal).catch(() => undefined)
+          : undefined;
       // Read AFTER both probes: the client records the address that answered
       // last, and both probes share that record, so the model list and the
       // context size cannot come from two different addresses (item 3).
@@ -1234,7 +1247,13 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       // proves nothing about where the server lives, and keeping the last good
       // answer is safer than clearing it.
       if (resolved !== undefined) resolvedFor.set(askedFor, resolved);
-      const next = reachableState(models, detectedContextSize, askedFor, resolved);
+      const next = reachableState(
+        models,
+        detectedContextSize,
+        askedFor,
+        resolved,
+        detectedCapabilities,
+      );
       if (publish) state = next;
       return next;
     } catch (error) {

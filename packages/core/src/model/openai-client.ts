@@ -1,6 +1,10 @@
 import { z } from 'zod';
 
-import { IDLE_TIMEOUT_DEFAULT_SECONDS, PROBE_TIMEOUT_SECONDS } from '@kleio/protocol';
+import {
+  IDLE_TIMEOUT_DEFAULT_SECONDS,
+  PROBE_TIMEOUT_SECONDS,
+  type DetectedCapabilities,
+} from '@kleio/protocol';
 
 import { baseUrlCandidates, isMissingRoute, stripTrailingSlash, withoutV1 } from './base-url.js';
 import {
@@ -487,6 +491,31 @@ function readContextSize(body: unknown): number | undefined {
     }
   }
   return undefined;
+}
+
+/**
+ * Stage 3c item 1: read the capability MODALITIES a server reports, if it
+ * reports any at all. llama.cpp's `/props` carries a top-level
+ * `modalities: { vision: boolean, audio: boolean }`; anything else is not
+ * read rather than guessed (the stage's rule: detect what the server
+ * reports, otherwise the manual profile covers it).
+ *
+ * A field that is not a boolean is absent, never coerced — an unrecognised
+ * report must not become a false capability claim.
+ */
+export function readCapabilities(body: unknown): DetectedCapabilities | undefined {
+  if (typeof body !== 'object' || body === null) return undefined;
+  const record = body as Record<string, unknown>;
+  const modalities = record.modalities;
+  if (typeof modalities !== 'object' || modalities === null) return undefined;
+  const modalitiesRecord = modalities as Record<string, unknown>;
+  const vision = modalitiesRecord.vision;
+  const audio = modalitiesRecord.audio;
+  if (typeof vision !== 'boolean' && typeof audio !== 'boolean') return undefined;
+  return {
+    ...(typeof vision === 'boolean' ? { vision } : {}),
+    ...(typeof audio === 'boolean' ? { audioInput: audio } : {}),
+  };
 }
 
 /** The wire shape of a `usage` object. Kept next to the schema that reads it. */
@@ -1089,6 +1118,64 @@ export function createOpenAiClient(options: OpenAiClientOptions): ModelClient {
         return undefined;
       } finally {
         // Whatever happened above — a size found, no size found, or a rethrow —
+        // the address the settings form shows and the chat is sent to stays the
+        // one that answered /models.
+        if (resolvedByModels !== undefined) {
+          resolved.baseUrl = resolvedByModels;
+        }
+      }
+    },
+
+    async detectCapabilities(
+      model: string,
+      signal: AbortSignal,
+    ): Promise<DetectedCapabilities | undefined> {
+      // Stage 3c item 1: llama.cpp serves /props at the SERVER ROOT (same
+      // layout as the context probe), so the root form of the base URL is
+      // tried first and the typed form is the fallback. Best-effort overall:
+      // a server that reports no modalities yields undefined, and the manual
+      // profile covers it. Shares the resolved-address slot with listModels
+      // and detectContextSize, and restores it on EVERY exit path exactly
+      // like `detectContextSize` does — the /props location must never move
+      // the address the chat is sent to.
+      void model;
+      const candidates = [
+        ...new Set([withoutV1(options.baseUrl), stripTrailingSlash(options.baseUrl)]),
+      ];
+      const resolvedByModels = resolved.baseUrl;
+
+      try {
+        for (const base of candidates) {
+          try {
+            const probed = await getWithTolerance(
+              transport,
+              '/props',
+              [base],
+              signal,
+              probeTimeoutMs,
+              resolved,
+            );
+            const { response } = probed;
+            if (!response.ok) throw await transport.toError(response);
+            const capabilities = readCapabilities(await response.json());
+            if (capabilities !== undefined) return capabilities;
+          } catch (error) {
+            // An unreachable OR busy server cannot answer at either location —
+            // rethrow so the caller can distinguish the two.
+            if (
+              error instanceof ModelError &&
+              (error.kind === 'server-unreachable' || error.kind === 'server-slow')
+            ) {
+              throw error;
+            }
+            // Otherwise (404, bad JSON, no modalities in the body) try the next
+            // location; after all candidates fail the caller sees undefined.
+          }
+        }
+
+        return undefined;
+      } finally {
+        // Whatever happened above — a report found, nothing found, or a rethrow —
         // the address the settings form shows and the chat is sent to stays the
         // one that answered /models.
         if (resolvedByModels !== undefined) {

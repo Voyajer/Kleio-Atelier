@@ -11,6 +11,7 @@ import {
   isBroadPrefixRule,
   type ConnectionConfig,
   type ConnectionState,
+  type DetectedCapabilities,
 } from '@kleio/protocol';
 
 import type { RuleUi } from '../../state/chat-store.js';
@@ -517,13 +518,63 @@ const SETTINGS_SECTIONS: ReadonlyArray<{ id: SettingsSectionId; label: string }>
  * cognitive complexity stays inside the lint budget; the markup and behaviour
  * are unchanged.
  */
+
+/**
+ * Stage 3c item 1: the capability badges the Settings Models section shows
+ * for the selected model. Every flag is one of three honest states:
+ *
+ * - `'on'`  — the server reports it (detection) or the user turned it on;
+ * - `'off'` — the server reports it absent, or the user turned it off;
+ * - `'unknown'` — NEITHER said anything (the honest default).
+ *
+ * The manual switches are not built yet (they arrive with the model-profile
+ * editor); this is the display half the item asks for, plus the detection it
+ * can already show.
+ */
+export interface CapabilityBadge {
+  label: string;
+  value: 'on' | 'off' | 'unknown';
+  /** What the badge says about where the answer came from. */
+  source: 'detected' | 'manual' | 'unknown';
+}
+
+/**
+ * Build the badge list from the probe's detection and the (currently empty)
+ * manual profile. Exported for the tests; the component renders it.
+ */
+export function capabilityBadges(
+  detected: DetectedCapabilities | undefined,
+  profile: { vision?: boolean; audioInput?: boolean } | undefined,
+): CapabilityBadge[] {
+  const one = (
+    label: string,
+    manual: boolean | undefined,
+    detection: boolean | undefined,
+  ): CapabilityBadge => {
+    if (manual !== undefined) {
+      return { label, value: manual ? 'on' : 'off', source: 'manual' };
+    }
+    if (detection !== undefined) {
+      return { label, value: detection ? 'on' : 'off', source: 'detected' };
+    }
+    return { label, value: 'unknown', source: 'unknown' };
+  };
+  return [
+    one('Vision', profile?.vision, detected?.vision),
+    one('Audio input', profile?.audioInput, detected?.audioInput),
+  ];
+}
+
 function ModelsSection({
   draft,
   setDraft,
+  connectionState,
 }: {
   draft: Draft;
   setDraft: React.Dispatch<React.SetStateAction<Draft>>;
+  connectionState: ConnectionState | undefined;
 }): React.ReactNode {
+  const badges = capabilityBadges(connectionState?.detectedCapabilities, undefined);
   return (
     <div className="settings-form-fields" data-testid="settings-section-models">
       {/* Stage 3a item 6: the utility model (small background calls: chat titles).
@@ -566,6 +617,34 @@ function ModelsSection({
             placeholder="utility-model"
           />
         </div>
+      </div>
+      {/* Stage 3c item 1: the capability badges. Detection is best-effort —
+        "unknown" is the honest state when neither the server nor a manual
+        switch says anything, never a claim the model lacks the feature. */}
+      <div className="settings-section" data-testid="capability-badges-section">
+        <h3>Model capabilities</h3>
+        <p className="settings-hint">
+          What the server reports about the selected model. Unknown means the server said nothing; a
+          feature that needs a missing flag will warn instead of failing.
+        </p>
+        <ul className="capability-badges" data-testid="capability-badges">
+          {badges.map((badge) => (
+            <li
+              key={badge.label}
+              className={`capability-badge capability-badge-${badge.value}`}
+              data-testid={`capability-badge-${badge.label.toLowerCase().replace(/ /g, '-')}`}
+              title={
+                badge.source === 'detected'
+                  ? 'Reported by the server'
+                  : badge.source === 'manual'
+                    ? 'Set manually'
+                    : 'The server reported nothing'
+              }
+            >
+              {badge.label}: {badge.value}
+            </li>
+          ))}
+        </ul>
       </div>
     </div>
   );
@@ -1394,7 +1473,9 @@ export function SettingsForm({
               </div>
             )}
 
-            {activeSection === 'models' && <ModelsSection draft={draft} setDraft={setDraft} />}
+            {activeSection === 'models' && (
+              <ModelsSection draft={draft} setDraft={setDraft} connectionState={connectionState} />
+            )}
 
             {activeSection === 'terminal' && (
               <TerminalSection

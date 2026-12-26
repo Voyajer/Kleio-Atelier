@@ -1,4 +1,4 @@
-import type { ChatMessage } from '@kleio/protocol';
+import type { ChatMessage, DetectedCapabilities } from '@kleio/protocol';
 
 import type { ModelClient, StreamChunk, StreamRequest, StreamUsage } from '../model/client.js';
 import type { ModelError } from '../model/client.js';
@@ -62,6 +62,14 @@ export interface FakeModelOptions {
   usage?: StreamUsage;
   models?: string[];
   contextSize?: number;
+  /**
+   * Stage 3c item 1: what `detectCapabilities()` reports. A test that wants
+   * the probe to carry a vision (or audio) detection sets this; left out,
+   * the fake reports nothing, exactly as a server that says nothing about
+   * modalities. The method is present on the fake so the real probe path can
+   * be exercised without a network.
+   */
+  capabilities?: DetectedCapabilities;
   /**
    * What `resolvedBaseUrl()` reports (stage 1.6 item 3). A test that wants to
    * see the "Using <url>" path set this to the address the fake "answered" at;
@@ -188,6 +196,11 @@ export function createFakeModel(options: FakeModelOptions = {}): FakeModel {
     async detectContextSize(): Promise<number | undefined> {
       if (options.failWith) throw options.failWith;
       return options.contextSize;
+    },
+
+    async detectCapabilities(): Promise<DetectedCapabilities | undefined> {
+      if (options.failWith) throw options.failWith;
+      return options.capabilities;
     },
 
     async *stream(

@@ -7,6 +7,7 @@ import {
   type ConnectionConfig,
   type ConnectionState,
   type CoreEvent,
+  type DetectedCapabilities,
   type ErrorCode,
   type SearchHit,
   type SwipeGroup,
@@ -21,6 +22,12 @@ export interface FakeConnectionOptions {
   config?: ConnectionConfig;
   state?: ConnectionState;
   models?: string[];
+  /**
+   * Stage 3c item 1: the capabilities a probe of this fake reports. Absent by
+   * default — the honest "the server said nothing" case, which is also what a
+   * server without a `/props` modalities block looks like.
+   */
+  detectedCapabilities?: DetectedCapabilities;
   /** Text chunks the scripted reply emits, in order. */
   replyChunks?: string[];
   /** Reasoning chunks emitted before the text. */
@@ -426,14 +433,26 @@ export function createFakeConnection(options: FakeConnectionOptions = {}): FakeC
           return { ok: true, config, state };
         case 'set-connection': {
           config = command.config;
-          state = { reachable: true, models: options.models ?? ['fake-model'] };
+          state = {
+            reachable: true,
+            models: options.models ?? ['fake-model'],
+            ...(options.detectedCapabilities !== undefined
+              ? { detectedCapabilities: options.detectedCapabilities }
+              : {}),
+          };
           return { ok: true, config, state };
         }
         case 'test-connection':
           // The fake mirrors the core (stage 1.6 item 1): a DRAFT is probed and
           // returned WITHOUT becoming the fake's config, so a UI test can assert
           // that testing does not save. `config` in the result stays the saved one.
-          state = { reachable: true, models: options.models ?? ['fake-model'] };
+          state = {
+            reachable: true,
+            models: options.models ?? ['fake-model'],
+            ...(options.detectedCapabilities !== undefined
+              ? { detectedCapabilities: options.detectedCapabilities }
+              : {}),
+          };
           return { ok: true, config, state };
         case 'list-models':
           return { ok: true, models: options.models ?? ['fake-model'] };

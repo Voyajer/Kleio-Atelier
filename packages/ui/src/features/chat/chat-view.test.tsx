@@ -139,6 +139,33 @@ describe('ChatView', () => {
     expect(screen.getByText(/No messages yet/)).toBeTruthy();
   });
 
+  // Stage 3c item 1: the capability badges in the chat header. The same honest
+  // display as Settings — "unknown" when the server said nothing, never a
+  // claim the model lacks the feature.
+  it('shows unknown capability badges when the server reported nothing', () => {
+    const { store } = setup();
+    renderChat(store);
+    expect(screen.getByTestId('chat-capability-badge-vision').textContent).toBe('Vision: unknown');
+    expect(screen.getByTestId('chat-capability-badge-audio-input').textContent).toBe(
+      'Audio input: unknown',
+    );
+  });
+
+  it('shows the detected capability badges in the header', async () => {
+    const { store } = setup({
+      detectedCapabilities: { vision: true, audioInput: false },
+    });
+    await store.saveConfig({
+      provider: { id: 'unsloth', name: 'p', type: 'openai-compatible', baseUrl: 'http://x/v1' },
+      model: 'm',
+    });
+    renderChat(store);
+    expect(screen.getByTestId('chat-capability-badge-vision').textContent).toBe('Vision: on');
+    expect(screen.getByTestId('chat-capability-badge-audio-input').textContent).toBe(
+      'Audio input: off',
+    );
+  });
+
   it('sends a message and streams the reply', async () => {
     const { store } = setup({ replyChunks: ['Hello', ' there'] });
     const onSend = vi.fn();

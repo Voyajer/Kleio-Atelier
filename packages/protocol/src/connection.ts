@@ -299,6 +299,27 @@ export function migrateLegacyContextSize(
   return { ok: true, value: record };
 }
 
+/**
+ * Stage 3c item 1: what the server itself reports about a model's
+ * capabilities. Detection is best-effort (llama.cpp's `/props` carries
+ * `modalities: { vision, audio }`; other servers report nothing), so every
+ * field is optional and ABSENT means "the server said nothing" — never
+ * "the model lacks it". A feature that needs a missing flag warns instead
+ * of failing (the item's rule), so the consumers treat absence as unknown.
+ *
+ * The per-model PROFILE (core, `ModelProfile`) is the manual layer; manual
+ * always wins over detection. This is the detection half only — probe
+ * OUTPUT, never a user choice (decision 005's rule, applied to capabilities:
+ * the profile owns the user's answer, this field carries only what the
+ * server said).
+ */
+export const detectedCapabilitiesSchema = z.object({
+  /** Image input, when the server reports modalities. */
+  vision: z.boolean().optional(),
+  /** Audio input, when the server reports modalities. */
+  audioInput: z.boolean().optional(),
+});
+
 export const connectionStateSchema = z.object({
   /** True when the last probe reached the server. */
   reachable: z.boolean(),
@@ -333,6 +354,14 @@ export const connectionStateSchema = z.object({
    * applied to addresses: only the form's Save turns it into a saved config).
    */
   resolvedBaseUrl: z.string().optional(),
+  /**
+   * Stage 3c item 1: the capabilities the server itself reports (llama.cpp
+   * `/props` `modalities`). Absent means the server reported nothing; the UI
+   * then shows the manual profile flags (and "unknown" where neither says
+   * anything). Detection is best-effort, so this is never the sole source of
+   * truth for a feature — the manual profile wins and a missing flag warns.
+   */
+  detectedCapabilities: detectedCapabilitiesSchema.optional(),
 });
 
 /**
@@ -359,5 +388,6 @@ export type ProviderSettings = z.infer<typeof providerSettingsSchema>;
 export type ConnectionConfig = z.infer<typeof connectionConfigSchema>;
 export type ConnectionState = z.infer<typeof connectionStateSchema>;
 export type TerminalTheme = z.infer<typeof terminalThemeSchema>;
+export type DetectedCapabilities = z.infer<typeof detectedCapabilitiesSchema>;
 export type SettingsLoadProblem = z.infer<typeof settingsLoadProblemSchema>;
 export type SettingsResultPayload = z.infer<typeof settingsResultPayloadSchema>;

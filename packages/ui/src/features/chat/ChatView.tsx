@@ -2,6 +2,8 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 
 import type { SwipeGroup } from '@kleio/protocol';
 
+import { capabilityBadges } from '../settings/SettingsForm.js';
+
 import type { ChatStoreState, UiMessage } from '../../state/chat-store.js';
 import { ApprovalBanner } from './ApprovalBanner.js';
 import { MarkdownRenderer, hasMarkdown } from './MarkdownRenderer.js';
@@ -935,6 +937,28 @@ export function ChatView({
             footer would imply a per-message accuracy the event does not carry.
             Renders nothing when the server reported no usage. */}
         <UsageLine usage={state.lastUsage} />
+        {/* Stage 3c item 1: the capability badges — the same honest display the
+            Settings Models section shows (detected / manual / unknown). No
+            badge is claimed when the server said nothing; the manual switches
+            arrive with the model-profile editor. */}
+        <span className="capability-badges" data-testid="chat-capability-badges">
+          {capabilityBadges(state.connectionState?.detectedCapabilities, undefined).map((badge) => (
+            <span
+              key={badge.label}
+              className={`capability-badge capability-badge-${badge.value}`}
+              data-testid={`chat-capability-badge-${badge.label.toLowerCase().replace(/ /g, '-')}`}
+              title={
+                badge.source === 'detected'
+                  ? 'Reported by the server'
+                  : badge.source === 'manual'
+                    ? 'Set manually'
+                    : 'The server reported nothing'
+              }
+            >
+              {badge.label}: {badge.value}
+            </span>
+          ))}
+        </span>
         <button type="button" onClick={onOpenSettings}>
           Settings
         </button>

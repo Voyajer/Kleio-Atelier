@@ -324,6 +324,47 @@ describe('connection config', () => {
       }),
     ).toThrow();
   });
+  /**
+   * Stage 3c item 1: the detected capabilities ride the connection STATE
+   * (probe output, like the detected context size — decision 005's rule).
+   * Absent means "the server said nothing", never "the model lacks it".
+   */
+  it('carries the detected capabilities on the connection state', () => {
+    const parsed = connectionStateSchema.parse({
+      reachable: true,
+      models: ['qwen3'],
+      detectedCapabilities: { vision: true, audioInput: false },
+    });
+    expect(parsed.detectedCapabilities).toEqual({ vision: true, audioInput: false });
+  });
+
+  it('has no detected capabilities when the server said nothing', () => {
+    const parsed = connectionStateSchema.parse({ reachable: true, models: [] });
+    expect('detectedCapabilities' in parsed).toBe(false);
+  });
+
+  it('keeps the detected capabilities through a state result (no stripping)', () => {
+    const parsed = commandResultSchema.parse({
+      ok: true,
+      config: {
+        provider: { id: 'unsloth', name: 'p', type: 'openai-compatible', baseUrl: 'http://x/v1' },
+        model: 'm',
+      },
+      state: {
+        reachable: true,
+        models: ['qwen3'],
+        detectedCapabilities: { vision: true },
+      },
+      history: [],
+      running: false,
+    });
+    expect(parsed.ok).toBe(true);
+    if ('state' in parsed && parsed.state.detectedCapabilities !== undefined) {
+      expect(parsed.state.detectedCapabilities.vision).toBe(true);
+    } else {
+      throw new Error('expected the state result to carry the capabilities');
+    }
+  });
 });
 
 describe('persisted config', () => {
