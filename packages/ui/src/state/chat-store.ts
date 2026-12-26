@@ -1734,11 +1734,12 @@ export class ChatStore {
   }
 
   /**
-   * Stage 3b item 6: delete a message. The core removes the addressed row and
-   * every row after it, expanding to whole tool-call groups so no call or
-   * result is orphaned (decision 039's group semantics). The local view reloads
-   * from the core — the core is the source of truth for what the deletion
-   * removed.
+   * Decision 044 (Part A item A1): delete ONE message. The core removes the
+   * addressed message and nothing else — every message before and after it
+   * stays — expanding to the whole tool step when the message is part of one
+   * (no call or result orphaned) and to all candidates when it is a swiped
+   * reply. The local view reloads from the core — the core is the source of
+   * truth for what the deletion removed.
    *
    * Decision 043: addressed by the message's STORED row id; an unknown id is
    * an error and changes nothing.
@@ -1746,6 +1747,30 @@ export class ChatStore {
   async deleteMessage(rowId: string): Promise<CommandResult> {
     const result = await this.connection.send({
       type: 'delete-message',
+      agentId: this.agentId,
+      chatId: this.chatId,
+      messageId: rowId,
+    });
+    if (!result.ok) {
+      this.recordFailure(result);
+      return result;
+    }
+    await this.load();
+    return result;
+  }
+
+  /**
+   * Decision 044 (Part A item A2): "Delete from here" — a SEPARATE action with
+   * its own confirmation. The core removes the addressed message and every
+   * message after it (what `delete-message` did before decision 044), expanded
+   * over tool groups. Edit and regenerate keep their current behaviour.
+   *
+   * Decision 043: addressed by the message's STORED row id; an unknown id is
+   * an error and changes nothing.
+   */
+  async deleteFromHere(rowId: string): Promise<CommandResult> {
+    const result = await this.connection.send({
+      type: 'delete-from-here',
       agentId: this.agentId,
       chatId: this.chatId,
       messageId: rowId,

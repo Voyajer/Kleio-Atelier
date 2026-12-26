@@ -731,7 +731,7 @@ describe('row-id addressing on a realistic chat (stage 3b fix pass item 2)', () 
     assertNoOrphans(toolHarness.db);
   });
 
-  it('delete-message removes exactly the intended rows, whole tool groups intact', async () => {
+  it('delete-message removes ONLY the tool step, whole tool groups intact (decision 044)', async () => {
     const client = createFakeModel({
       steps: [
         {
@@ -748,8 +748,8 @@ describe('row-id addressing on a realistic chat (stage 3b fix pass item 2)', () 
     await sendAndSettle(h, 'after the tools');
 
     const before = table(h.db);
-    // Address the assistant row that asked for the tools: decision 039 says the
-    // whole group (its results) goes with it.
+    // Address the assistant row that asked for the tools: decision 044 says the
+    // whole STEP (the call and its results) goes with it — and nothing else.
     const toolAssistant = before.rows.find((row) => {
       const parts = JSON.parse(row.partsJson) as Array<Record<string, unknown>>;
       return row.role === 'assistant' && parts.some((part) => part['kind'] === 'tool_call');
@@ -762,13 +762,22 @@ describe('row-id addressing on a realistic chat (stage 3b fix pass item 2)', () 
     const after = table(h.db);
     const diff = diffTables(before, after);
 
-    // The addressed row AND every row after it are gone; nothing changed in place.
+    // Nothing changed in place or was added; exactly the step was removed.
     expect(diff.changed).toHaveLength(0);
     expect(diff.added).toHaveLength(0);
     expect(diff.removed.some((row) => row.id === toolAssistant!.id)).toBe(true);
-    // The tool result rows of that group went with it — no orphan.
+    // The tool result rows of that step went with it — no orphan.
     const removedToolRows = diff.removed.filter((row) => row.role === 'tool');
     expect(removedToolRows.length).toBeGreaterThan(0);
+    // Rows from LATER turns (the "after the tools" exchange) are NOT removed —
+    // delete removes only the chosen step (decision 044).
+    const laterUser = before.rows.find(
+      (row) => row.role === 'user' && row.seq > toolAssistant!.seq,
+    );
+    if (laterUser !== undefined) {
+      expect(diff.removed.some((row) => row.id === laterUser.id)).toBe(false);
+      expect(after.rows.some((row) => row.id === laterUser.id)).toBe(true);
+    }
 
     assertNoOrphans(h.db);
   });
@@ -1015,11 +1024,45 @@ describe('row-id addressing on a realistic chat (stage 3b fix pass item 2)', () 
     const incomplete = rows.find((row) => row.status === 'incomplete');
     expect(incomplete).toBeDefined();
 
-    // An operation BEFORE the incomplete row: the incomplete row and everything
-    // after it go, and no tool group is split on the way.
+    // An operation BEFORE the incomplete row (decision 044): Delete removes
+    // ONLY the addressed row — the incomplete row and everything after it STAY.
     const before = table(h.db);
     const target = before.rows[0]!;
     const deleteResult = await h.store.deleteMessage(target.id);
+    expect(deleteResult.ok).toBe(true);
+
+    const after = table(h.db);
+    const diff = diffTables(before, after);
+    expect(diff.changed).toHaveLength(0);
+    expect(diff.added).toHaveLength(0);
+    // Exactly the target row is gone; the incomplete row survives.
+    expect(diff.removed.map((row) => row.id)).toEqual([target.id]);
+    expect(after.rows.some((row) => row.status === 'incomplete')).toBe(true);
+
+    assertNoOrphans(h.db);
+  });
+
+  it('delete-from-here before the incomplete message removes it and everything after, orphan-free', async () => {
+    // The old delete-message behaviour now lives behind its own command
+    // (decision 044): it removes the addressed row and everything after it.
+    const client = hangableClient(createFakeModel({ textChunks: ['first reply', 'partial'] }));
+    const h = harness({ client });
+    await connect(h);
+
+    await sendAndSettle(h, 'first');
+    client.armHang();
+    const cutShort = sendViaStore(h, 'cut short');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await stopAndWait(h);
+    await cutShort;
+
+    const rows = storedRows(h.db);
+    const incomplete = rows.find((row) => row.status === 'incomplete');
+    expect(incomplete).toBeDefined();
+
+    const before = table(h.db);
+    const target = before.rows[0]!;
+    const deleteResult = await h.store.deleteFromHere(target.id);
     expect(deleteResult.ok).toBe(true);
 
     const after = table(h.db);

@@ -467,6 +467,7 @@ export function createFakeConnection(options: FakeConnectionOptions = {}): FakeC
         }
         case 'edit-message':
         case 'delete-message':
+        case 'delete-from-here':
         case 'regenerate-from':
         case 'branch-from': {
           // Decision 043: the fake has no stored rows, so it records the

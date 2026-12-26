@@ -250,6 +250,7 @@ export function App({ store, doctor, konsoleImport, exportChat }: AppProps): Rea
           // a message that HAS one, so no id is ever invented here.
           onEditMessage={(rowId, content) => void store.editMessage(rowId, content)}
           onDeleteMessage={(rowId) => void store.deleteMessage(rowId)}
+          onDeleteFromHere={(rowId) => void store.deleteFromHere(rowId)}
           onRegenerateFrom={(rowId) => void store.regenerateFrom(rowId)}
           onBranchFrom={(rowId) => void store.branchFrom(rowId)}
           onSwipeRegenerate={(rowId) => void store.swipeRegenerate(rowId)}

@@ -3306,6 +3306,13 @@ describe('ChatStore message operations (stage 3b items 6, 7, decision 043)', () 
     expect((commandsSent[0] as { messageId?: string }).messageId).toBe('row-user-3');
   });
 
+  it('deleteFromHere sends delete-from-here with the ROW ID (A2, decision 044)', async () => {
+    const { store, commandsSent } = recordingSetup();
+    await store.deleteFromHere('row-user-3');
+    expect(commandsSent[0]?.type).toBe('delete-from-here');
+    expect((commandsSent[0] as { messageId?: string }).messageId).toBe('row-user-3');
+  });
+
   it('regenerateFrom sends regenerate-from with the ROW ID', async () => {
     const { store, commandsSent } = recordingSetup();
     await store.regenerateFrom('row-user-1');

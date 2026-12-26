@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   branchChatFromMessageId,
+  deleteFromHereById,
   deleteMessageById,
   editMessageById,
   truncateAfterMessageId,
@@ -34,6 +35,8 @@ interface StoredRow {
    * the fixtures so existing tests do not have to spell it out.
    */
   is_active?: number | null;
+  /** Decision 044: a swipe candidate's group id, when it is one. */
+  parent_id?: string | null;
   markdown_toggle?: number | null;
 }
 
@@ -76,6 +79,32 @@ class FakeStoreDatabase implements Database {
             : { id: row.id, seq: row.seq, role: row.role, parts_json: row.parts_json };
         },
         all: () => [],
+      };
+    }
+
+    if (
+      normalised.startsWith(
+        'SELECT id, seq, role, parts_json, is_active, parent_id, markdown_toggle FROM messages WHERE chat_id = ? ORDER BY seq',
+      )
+    ) {
+      return {
+        run: () => ({ changes: 0, lastInsertRowid: 0 }),
+        get: () => undefined,
+        all: (...params: SqlValue[]) => {
+          const [chatId] = params;
+          return this.rows
+            .filter((row) => row.chat_id === chatId)
+            .sort((a, b) => a.seq - b.seq)
+            .map((row) => ({
+              id: row.id,
+              seq: row.seq,
+              role: row.role,
+              parts_json: row.parts_json,
+              is_active: row.is_active ?? null,
+              parent_id: row.parent_id ?? null,
+              markdown_toggle: row.markdown_toggle ?? null,
+            }));
+        },
       };
     }
 
@@ -135,6 +164,20 @@ class FakeStoreDatabase implements Database {
             }
           }
           return { changes: before - this.rows.length, lastInsertRowid: 0 };
+        },
+        get: () => undefined,
+        all: () => [],
+      };
+    }
+
+    if (normalised.startsWith('DELETE FROM messages WHERE id = ? AND chat_id = ?')) {
+      return {
+        run: (...params: SqlValue[]) => {
+          const [id, chatId] = params;
+          const index = this.rows.findIndex((row) => row.id === id && row.chat_id === chatId);
+          if (index < 0) return { changes: 0, lastInsertRowid: 0 };
+          this.rows.splice(index, 1);
+          return { changes: 1, lastInsertRowid: 0 };
         },
         get: () => undefined,
         all: () => [],
@@ -226,30 +269,114 @@ describe('row-id addressed message operations (decision 043)', () => {
     expect(db.rows.map((row) => row.id)).toEqual(['row-1', 'row-2', 'row-3', 'row-4', 'row-5']);
   });
 
-  it('deletes the row the id names and everything after it', () => {
+  it('deletes ONLY the row the id names — everything before and after stays', () => {
+    // Decision 044 (Part A item A1): "Delete" removes only the chosen message.
     const db = new FakeStoreDatabase([
       { chat_id: CHAT, seq: 0, role: 'user', parts_json: TEXT('first') },
       { chat_id: CHAT, seq: 1, role: 'local_note', parts_json: TEXT('/help reply') },
       { chat_id: CHAT, seq: 2, role: 'user', parts_json: TEXT('second') },
       { chat_id: CHAT, seq: 3, role: 'assistant', parts_json: TEXT('answer') },
     ]);
-    const ok = deleteMessageById(db, CHAT, 'row-3');
-    expect(ok).toBe(true);
-    // Row 3 is the SECOND user message. Deleting it removes it and the reply
-    // after it, and leaves the local note that sits between them alone — the
-    // "delete destroyed more than asked" bug, pinned.
-    expect(db.rows.map((row) => row.id)).toEqual(['row-1', 'row-2']);
+    const removed = deleteMessageById(db, CHAT, 'row-3');
+    expect(removed?.removedIds).toEqual(['row-3']);
+    expect(removed?.removedToolCalls).toBe(false);
+    // The middle message went; the note before it and the reply after it stay.
+    expect(db.rows.map((row) => row.id)).toEqual(['row-1', 'row-2', 'row-4']);
   });
 
-  it('keeps a tool-call group whole when the addressed row sits inside it', () => {
-    // 039's group semantics survive the addressing change: a tool row is never
-    // orphaned from its call. Deleting the CALL row pulls the RESULT row along.
+  it('deletes at the START, the MIDDLE and the END without touching neighbours', () => {
+    const db = new FakeStoreDatabase([
+      { chat_id: CHAT, seq: 0, role: 'user', parts_json: TEXT('first') },
+      { chat_id: CHAT, seq: 1, role: 'assistant', parts_json: TEXT('answer') },
+      { chat_id: CHAT, seq: 2, role: 'user', parts_json: TEXT('second') },
+      { chat_id: CHAT, seq: 3, role: 'assistant', parts_json: TEXT('answer 2') },
+    ]);
+    // Start (row-1): row-2..row-4 stay.
+    expect(deleteMessageById(db, CHAT, 'row-1')?.removedIds).toEqual(['row-1']);
+    expect(db.rows.map((row) => row.id)).toEqual(['row-2', 'row-3', 'row-4']);
+    // End (row-4): row-2..row-3 stay.
+    expect(deleteMessageById(db, CHAT, 'row-4')?.removedIds).toEqual(['row-4']);
+    expect(db.rows.map((row) => row.id)).toEqual(['row-2', 'row-3']);
+    // Middle (row-2): row-3 stays, row-1 is already gone.
+    expect(deleteMessageById(db, CHAT, 'row-2')?.removedIds).toEqual(['row-2']);
+    expect(db.rows.map((row) => row.id)).toEqual(['row-3']);
+  });
+
+  it('removes the WHOLE tool step when the addressed row is part of one', () => {
+    // Decision 044: a tool step (call + result) goes together, and nothing
+    // else. No call or result is orphaned.
+    const db = new FakeStoreDatabase([
+      { chat_id: CHAT, seq: 0, role: 'user', parts_json: TEXT('run it') },
+      { chat_id: CHAT, seq: 1, role: 'assistant', parts_json: toolCall('call-9') },
+      { chat_id: CHAT, seq: 2, role: 'tool', parts_json: toolResult('call-9') },
+      { chat_id: CHAT, seq: 3, role: 'user', parts_json: TEXT('after') },
+      { chat_id: CHAT, seq: 4, role: 'assistant', parts_json: TEXT('done') },
+    ]);
+    const removed = deleteMessageById(db, CHAT, 'row-2');
+    expect(removed?.removedIds.sort()).toEqual(['row-2', 'row-3'].sort());
+    // The CALL row (row-2's counterpart) went with it; the user message and
+    // the final reply stay. Nothing orphaned.
+    expect(db.rows.map((row) => row.id)).toEqual(['row-1', 'row-4', 'row-5']);
+  });
+
+  it('reports removedToolCalls when the deleted step ran tools', () => {
     const db = new FakeStoreDatabase([
       { chat_id: CHAT, seq: 0, role: 'user', parts_json: TEXT('run it') },
       { chat_id: CHAT, seq: 1, role: 'assistant', parts_json: toolCall('call-9') },
       { chat_id: CHAT, seq: 2, role: 'tool', parts_json: toolResult('call-9') },
     ]);
-    const ok = deleteMessageById(db, CHAT, 'row-2');
+    const removed = deleteMessageById(db, CHAT, 'row-2');
+    expect(removed?.removedToolCalls).toBe(true);
+  });
+
+  it('deleting a swiped reply removes ALL of its candidates', () => {
+    // Decision 044: a swipe candidate's whole group goes — no orphan candidate.
+    const db = new FakeStoreDatabase([
+      { chat_id: CHAT, seq: 0, role: 'user', parts_json: TEXT('hi') },
+      {
+        chat_id: CHAT,
+        seq: 1,
+        role: 'assistant',
+        parts_json: TEXT('candidate 1'),
+        parent_id: 'group-1',
+        is_active: 0,
+      },
+      {
+        chat_id: CHAT,
+        seq: 2,
+        role: 'assistant',
+        parts_json: TEXT('candidate 2'),
+        parent_id: 'group-1',
+        is_active: 1,
+      },
+      { chat_id: CHAT, seq: 3, role: 'user', parts_json: TEXT('next') },
+    ]);
+    const removed = deleteMessageById(db, CHAT, 'row-3');
+    expect(removed?.removedIds.sort()).toEqual(['row-2', 'row-3']);
+    expect(db.rows.map((row) => row.id)).toEqual(['row-1', 'row-4']);
+  });
+
+  it('delete-from-here removes the row and everything after it (the old behaviour)', () => {
+    const db = new FakeStoreDatabase([
+      { chat_id: CHAT, seq: 0, role: 'user', parts_json: TEXT('first') },
+      { chat_id: CHAT, seq: 1, role: 'local_note', parts_json: TEXT('/help reply') },
+      { chat_id: CHAT, seq: 2, role: 'user', parts_json: TEXT('second') },
+      { chat_id: CHAT, seq: 3, role: 'assistant', parts_json: TEXT('answer') },
+    ]);
+    const ok = deleteFromHereById(db, CHAT, 'row-3');
+    expect(ok).toBe(true);
+    expect(db.rows.map((row) => row.id)).toEqual(['row-1', 'row-2']);
+  });
+
+  it('delete-from-here keeps a tool-call group whole when the cut sits inside it', () => {
+    // 039's group semantics survive: a tool row is never orphaned from its
+    // call. Cutting at the CALL row pulls the RESULT row along.
+    const db = new FakeStoreDatabase([
+      { chat_id: CHAT, seq: 0, role: 'user', parts_json: TEXT('run it') },
+      { chat_id: CHAT, seq: 1, role: 'assistant', parts_json: toolCall('call-9') },
+      { chat_id: CHAT, seq: 2, role: 'tool', parts_json: toolResult('call-9') },
+    ]);
+    const ok = deleteFromHereById(db, CHAT, 'row-2');
     expect(ok).toBe(true);
     // Both halves of the group went; nothing orphaned, nothing extra.
     expect(db.rows.map((row) => row.id)).toEqual(['row-1']);
@@ -300,7 +427,7 @@ describe('row-id addressed message operations (decision 043)', () => {
         { chat_id: CHAT, seq: 1, role: 'assistant', parts_json: TEXT('answer') },
       ]);
       const before = db.rows.map((row) => ({ ...row }));
-      expect(deleteMessageById(db, CHAT, 'no-such-row')).toBe(false);
+      expect(deleteMessageById(db, CHAT, 'no-such-row')).toBeUndefined();
       expect(db.rows).toEqual(before);
       expect(db.transactions).toBe(0);
     });
@@ -332,7 +459,7 @@ describe('row-id addressed message operations (decision 043)', () => {
         { chat_id: 'other-chat', seq: 0, role: 'user', parts_json: TEXT('theirs') },
       ]);
       const before = db.rows.map((row) => ({ ...row }));
-      expect(deleteMessageById(db, CHAT, 'row-1')).toBe(false);
+      expect(deleteMessageById(db, CHAT, 'row-1')).toBeUndefined();
       expect(editMessageById(db, CHAT, 'row-1', 'mine')).toBe(false);
       expect(db.rows).toEqual(before);
     });

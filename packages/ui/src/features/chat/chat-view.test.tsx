@@ -51,6 +51,8 @@ function renderChat(
      */
     onEditMessage?: (rowId: string, content: string) => void;
     onDeleteMessage?: (rowId: string) => void;
+    /** Part A item A2 (decision 044): delete this message AND everything after. */
+    onDeleteFromHere?: (rowId: string) => void;
     onRegenerateFrom?: (rowId: string) => void;
     onBranchFrom?: (rowId: string) => void;
     /** Stage 3b fix pass (decision 042): the swipe arrows. */
@@ -88,6 +90,7 @@ function renderChat(
       onExport={handlers.onExport}
       onEditMessage={handlers.onEditMessage}
       onDeleteMessage={handlers.onDeleteMessage}
+      onDeleteFromHere={handlers.onDeleteFromHere}
       onRegenerateFrom={handlers.onRegenerateFrom}
       onBranchFrom={handlers.onBranchFrom}
       onSwipeRegenerate={handlers.onSwipeRegenerate}
@@ -114,6 +117,7 @@ function renderChat(
         onExport={handlers.onExport}
         onEditMessage={handlers.onEditMessage}
         onDeleteMessage={handlers.onDeleteMessage}
+        onDeleteFromHere={handlers.onDeleteFromHere}
         onRegenerateFrom={handlers.onRegenerateFrom}
         onBranchFrom={handlers.onBranchFrom}
         onSwipeRegenerate={handlers.onSwipeRegenerate}
@@ -394,6 +398,7 @@ describe('ChatView message actions (stage 3b items 6, 7)', () => {
     renderChat(store, {
       onEditMessage: vi.fn(),
       onDeleteMessage: vi.fn(),
+      onDeleteFromHere: vi.fn(),
       onRegenerateFrom: vi.fn(),
       onBranchFrom: vi.fn(),
       onSetMarkdownToggle: vi.fn(),
@@ -404,11 +409,94 @@ describe('ChatView message actions (stage 3b items 6, 7)', () => {
 
     expect(screen.queryAllByTestId(/^edit-message-/)).toHaveLength(0);
     expect(screen.queryAllByTestId(/^delete-message-/)).toHaveLength(0);
+    expect(screen.queryAllByTestId(/^delete-from-here-/)).toHaveLength(0);
     expect(screen.queryAllByTestId(/^regenerate-message-/)).toHaveLength(0);
     expect(screen.queryAllByTestId(/^branch-message-/)).toHaveLength(0);
     expect(screen.queryAllByTestId(/^markdown-toggle-/)).toHaveLength(0);
     expect(screen.queryAllByTestId(/^swipe-arrows-/)).toHaveLength(0);
     expect(screen.queryAllByTestId(/^swipe-regenerate-/)).toHaveLength(0);
+  });
+
+  /**
+   * Part A item A2 (decision 044): "Delete from here" is a SEPARATE menu
+   * action with its OWN confirmation — it must not share state with Delete,
+   * and its confirmation must warn that it does NOT undo computer actions.
+   */
+  it('Delete from here is a separate action with its own confirmation (A2)', async () => {
+    const { store } = setup({ replyChunks: ['Sure.'], rowIds: ['row-assistant-1'] });
+    const onDeleteMessage = vi.fn();
+    const onDeleteFromHere = vi.fn();
+    renderChat(store, { onDeleteMessage, onDeleteFromHere });
+    await store.send('hello');
+    await waitFor(() => expect(screen.getByText('Sure.')).toBeTruthy());
+
+    // Both actions are offered on the same stored message — side by side.
+    fireEvent.click(screen.getByTestId('delete-from-here-row-assistant-1'));
+    expect(onDeleteFromHere).not.toHaveBeenCalled();
+    const dialog = screen.getByTestId('confirm-delete-from');
+    expect(dialog.textContent).toContain('everything after it');
+    expect(dialog.textContent).toContain('does NOT undo');
+    // The plain Delete dialog is NOT shown at the same time.
+    expect(screen.queryByTestId('confirm-delete')).toBeNull();
+    fireEvent.click(screen.getByTestId('confirm-yes-delete-from'));
+    expect(onDeleteFromHere).toHaveBeenCalledExactlyOnceWith('row-assistant-1');
+    expect(onDeleteMessage).not.toHaveBeenCalled();
+  });
+
+  /**
+   * Part A item A1 (decision 044): the Delete confirmation for a message that
+   * is part of a tool step must warn that deleting does NOT undo what the
+   * step did on the computer.
+   */
+  it('Delete warns about unreversible computer actions when the step ran tools (A1)', async () => {
+    // A stored history whose assistant step carries a tool call and whose
+    // result row closes it: the transcript gets a tool-call line, which is
+    // what `messageRanToolCalls` looks for.
+    const { store } = setup({
+      history: [
+        { role: 'user', content: 'hello', rowId: 'row-user-1' },
+        {
+          role: 'assistant',
+          content: 'on it',
+          rowId: 'row-assistant-1',
+          tool_calls: [
+            { id: 'call-1', type: 'function', function: { name: 'echo', arguments: '{}' } },
+          ],
+        },
+        { role: 'tool', content: 'ok', tool_call_id: 'call-1', name: 'echo', rowId: 'row-tool-1' },
+      ],
+    });
+    const onDeleteMessage = vi.fn();
+    renderChat(store, { onDeleteMessage });
+    await store.load();
+
+    fireEvent.click(screen.getByTestId('delete-message-row-assistant-1'));
+    const dialog = screen.getByTestId('confirm-delete');
+    expect(dialog.textContent).toContain('does NOT undo');
+    fireEvent.click(screen.getByTestId('confirm-yes-delete'));
+    expect(onDeleteMessage).toHaveBeenCalledExactlyOnceWith('row-assistant-1');
+  });
+
+  /**
+   * Part A item A1 (decision 044): Delete on a message with NO tool involvement
+   * still confirms in place, and the warning text only appears when the step
+   * actually ran tools.
+   */
+  it('Delete on a plain message does not claim tool side effects (A1)', async () => {
+    const { store } = setup({ replyChunks: ['Sure.'], rowIds: ['row-assistant-1'] });
+    const onDeleteMessage = vi.fn();
+    renderChat(store, { onDeleteMessage });
+    await store.send('hello');
+    await waitFor(() => expect(screen.getByText('Sure.')).toBeTruthy());
+
+    fireEvent.click(screen.getByTestId('delete-message-row-assistant-1'));
+    const dialog = screen.getByTestId('confirm-delete');
+    // The confirmation is present (Delete always confirms) ...
+    expect(dialog.textContent).toContain('Delete only this message');
+    // ... but a plain reply carried no tool calls, so no side-effect warning.
+    expect(dialog.textContent).not.toContain('does NOT undo');
+    fireEvent.click(screen.getByTestId('confirm-yes-delete'));
+    expect(onDeleteMessage).toHaveBeenCalledExactlyOnceWith('row-assistant-1');
   });
 });
 

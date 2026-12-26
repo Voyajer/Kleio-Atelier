@@ -23,6 +23,7 @@ import {
   type ListRulesCommand,
   type EditMessageCommand,
   type DeleteMessageCommand,
+  type DeleteFromHereCommand,
   type RegenerateFromCommand,
   type BranchFromCommand,
   type ExportChatCommand,
@@ -72,6 +73,7 @@ import { createDbChatStore, type DbChatStore } from '../store/db-chats.js';
 import type { Database } from '../store/database.js';
 import {
   branchChatFromMessageId,
+  deleteFromHereById,
   deleteMessageById,
   editMessageById,
   truncateAfterMessageId,
@@ -2360,8 +2362,14 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         return handleEditMessage(command);
 
       case 'delete-message':
-        // Stage 3b item 6: delete a message.
+        // Decision 044 (Part A item A1): delete ONE message (whole tool step,
+        // all swipe candidates).
         return handleDeleteMessage(command);
+
+      case 'delete-from-here':
+        // Decision 044 (Part A item A2): delete the message and everything
+        // after it — its own command, its own confirmation.
+        return handleDeleteFromHere(command);
 
       case 'regenerate-from':
         // Stage 3b item 6: regenerate from a specific message.
@@ -2511,8 +2519,22 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
 
   const handleDeleteMessage = (command: DeleteMessageCommand): CommandResult => {
     if (options.database === undefined) return noDatabaseResult();
-    const ok = deleteMessageById(options.database, command.chatId, command.messageId);
-    if (!ok) return unknownMessageIdResult();
+    // Decision 044: delete ONE message (plus its tool step / swipe group).
+    // `removedToolCalls` rides the result so the UI's confirmation can say
+    // honestly that deleting does NOT undo anything on the computer.
+    const removed = deleteMessageById(options.database, command.chatId, command.messageId);
+    if (removed === undefined) return unknownMessageIdResult();
+    emitChatsChanged(command.chatId, 'activity');
+    return { ok: true, ...(removed.removedToolCalls ? { removedToolCalls: true } : {}) };
+  };
+
+  const handleDeleteFromHere = (command: DeleteFromHereCommand): CommandResult => {
+    if (options.database === undefined) return noDatabaseResult();
+    // Decision 044: "Delete from here" — the old delete-message behaviour
+    // (the addressed message and everything after it), with its own command
+    // and confirmation.
+    const removed = deleteFromHereById(options.database, command.chatId, command.messageId);
+    if (!removed) return unknownMessageIdResult();
     emitChatsChanged(command.chatId, 'activity');
     return { ok: true };
   };

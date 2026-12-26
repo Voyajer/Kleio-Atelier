@@ -77,9 +77,11 @@ export {
 } from './store/chat-history.js';
 export {
   branchChatFromMessageId,
+  deleteFromHereById,
   deleteMessageById,
   editMessageById,
   truncateAfterMessageId,
+  type DeleteOneResult,
 } from './store/message-operations.js';
 export {
   formatChatExport,

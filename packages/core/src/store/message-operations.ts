@@ -44,6 +44,8 @@ interface MessageRow {
    * addressing columns) does not read them; `listRows` always sets them.
    */
   is_active?: number | null;
+  /** Decision 044: a swipe candidate's group id (`parent_id`), when it has one. */
+  parent_id?: string | null;
   markdown_toggle?: number | null;
 }
 
@@ -58,7 +60,7 @@ interface MessageRow {
 function listRows(db: Database, chatId: string): MessageRow[] {
   const rows = db
     .prepare(
-      `SELECT id, seq, role, parts_json, is_active, markdown_toggle FROM messages WHERE chat_id = ? ORDER BY seq`,
+      `SELECT id, seq, role, parts_json, is_active, parent_id, markdown_toggle FROM messages WHERE chat_id = ? ORDER BY seq`,
     )
     .all(chatId);
   const result: MessageRow[] = [];
@@ -78,12 +80,14 @@ function listRows(db: Database, chatId: string): MessageRow[] {
     const isActive = typeof row['is_active'] === 'number' ? Number(row['is_active']) : null;
     const markdownToggle =
       typeof row['markdown_toggle'] === 'number' ? Number(row['markdown_toggle']) : null;
+    const parentId = typeof row['parent_id'] === 'string' ? row['parent_id'] : null;
     result.push({
       id,
       seq,
       role,
       parts_json: partsJson,
       is_active: isActive,
+      parent_id: parentId,
       markdown_toggle: markdownToggle,
     });
   }
@@ -172,6 +176,41 @@ function expandDeletionToToolGroups(db: Database, chatId: string, keepThroughSeq
 }
 
 /**
+ * The call ids a set of rows references (decision 044): every `tool_call`,
+ * `tool_result` and `approval_note`-linked call id on the rows' parts. An
+ * `approval_note` part carries `callId` when it belongs to a call, so a note
+ * inside a deleted step is found through its own callId.
+ */
+function callIdsOfRows(rows: readonly MessageRow[]): Set<string> {
+  const ids = new Set<string>();
+  for (const row of rows) {
+    const parts = parseParts(row.parts_json);
+    if (parts === undefined) continue;
+    for (const part of parts) {
+      if (part.kind === 'tool_call' || part.kind === 'tool_result') {
+        ids.add(part.callId);
+      }
+      if (part.kind === 'approval_note' && part.callId !== undefined) {
+        ids.add(part.callId);
+      }
+    }
+  }
+  return ids;
+}
+
+/**
+ * The result of a single-message deletion (decision 044): which rows went and
+ * whether any of them ran tools. `removedToolCalls` is what the confirmation
+ * uses to say honestly that deleting does NOT undo anything on the computer.
+ */
+export interface DeleteOneResult {
+  /** The ids of the rows removed (the addressed row plus its step/group). */
+  removedIds: string[];
+  /** True when any removed row carried a tool call — the warning trigger. */
+  removedToolCalls: boolean;
+}
+
+/**
  * Edit a user message in place (stage 3b item 6).
  *
  * Replaces the addressed row's parts with a single text part carrying `content`
@@ -205,17 +244,96 @@ export function editMessageById(
 }
 
 /**
- * Delete a message and everything after it (stage 3b item 6).
+ * Delete ONE message (decision 044; Part A item A1 of the stage-3 follow-up).
+ *
+ * Removes the addressed row and NOTHING ELSE — every message before and after
+ * it stays — with two expansions that keep the transcript consistent:
+ *
+ * 1. TOOL STEP: if the addressed row is part of a tool step (carries a
+ *    `tool_call` / `tool_result` part, or an `approval_note` linked to a call
+ *    in the chat), the WHOLE step goes: every row whose parts reference any
+ *    call id present on the removed rows. A call or result is never orphaned,
+ *    and no unrelated row is touched (decision 044).
+ * 2. SWIPE GROUP: if the addressed row is a swipe candidate (`parent_id`
+ *    set, decision 042), ALL candidates of that group go — deleting a swiped
+ *    reply deletes the reply with all of its candidates.
+ *
+ * Deleting does NOT undo anything on the computer; when the removed rows ran
+ * tools, the result says so (`removedToolCalls`) so the confirmation can warn.
+ *
+ * Decision 043 is unchanged: addressed by the stored row ID; an id that
+ * resolves to no row IN THIS CHAT is an error — nothing is written and the
+ * transaction is not opened.
+ *
+ * Returns undefined when the id resolves to no row in this chat; otherwise the
+ * deleted rows and whether any of them ran tools.
+ */
+export function deleteMessageById(
+  db: Database,
+  chatId: string,
+  messageId: string,
+): DeleteOneResult | undefined {
+  const target = resolveRow(db, chatId, messageId);
+  if (target === undefined) return undefined;
+  const rows = listRows(db, chatId);
+  // The ids to remove: the target's own id, the call ids it links to, and
+  // (for a candidate) every sibling of its swipe group.
+  const removeIds = new Set<string>([target.id]);
+  const targetRow = rows.find((row) => row.id === target.id);
+  if (targetRow !== undefined) {
+    for (const callId of callIdsOfRows([targetRow])) removeIds.add(`call:${callId}`);
+  }
+  // A swipe candidate's group: every row sharing its parent_id goes too.
+  if (targetRow?.parent_id !== undefined && targetRow.parent_id !== null) {
+    for (const row of rows) {
+      if (row.parent_id === targetRow.parent_id) removeIds.add(row.id);
+    }
+  }
+  // Fixpoint: any row referencing a removed call id joins the removal, so a
+  // call, its results and its linked notes go together.
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const row of rows) {
+      if (removeIds.has(row.id)) continue;
+      const parts = parseParts(row.parts_json);
+      if (parts === undefined) continue;
+      for (const part of parts) {
+        if (part.kind !== 'tool_call' && part.kind !== 'tool_result') continue;
+        if (removeIds.has(`call:${part.callId}`)) {
+          removeIds.add(row.id);
+          changed = true;
+          break;
+        }
+      }
+    }
+  }
+  const removedRows = rows.filter((row) => removeIds.has(row.id));
+  const removedToolCalls = removedRows.some((row) => {
+    const parts = parseParts(row.parts_json);
+    return parts?.some((part) => part.kind === 'tool_call') === true;
+  });
+  const removedIds = removedRows.map((row) => row.id);
+  db.transaction(() => {
+    for (const id of removedIds) {
+      db.prepare(`DELETE FROM messages WHERE id = ? AND chat_id = ?`).run(id, chatId);
+    }
+  });
+  return { removedIds, removedToolCalls };
+}
+
+/**
+ * Delete the addressed message AND everything after it (decision 044's
+ * `delete-from-here`; the behaviour `delete-message` had before it).
  *
  * Removes whole tool-call groups so no call or result is left orphaned: the
  * deletion cut is expanded forward over any row that shares a call id with a
  * kept row (see {@link expandDeletionToToolGroups}).
  *
  * Decision 043: addressed by the stored row ID. Returns false when the id
- * resolves to no row in this chat, and nothing is deleted in that case — this
- * is the "delete destroyed more than asked" bug this decision exists to remove.
+ * resolves to no row in this chat, and nothing is deleted in that case.
  */
-export function deleteMessageById(db: Database, chatId: string, messageId: string): boolean {
+export function deleteFromHereById(db: Database, chatId: string, messageId: string): boolean {
   const target = resolveRow(db, chatId, messageId);
   if (target === undefined) return false;
   // Keep everything up to and including the message BEFORE the cut; delete the

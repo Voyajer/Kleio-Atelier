@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import {
   branchChatFromMessageId,
   createDbHistory,
+  deleteFromHereById,
   deleteMessageById,
   editMessageById,
   migrate,
@@ -132,22 +133,42 @@ describe('message operations (stage 3b items 6, 7, decision 043) against real sq
     expect(rowIds(db, 'chat-1')).toHaveLength(4);
   });
 
-  it('delete-message by ROW ID removes the message and everything after it', () => {
+  it('delete-message by ROW ID removes ONLY that message (decision 044)', () => {
     const db = openDb();
     seed(db, 'chat-1');
     // The third stored row is "second question".
     const thirdRowId = rowIds(db, 'chat-1')[2] as string;
-    const ok = deleteMessageById(db, 'chat-1', thirdRowId);
-    expect(ok).toBe(true);
-    // It and the answer after it are gone; the first pair stays.
-    expect(contents(db, 'chat-1')).toEqual(['first question', 'first answer']);
+    const removed = deleteMessageById(db, 'chat-1', thirdRowId);
+    expect(removed?.removedIds).toEqual([thirdRowId]);
+    // Only it is gone; the first pair AND the answer after it stay.
+    expect(contents(db, 'chat-1')).toEqual(['first question', 'first answer', 'second answer']);
   });
 
   it('delete-message on an UNKNOWN id deletes nothing', () => {
     const db = openDb();
     seed(db, 'chat-1');
     const before = contents(db, 'chat-1');
-    const ok = deleteMessageById(db, 'chat-1', 'no-such-row');
+    const removed = deleteMessageById(db, 'chat-1', 'no-such-row');
+    expect(removed).toBeUndefined();
+    expect(contents(db, 'chat-1')).toEqual(before);
+  });
+
+  it('delete-from-here by ROW ID removes the message and everything after it', () => {
+    const db = openDb();
+    seed(db, 'chat-1');
+    // The third stored row is "second question".
+    const thirdRowId = rowIds(db, 'chat-1')[2] as string;
+    const ok = deleteFromHereById(db, 'chat-1', thirdRowId);
+    expect(ok).toBe(true);
+    // It and the answer after it are gone; the first pair stays.
+    expect(contents(db, 'chat-1')).toEqual(['first question', 'first answer']);
+  });
+
+  it('delete-from-here on an UNKNOWN id deletes nothing', () => {
+    const db = openDb();
+    seed(db, 'chat-1');
+    const before = contents(db, 'chat-1');
+    const ok = deleteFromHereById(db, 'chat-1', 'no-such-row');
     expect(ok).toBe(false);
     expect(contents(db, 'chat-1')).toEqual(before);
   });
@@ -222,7 +243,8 @@ describe('message operations (stage 3b items 6, 7, decision 043) against real sq
     const before = contents(db, 'chat-1');
 
     expect(editMessageById(db, 'chat-1', otherChatRowId, 'nope')).toBe(false);
-    expect(deleteMessageById(db, 'chat-1', otherChatRowId)).toBe(false);
+    expect(deleteMessageById(db, 'chat-1', otherChatRowId)).toBeUndefined();
+    expect(deleteFromHereById(db, 'chat-1', otherChatRowId)).toBe(false);
     expect(truncateAfterMessageId(db, 'chat-1', otherChatRowId)).toBe(false);
     expect(branchChatFromMessageId(db, 'chat-1', 'chat-3', otherChatRowId, () => 1_000_000)).toBe(
       -1,

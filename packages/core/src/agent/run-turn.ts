@@ -6,6 +6,7 @@ import type { History, HistoryAppendMeta } from '../history/in-memory-history.js
 import type { PartialWriter } from '../store/partial-writer.js';
 import type { EventSeqSink } from './event-seq.js';
 import type { Guidance } from './guidance.js';
+import { normaliseRequestMessages } from './request-shape.js';
 import type { ToolCall, ToolCallResult, ToolRegistry } from '../tools/tools.js';
 import { noteMessageBody } from '../tools/note-marker.js';
 import { toolCallSummary } from '../tools/tool-summary.js';
@@ -248,9 +249,16 @@ function createTurnEvents(options: RunTurnOptions): TurnEvents {
  * `system` message, unshifted in order so the FIRST layer ends up at
  * messages[0]. `instructions` is the legacy single-layer shape: when layers
  * are present they win, otherwise it behaves exactly as before.
+ *
+ * Part A item A3 (decision 044): the sequence is repaired with
+ * {@link normaliseRequestMessages} BEFORE the layers are prepended, so a
+ * deletion that left two user messages, two assistant messages, a leading
+ * assistant message or an orphan tool result in the stored history produces a
+ * request the server accepts. The stored rows and the UI view are NOT changed —
+ * the repair works on a copy, for this request only.
  */
 function initialMessages(history: History, layers: string[], instructions?: string): ChatMessage[] {
-  const messages: ChatMessage[] = history.snapshot();
+  const messages: ChatMessage[] = normaliseRequestMessages(history.snapshot());
   // Unshift in reverse so the first layer lands at index 0.
   for (const layer of [...layers].reverse()) {
     if (layer.length > 0) {

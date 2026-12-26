@@ -56,8 +56,18 @@ export interface ChatViewProps {
    * operation is addressed by. A message with no row has no id and no operations.
    */
   onEditMessage?: (rowId: string, content: string) => void;
-  /** Stage 3b item 6: delete a message (whole tool groups, decision 043). */
+  /**
+   * Decision 044 (Part A item A1): delete ONE message (its whole tool step when
+   * it is part of one, all swipe candidates when it is a swiped reply). The
+   * confirmation in the view says that deleting does NOT undo anything on the
+   * computer when the removed rows ran tools.
+   */
   onDeleteMessage?: (rowId: string) => void;
+  /**
+   * Decision 044 (Part A item A2): "Delete from here" — a separate action with
+   * its own confirmation. Removes this message and everything after it.
+   */
+  onDeleteFromHere?: (rowId: string) => void;
   /** Stage 3b item 6: regenerate from a message (confirmation in view). */
   onRegenerateFrom?: (rowId: string) => void;
   /** Stage 3b item 7: branch from a message into a new chat. */
@@ -259,25 +269,45 @@ function MessageBubble({
  * (an echoed local message) therefore offers NO action bar, because there is
  * no row to address — an unknown id is an error and changes nothing, so the
  * view never sends one.
+ *
+ * Decision 044 (Part A items A1/A2): "Delete" removes ONLY this message (its
+ * whole tool step when it is part of one, all swipe candidates when it is a
+ * swiped reply) and its confirmation says so — including that deleting does
+ * NOT undo anything on the computer when the removed rows ran tools.
+ * "Delete from here" is a SEPARATE action with its OWN confirmation and does
+ * what Delete did before (this message and everything after it). Edit and
+ * regenerate keep their current behaviour.
  */
 function MessageActions({
   message,
   isLastAssistant,
+  ranTools,
   onEditMessage,
   onDeleteMessage,
+  onDeleteFromHere,
   onRegenerateFrom,
   onBranchFrom,
 }: {
   message: UiMessage;
   isLastAssistant: boolean;
+  /**
+   * Decision 044 (Part A item A1): true when the message's turn ran tool
+   * calls. The Delete confirmation says so honestly — deleting does NOT undo
+   * anything a tool did on the computer. Computed by the caller from the
+   * transcript (the view's own record of the turn's tool lines).
+   */
+  ranTools: boolean;
   onEditMessage?: (rowId: string, content: string) => void;
   onDeleteMessage?: (rowId: string) => void;
+  onDeleteFromHere?: (rowId: string) => void;
   onRegenerateFrom?: (rowId: string) => void;
   onBranchFrom?: (rowId: string) => void;
 }): React.ReactNode {
   const [editing, setEditing] = useState(false);
   const [editDraft, setEditDraft] = useState(message.content);
-  const [confirming, setConfirming] = useState<'regenerate' | 'delete' | null>(null);
+  const [confirming, setConfirming] = useState<'regenerate' | 'delete' | 'delete-from' | null>(
+    null,
+  );
 
   // Decision 043: no stored row, no operations. Read ONCE into a local so the
   // JSX below narrows the optional id and the handlers below it can use it.
@@ -286,6 +316,7 @@ function MessageActions({
   if (
     onEditMessage === undefined &&
     onDeleteMessage === undefined &&
+    onDeleteFromHere === undefined &&
     onRegenerateFrom === undefined &&
     onBranchFrom === undefined
   ) {
@@ -299,6 +330,13 @@ function MessageActions({
     }
     setEditing(false);
   };
+
+  // Decision 044 (Part A item A1): the Delete confirmation says honestly
+  // that deleting does NOT undo anything on the computer when the message
+  // being removed ran tools (a tool step).
+  const toolWarning = ranTools
+    ? 'This message ran tools — deleting it does NOT undo anything they did on the computer.'
+    : '';
 
   return (
     <div className="message-actions">
@@ -321,6 +359,15 @@ function MessageActions({
           onClick={() => setConfirming('delete')}
         >
           Delete
+        </button>
+      )}
+      {onDeleteFromHere !== undefined && (
+        <button
+          type="button"
+          data-testid={`delete-from-here-${rowId}`}
+          onClick={() => setConfirming('delete-from')}
+        >
+          Delete from here
         </button>
       )}
       {message.role === 'assistant' &&
@@ -366,19 +413,29 @@ function MessageActions({
               Discard everything after this message and ask again? This does NOT undo anything a
               later turn did on the computer.
             </span>
+          ) : confirming === 'delete-from' ? (
+            <span>
+              Delete this message and everything after it? This does NOT undo anything a turn did on
+              the computer.
+            </span>
           ) : (
-            <span>Delete this message and everything after it?</span>
+            <span>Delete only this message? {toolWarning}</span>
           )}
           <button
             type="button"
             data-testid={`confirm-yes-${confirming}`}
             onClick={() => {
               if (confirming === 'regenerate') onRegenerateFrom?.(rowId);
+              else if (confirming === 'delete-from') onDeleteFromHere?.(rowId);
               else onDeleteMessage?.(rowId);
               setConfirming(null);
             }}
           >
-            {confirming === 'regenerate' ? 'Regenerate' : 'Delete'}
+            {confirming === 'regenerate'
+              ? 'Regenerate'
+              : confirming === 'delete-from'
+                ? 'Delete from here'
+                : 'Delete'}
           </button>
           <button type="button" onClick={() => setConfirming(null)}>
             Cancel
@@ -425,6 +482,32 @@ function turnRanToolCalls(transcript: ChatStoreState['transcript'], index: numbe
     if (entry === undefined) continue;
     if (entry.kind === 'tool-call') return true;
     if (entry.kind === 'message' && entry.message.role === 'user') return false;
+  }
+  return false;
+}
+
+/**
+ * Decision 044 (Part A item A1): whether the message at `index` belongs to a
+ * turn that ran tool calls — a tool-call line BEFORE it in the same turn (the
+ * assistant asked, the tools ran) or AFTER it up to the next user message (the
+ * assistant's step carries tool calls). Used for the Delete confirmation's
+ * honest "does NOT undo anything on the computer" warning: the deletion may
+ * sweep a whole tool step, and the user must know what that step did.
+ */
+function messageRanToolCalls(transcript: ChatStoreState['transcript'], index: number): boolean {
+  // Before: a tool-call line since the previous user message.
+  for (let i = index - 1; i >= 0; i -= 1) {
+    const entry = transcript[i];
+    if (entry === undefined) continue;
+    if (entry.kind === 'tool-call') return true;
+    if (entry.kind === 'message' && entry.message.role === 'user') break;
+  }
+  // After: a tool-call line before the next user message.
+  for (let i = index + 1; i < transcript.length; i += 1) {
+    const entry = transcript[i];
+    if (entry === undefined) continue;
+    if (entry.kind === 'tool-call') return true;
+    if (entry.kind === 'message' && entry.message.role === 'user') break;
   }
   return false;
 }
@@ -670,6 +753,7 @@ export function ChatView({
   onExport,
   onEditMessage,
   onDeleteMessage,
+  onDeleteFromHere,
   onRegenerateFrom,
   onBranchFrom,
   onSwipeRegenerate,
@@ -967,8 +1051,10 @@ export function ChatView({
               <MessageActions
                 message={entry.message}
                 isLastAssistant={isLastAssistantMessage(state.transcript, index)}
+                ranTools={messageRanToolCalls(state.transcript, index)}
                 onEditMessage={onEditMessage}
                 onDeleteMessage={onDeleteMessage}
+                onDeleteFromHere={onDeleteFromHere}
                 onRegenerateFrom={onRegenerateFrom}
                 onBranchFrom={onBranchFrom}
               />

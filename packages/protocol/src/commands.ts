@@ -712,14 +712,38 @@ export const editMessageCommandSchema = commandBaseSchema.extend({
 });
 
 /**
- * Stage 3b item 6: Delete a message.
- * The core removes the message and any subsequent messages.
+ * Decision 044 (Part A item A1): Delete ONE message.
+ *
+ * The core removes the addressed message and NOTHING ELSE — every message
+ * before and after it stays. Two expansions keep the transcript consistent:
+ * when the message is part of a tool step, the whole step goes (no call or
+ * result is orphaned); when it is a swipe candidate, all of its candidates
+ * go. Deleting does not undo anything on the computer.
+ *
+ * (`delete-message` used to remove the message and everything after it; that
+ * behaviour moved to `delete-from-here` below.)
  */
 export const deleteMessageCommandSchema = commandBaseSchema.extend({
   type: z.literal('delete-message'),
   /**
    * Decision 043: the STORED row id (`messages.id`) of the message to delete —
    * never a position. Unknown id: the command fails and nothing changes.
+   */
+  messageId: z.string().min(1),
+});
+
+/**
+ * Decision 044 (Part A item A2): "Delete from here" — a SEPARATE action with
+ * its own confirmation. Removes the addressed message AND every message after
+ * it (what `delete-message` did before decision 044), expanded forward over
+ * tool groups so no call or result is orphaned. Edit and regenerate keep
+ * their current behaviour.
+ */
+export const deleteFromHereCommandSchema = commandBaseSchema.extend({
+  type: z.literal('delete-from-here'),
+  /**
+   * Decision 043: the STORED row id (`messages.id`) to delete from — never a
+   * position. Unknown id: the command fails and nothing changes.
    */
   messageId: z.string().min(1),
 });
@@ -908,6 +932,7 @@ export const commandSchema = z.discriminatedUnion('type', [
   listRulesCommandSchema,
   editMessageCommandSchema,
   deleteMessageCommandSchema,
+  deleteFromHereCommandSchema,
   regenerateFromCommandSchema,
   branchFromCommandSchema,
   exportChatCommandSchema,
@@ -943,6 +968,7 @@ export type DeleteRuleCommand = z.infer<typeof deleteRuleCommandSchema>;
 export type ListRulesCommand = z.infer<typeof listRulesCommandSchema>;
 export type EditMessageCommand = z.infer<typeof editMessageCommandSchema>;
 export type DeleteMessageCommand = z.infer<typeof deleteMessageCommandSchema>;
+export type DeleteFromHereCommand = z.infer<typeof deleteFromHereCommandSchema>;
 export type RegenerateFromCommand = z.infer<typeof regenerateFromCommandSchema>;
 export type BranchFromCommand = z.infer<typeof branchFromCommandSchema>;
 export type ExportChatCommand = z.infer<typeof exportChatCommandSchema>;
