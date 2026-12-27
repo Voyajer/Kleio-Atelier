@@ -57,6 +57,23 @@ export interface ToolCall {
 /** What a tool's `run` may return. A string is the output; an object is passed through as JSON. */
 export type ToolRunResult = string | Record<string, unknown>;
 
+/**
+ * The result of a tool that returns an image (stage 3c item 4). A tool that
+ * can produce image data (e.g. a file_read on an image path) returns this
+ * object instead of a string. The registry detects it, wraps the text output
+ * as usual, and attaches the image bytes for the loop to send on the wire.
+ */
+export interface ToolImageResult {
+  /** Discriminator so the registry can detect image results. */
+  readonly __kleioImage: true;
+  /** The tool that produced this image (e.g. "file_read"). */
+  readonly name: string;
+  /** The MIME type of the image (e.g. "image/png"). */
+  readonly mime: string;
+  /** The raw image bytes. */
+  readonly bytes: Uint8Array;
+}
+
 /** What the tool was asked to do, and the context it may use. */
 export interface ToolContext {
   /** The chat the call belongs to. */
@@ -296,6 +313,13 @@ export interface ToolCallResult {
   note?: string;
   /** The approval request id, when this call went through the registry. */
   requestId?: string;
+  /**
+   * Stage 3c item 4: when a tool returns an image, the registry carries the
+   * image bytes here so the loop can send them on the wire as an OpenAI
+   * `image_url` part (when vision is on). The text output still rides in
+   * `output`, saying "image attached below" or similar.
+   */
+  images?: ToolImageResult[];
 }
 
 /** A tool registry: the tools a chat's loop may call, and the one entry point to run them. */
@@ -720,6 +744,26 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
         const raw = await waitOrAbort(tool.run(validated.data, ctx), signal);
         if (raw === undefined) {
           return { ...base, status: 'stopped', output: STOPPED_TEXT };
+        }
+        // Stage 3c item 4: detect image results. A tool that returns an image
+        // object carries its bytes in `images`; the text output says "image
+        // attached below" and the loop sends the image on the wire.
+        if (typeof raw === 'object' && raw !== null && '__kleioImage' in raw) {
+          const imageResult = raw as unknown as ToolImageResult;
+          const output = untrustedEnvelope(
+            trimOutput(`Image attached (${imageResult.mime}, ${imageResult.bytes.length} bytes)`, maxOutputChars),
+          );
+          log(`tools.run: ${call.name} finished with image (${output.length} chars)`);
+          const ruleNote = coveredByRule && covered !== undefined ? covered.note : undefined;
+          return {
+            ...base,
+            status: 'ok',
+            output,
+            ...(approveNote !== undefined ? { note: approveNote } : {}),
+            ...(ruleNote !== undefined ? { note: ruleNote } : {}),
+            ...(approvalRequestId !== undefined ? { requestId: approvalRequestId } : {}),
+            images: [imageResult],
+          };
         }
         // (4) Trim, keeping start and end. (5) Wrap as untrusted data, with
         // the note marker stripped first (note-marker.ts / envelope.ts).

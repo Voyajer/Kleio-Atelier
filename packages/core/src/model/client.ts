@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-import type { ChatMessage, DetectedCapabilities } from '@kleio/protocol';
+import type { DetectedCapabilities } from '@kleio/protocol';
 
 /**
  * One chunk coming off the wire.
@@ -53,9 +53,37 @@ export interface ToolSpec {
   parameters: Record<string, unknown>;
 }
 
+/**
+ * A content part in a multimodal message (stage 3c item 4). When the model has
+ * the vision flag, image attachments are sent as base64 data URLs in
+ * `image_url` parts.
+ */
+export type ContentPart =
+  | { type: 'text'; text: string }
+  | { type: 'image_url'; image_url: { url: string } };
+
+/**
+ * A message on the wire, potentially carrying image parts. This is the OpenAI
+ * chat message format with support for multimodal content arrays.
+ */
+export interface WireMessage {
+  role: 'system' | 'user' | 'assistant' | 'tool' | 'local_note';
+  content: string | ContentPart[];
+  tool_call_id?: string;
+  name?: string;
+  tool_calls?: Array<{
+    id: string;
+    type: 'function';
+    function: {
+      name: string;
+      arguments: string;
+    };
+  }>;
+}
+
 /** What one `stream` call was asked with. */
 export interface StreamRequest {
-  messages: ChatMessage[];
+  messages: WireMessage[];
   model: string;
   temperature?: number;
   /**

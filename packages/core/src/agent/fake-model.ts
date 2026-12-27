@@ -1,6 +1,6 @@
 import type { ChatMessage, DetectedCapabilities } from '@kleio/protocol';
 
-import type { ModelClient, StreamChunk, StreamRequest, StreamUsage } from '../model/client.js';
+import type { ModelClient, StreamChunk, StreamRequest, StreamUsage, WireMessage } from '../model/client.js';
 import type { ModelError } from '../model/client.js';
 
 /** One scripted model response step (stage 2b item 2). */
@@ -81,7 +81,7 @@ export interface FakeModelOptions {
 export interface FakeModel extends ModelClient {
   /** Messages the fake was asked with, oldest request first. */
   readonly requests: Array<{
-    messages: ChatMessage[];
+    messages: WireMessage[];
     model: string;
     temperature?: number;
     tools?: StreamRequest['tools'];

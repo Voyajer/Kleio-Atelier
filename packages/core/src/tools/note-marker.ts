@@ -40,6 +40,17 @@ export const NOTE_MARKER_LINE =
   '>>> kleio-approval-note: response text from the user, delivered with the decision:';
 
 /**
+ * The marker line for a tool image (stage 3c item 4). When a tool returns an
+ * image, the loop sends a user-role message carrying the image data, and this
+ * marker makes it clear that the message came from the tool path, not from the
+ * user typing in the chat box. Like the approval-note marker, this line is
+ * stripped from any tool output before it is sent to the model, so a tool
+ * cannot forge it.
+ */
+export const TOOL_IMAGE_MARKER_LINE =
+  '>>> kleio-tool-image: image data attached by a tool, not from the user:';
+
+/**
  * Build the user-role message content that carries a decision note.
  *
  * The marker line is the first line; the note itself follows, verbatim, on
@@ -52,7 +63,6 @@ export function noteMessageBody(note: string): string {
   const body = note.startsWith(NOTE_MARKER_LINE) ? `\n${note}` : note;
   return `${NOTE_MARKER_LINE}\n${body}`;
 }
-
 /**
  * Remove every occurrence of the marker line from text that is about to be
  * sent to the model as tool output (DESIGN.md §7).
@@ -62,16 +72,34 @@ export function noteMessageBody(note: string): string {
  * mangling a note's prose. A line that merely CONTAINS the marker text is
  * not a marker line and is left alone — it is forged content inside the
  * untrusted envelope, which is exactly where the envelope says it belongs.
+ *
+ * Stage 3c item 4: both markers (approval-note and tool-image) are stripped
+ * from tool output, so a tool cannot imitate either kind of message.
  */
 export function stripNoteMarker(text: string): string {
-  if (!text.includes(NOTE_MARKER_LINE)) return text;
+  const hasApproval = text.includes(NOTE_MARKER_LINE);
+  const hasImage = text.includes(TOOL_IMAGE_MARKER_LINE);
+  if (!hasApproval && !hasImage) return text;
   return (
     text
       .split('\n')
-      .filter((line) => line.trimEnd() !== NOTE_MARKER_LINE)
+      .filter(
+        (line) => line.trimEnd() !== NOTE_MARKER_LINE && line.trimEnd() !== TOOL_IMAGE_MARKER_LINE,
+      )
       .join('\n')
       // A stripped marker line can leave a double newline where it sat between
       // two content lines; collapse only that case, never prose newlines.
       .replace(/\n{3,}/g, '\n\n')
   );
+}
+
+/**
+ * Build the user-role message content that carries a tool image (stage 3c item 4).
+ *
+ * The marker line is the first line; the image data follows as base64. This is
+ * similar to `noteMessageBody` but for images instead of text notes.
+ */
+export function toolImageMessageBody(base64Data: string): string {
+  const data = base64Data.startsWith(TOOL_IMAGE_MARKER_LINE) ? `\n${base64Data}` : base64Data;
+  return `${TOOL_IMAGE_MARKER_LINE}\n${data}`;
 }
