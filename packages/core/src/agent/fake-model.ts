@@ -5,8 +5,15 @@ import type { ModelError } from '../model/client.js';
 
 /**
  * Convert a WireMessage to a ChatMessage for test inspection.
- * WireMessage.content can be string | ContentPart[], but tests expect string.
- * This extracts the text content from multimodal messages.
+ * WireMessage.content can be string | ContentPart[], but tests expect string,
+ * so multimodal content is flattened to its concatenated text parts.
+ *
+ * Everything ELSE on the message is preserved verbatim: the service hands
+ * `ChatMessage[]` to `client.stream` (structurally compatible with
+ * `WireMessage[]`), so runtime messages carry the Kleio fields (`reasoning`,
+ * `attachments`, `rowId`) that the `WireMessage` type does not declare. Tests
+ * assert on those fields (reasoning ride-the-wire, attachment replay), so this
+ * conversion must not drop them — it only normalises `content`.
  */
 function wireToChatMessage(wire: StreamRequest['messages'][0]): ChatMessage {
   const content =
@@ -17,13 +24,10 @@ function wireToChatMessage(wire: StreamRequest['messages'][0]): ChatMessage {
           .map((part) => part.text)
           .join('\n');
 
-  return {
-    role: wire.role,
-    content,
-    ...(wire.tool_calls !== undefined ? { tool_calls: wire.tool_calls } : {}),
-    ...(wire.tool_call_id !== undefined ? { tool_call_id: wire.tool_call_id } : {}),
-    ...(wire.name !== undefined ? { name: wire.name } : {}),
-  };
+  // Destructure out the raw content so the spread carries every other field
+  // (declared AND undeclared-but-present at runtime) unchanged.
+  const { content: _raw, ...rest } = wire;
+  return { ...rest, content };
 }
 
 /** One scripted model response step (stage 2b item 2). */
