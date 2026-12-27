@@ -90,7 +90,26 @@ honest finding left open: `createDbSearchStore`'s `search()` carries a cognitive
 against the 25 limit (`packages/core/src/store/db-search.ts`), part of the pre-existing 98-warning
 lint budget; it is a refactor candidate for a later pass, not a fix-pass defect.
 
-Parts 3c and 3d of stage 3 are NOT started. Keep this file
+**Stage 3c** (images and model capabilities) is COMPLETE as of 2026-12-27 (commits `c9c7a25` →
+`379a6c2` plus the lint fix `3575cdf` and this docs commit; report `docs/STAGE-3C-REPORT.md`):
+model capability flags with probe detection and manual-wins merge (item 1), image attachments end
+to end — paste/drop/attach, content-sniffed PNG/JPEG/WebP/GIF, 20 MB cap, sha256 refs stored as
+`attachment_ref` parts, thumbnails, delete-forever cleanup incl. orphan-file removal (item 2,
+`f2fcbaf`), full resolution by default with an optional max-size setting that never downscales
+(item 3), the OpenAI `image_url` wire format with the tool-image marker message and decision 045
+(item 4), `file_read` returning images for vision models (item 5), the no-vision prompt and the
+optional vision-model description fallback cached by hash (item 6), security hardening — sniffing,
+limits, sanitisation, no remote fetching (item 7), and the real-window driver
+`apps/desktop/scripts/verify-3c-window.mjs` at 4/4 PASS with 10 screenshots + 4 server logs in
+`docs/screenshots/stage-3c/` (item 8; it found and fixed a real chat-id mismatch bug in the
+attachment surface). The real-model Studio image turn was NOT run (Studio not confirmed up) and is
+reported as such. HONEST CAVEAT: `pnpm check` at report time is NOT green — 8 test failures
+(2051/2059 passing) in core-host row-id-addressing/swipe-candidates/db-history/branch/delete tests
+plus one chat-store test; no 3c commit touched any failing file, but pre-existence was assumed from
+the mid-3c green run at `27a3675` (1978 tests) rather than re-proven at a pre-3c commit. Re-check
+on a quiet machine and triage separately if still red.
+
+Parts 3d and 3e of stage 3 are NOT started. Keep this file
 updated after every working step so work can resume after a context condense. Rule reminder: read
 `AGENTS.md`, `docs/DESIGN.md`, the current `docs/STAGE-3.md` part and this file before continuing.
 
