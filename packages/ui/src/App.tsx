@@ -269,6 +269,37 @@ export function App({
           draftChatId={state.draftChatId === activeChatId ? state.draftChatId : undefined}
           focusComposerNonce={composerNonce}
           onSend={(text) => void store.send(text)}
+          // Stage 3c item 6: the no-vision prompt. Set when the core refuses a
+          // send that carries images to a model without vision; the view
+          // renders the three choices (remove / send without / use vision
+          // model). The prompt lives in the store (`noVisionPrompt`) so the
+          // choices act on the store's state and the attachments queue.
+          noVisionPrompt={
+            state.noVisionPrompt === undefined
+              ? undefined
+              : {
+                  visible: true,
+                  model: state.noVisionPrompt.model,
+                  ...(state.noVisionPrompt.visionModel !== undefined
+                    ? { visionModel: state.noVisionPrompt.visionModel }
+                    : {}),
+                  onRemoveImages: () => store.removeImages(),
+                  onSendWithout: () => {
+                    store.removeImages();
+                    // Send the queued text without the images. The store's
+                    // `send` reads the (now empty) pending queue, so the text
+                    // rides alone.
+                    const text = state.messages.at(-1)?.content ?? '';
+                    void store.send(text);
+                  },
+                  onUseVisionModel: () => {
+                    store.dismissNoVisionPrompt();
+                    // The images stay queued; the user switches the model in
+                    // Settings (the prompt only dismisses here — the switch
+                    // itself is the settings form's job, stage 3c item 6).
+                  },
+                }
+          }
           // Stage 3c item 2: the attachment surface. The queue lives in the
           // store (`pendingAttachments`) so a send carries it and a failed
           // send keeps it; the shell owns the bytes (never the renderer).

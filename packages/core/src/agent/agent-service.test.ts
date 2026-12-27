@@ -150,7 +150,32 @@ describe('agent service', () => {
     };
 
     it('stores the references on the user message and replays them on the wire', async () => {
-      const { service } = setup();
+      // Stage 3c item 6: the chat model must HAVE vision for an image send to
+      // go through — the probe reports it, so the item-2 behaviour (the
+      // references ride the command and the history) is what is tested here.
+      const events: CoreEvent[] = [];
+      const client = createFakeModel({
+        textChunks: ['Hello', ' there'],
+        capabilities: { vision: true },
+      });
+      const service = createAgentService({
+        emit: (event) => events.push(event),
+        createClient: () => client,
+      });
+      // Probe first so the connection state carries the vision detection.
+      await service.handle({
+        ...base,
+        type: 'set-connection',
+        config: {
+          provider: {
+            id: 'p',
+            name: 'p',
+            type: 'openai-compatible' as const,
+            baseUrl: 'http://x/v1',
+          },
+          model: 'm',
+        },
+      });
       const result = await service.handle({
         ...base,
         type: 'send-message',
@@ -167,7 +192,31 @@ describe('agent service', () => {
     });
 
     it('an image-only send (no text) is stored and sent', async () => {
-      const { service } = setup();
+      // Stage 3c item 6: vision must be present for the image-only send to go
+      // through (the no-vision gate refuses it otherwise). The probe reports
+      // it, so the send reaches the turn.
+      const events: CoreEvent[] = [];
+      const client = createFakeModel({
+        textChunks: ['Hello', ' there'],
+        capabilities: { vision: true },
+      });
+      const service = createAgentService({
+        emit: (event) => events.push(event),
+        createClient: () => client,
+      });
+      await service.handle({
+        ...base,
+        type: 'set-connection',
+        config: {
+          provider: {
+            id: 'p',
+            name: 'p',
+            type: 'openai-compatible' as const,
+            baseUrl: 'http://x/v1',
+          },
+          model: 'm',
+        },
+      });
       const result = await service.handle({
         ...base,
         type: 'send-message',
@@ -221,8 +270,13 @@ describe('agent service', () => {
     it('a failed turn keeps the stored attachments and replays them on retry', async () => {
       // A client that fails the FIRST request and answers afterwards — the
       // shape of "the server came back" (the failed-turn suite's setupFlaky).
+      // Stage 3c item 6: the fake reports vision, so the image send reaches
+      // the turn (the no-vision gate would refuse it otherwise).
       let calls = 0;
-      const client = createFakeModel({ textChunks: ['Hello', ' there'] });
+      const client = createFakeModel({
+        textChunks: ['Hello', ' there'],
+        capabilities: { vision: true },
+      });
       const flaky: typeof client = {
         ...client,
         async *stream(
@@ -3688,5 +3742,150 @@ describe('slash commands handled by the core (stage 3b item 9)', () => {
         throw new Error('Found consecutive assistant messages in history');
       }
     }
+  });
+
+  /**
+   * Stage 3c item 6: the no-vision prompt and the vision-model fallback.
+   *
+   * When a send carries images to a model WITHOUT vision, the core refuses
+   * with the `__NO_VISION__` marker (the UI shows the prompt). When a vision
+   * model is configured, the images are described through it instead and the
+   * description rides as a labelled text part — described ONCE per
+   * (hash, prompt), cached across sends.
+   */
+  describe('no-vision prompt and vision model (stage 3c item 6)', () => {
+    const ref = {
+      name: 'photo.png',
+      mime: 'image/png' as const,
+      size: 1234,
+      hash: 'a'.repeat(64),
+    };
+    const PNG_BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+    const visionModel = {
+      provider: {
+        id: 'vision',
+        name: 'Vision model',
+        type: 'openai-compatible' as const,
+        baseUrl: 'http://vision/v1',
+      },
+      model: 'vision-model',
+    };
+
+    /** A service whose chat model has NO vision and no vision model set. */
+    function noVisionSetup() {
+      const events: CoreEvent[] = [];
+      const client = createFakeModel({ textChunks: ['ok'] });
+      const service = createAgentService({
+        emit: (event) => events.push(event),
+        createClient: () => client,
+      });
+      return { service, client, events };
+    }
+
+    it('refuses an image send to a model without vision with the marker', async () => {
+      const { service } = noVisionSetup();
+      const result = await service.handle({
+        ...base,
+        type: 'send-message',
+        text: 'look at this',
+        attachments: [ref],
+      });
+      expect(result.ok).toBe(false);
+      expect(result.ok === false ? result.message : null).toBe('__NO_VISION__');
+      // Nothing was stored: the refusal happens before the history write.
+      const state = asState(await service.handle({ ...base, type: 'get-state' }));
+      expect(state.history.some((message) => message.role === 'user')).toBe(false);
+    });
+
+    it('describes the image through the vision model when one is configured', async () => {
+      const events: CoreEvent[] = [];
+      // The vision model answers with a description; the chat model never
+      // sees the image (it has no vision).
+      const visionClient = createFakeModel({ textChunks: ['A red circle'] });
+      const chatClient = createFakeModel({ textChunks: ['ok'] });
+      const service = createAgentService({
+        emit: (event) => events.push(event),
+        createClient: (config) => {
+          // The vision model's config routes to the vision client.
+          if (config.provider.baseUrl === 'http://vision/v1') return visionClient;
+          return chatClient;
+        },
+        readAttachmentForDescribe: () => PNG_BYTES,
+      });
+      await service.handle({
+        ...base,
+        type: 'set-connection',
+        config: {
+          provider: {
+            id: 'p',
+            name: 'p',
+            type: 'openai-compatible' as const,
+            baseUrl: 'http://x/v1',
+          },
+          model: 'm',
+          visionModel,
+        },
+      });
+      const result = await service.handle({
+        ...base,
+        type: 'send-message',
+        text: 'look at this',
+        attachments: [ref],
+      });
+      expect(result.ok).toBe(true);
+      // The vision model was asked once.
+      expect(visionClient.requests.length).toBe(1);
+      // The description rides as a labelled text part on the user message.
+      const state = asState(await service.handle({ ...base, type: 'get-state' }));
+      const user = state.history.find((message) => message.role === 'user');
+      expect(user?.content).toContain('[Image description by vision-model]');
+      expect(user?.content).toContain('A red circle');
+      // The chat model never saw an image part.
+      const lastRequest = chatClient.requests.at(-1);
+      expect(lastRequest?.messages.some((message) => message.attachments !== undefined)).toBe(
+        false,
+      );
+    });
+
+    it('caches the description by (hash, prompt): a second send does not re-describe', async () => {
+      const visionClient = createFakeModel({ textChunks: ['A red circle'] });
+      const chatClient = createFakeModel({ textChunks: ['ok'] });
+      const service = createAgentService({
+        emit: () => undefined,
+        createClient: (config) =>
+          config.provider.baseUrl === 'http://vision/v1' ? visionClient : chatClient,
+        readAttachmentForDescribe: () => PNG_BYTES,
+      });
+      await service.handle({
+        ...base,
+        type: 'set-connection',
+        config: {
+          provider: {
+            id: 'p',
+            name: 'p',
+            type: 'openai-compatible' as const,
+            baseUrl: 'http://x/v1',
+          },
+          model: 'm',
+          visionModel,
+        },
+      });
+      await service.handle({
+        ...base,
+        type: 'send-message',
+        text: 'look',
+        attachments: [ref],
+      });
+      expect(visionClient.requests.length).toBe(1);
+      // The SAME image (same hash) with the SAME prompt: cache hit, no second
+      // vision call.
+      await service.handle({
+        ...base,
+        type: 'send-message',
+        text: 'look',
+        attachments: [ref],
+      });
+      expect(visionClient.requests.length).toBe(1);
+    });
   });
 });

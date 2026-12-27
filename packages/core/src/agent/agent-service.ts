@@ -108,6 +108,7 @@ import {
   type TitleState,
 } from './titles.js';
 import { toConnectionConfig } from '../settings/settings-store.js';
+import { createDescriptionCache, describeImage, type DescriptionCache } from './vision-describe.js';
 import { createTerminalManager, type TerminalManager } from '../terminal/manager.js';
 import type { PtyHost } from '../terminal/pty-host.js';
 import { createFileState } from '../tools/file-state.js';
@@ -275,6 +276,16 @@ export interface AgentServiceOptions {
    * raised) — the same fail-closed shape as the fs condition.
    */
   onAttachmentsRemoved?: (chatId: string) => void | Promise<void>;
+  /**
+   * Stage 3c item 6: read one attachment's stored bytes for the describeImage
+   * fallback (the vision-model path). Same injected shape as
+   * `readAttachmentBytes` (decision 008: the core never touches Node fs), but
+   * the describe path reads bytes the main process stored; the desktop host
+   * implements it with the real fs. Absent means the describe fallback cannot
+   * run — the send then fails with the no-vision marker, and the UI offers
+   * the remove/send-without choices (the honest fail-closed shape).
+   */
+  readAttachmentForDescribe?: (chatId: string, fileName: string) => Uint8Array | undefined;
   /**
    * Stage 3c item 4 (decision 045): read one attachment's stored bytes, so
    * the request builder can expand a stored `attachment_ref` into the OpenAI
@@ -519,6 +530,14 @@ function echoToolDefinition(): ToolDefinition {
 }
 
 /**
+ * Stage 3c item 6: the default prompt the vision model gets when the user
+ * sent no text with the image. The vision model describes the image; the
+ * description is then labelled with the model that produced it and inserted
+ * as a text part (the spec's requirement).
+ */
+const DEFAULT_DESCRIBE_PROMPT = 'Describe this image in detail.';
+
+/**
  * Ties commands to the turn runner. Deliberately small: stage 1 has one provider,
  * in-memory history and no tools. The shape (command in, events out) is what later
  * stages grow into.
@@ -535,6 +554,10 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
    * conditions). Never the real home in tests — they inject a temp dir.
    */
   const defaultWorkingFolder = options.homeDir ?? options.dataDir ?? '/';
+  // Stage 3c item 6: the description cache for the vision-model fallback.
+  // In-memory only (a restart clears it); keyed by (image hash, prompt) so
+  // the same image with the same prompt is described once per session.
+  const descriptionCache: DescriptionCache = createDescriptionCache();
   // Stage 2b item 4: the ONE registry of per-chat `seq` sinks. Every core event
   // — the service's own, a turn's, and every approval event — is stamped
   // through the sink this hands out for the chat, so one chat's stream has a
@@ -1371,6 +1394,61 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
 
   const failedTurns = new Map<string, FailedTurn>();
 
+  /**
+   * Stage 3c item 6: the no-vision marker. When a send carries image
+   * attachments but the current model has NO vision, the core refuses with
+   * this marker (a `bad-request` whose message IS the marker) instead of
+   * sending the images to a model that cannot see them. The UI recognises
+   * the marker and shows the prompt: remove the image, send without it, or
+   * use the configured vision model. A retry (which replays an already-stored
+   * message) never re-triggers the prompt — the user already decided.
+   */
+  const NO_VISION_MARKER = '__NO_VISION__';
+
+  /**
+   * Stage 3c item 6: describe the images through the configured vision model
+   * and return the replacement text (the descriptions labelled with the model
+   * that produced them). Returns undefined when there is nothing to describe
+   * (no vision model configured, no reader, or every image unreadable) — the
+   * caller then falls back to the no-vision prompt.
+   */
+  const describeImagesForSend = async (
+    chatId: string,
+    text: string,
+    attachments: AttachmentRef[],
+  ): Promise<string | undefined> => {
+    const visionModel = config.visionModel;
+    if (visionModel === undefined || options.readAttachmentForDescribe === undefined) {
+      return undefined;
+    }
+    const prompt = text.trim().length > 0 ? text.trim() : DEFAULT_DESCRIBE_PROMPT;
+    const parts: string[] = [];
+    for (const attachment of attachments) {
+      const bytes = options.readAttachmentForDescribe(chatId, attachment.name);
+      if (bytes === undefined) continue;
+      const result = await describeImage({
+        client: clientFor({
+          provider: visionModel.provider,
+          model: visionModel.model,
+        }),
+        model: visionModel.model,
+        prompt,
+        bytes,
+        mime: attachment.mime,
+        hash: attachment.hash,
+        cache: descriptionCache,
+        signal: new AbortController().signal,
+      });
+      // Item 6: the description is a TEXT part labelled with the model that
+      // produced it — the label rides the text so the transcript is honest
+      // about where the description came from.
+      parts.push(`[Image description by ${result.model}]\n${result.description}`);
+    }
+    if (parts.length === 0) return undefined;
+    const body = parts.join('\n\n');
+    return text.trim().length > 0 ? `${text.trim()}\n\n${body}` : body;
+  };
+
   const runChat = async (
     chatId: string,
     text: string,
@@ -1411,6 +1489,25 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     // ignored on a retry (the stored references are the truth).
     const replayedAttachments = isRetry ? (failed.attachments ?? []) : attachments;
     if (isRetry && failed) failed.queued = true;
+
+    // Stage 3c item 6: the no-vision gate. A send that carries images to a
+    // model WITHOUT vision is refused with the marker BEFORE anything is
+    // stored (a retry is exempt — the user already decided). When a vision
+    // model is configured, the images are described through it instead and
+    // the description rides as a labelled text part.
+    if (!isRetry && replayedAttachments.length > 0) {
+      const hasVision =
+        resolveCapabilities(options.modelProfiles, config.model, state.detectedCapabilities)
+          .vision === true;
+      if (!hasVision) {
+        const described = await describeImagesForSend(chatId, text, replayedAttachments);
+        if (described !== undefined) {
+          // The described text replaces the message; the images are NOT sent.
+          return runChat(chatId, described, []);
+        }
+        return { ok: false, code: 'bad-request', message: NO_VISION_MARKER };
+      }
+    }
 
     const controller = new AbortController();
     chat.controller = controller;

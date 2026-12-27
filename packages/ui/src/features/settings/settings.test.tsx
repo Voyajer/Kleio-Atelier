@@ -32,6 +32,8 @@ function draft(overrides: Partial<Draft> = {}): Draft {
     approvalTimeoutSeconds: '',
     utilityBaseUrl: '',
     utilityModel: '',
+    visionBaseUrl: '',
+    visionModel: '',
     attachmentMaxMb: '',
     ...overrides,
   };
@@ -1793,5 +1795,86 @@ describe('attachment cap field (stage 3c item 3)', () => {
     render(<SettingsForm {...baseProps} config={config} />);
     openModels();
     expect((screen.getByTestId('attachment-max-mb') as HTMLInputElement).value).toBe('7');
+  });
+});
+
+describe('vision model setting (stage 3c item 6)', () => {
+  afterEach(cleanup);
+
+  const baseProps = {
+    config: undefined,
+    models: ['qwen3', 'llama'],
+    detectedContextSize: undefined,
+    connectionState: undefined,
+    contextSizeDetectionFailed: undefined,
+    probeStatus: 'unchecked' as const,
+    hasApiKey: false,
+    warning: undefined,
+    onSave: vi.fn(),
+    onTest: vi.fn(),
+    onRefreshModels: vi.fn(),
+    onSetApiKey: vi.fn(),
+    onClearApiKey: vi.fn(),
+    rules: [] as RuleUi[],
+    onClose: vi.fn(),
+  };
+
+  function openModels(): void {
+    fireEvent.click(screen.getByTestId('settings-nav-button-models'));
+  }
+
+  it('drops a blank vision model (the absence of one)', () => {
+    expect(
+      draftToConfig(draft({ visionBaseUrl: '', visionModel: '' })).visionModel,
+    ).toBeUndefined();
+    // A model id without a base URL is not a vision model either.
+    expect(draftToConfig(draft({ visionModel: 'vision-model' })).visionModel).toBeUndefined();
+    expect(draftToConfig(draft({ visionBaseUrl: 'http://v/v1' })).visionModel).toBeUndefined();
+  });
+
+  it('keeps a typed vision model (provider + model)', () => {
+    const config = draftToConfig(
+      draft({ visionBaseUrl: 'http://v/v1', visionModel: 'vision-model' }),
+    );
+    expect(config.visionModel?.model).toBe('vision-model');
+    expect(config.visionModel?.provider.baseUrl).toBe('http://v/v1');
+  });
+
+  it('the vision section lives in the Models section, blank by default', () => {
+    render(<SettingsForm {...baseProps} />);
+    openModels();
+    expect(screen.getByTestId('vision-model-section')).toBeTruthy();
+    const url = screen.getByTestId('vision-base-url') as HTMLInputElement;
+    const model = screen.getByTestId('vision-model') as HTMLInputElement;
+    // Blank by default: no vision model configured.
+    expect(url.value).toBe('');
+    expect(model.value).toBe('');
+    // The help text says what happens when it is blank.
+    expect(screen.getByTestId('vision-model-section').textContent).toContain('no-vision prompt');
+  });
+
+  it('a saved vision model comes back in the fields', () => {
+    const config = {
+      provider: {
+        id: 'unsloth' as const,
+        name: 'Unsloth Studio',
+        type: 'openai-compatible' as const,
+        baseUrl: 'http://localhost:8888/v1',
+      },
+      model: 'qwen3',
+      visionModel: {
+        provider: {
+          id: 'vision' as const,
+          name: 'Vision model',
+          type: 'openai-compatible' as const,
+          baseUrl: 'http://v/v1',
+        },
+        model: 'vision-model',
+      },
+    };
+    render(<SettingsForm {...baseProps} config={config} />);
+    openModels();
+    expect((screen.getByTestId('vision-base-url') as HTMLInputElement).value).toBe('http://v/v1');
+    expect((screen.getByTestId('vision-model') as HTMLInputElement).value).toBe('vision-model');
   });
 });

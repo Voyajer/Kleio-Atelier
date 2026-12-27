@@ -146,6 +146,28 @@ export interface ChatViewProps {
    * the scroll position of a stored chat untouched.
    */
   focusComposerNonce?: number;
+  /**
+   * Stage 3c item 6: the no-vision prompt state. When the user has queued an
+   * image but the current model has NO vision, the composer shows a clear
+   * prompt with the three choices (remove the image, send without it, use the
+   * vision model). The view renders it from this flag; the store sets it when
+   * the core refuses a send with the no-vision marker. Absent (undefined)
+   * means "no prompt needed" — the exact shape before item 6.
+   */
+  noVisionPrompt?: {
+    /** Whether the prompt is shown (the user queued an image, model lacks vision). */
+    visible: boolean;
+    /** The model id that lacks vision (shown in the prompt text). */
+    model: string;
+    /** The configured vision model id, when one is set (offers the switch). */
+    visionModel?: string;
+    /** Remove all queued images and dismiss the prompt. */
+    onRemoveImages: () => void;
+    /** Send the text without the images and dismiss the prompt. */
+    onSendWithout: () => void;
+    /** Switch to the configured vision model and dismiss the prompt. */
+    onUseVisionModel: () => void;
+  };
 }
 
 /**
@@ -896,6 +918,7 @@ export function ChatView({
   state,
   draftChatId,
   focusComposerNonce = 0,
+  noVisionPrompt,
   onSend,
   onRetry,
   onStop,
@@ -1501,6 +1524,41 @@ export function ChatView({
                 </button>
               </span>
             ))}
+          </div>
+        )}
+        {/* Stage 3c item 6: the no-vision prompt. When the user has queued an
+            image but the current model has NO vision, the composer shows a
+            clear prompt with the three choices: remove the image, send without
+            it, or use the configured vision model. Shown ABOVE the chips so
+            the user sees the warning before acting on the queue. */}
+        {noVisionPrompt !== undefined && noVisionPrompt.visible && (
+          <div className="no-vision-prompt" role="alert" data-testid="no-vision-prompt">
+            <span>The current model ({noVisionPrompt.model}) cannot see images.</span>
+            <div className="no-vision-actions">
+              <button
+                type="button"
+                data-testid="no-vision-remove"
+                onClick={noVisionPrompt.onRemoveImages}
+              >
+                Remove image
+              </button>
+              <button
+                type="button"
+                data-testid="no-vision-send-without"
+                onClick={noVisionPrompt.onSendWithout}
+              >
+                Send without image
+              </button>
+              {noVisionPrompt.visionModel !== undefined && (
+                <button
+                  type="button"
+                  data-testid="no-vision-use-vision-model"
+                  onClick={noVisionPrompt.onUseVisionModel}
+                >
+                  Use vision model ({noVisionPrompt.visionModel})
+                </button>
+              )}
+            </div>
           </div>
         )}
         {/* Stage 3c item 2: the clear error for a refused attachment (over the

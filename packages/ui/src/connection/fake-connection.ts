@@ -111,6 +111,15 @@ export interface FakeConnectionOptions {
    * is to record what was sent).
    */
   unknownMessageId?: string;
+  /**
+   * Stage 3c item 6: when set, a `send-message` that carries attachments is
+   * REFUSED with the no-vision marker (`__NO_VISION__`), exactly like the
+   * real core refuses an image send to a model without vision. The store
+   * then sets `noVisionPrompt` and the view renders the prompt. Absent by
+   * default — the fake accepts the send (the UI's job is to record what was
+   * sent).
+   */
+  refuseImageSend?: boolean;
 }
 
 export interface FakeConnection {
@@ -434,6 +443,15 @@ export function createFakeConnection(options: FakeConnectionOptions = {}): FakeC
           // row id included) BEFORE the scripted assistant reply starts. The
           // optimistic bubble the store appended is confirmed by it, never
           // duplicated (finishMessage matches it by role/content).
+          // Stage 3c item 6: a fake refusal of an image send — the real core
+          // refuses it with the no-vision marker when the model lacks vision.
+          if (
+            options.refuseImageSend === true &&
+            command.attachments !== undefined &&
+            command.attachments.length > 0
+          ) {
+            return { ok: false, code: 'bad-request', message: '__NO_VISION__' };
+          }
           if (command.attachments !== undefined && command.attachments.length > 0) {
             emitFor({
               type: 'message-completed',

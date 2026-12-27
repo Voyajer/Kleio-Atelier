@@ -633,6 +633,71 @@ describe('utilityModel round trip (stage 3a item 6)', () => {
   });
 });
 
+describe('visionModel round trip (stage 3c item 6)', () => {
+  const VISION = {
+    provider: {
+      id: 'vision',
+      name: 'Vision model',
+      type: 'openai-compatible' as const,
+      baseUrl: 'http://vision/v1',
+    },
+    model: 'vision-model',
+  };
+
+  it('carries the vision model through toConnectionConfig', () => {
+    const result = toConnectionConfig({
+      provider: {
+        id: 'p',
+        name: 'p',
+        type: 'openai-compatible',
+        baseUrl: 'http://x/v1',
+      },
+      model: 'qwen3',
+      visionModel: VISION,
+    });
+    expect('settings' in result).toBe(true);
+    if ('settings' in result) {
+      expect(result.settings.visionModel).toEqual(VISION);
+    }
+  });
+
+  it('writes the vision model to the persisted shape', () => {
+    const persisted = toPersistedConfig({
+      provider: {
+        id: 'p',
+        name: 'p',
+        type: 'openai-compatible',
+        baseUrl: 'http://x/v1',
+      },
+      model: 'qwen3',
+      visionModel: VISION,
+    });
+    expect(persisted.visionModel).toEqual(VISION);
+  });
+
+  it('omits the vision model when not set', () => {
+    const persisted = toPersistedConfig({
+      provider: {
+        id: 'p',
+        name: 'p',
+        type: 'openai-compatible',
+        baseUrl: 'http://x/v1',
+      },
+      model: 'qwen3',
+    });
+    expect(persisted.visionModel).toBeUndefined();
+  });
+
+  it('round-trips: a saved vision model survives startup', () => {
+    const text = serialiseSettings(toPersistedConfig({ ...FULL_CONFIG, visionModel: VISION }));
+    const reloaded = toConnectionConfig(text);
+    expect('settings' in reloaded).toBe(true);
+    if ('settings' in reloaded) {
+      expect(reloaded.settings.visionModel).toEqual(VISION);
+    }
+  });
+});
+
 describe('attachmentMaxMb round trip (stage 3c item 3)', () => {
   it('carries the attachment cap through toConnectionConfig', () => {
     const result = toConnectionConfig({

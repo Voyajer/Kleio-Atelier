@@ -188,6 +188,18 @@ export interface Draft {
    */
   utilityModel: string;
   /**
+   * Stage 3c item 6: the vision model's base URL. Blank means "no vision
+   * model": images sent to a model without vision are refused with the
+   * no-vision prompt (remove / send without / use vision model).
+   */
+  visionBaseUrl: string;
+  /**
+   * Stage 3c item 6: the vision model's model id. Blank means "no vision
+   * model" (the field is dropped by `draftToConfig` — an empty model id is
+   * the absence of one, never a vision model of its own).
+   */
+  visionModel: string;
+  /**
    * Stage 3c item 3: the user-set maximum attachment size, in megabytes.
    * Blank (the default) means OFF: full resolution, no downscaling. A value
    * bounds what Kleio stores and sends; the server may limit image tokens
@@ -205,6 +217,8 @@ const EMPTY_DRAFT: Draft = {
   approvalTimeoutSeconds: '',
   utilityBaseUrl: '',
   utilityModel: '',
+  visionBaseUrl: '',
+  visionModel: '',
   attachmentMaxMb: '',
 };
 
@@ -255,6 +269,10 @@ function toDraft(config: ConnectionConfig | undefined): Draft {
     // means "no utility model" — the two blank fields say so.
     utilityBaseUrl: config.utilityModel?.provider.baseUrl ?? '',
     utilityModel: config.utilityModel?.model ?? '',
+    // Stage 3c item 6: the vision model's own address and model id. Absent
+    // means "no vision model" — the two blank fields say so.
+    visionBaseUrl: config.visionModel?.provider.baseUrl ?? '',
+    visionModel: config.visionModel?.model ?? '',
     // Stage 3c item 3: the attachment cap. Blank means off (full resolution,
     // no downscaling) — the absence of a setting, never a value of its own.
     attachmentMaxMb: config.attachmentMaxMb === undefined ? '' : String(config.attachmentMaxMb),
@@ -503,6 +521,24 @@ export function draftToConfig(draft: Draft): ConnectionConfig {
     };
   }
 
+  // Stage 3c item 6: the vision model. Same rule as the utility model —
+  // provider + model, both required when present; a blank field is the
+  // ABSENCE of one, so it is dropped here and the no-vision prompt offers
+  // only remove / send-without.
+  const visionModel = draft.visionModel.trim();
+  const visionBaseUrl = draft.visionBaseUrl.trim();
+  if (visionModel.length > 0 && visionBaseUrl.length > 0) {
+    config.visionModel = {
+      provider: {
+        id: 'vision',
+        name: 'Vision model',
+        type: 'openai-compatible',
+        baseUrl: visionBaseUrl,
+      },
+      model: visionModel,
+    };
+  }
+
   // Stage 3c item 3: the attachment cap. Blank (or junk) means OFF — the
   // field is dropped, so the config carries no cap and images are stored and
   // sent at full resolution. The server may limit image tokens itself.
@@ -651,6 +687,49 @@ function ModelsSection({
               });
             }}
             placeholder="utility-model"
+          />
+        </div>
+      </div>
+      {/* Stage 3c item 6: the vision model. When set, images sent to a model
+        without vision are described through this model once (cached by hash
+        and prompt) and the description rides as a labelled text part. */}
+      <div className="settings-section" data-testid="vision-model-section">
+        <h3>Vision model</h3>
+        <p className="settings-hint">
+          A model that can see images. When the chat's model has no vision, images are described
+          through this model once and the description is inserted as text. Leave blank to get the
+          no-vision prompt instead.
+        </p>
+        <div className="settings-field">
+          <label htmlFor="vision-base-url">Vision Base URL</label>
+          <input
+            id="vision-base-url"
+            data-testid="vision-base-url"
+            type="text"
+            value={draft.visionBaseUrl}
+            onChange={(event) => {
+              setDraft({
+                ...draft,
+                visionBaseUrl: event.target.value,
+              });
+            }}
+            placeholder="http://localhost:8888/v1"
+          />
+        </div>
+        <div className="settings-field">
+          <label htmlFor="vision-model">Vision Model</label>
+          <input
+            id="vision-model"
+            data-testid="vision-model"
+            type="text"
+            value={draft.visionModel}
+            onChange={(event) => {
+              setDraft({
+                ...draft,
+                visionModel: event.target.value,
+              });
+            }}
+            placeholder="vision-model"
           />
         </div>
       </div>

@@ -119,6 +119,10 @@ export function toConnectionConfig(raw: unknown): SettingsLoadResult {
       ...(persisted.utilityModel !== undefined
         ? { utilityModel: { ...persisted.utilityModel } }
         : {}),
+      // Stage 3c item 6: the vision model. Carried through so a saved vision
+      // model survives startup. Omitted means no vision model is configured;
+      // the no-vision prompt then offers only remove / send-without.
+      ...(persisted.visionModel !== undefined ? { visionModel: { ...persisted.visionModel } } : {}),
       // Stage 3c item 3: the user-set attachment cap. Carried through so a
       // saved cap survives startup. Absent means full resolution, no
       // downscaling — the default state, never written as a zero.
@@ -191,6 +195,19 @@ export function toPersistedConfig(config: ConnectionConfig): PersistedConnection
         baseUrl: config.utilityModel.provider.baseUrl,
       },
       model: config.utilityModel.model,
+    };
+  }
+  // Stage 3c item 6: the vision model. Written only when one is set; same
+  // rule as the utility model — provider and model, never a key.
+  if (config.visionModel !== undefined) {
+    persisted.visionModel = {
+      provider: {
+        id: config.visionModel.provider.id,
+        name: config.visionModel.provider.name,
+        type: config.visionModel.provider.type,
+        baseUrl: config.visionModel.provider.baseUrl,
+      },
+      model: config.visionModel.model,
     };
   }
   // Stage 3c item 3: the attachment cap. Written only when the user set one;

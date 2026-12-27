@@ -240,6 +240,16 @@ export const connectionConfigSchema = z.object({
    */
   utilityModel: utilityModelSchema.optional(),
   /**
+   * Stage 3c item 6: the optional global VISION model. When the user sends an
+   * image to a model without vision, and this setting is configured, the image
+   * is described ONCE (cached by hash and prompt) and the description is
+   * inserted as a text part labelled with the model that produced it. Same
+   * shape as utilityModel: a provider and model, both required when present.
+   * Absent means no vision model is configured, and the no-vision prompt offers
+   * only "remove the image" or "send without it".
+   */
+  visionModel: utilityModelSchema.optional(),
+  /**
    * Stage 3c item 3: the user-set maximum attachment size, in megabytes.
    * Absent (the default) means full resolution, no downscaling — Kleio stores
    * and sends exactly the bytes the user attached. Present means images above
@@ -274,6 +284,8 @@ export const persistedConfigSchema = z.object({
   systemPrompt: z.string().optional(),
   /** See `utilityModel` on the live config. Persisted as typed. */
   utilityModel: utilityModelSchema.optional(),
+  /** See `visionModel` on the live config. Persisted as typed. */
+  visionModel: utilityModelSchema.optional(),
   /** See `attachmentMaxMb` on the live config. Persisted as typed. */
   attachmentMaxMb: attachmentMaxMbSchema.optional(),
 });

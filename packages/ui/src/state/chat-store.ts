@@ -596,6 +596,21 @@ export interface ChatStoreState {
    * user can retry).
    */
   pendingAttachments: AttachmentRefUi[];
+  /**
+   * Stage 3c item 6: the no-vision prompt state. Set when the core refuses a
+   * send that carries images to a model without vision (the
+   * `__NO_VISION__` marker); the view renders the prompt with the three
+   * choices (remove the image, send without it, use the vision model).
+   * Undefined when no prompt is needed — the exact shape before item 6.
+   */
+  noVisionPrompt:
+    | {
+        /** The model id that lacks vision (shown in the prompt text). */
+        model: string;
+        /** The configured vision model id, when one is set (offers the switch). */
+        visionModel: string | undefined;
+      }
+    | undefined;
 }
 
 /**
@@ -681,6 +696,8 @@ export class ChatStore {
     titleNotice: undefined,
     // Stage 3c item 2: no attachments queued until the user adds one.
     pendingAttachments: [],
+    // Stage 3c item 6: no no-vision prompt until the core refuses a send.
+    noVisionPrompt: undefined,
   };
 
   private readonly listeners = new Set<(state: ChatStoreState) => void>();
@@ -1623,6 +1640,22 @@ export class ChatStore {
     });
     // Surface a failed result in the UI instead of returning it silently.
     if (!result.ok) {
+      // Stage 3c item 6: the no-vision marker is NOT an error — it is the
+      // prompt. Set the prompt state instead of recording a failure, keep the
+      // attachments queued (the user decides what to do with them), and
+      // return the result so the caller sees the refusal.
+      if (result.code === 'bad-request' && result.message === '__NO_VISION__') {
+        this.set({
+          noVisionPrompt: {
+            model: this.state.config?.model ?? 'the current model',
+            visionModel: this.state.config?.visionModel?.model,
+          },
+          running: false,
+          status: 'idle',
+          ...(attachments.length > 0 ? { pendingAttachments: attachments } : {}),
+        });
+        return result;
+      }
       this.recordFailure(result);
       // Stage 3c item 2: a failed send keeps the attachments queued, so the
       // user can retry the same message with the same images.
@@ -1631,6 +1664,23 @@ export class ChatStore {
       }
     }
     return result;
+  }
+
+  /**
+   * Stage 3c item 6: the no-vision prompt's three choices.
+   *
+   * - `removeImages()` drops every queued image and dismisses the prompt.
+   * - `sendWithoutImages(text)` drops the images and sends the text.
+   * - `useVisionModel()` switches the chat's model to the configured vision
+   *   model and dismisses the prompt (the images stay queued; the next send
+   *   goes to the vision model, which can see them).
+   */
+  removeImages(): void {
+    this.set({ pendingAttachments: [], noVisionPrompt: undefined });
+  }
+
+  dismissNoVisionPrompt(): void {
+    this.set({ noVisionPrompt: undefined });
   }
 
   /**

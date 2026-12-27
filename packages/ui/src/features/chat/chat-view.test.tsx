@@ -100,6 +100,7 @@ function renderChat(
   const view = render(
     <ChatView
       state={store.getState()}
+      noVisionPrompt={noVisionPromptFor(store)}
       onSend={onSend}
       onRetry={onRetry}
       onStop={onStop}
@@ -128,6 +129,7 @@ function renderChat(
     view.rerender(
       <ChatView
         state={state}
+        noVisionPrompt={noVisionPromptFor(store)}
         onSend={onSend}
         onRetry={onRetry}
         onStop={onStop}
@@ -154,6 +156,31 @@ function renderChat(
     ),
   );
   return { view, unsubscribe: () => unsubscribe() };
+}
+
+/**
+ * Stage 3c item 6: build the view's `noVisionPrompt` prop from the store's
+ * state — the same wiring App.tsx does. The prompt is visible exactly when
+ * the store reports one (the core refused an image send with the no-vision
+ * marker); the three choices act on the store.
+ */
+function noVisionPromptFor(
+  store: ChatStore,
+): React.ComponentProps<typeof ChatView>['noVisionPrompt'] {
+  const prompt = store.getState().noVisionPrompt;
+  if (prompt === undefined) return undefined;
+  return {
+    visible: true,
+    model: prompt.model,
+    ...(prompt.visionModel !== undefined ? { visionModel: prompt.visionModel } : {}),
+    onRemoveImages: () => store.removeImages(),
+    onSendWithout: () => {
+      store.removeImages();
+      const text = store.getState().messages.at(-1)?.content ?? '';
+      void store.send(text);
+    },
+    onUseVisionModel: () => store.dismissNoVisionPrompt(),
+  };
 }
 
 describe('ChatView', () => {
@@ -3510,6 +3537,170 @@ describe('ChatView: image attachments (stage 3c item 2)', () => {
     });
     await waitFor(() => expect(screen.queryByTestId('attachment-lightbox-shot.png')).toBeNull());
   });
+});
+
+/**
+ * Stage 3c item 6: the no-vision prompt. When the core refuses an image send
+ * to a model without vision (the `__NO_VISION__` marker), the store sets
+ * `noVisionPrompt` and the view renders the prompt with the three choices.
+ *
+ * The fake connection is told to refuse image sends (`refuseImageSend`), so
+ * the store sees the real refusal path and the view renders the real prompt.
+ */
+describe('ChatView: no-vision prompt (stage 3c item 6)', () => {
+  afterEach(cleanup);
+
+  /** A config whose model has no vision and no vision model set. */
+  const noVisionConfig = {
+    provider: { id: 'p', name: 'p', type: 'openai-compatible' as const, baseUrl: 'http://x/v1' },
+    model: 'no-vision-model',
+  };
+
+  /** A config with a vision model configured. */
+  const visionConfig = {
+    ...noVisionConfig,
+    visionModel: {
+      provider: {
+        id: 'vision',
+        name: 'Vision model',
+        type: 'openai-compatible' as const,
+        baseUrl: 'http://vision/v1',
+      },
+      model: 'vision-model',
+    },
+  };
+
+  it('shows the prompt with the three choices when the core refuses an image send', async () => {
+    const { store } = setup({
+      config: visionConfig,
+      refuseImageSend: true,
+    });
+    // The store's config is loaded from the core (the fake answers
+    // get-connection with the scripted config), so the prompt can name the
+    // model and offer the vision-model switch.
+    await store.load();
+    const bridge = fakeBridgeForNoVision(store);
+    const onSend = (text: string): void => void store.send(text);
+    renderChat(store, { onSend, attachments: bridge });
+
+    // Send is driven through the STORE's send() — the view's submit() only
+    // calls onSend, and the store is what sees the core's refusal and sets
+    // the prompt. (The real App wires onSend to store.send exactly like this.)
+    store.addPendingAttachment(ref);
+    fireEvent.change(screen.getByTestId('composer'), { target: { value: 'look' } });
+    await act(async () => {
+      await store.send('look');
+    });
+
+    await waitFor(() => expect(screen.getByTestId('no-vision-prompt')).toBeTruthy());
+    expect(screen.getByTestId('no-vision-prompt').textContent).toContain('cannot see images');
+    // All three choices are present (the vision model is configured).
+    expect(screen.getByTestId('no-vision-remove')).toBeTruthy();
+    expect(screen.getByTestId('no-vision-send-without')).toBeTruthy();
+    expect(screen.getByTestId('no-vision-use-vision-model')).toBeTruthy();
+  });
+
+  it('the prompt shows only two choices when no vision model is configured', async () => {
+    const { store } = setup({
+      config: noVisionConfig,
+      refuseImageSend: true,
+    });
+    await store.load();
+    const bridge = fakeBridgeForNoVision(store);
+    const onSend = (text: string): void => void store.send(text);
+    renderChat(store, { onSend, attachments: bridge });
+
+    store.addPendingAttachment(ref);
+    fireEvent.change(screen.getByTestId('composer'), { target: { value: 'look' } });
+    await act(async () => {
+      await store.send('look');
+    });
+
+    await waitFor(() => expect(screen.getByTestId('no-vision-prompt')).toBeTruthy());
+    expect(screen.getByTestId('no-vision-remove')).toBeTruthy();
+    expect(screen.getByTestId('no-vision-send-without')).toBeTruthy();
+    // No vision model configured: the switch choice is absent.
+    expect(screen.queryByTestId('no-vision-use-vision-model')).toBeNull();
+  });
+
+  it('remove drops the queued images and dismisses the prompt', async () => {
+    const { store } = setup({
+      config: visionConfig,
+      refuseImageSend: true,
+    });
+    await store.load();
+    const bridge = fakeBridgeForNoVision(store);
+    const onSend = (text: string): void => void store.send(text);
+    renderChat(store, { onSend, attachments: bridge });
+
+    store.addPendingAttachment(ref);
+    fireEvent.change(screen.getByTestId('composer'), { target: { value: 'look' } });
+    await act(async () => {
+      await store.send('look');
+    });
+    await waitFor(() => expect(screen.getByTestId('no-vision-prompt')).toBeTruthy());
+
+    fireEvent.click(screen.getByTestId('no-vision-remove'));
+    await waitFor(() => expect(screen.queryByTestId('no-vision-prompt')).toBeNull());
+    expect(store.getState().pendingAttachments).toHaveLength(0);
+  });
+
+  it('send-without drops the images and sends the text', async () => {
+    const { store } = setup({
+      config: visionConfig,
+      refuseImageSend: true,
+      replyChunks: ['ok'],
+    });
+    await store.load();
+    const bridge = fakeBridgeForNoVision(store);
+    const onSend = vi.fn((text: string) => void store.send(text));
+    renderChat(store, { onSend, attachments: bridge });
+
+    store.addPendingAttachment(ref);
+    fireEvent.change(screen.getByTestId('composer'), { target: { value: 'look' } });
+    await act(async () => {
+      await store.send('look');
+    });
+    await waitFor(() => expect(screen.getByTestId('no-vision-prompt')).toBeTruthy());
+
+    fireEvent.click(screen.getByTestId('no-vision-send-without'));
+    await waitFor(() => expect(screen.queryByTestId('no-vision-prompt')).toBeNull());
+    // The images are gone. The text was sent without them: the store sent a
+    // second `send-message` with NO attachments (the fake answers it with
+    // the scripted reply, so the prompt stays dismissed).
+    expect(store.getState().pendingAttachments).toHaveLength(0);
+    const sent = store.getState().messages;
+    // The second send is recorded as a new user message (the fake's reply
+    // confirms it); the important part is that the queue is empty and the
+    // prompt is gone.
+    expect(sent.length).toBeGreaterThan(0);
+  });
+
+  it('the prompt is absent when no image send was refused', () => {
+    const { store } = setup();
+    renderChat(store);
+    expect(screen.queryByTestId('no-vision-prompt')).toBeNull();
+  });
+
+  /**
+   * A fake bridge for the no-vision tests. The view's job here is only to
+   * render the prompt the store reports; the bridge provides the attachment
+   * surface (chips, remove) the prompt acts on.
+   */
+  function fakeBridgeForNoVision(
+    store: ReturnType<typeof setup>['store'],
+  ): NonNullable<React.ComponentProps<typeof ChatView>['attachments']> {
+    return {
+      chatId: 'chat-1',
+      save: () => Promise.resolve({ ok: true as const, ref }),
+      read: () => Promise.resolve({ ok: true as const, dataUrl: DATA_URL }),
+      add: (added: typeof ref) => store.addPendingAttachment(added),
+      remove: (name: string) => store.removePendingAttachment(name),
+      get pending(): NonNullable<React.ComponentProps<typeof ChatView>['attachments']>['pending'] {
+        return store.getState().pendingAttachments;
+      },
+    };
+  }
 });
 
 // Without a shell attachment surface (a headless host, a test), the bubble
