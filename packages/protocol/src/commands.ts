@@ -8,7 +8,7 @@ import {
   settingsLoadProblemSchema,
 } from './connection.js';
 import { agentIdSchema, chatIdSchema } from './ids.js';
-import { chatMessageSchema } from './messages.js';
+import { attachmentRefSchema, chatMessageSchema } from './messages.js';
 
 /**
  * Commands sent from the UI to the core. Every command carries the chat and agent
@@ -21,7 +21,18 @@ export const commandBaseSchema = z.object({
 
 export const sendMessageCommandSchema = commandBaseSchema.extend({
   type: z.literal('send-message'),
-  text: z.string().min(1, 'Message must not be empty'),
+  /**
+   * The message text. Relaxed from `min(1)` for stage 3c item 2: an
+   * image-only send carries no text. The core refuses an EMPTY text when
+   * there are no attachments either (`runChat`), so nothing blank can ever
+   * be stored or sent.
+   */
+  text: z.string(),
+  /**
+   * Stage 3c item 2: attachment references the main process already stored.
+   * Absent (or empty) on a text-only message — the exact shape today.
+   */
+  attachments: z.array(attachmentRefSchema).optional(),
 });
 
 export const stopCommandSchema = commandBaseSchema.extend({

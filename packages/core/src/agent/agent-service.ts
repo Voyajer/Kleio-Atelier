@@ -46,6 +46,7 @@ import {
   type RenameChatCommand,
   type SearchCommand,
   type TrashChatCommand,
+  type AttachmentRef,
 } from '@kleio/protocol';
 
 import { createApprovals, type Approvals, type PendingApproval } from '../approvals/approvals.js';
@@ -261,6 +262,15 @@ export interface AgentServiceOptions {
    * same fail-closed shape as the terminal tool's pty/dataDir condition.
    */
   fs?: FsHost;
+  /**
+   * Stage 3c item 2: where the chat's attachment files go —
+   * `<dataDir>/attachments/<chat id>/`. The core never touches Node fs
+   * (decision 008), so the removal on delete-forever goes through this
+   * injected callback; the desktop host implements it with the real fs.
+   * Absent means no attachment cleanup (the files are residue, logged not
+   * raised) — the same fail-closed shape as the fs condition.
+   */
+  onAttachmentsRemoved?: (chatId: string) => void | Promise<void>;
   /**
    * Where file_edit backups go before an edit (STAGE-2.md 2c item 5:
    * `~/.local/share/kleio/backups/`). Production passes `<dataDir>/backups`;
@@ -512,7 +522,26 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
   // The live-state lookup (running / waiting badges) is swapped in right
   // after, once `chats` and `approvals` exist below.
   const chatStore: DbChatStore | undefined =
-    options.database !== undefined ? createDbChatStore(options.database) : undefined;
+    options.database !== undefined
+      ? createDbChatStore(options.database, {
+          // Stage 3c item 2: the 30-day purge deletes chats through the same
+          // path as delete-forever, so the attachment files go too. The
+          // callback is the host's real-fs removal (logged, never raised).
+          onChatRemoved: (chatId) => {
+            if (options.onAttachmentsRemoved === undefined) return;
+            try {
+              const result = options.onAttachmentsRemoved(chatId);
+              if (result instanceof Promise) {
+                void result.catch(() => {
+                  /* residue, not a failure */
+                });
+              }
+            } catch {
+              /* residue, not a failure */
+            }
+          },
+        })
+      : undefined;
   // Stage 3a item 7: the search store over the FTS5 index. Same fail-closed
   // shape as the chat store: without a database, `search` refuses readably.
   const searchStore: DbSearchStore | undefined =
@@ -1292,11 +1321,21 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     text: string;
     /** Idempotency guard: the same retry twice must not queue twice. */
     queued: boolean;
+    /**
+     * Stage 3c item 2: the attachment references the failed user message
+     * carried. A retry replays them — the references are already stored, so
+     * the replay is exact. Absent on a text-only failure.
+     */
+    attachments?: AttachmentRef[];
   }
 
   const failedTurns = new Map<string, FailedTurn>();
 
-  const runChat = async (chatId: string, text: string): Promise<CommandResult> => {
+  const runChat = async (
+    chatId: string,
+    text: string,
+    attachments: AttachmentRef[] = [],
+  ): Promise<CommandResult> => {
     const chat = chatState(chatId);
     if (chat.controller) {
       return {
@@ -1304,6 +1343,13 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         code: 'bad-request',
         message: 'A reply is already running. Stop it first.',
       };
+    }
+
+    // Stage 3c item 2: the protocol relaxes `text.min(1)` for an image-only
+    // send, so the core is the one that refuses a blank message with no
+    // attachments — nothing blank is ever stored or sent.
+    if (text.trim().length === 0 && attachments.length === 0) {
+      return { ok: false, code: 'bad-request', message: 'Message must not be empty' };
     }
 
     const failed = failedTurns.get(chatId);
@@ -1320,6 +1366,10 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       };
     }
     const replayedText = isRetry ? failed.text : text;
+    // Stage 3c item 2: a retry replays the message that is ALREADY stored —
+    // its attachments are part of that row, so the command's attachments are
+    // ignored on a retry (the stored references are the truth).
+    const replayedAttachments = isRetry ? (failed.attachments ?? []) : attachments;
     if (isRetry && failed) failed.queued = true;
 
     const controller = new AbortController();
@@ -1341,7 +1391,17 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         cleanupSwipeCandidates(options.database, chatId);
       }
       const userMeta: HistoryAppendMeta = { turnId };
-      const userRowId = chat.history.append({ role: 'user', content: replayedText }, userMeta);
+      // Stage 3c item 2: the user message carries the attachment references —
+      // the DB history stores them as `attachment_ref` parts (the structured
+      // form the spec asks for), and the snapshot rebuilds the wire field.
+      const userRowId = chat.history.append(
+        {
+          role: 'user',
+          content: replayedText,
+          ...(replayedAttachments.length > 0 ? { attachments: replayedAttachments } : {}),
+        },
+        userMeta,
+      );
       // Decision 043: the user message IS a stored row from the moment it is
       // appended, so its `message-completed` carries the row id and the
       // optimistic bubble learns its address immediately — Edit and Delete are
@@ -1358,6 +1418,9 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
             role: 'user',
             content: replayedText,
             rowId: userRowId,
+            // Stage 3c item 2: the references ride the completion, so the
+            // optimistic bubble renders the thumbnail without a reload.
+            ...(replayedAttachments.length > 0 ? { attachments: replayedAttachments } : {}),
           },
         });
       }
@@ -1409,7 +1472,13 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     // again replaces the record, which is what the user sees — the last failed
     // attempt is the one worth replaying.
     if (result === 'error') {
-      failedTurns.set(chatId, { text: replayedText, queued: false });
+      failedTurns.set(chatId, {
+        text: replayedText,
+        queued: false,
+        // Stage 3c item 2: remember what the failed message carried, so the
+        // replay is exact.
+        ...(replayedAttachments.length > 0 ? { attachments: replayedAttachments } : {}),
+      });
     } else {
       failedTurns.delete(chatId);
     }
@@ -2139,6 +2208,22 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         message: `No chat with id ${command.chatId}`,
       };
     }
+    // Stage 3c item 2: the chat's attachment FILES go too — delete-forever
+    // removes them, trash keeps them. The removal goes through the injected
+    // callback (the desktop host owns the real fs); a failure is logged, not
+    // raised — the rows are gone either way.
+    if (options.onAttachmentsRemoved !== undefined) {
+      try {
+        const result = options.onAttachmentsRemoved(command.chatId);
+        if (result instanceof Promise) {
+          void result.catch(() => {
+            /* residue, not a failure */
+          });
+        }
+      } catch {
+        /* residue, not a failure */
+      }
+    }
     emitChatsChanged(command.chatId, 'deleted');
     return { ok: true };
   };
@@ -2163,6 +2248,20 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         // "not a command" / "unknown command" cases so the UI can decide; a
         // known command is handled here and the model is never called.
         const dispatch = dispatchSlashCommand(command.text);
+        // Stage 3c item 2: a slash command with attachments is refused — the
+        // attachments would be silently dropped, and a command is never a
+        // message. The references stay queued for the next real send.
+        if (
+          dispatch.kind === 'handled' &&
+          command.attachments !== undefined &&
+          command.attachments.length > 0
+        ) {
+          return {
+            ok: false,
+            code: 'bad-request',
+            message: 'A slash command cannot carry attachments.',
+          };
+        }
         if (dispatch.kind === 'handled') {
           return handleSlashText(chatId, command.text);
         }
@@ -2170,7 +2269,7 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
           // The UI must confirm before an unknown `/…` is sent as text.
           return { ok: false, code: 'bad-request', message: '__UNKNOWN_SLASH_COMMAND__' };
         }
-        return runChat(chatId, command.text);
+        return runChat(chatId, command.text, command.attachments ?? []);
       }
 
       case 'stop': {

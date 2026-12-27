@@ -48,4 +48,29 @@ export const IPC = {
    * the content, so nothing sensitive can leak through the channel result.
    */
   exportChat: 'kleio:export-chat',
+  /**
+   * Renderer -> main: save one image attachment (stage 3c item 2).
+   * The renderer hands over the image BYTES (paste, drop or attach); the
+   * main process sniffs the type from the content, enforces the 20 MB cap,
+   * sanitizes the file name, computes the hash and dimensions, writes the
+   * file under `<data>/attachments/<chat id>/` and returns the reference.
+   * The renderer never writes files. Returns the reference or a classified
+   * refusal — never raw bytes.
+   */
+  saveAttachment: 'kleio:save-attachment',
+  /**
+   * Renderer -> main: read one attachment back as a data URL (stage 3c
+   * item 2: inline thumbnail, click for a larger view). The name is
+   * re-sanitized, the bytes are sniffed again, and only a sniffable image
+   * is returned — as a base64 data URL, never a file path the window could
+   * navigate to.
+   */
+  readAttachment: 'kleio:read-attachment',
+  /**
+   * Renderer -> main: delete every attachment file of one chat (stage 3c
+   * item 2: delete-forever removes the files; trash keeps them). The main
+   * process resolves the chat's folder under the data dir and removes it.
+   * Fire-and-forget from the UI's point of view.
+   */
+  removeChatAttachments: 'kleio:remove-chat-attachments',
 } as const;

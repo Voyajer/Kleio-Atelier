@@ -1,10 +1,10 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 
 import type { SwipeGroup } from '@kleio/protocol';
 
 import { capabilityBadges } from '../settings/SettingsForm.js';
 
-import type { ChatStoreState, UiMessage } from '../../state/chat-store.js';
+import type { AttachmentRefUi, ChatStoreState, UiMessage } from '../../state/chat-store.js';
 import { ApprovalBanner } from './ApprovalBanner.js';
 import { MarkdownRenderer, hasMarkdown } from './MarkdownRenderer.js';
 import { knownSlashCommand, matchingSlashCommands } from './slash-commands.js';
@@ -52,6 +52,37 @@ export interface ChatViewProps {
    * surface — the header then shows no export buttons at all.
    */
   onExport?: (format: 'markdown' | 'json') => void;
+  /**
+   * Stage 3c item 2: the attachment surface (paste, drop, attach). Absent when
+   * the shell has none (tests, a headless host) — the composer then shows no
+   * attach affordance and paste/drop do nothing, rather than failing.
+   */
+  attachments?: {
+    /** The chat the attachments belong to (the thumbnails read from it). */
+    chatId: string;
+    /**
+     * Save one image by BYTES (the renderer never writes files: the main
+     * process sniffs, caps, sanitizes, hashes and stores it). Returns the
+     * stored reference or a classified refusal.
+     */
+    save(
+      bytes: Uint8Array,
+      fileName: string | undefined,
+    ): Promise<{ ok: true; ref: AttachmentRefUi } | { ok: false; code: string; message: string }>;
+    /**
+     * Read one attachment back as a base64 data URL (the inline thumbnail and
+     * the click-for-larger view). Only a sniffable image is returned.
+     */
+    read(
+      name: string,
+    ): Promise<{ ok: true; dataUrl: string } | { ok: false; code: string; message: string }>;
+    /** Queue one stored reference (the paste/drop/attach path adds it). */
+    add(ref: AttachmentRefUi): void;
+    /** Drop one queued reference (the chip's remove button). */
+    remove(name: string): void;
+    /** The queued references, oldest first (the chips above the composer). */
+    pending: AttachmentRefUi[];
+  };
   /**
    * Stage 3b item 6: edit a user message in place. Decision 043: `rowId` is the
    * message's STORED row id (`messages.id`) — the durable identity every
@@ -148,17 +179,123 @@ export interface ChatViewProps {
  * to.
  */
 
+/**
+ * Stage 3c item 2: one inline attachment thumbnail in a message bubble. The
+ * reference is read back through the shell as a base64 data URL (the main
+ * process sniffs the bytes again and returns only a sniffable image — never
+ * a file path the window could navigate to). Clicking the thumbnail opens
+ * the larger view (a modal overlay with the same data URL); Escape or a
+ * click on the overlay closes it. Absent `read` (no shell surface) renders
+ * an inert chip with the file name instead — honest absence, never a guess.
+ */
+function AttachmentThumbnail({
+  ref: attachment,
+  chatId,
+  read,
+}: {
+  ref: AttachmentRefUi;
+  chatId: string | undefined;
+  read:
+    | ((
+        name: string,
+      ) => Promise<{ ok: true; dataUrl: string } | { ok: false; code: string; message: string }>)
+    | undefined;
+}): React.ReactNode {
+  const [dataUrl, setDataUrl] = useState<string | undefined>(undefined);
+  const [larger, setLarger] = useState(false);
+  // The overlay is a dialog: Escape closes it (the same rule as the
+  // slash-menu's Escape), and the overlay itself is click-to-close.
+  useEffect(() => {
+    if (!larger) return;
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') setLarger(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [larger]);
+  useEffect(() => {
+    if (read === undefined || chatId === undefined) return;
+    let cancelled = false;
+    void read(attachment.name).then((result) => {
+      if (!cancelled && result.ok) setDataUrl(result.dataUrl);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [attachment.name, chatId, read]);
+
+  if (read === undefined || chatId === undefined) {
+    return (
+      <span
+        className="attachment-thumb attachment-thumb-inert"
+        data-testid={`attachment-inert-${attachment.name}`}
+      >
+        {attachment.name}
+      </span>
+    );
+  }
+  if (dataUrl === undefined) {
+    return (
+      <span
+        className="attachment-thumb attachment-thumb-loading"
+        data-testid={`attachment-loading-${attachment.name}`}
+      >
+        …
+      </span>
+    );
+  }
+  return (
+    <>
+      <button
+        type="button"
+        className="attachment-thumb"
+        data-testid={`attachment-thumb-${attachment.name}`}
+        aria-label={`View ${attachment.name} larger`}
+        onClick={() => setLarger(true)}
+      >
+        <img src={dataUrl} alt={attachment.name} className="attachment-thumb-img" />
+      </button>
+      {larger && (
+        // The overlay is a click-to-close dialog. The a11y rule wants every
+        // mouse action to have a keyboard equivalent: Escape (registered on
+        // the window while the overlay is open, above) IS that equivalent —
+        // the click is a convenience, never the only way out.
+        // biome-ignore lint/a11y/useKeyWithClickEvents: Escape on the window closes the overlay while it is open (the effect above).
+        <div
+          className="attachment-lightbox"
+          role="dialog"
+          aria-label={`${attachment.name} larger view`}
+          data-testid={`attachment-lightbox-${attachment.name}`}
+          onClick={() => setLarger(false)}
+        >
+          <img src={dataUrl} alt={attachment.name} className="attachment-lightbox-img" />
+        </div>
+      )}
+    </>
+  );
+}
+
 function MessageBubble({
   message,
   showRaw,
   onRetry,
   onSetMarkdownToggle,
+  chatId,
+  readAttachment,
 }: {
   message: UiMessage;
   /** The stored markdown/raw preference (stage 3b fix pass item 3). */
   showRaw: boolean;
   onRetry: () => void;
   onSetMarkdownToggle: (rowId: string, showRaw: boolean) => void;
+  /** Stage 3c item 2: the chat the bubble belongs to (the thumbnail reads). */
+  chatId: string | undefined;
+  /** Stage 3c item 2: the shell's attachment read path, when there is one. */
+  readAttachment:
+    | ((
+        name: string,
+      ) => Promise<{ ok: true; dataUrl: string } | { ok: false; code: string; message: string }>)
+    | undefined;
 }): React.ReactNode {
   const [open, setOpen] = useState(false);
   const failed = message.failed;
@@ -227,6 +364,24 @@ function MessageBubble({
             </button>
           )}
       </div>
+      {/* Stage 3c item 2: the inline thumbnails — one per attachment
+          reference, click for a larger view. Absent on a text-only message
+          (the exact shape today). */}
+      {message.attachments !== undefined && message.attachments.length > 0 && (
+        <div
+          className="message-attachments"
+          data-testid={`message-attachments-${message.rowId ?? message.id}`}
+        >
+          {message.attachments.map((attachment) => (
+            <AttachmentThumbnail
+              key={attachment.name}
+              ref={attachment}
+              chatId={chatId}
+              read={readAttachment}
+            />
+          ))}
+        </div>
+      )}
       {failed && (
         // The failed marker and the Retry button live ON the message (stage 1.6
         // item 6): the user message stays visible, says what went wrong, and
@@ -753,6 +908,7 @@ export function ChatView({
   onPauseApprovalTimer,
   onResumeApprovalTimer,
   onExport,
+  attachments,
   onEditMessage,
   onDeleteMessage,
   onDeleteFromHere,
@@ -894,7 +1050,11 @@ export function ChatView({
 
   const submit = (): void => {
     const text = draft.trim();
-    if (text.length === 0 || state.running) return;
+    // Stage 3c item 2: an attachment-only send (no text) is allowed — the
+    // store refuses a blank message with no attachments, so nothing blank is
+    // ever stored or sent.
+    const hasAttachments = (attachments?.pending.length ?? 0) > 0;
+    if ((text.length === 0 && !hasAttachments) || state.running) return;
     // An unknown `/…` is sent as normal text only after a one-line
     // confirmation (the spec, stage 3b item 9).
     if (text.startsWith('/') && !knownSlashCommand(text)) {
@@ -905,6 +1065,86 @@ export function ChatView({
     setDraft('');
     onSend(text);
   };
+
+  const [dragOver, setDragOver] = useState(false);
+  const [attachmentError, setAttachmentError] = useState<string | undefined>(undefined);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  /**
+   * Stage 3c item 2: save one image through the shell (paste, drop or the
+   * attach button all land here). The renderer never writes files: the main
+   * process sniffs the type, enforces the 20 MB cap, sanitizes the name,
+   * hashes and stores it under `<data>/attachments/<chat id>/` and returns
+   * the reference, which joins the queue as a chip above the composer.
+   */
+  const saveImage = useCallback(
+    (bytes: Uint8Array, name: string | undefined): void => {
+      if (attachments === undefined) return;
+      void attachments.save(bytes, name).then((result) => {
+        if (result.ok) attachments.add(result.ref);
+        else setAttachmentError(result.message);
+      });
+    },
+    [attachments],
+  );
+
+  /**
+   * Stage 3c item 2: the paste handler. A paste carrying image data goes to
+   * the main process through `saveImage`; a paste with no image data (plain
+   * text) falls through to the browser's default paste.
+   */
+  const handlePaste = useCallback(
+    (event: React.ClipboardEvent): void => {
+      if (attachments === undefined) return;
+      const items = event.clipboardData?.items;
+      if (items === undefined) return;
+      let found = false;
+      for (let i = 0; i < items.length; i += 1) {
+        const item = items[i];
+        if (item === undefined || item.kind !== 'file' || !item.type.startsWith('image/')) continue;
+        const file = item.getAsFile();
+        if (file === null) continue;
+        found = true;
+        void file.arrayBuffer().then((buffer) => saveImage(new Uint8Array(buffer), file.name));
+      }
+      if (found) event.preventDefault();
+    },
+    [attachments, saveImage],
+  );
+
+  /**
+   * Stage 3c item 2: the drag-and-drop handler. A dropped image file goes
+   * through the same main-process save path as a paste; a dropped non-image
+   * is refused with the same clear error the attach button shows.
+   */
+  const handleDrop = useCallback(
+    (event: React.DragEvent): void => {
+      if (attachments === undefined) return;
+      const files = event.dataTransfer?.files;
+      if (files === undefined || files.length === 0) return;
+      event.preventDefault();
+      setDragOver(false);
+      for (let i = 0; i < files.length; i += 1) {
+        const file = files[i];
+        if (file === undefined) continue;
+        void file.arrayBuffer().then((buffer) => saveImage(new Uint8Array(buffer), file.name));
+      }
+    },
+    [attachments, saveImage],
+  );
+
+  /** Stage 3c item 2: the attach button's file picker. */
+  const handleAttachFiles = useCallback(
+    (files: FileList | null): void => {
+      if (attachments === undefined || files === null) return;
+      for (let i = 0; i < files.length; i += 1) {
+        const file = files[i];
+        if (file === undefined) continue;
+        void file.arrayBuffer().then((buffer) => saveImage(new Uint8Array(buffer), file.name));
+      }
+    },
+    [attachments, saveImage],
+  );
 
   return (
     <section className="chat-view">
@@ -1068,6 +1308,11 @@ export function ChatView({
                 }
                 onRetry={onRetry}
                 onSetMarkdownToggle={onSetMarkdownToggle ?? (() => undefined)}
+                // Stage 3c item 2: the thumbnail reads through the shell; the
+                // chat id comes from the attachments surface (the view renders
+                // one chat, and the surface knows its id).
+                chatId={attachments?.chatId}
+                readAttachment={attachments?.read}
               />
               {/* Stage 3b items 6,7: the per-message action bar. Decision 043:
                   every action is addressed by the message's STORED row id; a
@@ -1217,8 +1462,90 @@ export function ChatView({
           </button>
         </div>
       )}
-
-      <footer className="composer">
+      {/* The drag-and-drop handlers: the composer is a drop target for
+          image files (stage 3c item 2). These are native drop events, not
+          click affordances — the a11y rule about static elements does not
+          apply to a drop zone, which has no keyboard equivalent by design.
+          biome-ignore lint/a11y/noStaticElementInteractions: a drop zone is not a static element; drag events are its only interaction. */}
+      <footer
+        className={`composer${dragOver ? ' composer-dragover' : ''}`}
+        onPaste={handlePaste}
+        onDragOver={(event) => {
+          if (attachments === undefined) return;
+          event.preventDefault();
+          setDragOver(true);
+        }}
+        onDragLeave={() => setDragOver(false)}
+        onDrop={handleDrop}
+      >
+        {/* Stage 3c item 2: the queued attachments — one chip per reference,
+            each with a remove button. Shown above the composer so the user
+            sees exactly what will be sent. */}
+        {attachments !== undefined && attachments.pending.length > 0 && (
+          <div className="attachment-chips" data-testid="attachment-chips">
+            {attachments.pending.map((ref) => (
+              <span
+                key={ref.name}
+                className="attachment-chip"
+                data-testid={`attachment-chip-${ref.name}`}
+              >
+                <span className="attachment-chip-name">{ref.name}</span>
+                <button
+                  type="button"
+                  className="attachment-chip-remove"
+                  data-testid={`attachment-remove-${ref.name}`}
+                  aria-label={`Remove ${ref.name}`}
+                  onClick={() => attachments.remove(ref.name)}
+                >
+                  ×
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
+        {/* Stage 3c item 2: the clear error for a refused attachment (over the
+            20 MB cap, an unsupported type, an empty file). Dismissible. */}
+        {attachmentError !== undefined && (
+          <div className="attachment-error" role="alert" data-testid="attachment-error">
+            <span>{attachmentError}</span>
+            <button
+              type="button"
+              data-testid="attachment-error-dismiss"
+              aria-label="Dismiss the attachment error"
+              onClick={() => setAttachmentError(undefined)}
+            >
+              ×
+            </button>
+          </div>
+        )}
+        {/* Stage 3c item 2: the attach button and its hidden file picker. The
+            picker accepts exactly the four sniffed types; the main process
+            sniffs the bytes again, so a lying extension is refused there. */}
+        {attachments !== undefined && (
+          <>
+            <button
+              type="button"
+              className="attach"
+              data-testid="attach-button"
+              aria-label="Attach an image"
+              onClick={() => fileInputRef.current?.click()}
+            >
+              📎
+            </button>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp,image/gif"
+              multiple
+              data-testid="attach-input"
+              hidden
+              onChange={(event) => {
+                handleAttachFiles(event.target.files);
+                event.target.value = '';
+              }}
+            />
+          </>
+        )}
         {/* Stage 3b item 9: the slash-command autocomplete. Shown while the
             draft is a bare `/` or `/partial`; arrow keys move, Enter/Tab
             selects, Escape clears. */}
@@ -1292,7 +1619,10 @@ export function ChatView({
             type="button"
             className="send"
             onClick={submit}
-            disabled={draft.trim().length === 0}
+            // Stage 3c item 2: an attachment-only send is enabled — the store
+            // refuses a blank message with no attachments, so nothing blank is
+            // ever stored or sent.
+            disabled={draft.trim().length === 0 && (attachments?.pending.length ?? 0) === 0}
           >
             Send
           </button>

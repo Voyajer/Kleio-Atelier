@@ -30,6 +30,8 @@ export {
   type UiMessage,
   type SecretsBridge,
   type EmergencyStopBridge,
+  type AttachmentRefUi,
+  type AttachmentBridge,
 } from './state/chat-store.js';
 export { expectOk, type Connection } from './connection/connection.js';
 export {

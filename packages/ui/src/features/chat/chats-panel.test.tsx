@@ -67,6 +67,8 @@ function renderPanel(
     activeTerminalId: undefined,
     workingFolder: undefined,
     recoveryNotice: undefined,
+    // Stage 3c item 2: no attachments queued until the user adds one.
+    pendingAttachments: [],
     rules: [],
     chats,
     lastOpenChatId: undefined,

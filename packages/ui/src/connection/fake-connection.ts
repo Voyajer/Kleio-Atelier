@@ -264,6 +264,12 @@ export function createFakeConnection(options: FakeConnectionOptions = {}): FakeC
    * The success half: reasoning, then text, then the two closing events.
    * `messageId` is the id the caller already announced, so the deltas and the
    * completion agree on one message.
+   *
+   * Stage 3c item 2: when the `send-message` command carried attachment
+   * references, the fake answers like the real core does — the USER message it
+   * just stored gets its own `message-completed` (carrying the references and
+   * the row id), and the scripted reply follows. The optimistic bubble is
+   * already on screen, so the completion only has to confirm it.
    */
   const emitReply = async (
     messageId: string,
@@ -421,6 +427,24 @@ export function createFakeConnection(options: FakeConnectionOptions = {}): FakeC
         case 'send-message': {
           if (running) {
             return { ok: false, code: 'bad-request', message: 'A reply is already running.' };
+          }
+          // Stage 3c item 2: a send that carried attachment references is
+          // mirrored by the real core's user-message completion — one
+          // `message-completed` for the stored user message (references and
+          // row id included) BEFORE the scripted assistant reply starts. The
+          // optimistic bubble the store appended is confirmed by it, never
+          // duplicated (finishMessage matches it by role/content).
+          if (command.attachments !== undefined && command.attachments.length > 0) {
+            emitFor({
+              type: 'message-completed',
+              message: {
+                id: `msg-${nextSeq()}`,
+                role: 'user',
+                content: command.text,
+                ...(options.rowIds !== undefined ? { rowId: nextRowId() } : {}),
+                attachments: command.attachments,
+              },
+            });
           }
           pending = runReply();
           return { ok: true };

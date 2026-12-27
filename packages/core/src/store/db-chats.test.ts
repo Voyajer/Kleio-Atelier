@@ -140,6 +140,21 @@ class FakeDatabase implements Database {
         all: () => [],
       };
     }
+    if (
+      /^SELECT id FROM chats WHERE trashed_at IS NOT NULL AND trashed_at <= \?/.test(normalised)
+    ) {
+      return {
+        run: () => ({ changes: 0, lastInsertRowid: 0 }),
+        get: () => undefined,
+        all: (...params: SqlValue[]) => {
+          const [before] = params;
+          const cutoff = typeof before === 'number' ? before : 0;
+          return this.rows
+            .filter((row) => typeof row.trashed_at === 'number' && row.trashed_at <= cutoff)
+            .map((row) => ({ id: row.id ?? '' }));
+        },
+      };
+    }
     if (/^DELETE FROM chats WHERE trashed_at IS NOT NULL AND trashed_at <= \?/.test(normalised)) {
       return {
         run: (...params: SqlValue[]) => {
@@ -277,6 +292,68 @@ describe('store/db-chats: purgeTrashed (stage 3a item 8)', () => {
     const purged = chats.purgeTrashed(1000);
     expect(purged).toBe(0);
     expect(chats.get('chat-1')).toBeDefined();
+    db.close();
+  });
+});
+
+// Stage 3c item 2: delete-forever and the 30-day purge must announce the
+// removed chat ids through `onChatRemoved` so the host can delete the chat's
+// attachment files. The core never touches Node fs (decision 008).
+describe('store/db-chats: onChatRemoved (stage 3c item 2)', () => {
+  function storeWithRemovals(): {
+    db: FakeDatabase;
+    chats: ReturnType<typeof createDbChatStore>;
+    removed: string[];
+  } {
+    const db = new FakeDatabase();
+    const removed: string[] = [];
+    const chats = createDbChatStore(db, {
+      now: () => 100,
+      onChatRemoved: (chatId) => {
+        removed.push(chatId);
+      },
+    });
+    return { db, chats, removed };
+  }
+
+  it('delete-forever announces the removed chat', () => {
+    const { db, chats, removed } = storeWithRemovals();
+    chats.ensureRow('chat-1');
+    expect(chats.deleteForever('chat-1')).toBe(true);
+    expect(removed).toEqual(['chat-1']);
+    db.close();
+  });
+
+  it('delete-forever of an unknown chat announces nothing', () => {
+    const { db, chats, removed } = storeWithRemovals();
+    expect(chats.deleteForever('nope')).toBe(false);
+    expect(removed).toEqual([]);
+    db.close();
+  });
+
+  it('the purge announces every purged chat, in one pass', () => {
+    const { db, chats, removed } = storeWithRemovals();
+    chats.ensureRow('chat-old-1');
+    chats.ensureRow('chat-old-2');
+    chats.ensureRow('chat-fresh');
+    for (const id of ['chat-old-1', 'chat-old-2']) {
+      const row = db.rows.find((candidate) => candidate.id === id);
+      if (row !== undefined) row.trashed_at = 1000;
+    }
+    const fresh = db.rows.find((row) => row.id === 'chat-fresh');
+    if (fresh !== undefined) fresh.trashed_at = 5000;
+
+    expect(chats.purgeTrashed(3000)).toBe(2);
+    // Both purged ids were collected BEFORE the delete, so both are announced.
+    expect(removed.sort()).toEqual(['chat-old-1', 'chat-old-2']);
+    db.close();
+  });
+
+  it('without the option, delete-forever still works (no cleanup, no crash)', () => {
+    const db = new FakeDatabase();
+    const chats = createDbChatStore(db, { now: () => 100 });
+    chats.ensureRow('chat-1');
+    expect(chats.deleteForever('chat-1')).toBe(true);
     db.close();
   });
 });

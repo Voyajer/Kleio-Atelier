@@ -7,7 +7,7 @@ import { ChatView } from './features/chat/ChatView.js';
 import { SettingsForm } from './features/settings/SettingsForm.js';
 import { readSecretBackend, secretBackendWarning } from './features/settings/secret-backend.js';
 import { TerminalView } from './features/terminal/TerminalView.js';
-import type { ChatStore, ChatStoreState } from './state/chat-store.js';
+import type { AttachmentRefUi, ChatStore, ChatStoreState } from './state/chat-store.js';
 
 export interface AppProps {
   store: ChatStore;
@@ -60,13 +60,40 @@ export interface AppProps {
    * only asks. Optional so a shell without an export surface still works.
    */
   exportChat?: (chatId: string, format: 'markdown' | 'json') => Promise<{ ok: boolean }>;
+  /**
+   * Stage 3c item 2: the attachment surface of the desktop shell. Paste,
+   * drop and the attach button hand the image BYTES here; the shell goes
+   * through the preload to the main process, which sniffs the type, enforces
+   * the 20 MB cap, sanitizes the name, hashes and stores it under
+   * `<data>/attachments/<chat id>/` and returns the reference. The renderer
+   * never writes files. Optional so a shell without it still works — the
+   * composer then shows no attach affordance.
+   */
+  attachments?: {
+    save(
+      chatId: string,
+      bytes: Uint8Array,
+      fileName: string | undefined,
+    ): Promise<{ ok: true; ref: AttachmentRefUi } | { ok: false; code: string; message: string }>;
+    read(
+      chatId: string,
+      name: string,
+    ): Promise<{ ok: true; dataUrl: string } | { ok: false; code: string; message: string }>;
+    removeChatAttachments(chatId: string): Promise<{ ok: boolean }>;
+  };
 }
 
 /**
  * Wires the store to the views. Stage 1 has one chat and a settings panel; the
  * docked workspace and chat list arrive in later stages.
  */
-export function App({ store, doctor, konsoleImport, exportChat }: AppProps): React.ReactNode {
+export function App({
+  store,
+  doctor,
+  konsoleImport,
+  exportChat,
+  attachments,
+}: AppProps): React.ReactNode {
   const [state, setState] = useState<ChatStoreState>(() => store.getState());
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [terminalOpen, setTerminalOpen] = useState(false);
@@ -242,6 +269,21 @@ export function App({ store, doctor, konsoleImport, exportChat }: AppProps): Rea
           draftChatId={state.draftChatId === activeChatId ? state.draftChatId : undefined}
           focusComposerNonce={composerNonce}
           onSend={(text) => void store.send(text)}
+          // Stage 3c item 2: the attachment surface. The queue lives in the
+          // store (`pendingAttachments`) so a send carries it and a failed
+          // send keeps it; the shell owns the bytes (never the renderer).
+          attachments={
+            attachments === undefined
+              ? undefined
+              : {
+                  chatId: activeChatId,
+                  pending: state.pendingAttachments,
+                  save: (bytes, fileName) => attachments.save(activeChatId, bytes, fileName),
+                  read: (name) => attachments.read(activeChatId, name),
+                  add: (ref) => store.addPendingAttachment(ref),
+                  remove: (name) => store.removePendingAttachment(name),
+                }
+          }
           onExport={
             exportChat === undefined ? undefined : (format) => void exportChat(activeChatId, format)
           }

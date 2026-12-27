@@ -367,3 +367,94 @@ describe('createDbHistory round-trip (stage 3a item 2)', () => {
     expect(history.snapshot()).toEqual([]);
   });
 });
+
+// Stage 3c item 2: a user message that carried attachments stores them as
+// `attachment_ref` parts (the structured form), and the snapshot rebuilds the
+// wire `attachments` field so the UI can render the thumbnail again.
+describe('attachment references (stage 3c item 2)', () => {
+  const ref = {
+    name: 'photo.png',
+    mime: 'image/png' as const,
+    size: 1234,
+    hash: 'a'.repeat(64),
+    width: 64,
+    height: 32,
+  };
+
+  it('a user message with attachments round-trips losslessly', () => {
+    const db = new RecordingDatabase();
+    const history = createDbHistory(db, 'chat-1');
+    history.append({ role: 'user', content: 'look', attachments: [ref] });
+    expect(history.snapshot()).toEqual([{ role: 'user', content: 'look', attachments: [ref] }]);
+  });
+
+  it('the stored parts are text then attachment_ref — the structured form', () => {
+    const db = new RecordingDatabase();
+    const history = createDbHistory(db, 'chat-1');
+    history.append({ role: 'user', content: 'look', attachments: [ref] });
+    const insert = db.inserts.find((row) => row[3] === 'user');
+    expect(insert).toBeDefined();
+    const stored = parseParts(String(insert?.[9]));
+    expect(stored).toEqual([
+      { kind: 'text', text: 'look' },
+      {
+        kind: 'attachment_ref',
+        name: 'photo.png',
+        mime: 'image/png',
+        size: 1234,
+        hash: 'a'.repeat(64),
+        width: 64,
+        height: 32,
+      },
+    ]);
+  });
+
+  it('an image-only send stores an empty text part plus the reference', () => {
+    const db = new RecordingDatabase();
+    const history = createDbHistory(db, 'chat-1');
+    history.append({ role: 'user', content: '', attachments: [ref] });
+    expect(history.snapshot()).toEqual([{ role: 'user', content: '', attachments: [ref] }]);
+  });
+
+  it('a text-only message carries no attachments field (the exact shape today)', () => {
+    const db = new RecordingDatabase();
+    const history = createDbHistory(db, 'chat-1');
+    history.append({ role: 'user', content: 'hi' });
+    const message = history.snapshot()[0];
+    expect(message).toEqual({ role: 'user', content: 'hi' });
+    expect('attachments' in (message ?? {})).toBe(false);
+  });
+
+  it('the parser rejects an attachment part with a bad mime', () => {
+    const parts = parseParts(
+      JSON.stringify([
+        { kind: 'attachment_ref', name: 'a.png', mime: 'image/bmp', size: 1, hash: 'h' },
+      ]),
+    );
+    expect(parts).toBeUndefined();
+  });
+
+  it('the parser rejects an attachment part with a missing hash', () => {
+    const parts = parseParts(
+      JSON.stringify([{ kind: 'attachment_ref', name: 'a.png', mime: 'image/png', size: 1 }]),
+    );
+    expect(parts).toBeUndefined();
+  });
+
+  it('a stored attachment part without dimensions keeps none (optional fields)', () => {
+    const db = new RecordingDatabase();
+    const history = createDbHistory(db, 'chat-1');
+    history.append({
+      role: 'user',
+      content: '',
+      attachments: [{ name: 'gif-only.gif', mime: 'image/gif', size: 7, hash: 'b'.repeat(64) }],
+    });
+    expect(history.snapshot()).toEqual([
+      {
+        role: 'user',
+        content: '',
+        attachments: [{ name: 'gif-only.gif', mime: 'image/gif', size: 7, hash: 'b'.repeat(64) }],
+      },
+    ]);
+  });
+});

@@ -15,6 +15,20 @@ import { IPC } from '../shared/ipc.js';
  * The only surface the renderer sees. Context isolation is on and Node
  * integration is off, so nothing else can reach Electron or the core.
  */
+/**
+ * Stage 3c item 2: one stored attachment reference, as the main process
+ * returns it from `saveAttachment`. Mirrors the protocol's `attachmentRefSchema`
+ * (the command channel carries the same shape to the core).
+ */
+export interface AttachmentRefUi {
+  name: string;
+  mime: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif';
+  size: number;
+  hash: string;
+  width?: number;
+  height?: number;
+}
+
 export interface KleioApi {
   send(command: Command): Promise<CommandResult>;
   onEvent(listener: (event: CoreEvent) => void): () => void;
@@ -56,6 +70,36 @@ export interface KleioApi {
    * path written, or undefined when the user cancelled or it failed.
    */
   exportChat(chatId: string, format: 'markdown' | 'json'): Promise<{ ok: boolean; path?: string }>;
+  /**
+   * Stage 3c item 2: save one image attachment. The renderer hands over the
+   * image BYTES (paste, drop or attach); the main process sniffs the type
+   * from the content, enforces the 20 MB cap, sanitizes the name, computes
+   * the hash and dimensions, writes the file under `<data>/attachments/
+   * <chat id>/` and returns the reference. The renderer never writes files.
+   * Returns the reference or a classified refusal — never raw bytes.
+   */
+  saveAttachment(
+    chatId: string,
+    bytes: Uint8Array,
+    fileName: string | undefined,
+  ): Promise<{ ok: true; ref: AttachmentRefUi } | { ok: false; code: string; message: string }>;
+  /**
+   * Stage 3c item 2: read one attachment back as a base64 data URL (the
+   * inline thumbnail and the click-for-larger view). Only a sniffable image
+   * is returned — never a file path the window could navigate to.
+   */
+  readAttachment(
+    chatId: string,
+    name: string,
+  ): Promise<
+    | { ok: true; dataUrl: string; ref: AttachmentRefUi }
+    | { ok: false; code: string; message: string }
+  >;
+  /**
+   * Stage 3c item 2: delete every attachment file of one chat (delete-forever
+   * removes the files; trash keeps them). Fire-and-forget from the UI's view.
+   */
+  removeChatAttachments(chatId: string): Promise<{ ok: boolean }>;
 }
 
 let nextId = 0;
@@ -128,6 +172,41 @@ const api: KleioApi = {
       ok: boolean;
       path?: string;
     }>;
+  },
+
+  async saveAttachment(
+    chatId: string,
+    bytes: Uint8Array,
+    fileName: string | undefined,
+  ): Promise<{ ok: true; ref: AttachmentRefUi } | { ok: false; code: string; message: string }> {
+    return ipcRenderer.invoke(IPC.saveAttachment, chatId, bytes, fileName) as Promise<
+      | {
+          ok: true;
+          ref: AttachmentRefUi;
+        }
+      | { ok: false; code: string; message: string }
+    >;
+  },
+
+  async readAttachment(
+    chatId: string,
+    name: string,
+  ): Promise<
+    | { ok: true; dataUrl: string; ref: AttachmentRefUi }
+    | { ok: false; code: string; message: string }
+  > {
+    return ipcRenderer.invoke(IPC.readAttachment, chatId, name) as Promise<
+      | {
+          ok: true;
+          dataUrl: string;
+          ref: AttachmentRefUi;
+        }
+      | { ok: false; code: string; message: string }
+    >;
+  },
+
+  async removeChatAttachments(chatId: string): Promise<{ ok: boolean }> {
+    return ipcRenderer.invoke(IPC.removeChatAttachments, chatId) as Promise<{ ok: boolean }>;
   },
 };
 

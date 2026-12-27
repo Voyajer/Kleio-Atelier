@@ -46,7 +46,18 @@ function asConfig(result: CommandResult): ConnectionConfig | undefined {
 
 /** Narrow a command result to the state shape, failing the test if it is not. */
 function asState(result: CommandResult): {
-  history: Array<{ role: string; content: string }>;
+  history: Array<{
+    role: string;
+    content: string;
+    attachments?: Array<{
+      name: string;
+      mime: string;
+      size: number;
+      hash: string;
+      width?: number;
+      height?: number;
+    }>;
+  }>;
   running: boolean;
   config: unknown;
   state: ConnectionState;
@@ -122,6 +133,166 @@ describe('agent service', () => {
 
     const state = await service.handle({ ...base, type: 'get-state' });
     expect(asState(state).history.at(-1)?.content).toBe('Hello there');
+  });
+
+  // Stage 3c item 2: image parts end to end — the references ride the
+  // command, the core stores them as `attachment_ref` parts, the snapshot
+  // rebuilds the wire field, and a blank message with no attachments is
+  // refused (the protocol relaxes `text.min(1)` for image-only sends).
+  describe('image attachments (stage 3c item 2)', () => {
+    const ref = {
+      name: 'photo.png',
+      mime: 'image/png' as const,
+      size: 1234,
+      hash: 'a'.repeat(64),
+      width: 64,
+      height: 32,
+    };
+
+    it('stores the references on the user message and replays them on the wire', async () => {
+      const { service } = setup();
+      const result = await service.handle({
+        ...base,
+        type: 'send-message',
+        text: 'look at this',
+        attachments: [ref],
+      });
+      expect(result.ok).toBe(true);
+
+      const state = await service.handle({ ...base, type: 'get-state' });
+      const history = asState(state).history;
+      const user = history.find((message) => message.role === 'user');
+      expect(user?.content).toBe('look at this');
+      expect(user?.attachments).toEqual([ref]);
+    });
+
+    it('an image-only send (no text) is stored and sent', async () => {
+      const { service } = setup();
+      const result = await service.handle({
+        ...base,
+        type: 'send-message',
+        text: '',
+        attachments: [ref],
+      });
+      expect(result.ok).toBe(true);
+
+      const state = await service.handle({ ...base, type: 'get-state' });
+      const history = asState(state).history;
+      const user = history.find((message) => message.role === 'user');
+      expect(user?.content).toBe('');
+      expect(user?.attachments).toEqual([ref]);
+    });
+
+    it('a blank message with NO attachments is refused (nothing blank is stored)', async () => {
+      const { service } = setup();
+      const result = await service.handle({ ...base, type: 'send-message', text: '   ' });
+      expect(result.ok).toBe(false);
+      expect(result.ok === false ? result.message : null).toBe('Message must not be empty');
+
+      const state = await service.handle({ ...base, type: 'get-state' });
+      expect(asState(state).history.some((message) => message.role === 'user')).toBe(false);
+    });
+
+    it('a text-only message carries no attachments field (the exact shape today)', async () => {
+      const { service } = setup();
+      await service.handle({ ...base, type: 'send-message', text: 'hi' });
+      const state = await service.handle({ ...base, type: 'get-state' });
+      const user = asState(state).history.find((message) => message.role === 'user');
+      expect(user?.attachments).toBeUndefined();
+    });
+
+    it('a slash command with attachments is refused (the references stay queued)', async () => {
+      const { service } = setup();
+      const result = await service.handle({
+        ...base,
+        type: 'send-message',
+        text: '/help',
+        attachments: [ref],
+      });
+      expect(result.ok).toBe(false);
+      expect(result.ok === false ? result.message : null).toBe(
+        'A slash command cannot carry attachments.',
+      );
+      // Nothing was stored: the help reply is not in the history either.
+      const state = await service.handle({ ...base, type: 'get-state' });
+      expect(asState(state).history.length).toBe(0);
+    });
+
+    it('a failed turn keeps the stored attachments and replays them on retry', async () => {
+      // A client that fails the FIRST request and answers afterwards — the
+      // shape of "the server came back" (the failed-turn suite's setupFlaky).
+      let calls = 0;
+      const client = createFakeModel({ textChunks: ['Hello', ' there'] });
+      const flaky: typeof client = {
+        ...client,
+        async *stream(
+          request: Parameters<typeof client.stream>[0],
+          signal: AbortSignal,
+        ): AsyncGenerator<
+          ReturnType<typeof client.stream> extends AsyncGenerator<infer T> ? T : never,
+          undefined
+        > {
+          calls += 1;
+          if (calls === 1) {
+            yield { kind: 'text', text: 'half' };
+            throw new ModelError('server-unreachable', 'Connection dropped', true);
+          }
+          yield* client.stream(request, signal);
+        },
+      };
+      const events: CoreEvent[] = [];
+      const service = createAgentService({
+        emit: (event) => events.push(event),
+        createClient: () => flaky,
+      });
+      await service.handle({
+        ...base,
+        type: 'set-connection',
+        config: {
+          provider: {
+            id: 'p',
+            name: 'p',
+            type: 'openai-compatible' as const,
+            baseUrl: 'http://x/v1',
+          },
+          model: 'm',
+        },
+      });
+      // `runChat` returning `{ok: true}` for a failed turn is the PINNED
+      // behaviour (the failed-turn suite documents it): the failure arrives as
+      // an `error` EVENT, which is how the UI learns about it. So assert on
+      // the events and the history, not on the command result.
+      await service.handle({
+        ...base,
+        type: 'send-message',
+        text: 'look',
+        attachments: [ref],
+      });
+      expect(events.some((event) => event.type === 'error')).toBe(true);
+
+      // The stored row keeps the references even though the turn failed: the
+      // user message was stored before the stream, and the failure drops only
+      // the partial reply.
+      const state = await service.handle({ ...base, type: 'get-state' });
+      const user = asState(state).history.find((message) => message.role === 'user');
+      expect(user?.content).toBe('look');
+      expect(user?.attachments).toEqual([ref]);
+      expect(asState(state).history.filter((message) => message.role === 'assistant')).toHaveLength(
+        0,
+      );
+
+      // The retry replays the stored message — its attachments are part of
+      // that row, so the command's attachments are ignored. The stored row is
+      // the truth: the request carries the references, and no second copy of
+      // the user message is appended.
+      await service.handle({ ...base, type: 'send-message', text: 'look' });
+      const final = asState(await service.handle({ ...base, type: 'get-state' }));
+      expect(final.history.filter((message) => message.role === 'user')).toEqual([
+        { role: 'user', content: 'look', attachments: [ref] },
+      ]);
+      const lastRequest = flaky.requests.at(-1);
+      expect(lastRequest?.messages.some((message) => message.attachments !== undefined)).toBe(true);
+    });
   });
 
   it('refuses a second message while one is running', async () => {

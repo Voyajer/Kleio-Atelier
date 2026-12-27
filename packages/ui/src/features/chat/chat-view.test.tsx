@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type { ChatMessage, Command, CommandResult, CoreEvent, SwipeGroup } from '@kleio/protocol';
 
 import { ChatStore } from '../../state/chat-store.js';
@@ -62,8 +62,32 @@ function renderChat(
     onSetMarkdownToggle?: (rowId: string, showRaw: boolean) => void;
     /** Stage 3b fix pass (item 7): dismiss the quiet title-failure notice. */
     onDismissTitleNotice?: () => void;
+    /**
+     * Stage 3c item 2: the attachment surface the shell would give the view.
+     * Tests provide a fake bridge that resolves references without touching
+     * the file system — the view's job here is only to SAVE through it and
+     * RENDER what the store reports. `pending` is read LIVE from the store on
+     * every re-render (a plain object would freeze the snapshot).
+     */
+    attachments?: Omit<
+      NonNullable<React.ComponentProps<typeof ChatView>['attachments']>,
+      'pending'
+    >;
   } = {},
 ) {
+  const attachmentsLive:
+    | NonNullable<React.ComponentProps<typeof ChatView>['attachments']>
+    | undefined =
+    handlers.attachments === undefined
+      ? undefined
+      : {
+          ...handlers.attachments,
+          get pending(): NonNullable<
+            React.ComponentProps<typeof ChatView>['attachments']
+          >['pending'] {
+            return store.getState().pendingAttachments;
+          },
+        };
   const onSend = handlers.onSend ?? (() => undefined);
   const onRetry = handlers.onRetry ?? (() => undefined);
   const onStop = handlers.onStop ?? (() => undefined);
@@ -97,6 +121,7 @@ function renderChat(
       onSwipeSwitch={handlers.onSwipeSwitch}
       onSetMarkdownToggle={handlers.onSetMarkdownToggle}
       onDismissTitleNotice={handlers.onDismissTitleNotice}
+      attachments={attachmentsLive}
     />,
   );
   const unsubscribe = store.subscribe((state) =>
@@ -124,6 +149,7 @@ function renderChat(
         onSwipeSwitch={handlers.onSwipeSwitch}
         onSetMarkdownToggle={handlers.onSetMarkdownToggle}
         onDismissTitleNotice={handlers.onDismissTitleNotice}
+        attachments={attachmentsLive}
       />,
     ),
   );
@@ -3275,5 +3301,234 @@ describe('ChatView title failure notice (stage 3b fix pass item 7, decision 035 
 
     expect(screen.queryByTestId('title-failure-notice')).toBeNull();
     unsubscribe();
+  });
+});
+
+// Stage 3c item 2: the composer's attachment surface — paste, drop, attach,
+// chips, thumbnail, send. The bridge below is the FAKE shell: the view's job
+// is only to save through it and render what the store reports; the real
+// save (sniff, cap, sanitize) lives in apps/desktop/src/main/attachments.ts.
+const ref = {
+  name: 'shot.png',
+  mime: 'image/png' as const,
+  size: 1024,
+  hash: 'abc123',
+  width: 8,
+  height: 8,
+};
+const DATA_URL = 'data:image/png;base64,iVBORw0KGgo=';
+
+describe('ChatView: image attachments (stage 3c item 2)', () => {
+  afterEach(cleanup);
+
+  function fakeBridge(
+    store: ReturnType<typeof setup>['store'],
+    overrides: Partial<{
+      save: (
+        bytes: Uint8Array,
+        fileName: string | undefined,
+      ) => Promise<{ ok: true; ref: typeof ref } | { ok: false; code: string; message: string }>;
+    }> = {},
+  ) {
+    const saved: Array<{ bytes: Uint8Array; fileName: string | undefined }> = [];
+    return {
+      chatId: 'chat-1',
+      save:
+        overrides.save ??
+        ((bytes: Uint8Array, fileName: string | undefined) => {
+          saved.push({ bytes, fileName });
+          return Promise.resolve({ ok: true, ref });
+        }),
+      read: () => Promise.resolve({ ok: true as const, dataUrl: DATA_URL }),
+      add: (added: typeof ref) => store.addPendingAttachment(added),
+      remove: (name: string) => store.removePendingAttachment(name),
+      pending: store.getState().pendingAttachments,
+      saved,
+    };
+  }
+
+  it('shows the attach affordance only when the shell supplies a surface', () => {
+    const { store } = setup();
+    renderChat(store);
+    expect(screen.queryByTestId('attach-button')).toBeNull();
+  });
+
+  it('shows the attach affordance when the surface is present', () => {
+    const { store } = setup();
+    renderChat(store, { attachments: fakeBridge(store) });
+    expect(screen.getByTestId('attach-button')).toBeTruthy();
+  });
+
+  it('paste of an image file saves through the bridge and queues the chip', async () => {
+    const { store } = setup();
+    const bridge = fakeBridge(store);
+    renderChat(store, { attachments: bridge });
+
+    const file = new File([new Uint8Array([1, 2, 3])], 'screenshot.png', { type: 'image/png' });
+    const dataTransfer = {
+      items: [{ kind: 'file', type: 'image/png', getAsFile: () => file }],
+    };
+    fireEvent.paste(screen.getByTestId('composer'), { clipboardData: dataTransfer });
+
+    await waitFor(() => expect(screen.getByTestId('attachment-chips')).toBeTruthy());
+    expect(bridge.saved).toHaveLength(1);
+    expect(bridge.saved[0]?.fileName).toBe('screenshot.png');
+    expect(screen.getByTestId('attachment-chip-shot.png')).toBeTruthy();
+  });
+
+  it('drop of an image file saves through the bridge and queues the chip', async () => {
+    const { store } = setup();
+    const bridge = fakeBridge(store);
+    renderChat(store, { attachments: bridge });
+
+    const file = new File([new Uint8Array([1, 2, 3])], 'photo.gif', { type: 'image/gif' });
+    const dataTransfer = {
+      files: [file],
+      items: [],
+    };
+    const composer = screen.getByTestId('composer').closest('footer');
+    expect(composer).toBeTruthy();
+    fireEvent.drop(composer as Element, { dataTransfer });
+
+    await waitFor(() => expect(screen.getByTestId('attachment-chips')).toBeTruthy());
+    expect(bridge.saved).toHaveLength(1);
+    expect(bridge.saved[0]?.fileName).toBe('photo.gif');
+  });
+
+  it('the attach button picker queues the chip', async () => {
+    const { store } = setup();
+    const bridge = fakeBridge(store);
+    renderChat(store, { attachments: bridge });
+
+    const file = new File([new Uint8Array([1, 2, 3])], 'pasted.webp', { type: 'image/webp' });
+    const input = screen.getByTestId('attach-input');
+    Object.defineProperty(input, 'files', { value: [file], configurable: true });
+    fireEvent.change(input);
+
+    await waitFor(() => expect(screen.getByTestId('attachment-chips')).toBeTruthy());
+    expect(bridge.saved).toHaveLength(1);
+    expect(bridge.saved[0]?.fileName).toBe('pasted.webp');
+  });
+
+  it('a refused save shows a dismissible error and queues nothing', async () => {
+    const { store } = setup();
+    const bridge = fakeBridge(store, {
+      save: () =>
+        Promise.resolve({ ok: false, code: 'too-large', message: 'File is over the 20 MB limit' }),
+    });
+    renderChat(store, { attachments: bridge });
+
+    const file = new File([new Uint8Array([1, 2, 3])], 'huge.png', { type: 'image/png' });
+    fireEvent.paste(screen.getByTestId('composer'), {
+      clipboardData: { items: [{ kind: 'file', type: 'image/png', getAsFile: () => file }] },
+    });
+
+    await waitFor(() => expect(screen.getByTestId('attachment-error')).toBeTruthy());
+    expect(screen.getByText('File is over the 20 MB limit')).toBeTruthy();
+    expect(screen.queryByTestId('attachment-chips')).toBeNull();
+
+    fireEvent.click(screen.getByTestId('attachment-error-dismiss'));
+    expect(screen.queryByTestId('attachment-error')).toBeNull();
+  });
+
+  it('the chip remove button drops exactly that reference', async () => {
+    const { store } = setup();
+    const bridge = fakeBridge(store);
+    const second = { ...ref, name: 'other.gif', mime: 'image/gif' as const };
+    store.addPendingAttachment(ref);
+    store.addPendingAttachment(second);
+    renderChat(store, { attachments: bridge });
+
+    expect(screen.getByTestId('attachment-chip-shot.png')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('attachment-remove-shot.png'));
+
+    await waitFor(() => expect(screen.queryByTestId('attachment-chip-shot.png')).toBeNull());
+    expect(screen.getByTestId('attachment-chip-other.gif')).toBeTruthy();
+  });
+
+  it('Send is disabled with an empty composer and no attachments, enabled with attachments only', () => {
+    const { store } = setup();
+    const bridge = fakeBridge(store);
+    renderChat(store, { attachments: bridge });
+    expect((screen.getByRole('button', { name: 'Send' }) as HTMLButtonElement).disabled).toBe(true);
+
+    // The queue is a re-render away: the store is the single holder.
+    store.addPendingAttachment(ref);
+    expect((screen.getByRole('button', { name: 'Send' }) as HTMLButtonElement).disabled).toBe(
+      false,
+    );
+  });
+
+  it('a send with a queued attachment puts it on the wire and clears the chip', async () => {
+    const { connection, store } = setup({ replyChunks: ['ok'], rowIds: ['row-user'] });
+    const bridge = fakeBridge(store);
+    const onSend = vi.fn((text: string) => void store.send(text));
+    renderChat(store, { onSend, attachments: bridge });
+
+    store.addPendingAttachment(ref);
+    expect(screen.getByTestId('attachment-chip-shot.png')).toBeTruthy();
+    fireEvent.change(screen.getByTestId('composer'), { target: { value: 'look' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+
+    await waitFor(() => expect(onSend).toHaveBeenCalledWith('look'));
+    await waitFor(() => expect(screen.queryByTestId('attachment-chips')).toBeNull());
+    const sentMessage = connection.sent.find((command) => command.type === 'send-message');
+    if (sentMessage?.type === 'send-message') {
+      expect(sentMessage.attachments).toEqual([ref]);
+    }
+  });
+
+  it('a sent message renders its thumbnail, and clicking it opens the larger view', async () => {
+    const { store } = setup({ replyChunks: ['ok'], rowIds: ['row-user'] });
+    // The thumbnail READS through the shell surface; the fake's read returns a
+    // data URL, which is exactly what the real main process returns (the
+    // renderer never holds the bytes). The surface is present from the FIRST
+    // render — the real App mounts it with the view, never after.
+    const bridge = fakeBridge(store);
+    const onSend = (text: string): void => void store.send(text);
+    renderChat(store, { onSend, attachments: bridge });
+
+    store.addPendingAttachment(ref);
+    fireEvent.change(screen.getByTestId('composer'), { target: { value: 'look' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+
+    await waitFor(() => expect(screen.getByTestId('attachment-thumb-shot.png')).toBeTruthy());
+    // The larger view is NOT open yet: queryByTestId is the honest "absent"
+    // check (getByTestId would THROW on the absent case).
+    expect(screen.queryByTestId('attachment-lightbox-shot.png')).toBeNull();
+
+    // The click opens a larger view held in the component's own state; wrap
+    // it in act so the state update settles before the assertion (the store
+    // re-renders the tree on every state change, and the click must land
+    // between renders, exactly as a user's does).
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('attachment-thumb-shot.png'));
+    });
+    await waitFor(() => expect(screen.getByTestId('attachment-lightbox-shot.png')).toBeTruthy());
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('attachment-lightbox-shot.png'));
+    });
+    await waitFor(() => expect(screen.queryByTestId('attachment-lightbox-shot.png')).toBeNull());
+  });
+});
+
+// Without a shell attachment surface (a headless host, a test), the bubble
+// cannot read the bytes back — so it renders the honest inert chip with the
+// file name, NEVER a broken image or a guess (the absence is visible).
+describe('ChatView: attachments without a shell surface (stage 3c item 2)', () => {
+  afterEach(cleanup);
+  it('renders the inert chip from the message attachments alone', async () => {
+    const { store } = setup({ replyChunks: ['ok'], rowIds: ['row-user'] });
+    // onSend drives the store's send() — the view never sends by itself.
+    const onSend = (text: string): void => void store.send(text);
+    renderChat(store, { onSend });
+
+    store.addPendingAttachment(ref);
+    fireEvent.change(screen.getByTestId('composer'), { target: { value: 'look' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+
+    await waitFor(() => expect(screen.getByTestId('attachment-inert-shot.png')).toBeTruthy());
+    expect(screen.getByTestId('attachment-inert-shot.png').textContent).toBe('shot.png');
+    expect(screen.queryByTestId('attachment-thumb-shot.png')).toBeNull();
   });
 });

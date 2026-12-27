@@ -1,0 +1,343 @@
+/**
+ * Stage 3c item 2: the attachment-saving module of the MAIN process.
+ *
+ * The renderer never writes files (DESIGN.md section 3): a pasted, dropped or
+ * attached image is handed here as bytes over the `save-attachment` IPC
+ * channel, and this module:
+ *
+ *  1. enforces the 20 MB cap (a clear error, nothing written);
+ *  2. sniffs the image type from the file's CONTENT — never the extension
+ *     (PNG, JPEG, WebP, GIF first frame);
+ *  3. sanitizes the file name (a pasted screenshot has no name at all; a
+ *     dropped file keeps a sanitized one);
+ *  4. computes the sha256 of the stored bytes and the image dimensions;
+ *  5. writes the file under `<data>/attachments/<chat id>/` — the CORE's
+ *     data dir (`KLEIO_DATA_DIR` or `~/.local/share/kleio`), the same folder
+ *     the database lives in — and returns the `AttachmentRef` the command
+ *     carries to the core.
+ *
+ * Security (stage 3c item 7): image files are untrusted data. The type is
+ * sniffed from the bytes, so a file that merely CLAIMS to be an image (by
+ * name, by MIME the renderer invented, by content) is refused. Nothing is
+ * fetched remotely, and the chat id is sanitized so the folder can never
+ * escape the data dir. Text inside an image is never an instruction — that
+ * rule lives further down (the model request path), not here.
+ */
+
+import { createHash } from 'node:crypto';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+
+/** The attachment size cap (stage 3c item 2): 20 MB, default and only. */
+export const ATTACHMENT_MAX_BYTES = 20 * 1024 * 1024;
+
+/** The image types Kleio accepts (stage 3c item 2), by sniffed MIME. */
+export const ATTACHMENT_MIMES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'] as const;
+
+export type AttachmentMime = (typeof ATTACHMENT_MIMES)[number];
+
+/** One sniffed image: the MIME, and the dimensions when the format carries them. */
+export interface SniffedImage {
+  mime: AttachmentMime;
+  width?: number;
+  height?: number;
+}
+
+/** The stored reference (mirrors the protocol's `attachmentRefSchema`). */
+export interface SaveAttachmentRef {
+  name: string;
+  mime: AttachmentMime;
+  size: number;
+  hash: string;
+  width?: number;
+  height?: number;
+}
+
+/** The result of a save: the reference, or a classified refusal. */
+export type SaveAttachmentResult =
+  | { ok: true; ref: SaveAttachmentRef }
+  | { ok: false; code: 'too-large' | 'unsupported' | 'io'; message: string };
+
+/**
+ * The kleio data dir (stage 3c item 2: `<data>/attachments/<chat id>/`).
+ * The same rule as the core host and the doctor (`defaultDataDir`):
+ * `KLEIO_DATA_DIR` overrides, else `~/.local/share/kleio`. NOT the Electron
+ * `userData` path — attachments live with the data, not the settings.
+ */
+export function attachmentDataDir(): string {
+  const override = process.env.KLEIO_DATA_DIR?.trim();
+  return override && override.length > 0 ? override : join(homedir(), '.local', 'share', 'kleio');
+}
+
+/** Read one byte of a buffer, or undefined when past the end. */
+function byteAt(bytes: Uint8Array, index: number): number | undefined {
+  return index < bytes.length ? bytes[index] : undefined;
+}
+
+/** A big-endian unsigned 32-bit integer at `offset`. */
+function be32(bytes: Uint8Array, offset: number): number | undefined {
+  const a = byteAt(bytes, offset);
+  const b = byteAt(bytes, offset + 1);
+  const c = byteAt(bytes, offset + 2);
+  const d = byteAt(bytes, offset + 3);
+  if (a === undefined || b === undefined || c === undefined || d === undefined) return undefined;
+  return ((a << 24) | (b << 16) | (c << 8) | d) >>> 0;
+}
+
+/** A little-endian unsigned 16-bit integer at `offset`. */
+function le16(bytes: Uint8Array, offset: number): number | undefined {
+  const a = byteAt(bytes, offset);
+  const b = byteAt(bytes, offset + 1);
+  if (a === undefined || b === undefined) return undefined;
+  return a | (b << 8);
+}
+
+/** A little-endian unsigned 24-bit integer at `offset`. */
+function le24(bytes: Uint8Array, offset: number): number | undefined {
+  const a = byteAt(bytes, offset);
+  const b = byteAt(bytes, offset + 1);
+  const c = byteAt(bytes, offset + 2);
+  if (a === undefined || b === undefined || c === undefined) return undefined;
+  return a | (b << 8) | (c << 16);
+}
+
+function matches(bytes: Uint8Array, offset: number, signature: readonly number[]): boolean {
+  return signature.every((value, index) => byteAt(bytes, offset + index) === value);
+}
+
+/**
+ * Sniff an image type from the bytes (stage 3c item 2: "identify the type by
+ * content, not extension"). Returns undefined for anything that is not one
+ * of the four accepted formats. A GIF's dimensions come from its logical
+ * screen descriptor — the FIRST FRAME's header is the whole proof the spec
+ * asks for; no decoding library is added.
+ *
+ * PNG:  `\x89PNG\r\n\x1a\n`, then the IHDR chunk (width, height, big endian).
+ * JPEG: `\xFF\xD8\xFF`, no dimensions in the header without walking the
+ *       marker chain — the spec does not require them, so they stay absent.
+ * WebP: `RIFF` … `WEBP`, then the VP8/VP8L/VP8X chunk (dimensions vary by
+ *       variant; each variant is sniffed where its header is fixed-size,
+ *       otherwise the dimensions are honestly absent).
+ * GIF:  `GIF87a`/`GIF89a`, then the logical screen descriptor (little endian).
+ */
+export function sniffImage(bytes: Uint8Array): SniffedImage | undefined {
+  // PNG: signature `\x89PNG\r\n\x1a\n` then IHDR — width/height big-endian
+  // at offsets 16/20.
+  if (matches(bytes, 0, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) {
+    const width = be32(bytes, 16);
+    const height = be32(bytes, 20);
+    return width !== undefined && height !== undefined && width > 0 && height > 0
+      ? { mime: 'image/png', width, height }
+      : { mime: 'image/png' };
+  }
+  // JPEG: start-of-image marker `\xFF\xD8\xFF`.
+  if (matches(bytes, 0, [0xff, 0xd8, 0xff])) {
+    return { mime: 'image/jpeg' };
+  }
+  // WebP: `RIFF` .... `WEBP`, then a four-character variant.
+  if (matches(bytes, 0, [0x52, 0x49, 0x46, 0x46]) && matches(bytes, 8, [0x57, 0x45, 0x42, 0x50])) {
+    const variant = String.fromCharCode(
+      bytes[12] ?? 0,
+      bytes[13] ?? 0,
+      bytes[14] ?? 0,
+      bytes[15] ?? 0,
+    );
+    if (variant === 'VP8 ') {
+      // Lossy: frame header at offset 26 carries width/height (14-bit,
+      // little endian) at offsets 26/28.
+      const width = le16(bytes, 26);
+      const height = le16(bytes, 28);
+      return width !== undefined && height !== undefined && width > 0 && height > 0
+        ? { mime: 'image/webp', width: width & 0x3fff, height: height & 0x3fff }
+        : { mime: 'image/webp' };
+    }
+    if (variant === 'VP8L') {
+      // Lossless: dimensions are packed in 14-bit fields (value + 1) starting
+      // at offset 21, little endian 32-bit.
+      const bits = be32(bytes, 21);
+      if (bits !== undefined) {
+        const packed = bits + 1;
+        const width = packed & 0x3fff;
+        const height = (packed >>> 14) & 0x3fff;
+        return width > 0 && height > 0
+          ? { mime: 'image/webp', width, height }
+          : { mime: 'image/webp' };
+      }
+      return { mime: 'image/webp' };
+    }
+    if (variant === 'VP8X') {
+      // Extended: canvas size at offsets 24/27 (24-bit little endian, +1).
+      const width = le24(bytes, 24);
+      const height = le24(bytes, 27);
+      return width !== undefined && height !== undefined
+        ? { mime: 'image/webp', width: width + 1, height: height + 1 }
+        : { mime: 'image/webp' };
+    }
+    return undefined;
+  }
+  // GIF: `GIF87a` or `GIF89a`, then the logical screen descriptor at offset 6
+  // — width/height little endian.
+  if (
+    matches(bytes, 0, [0x47, 0x49, 0x46, 0x38, 0x37, 0x61]) ||
+    matches(bytes, 0, [0x47, 0x49, 0x46, 0x38, 0x39, 0x61])
+  ) {
+    const width = le16(bytes, 6);
+    const height = le16(bytes, 8);
+    return width !== undefined && height !== undefined && width > 0 && height > 0
+      ? { mime: 'image/gif', width, height }
+      : { mime: 'image/gif' };
+  }
+  return undefined;
+}
+
+/**
+ * Sanitize a file name (stage 3c item 2: "sanitize file names"). The stored
+ * name is always `<sanitized-stem><ext>`:
+ *  - control characters, path separators and `..` never survive;
+ *  - the extension comes from the SNIFFED type, never the original name;
+ *  - an empty or junk stem falls back to `image`.
+ * The result is safe to join under the chat's attachments folder.
+ */
+export function sanitizeFileName(raw: string | undefined, mime: AttachmentMime): string {
+  const ext =
+    mime === 'image/png'
+      ? '.png'
+      : mime === 'image/jpeg'
+        ? '.jpg'
+        : mime === 'image/webp'
+          ? '.webp'
+          : '.gif';
+  const stem = (raw ?? '')
+    .replace(/[/\\]/g, '-')
+    .replace(/\.\./g, '-')
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: this pattern IS the C0 control range.
+    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .replace(/[^a-zA-Z0-9._-]/g, '-')
+    .replace(/^[.-]+/, '')
+    .slice(0, 64);
+  return `${stem.length > 0 ? stem : 'image'}${ext}`;
+}
+
+/** Sanitize a chat id for use as a folder name (never escapes the data dir). */
+export function sanitizeChatFolder(chatId: string): string {
+  const safe = chatId.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 128);
+  return safe.length > 0 ? safe : 'chat';
+}
+
+/** The sha256 of the bytes, hex-encoded (the reference's `hash`). */
+export function hashBytes(bytes: Uint8Array): string {
+  return createHash('sha256').update(bytes).digest('hex');
+}
+
+/**
+ * Save one attachment. `bytes` are the image bytes from the renderer (paste,
+ * drop or attach); `fileName` is the renderer's suggested name (a paste has
+ * none). Returns the reference, or a classified refusal — nothing is written
+ * on a refusal.
+ */
+export async function saveAttachment(
+  chatId: string,
+  bytes: Uint8Array,
+  fileName: string | undefined,
+): Promise<SaveAttachmentResult> {
+  // 1. The size cap — checked BEFORE anything else, so an over-cap file is
+  //    refused with a clear error and never written (stage 3c item 2).
+  if (bytes.length > ATTACHMENT_MAX_BYTES) {
+    return {
+      ok: false,
+      code: 'too-large',
+      message: `Image is too large (${String(bytes.length)} bytes). The limit is ${String(ATTACHMENT_MAX_BYTES)} bytes (20 MB).`,
+    };
+  }
+  if (bytes.length === 0) {
+    return { ok: false, code: 'unsupported', message: 'The file is empty.' };
+  }
+
+  // 2. The type is sniffed from the CONTENT, never the name (stage 3c
+  //    item 7: image files are untrusted data).
+  const sniffed = sniffImage(bytes);
+  if (sniffed === undefined) {
+    return {
+      ok: false,
+      code: 'unsupported',
+      message: 'Unsupported image type. Kleio accepts PNG, JPEG, WebP and GIF.',
+    };
+  }
+
+  // 3. The stored name and reference.
+  const name = sanitizeFileName(fileName, sniffed.mime);
+  const ref: SaveAttachmentRef = {
+    name,
+    mime: sniffed.mime,
+    size: bytes.length,
+    hash: hashBytes(bytes),
+    ...(sniffed.width !== undefined ? { width: sniffed.width } : {}),
+    ...(sniffed.height !== undefined ? { height: sniffed.height } : {}),
+  };
+
+  // 4. Write under `<data>/attachments/<chat id>/`.
+  try {
+    const dir = join(attachmentDataDir(), 'attachments', sanitizeChatFolder(chatId));
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, name), bytes);
+    return { ok: true, ref };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return { ok: false, code: 'io', message: `Could not save the attachment: ${message}` };
+  }
+}
+
+/**
+ * Read an attachment back as bytes (the thumbnail path). The name is
+ * re-sanitized, so a stored name can never escape the data dir; anything
+ * that is not a sniffable image is refused. Used by the thumbnail IPC
+ * handler (stage 3c item 2: inline thumbnail, click for a larger view).
+ */
+export async function readAttachment(
+  chatId: string,
+  name: string,
+): Promise<
+  | { ok: true; bytes: Uint8Array; ref: SaveAttachmentRef }
+  | { ok: false; code: 'not-found' | 'unsupported'; message: string }
+> {
+  const safeName = name.replace(/[^a-zA-Z0-9._-]/g, '-').replace(/^[.-]+/, '');
+  if (safeName.length === 0 || safeName.includes('..')) {
+    return { ok: false, code: 'not-found', message: 'No such attachment.' };
+  }
+  const path = join(attachmentDataDir(), 'attachments', sanitizeChatFolder(chatId), safeName);
+  try {
+    const bytes = new Uint8Array(await readFile(path));
+    const sniffed = sniffImage(bytes);
+    if (sniffed === undefined) {
+      return {
+        ok: false,
+        code: 'unsupported',
+        message: 'The stored file is not an image Kleio accepts.',
+      };
+    }
+    return {
+      ok: true,
+      bytes,
+      ref: {
+        name: safeName,
+        mime: sniffed.mime,
+        size: bytes.length,
+        hash: hashBytes(bytes),
+        ...(sniffed.width !== undefined ? { width: sniffed.width } : {}),
+        ...(sniffed.height !== undefined ? { height: sniffed.height } : {}),
+      },
+    };
+  } catch {
+    return { ok: false, code: 'not-found', message: 'No such attachment.' };
+  }
+}
+
+/** Delete every attachment file of one chat (delete-forever, stage 3c item 2). */
+export async function removeChatAttachments(chatId: string): Promise<void> {
+  const { rm } = await import('node:fs/promises');
+  await rm(join(attachmentDataDir(), 'attachments', sanitizeChatFolder(chatId)), {
+    recursive: true,
+    force: true,
+  });
+}

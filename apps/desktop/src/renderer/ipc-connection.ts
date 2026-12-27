@@ -1,5 +1,5 @@
 import type { Command, CommandResult, CoreEvent } from '@kleio/protocol';
-import type { Connection } from '@kleio/ui';
+import type { AttachmentRefUi, Connection } from '@kleio/ui';
 
 import type { DoctorCheck } from '../main/doctor.js';
 import type { KleioApi } from '../preload/index.js';
@@ -159,6 +159,39 @@ export function createExportBridge(api: KleioApi): {
 } {
   return {
     exportChat: (chatId, format) => api.exportChat(chatId, format),
+  };
+}
+
+/**
+ * Stage 3c item 2: the renderer's attachment surface. Paste, drop and the
+ * attach button hand the image BYTES here; the bridge goes through the
+ * preload to the main process, which sniffs the type, enforces the 20 MB
+ * cap, sanitizes the name, computes the hash and dimensions, writes the file
+ * under `<data>/attachments/<chat id>/` and returns the reference. The
+ * renderer never writes files (DESIGN.md section 3). `readAttachment` reads
+ * one back as a base64 data URL (the thumbnail); `removeChatAttachments`
+ * deletes a chat's files on delete-forever (trash keeps them).
+ */
+export function createAttachmentBridge(api: KleioApi): {
+  saveAttachment(
+    chatId: string,
+    bytes: Uint8Array,
+    fileName: string | undefined,
+  ): Promise<{ ok: true; ref: AttachmentRefUi } | { ok: false; code: string; message: string }>;
+  readAttachment(
+    chatId: string,
+    name: string,
+  ): Promise<{ ok: true; dataUrl: string } | { ok: false; code: string; message: string }>;
+  removeChatAttachments(chatId: string): Promise<{ ok: boolean }>;
+} {
+  return {
+    saveAttachment: (chatId, bytes, fileName) => api.saveAttachment(chatId, bytes, fileName),
+    readAttachment: async (chatId, name) => {
+      const result = await api.readAttachment(chatId, name);
+      if (!result.ok) return result;
+      return { ok: true, dataUrl: result.dataUrl };
+    },
+    removeChatAttachments: (chatId) => api.removeChatAttachments(chatId),
   };
 }
 

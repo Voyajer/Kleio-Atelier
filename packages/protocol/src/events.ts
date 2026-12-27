@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { chatInfoSchema, type ChatInfo } from './commands.js';
 import { settingsLoadProblemSchema } from './connection.js';
 import { agentIdSchema, chatIdSchema, messageIdSchema } from './ids.js';
-import { roleSchema } from './messages.js';
+import { attachmentRefSchema, roleSchema } from './messages.js';
 
 /**
  * Events emitted by the core. Plain data only, so they can cross an IPC boundary
@@ -121,6 +121,14 @@ export const messageCompletedEventSchema = eventBaseSchema.extend({
      * UI can address it immediately. Absent when the message has no row yet.
      */
     rowId: z.string().min(1).optional(),
+    /**
+     * Stage 3c item 2: the attachment references this message carries (a user
+     * message sent with images). OPTIONAL and additive — absent on a
+     * text-only message, the exact shape today. The UI renders the inline
+     * thumbnail from it; the core strips it before a model request (the real
+     * `image_url` parts are built at request time, stage 3c item 4).
+     */
+    attachments: z.array(attachmentRefSchema).optional(),
   }),
 });
 

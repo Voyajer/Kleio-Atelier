@@ -187,6 +187,21 @@ function restoredToolNote(output: string): string | undefined {
   return index === -1 ? undefined : output.slice(index + marker.length);
 }
 
+/**
+ * Stage 3c item 2: one attachment reference as the UI holds it. Mirrors the
+ * protocol's `attachmentRefSchema` (the main process produces it, the core
+ * stores it as an `attachment_ref` part). The UI renders an inline thumbnail
+ * from it and sends it on `send-message`; it never writes files.
+ */
+export interface AttachmentRefUi {
+  name: string;
+  mime: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif';
+  size: number;
+  hash: string;
+  width?: number;
+  height?: number;
+}
+
 /** One message as the chat view shows it. */
 export interface UiMessage {
   /**
@@ -230,6 +245,12 @@ export interface UiMessage {
    * carries the step for grouping and future per-step rendering.
    */
   step?: number;
+  /**
+   * Stage 3c item 2: the attachment references this message carries (a user
+   * message sent with images). Absent on a text-only message — the exact
+   * shape today. The view renders an inline thumbnail per reference.
+   */
+  attachments?: AttachmentRefUi[];
 }
 
 /**
@@ -566,6 +587,49 @@ export interface ChatStoreState {
    * `undefined` when there is nothing to say.
    */
   titleNotice: string | undefined;
+  /**
+   * Stage 3c item 2: the attachments the user has queued for the NEXT message
+   * (paste, drop or attach), oldest first. Each entry is the reference the
+   * main process stored — the renderer never holds the bytes past the save.
+   * Empty until the user adds one. Sent on `send-message` as `attachments`
+   * and cleared when the message is sent (a send that fails keeps them — the
+   * user can retry).
+   */
+  pendingAttachments: AttachmentRefUi[];
+}
+
+/**
+ * Stage 3c item 2: the attachment surface of the desktop shell. Optional, so a
+ * connection without it (tests, a headless host) simply has no attachments —
+ * the paste/drop/attach affordances stay absent rather than failing. The UI
+ * never writes files: every operation goes through the shell to the main
+ * process, which sniffs, caps, sanitizes, hashes and stores under
+ * `<data>/attachments/<chat id>/`.
+ */
+export interface AttachmentBridge {
+  /**
+   * Save one image by BYTES (paste, drop or attach). Returns the stored
+   * reference, or a classified refusal (`code` + `message`).
+   */
+  saveAttachment(
+    chatId: string,
+    bytes: Uint8Array,
+    fileName: string | undefined,
+  ): Promise<{ ok: true; ref: AttachmentRefUi } | { ok: false; code: string; message: string }>;
+  /**
+   * Read one attachment back as a base64 data URL (the inline thumbnail and
+   * the click-for-larger view). Only a sniffable image is returned — never a
+   * file path the window could navigate to.
+   */
+  readAttachment(
+    chatId: string,
+    name: string,
+  ): Promise<{ ok: true; dataUrl: string } | { ok: false; code: string; message: string }>;
+  /**
+   * Delete every attachment file of one chat (delete-forever removes the
+   * files; trash keeps them). Fire-and-forget from the UI's point of view.
+   */
+  removeChatAttachments(chatId: string): Promise<{ ok: boolean }>;
 }
 
 /**
@@ -615,6 +679,8 @@ export class ChatStore {
     draftChatId: undefined,
     // Stage 3b fix pass (item 7): no title notice until a regeneration fails.
     titleNotice: undefined,
+    // Stage 3c item 2: no attachments queued until the user adds one.
+    pendingAttachments: [],
   };
 
   private readonly listeners = new Set<(state: ChatStoreState) => void>();
@@ -643,6 +709,12 @@ export class ChatStore {
      * `stop` command.
      */
     private readonly emergency?: EmergencyStopBridge,
+    /**
+     * Stage 3c item 2: the desktop shell's attachment path. Optional so a
+     * connection without it (tests, a headless host) has no attachments —
+     * the affordances stay absent rather than failing.
+     */
+    private readonly attachments?: AttachmentBridge,
   ) {
     this.agentId = ids.agentId;
     this.chatId = ids.chatId;
@@ -1188,6 +1260,12 @@ export class ChatStore {
           reasoning: '',
           streaming: false,
           ...(incomplete.has(index) ? { incomplete: true } : {}),
+          // Stage 3c item 2: a stored user message that carried attachments
+          // restores them — the references are on the wire message, so the
+          // thumbnail renders again after a restart.
+          ...(message.attachments !== undefined && message.attachments.length > 0
+            ? { attachments: message.attachments }
+            : {}),
         };
         messages.push(message_);
         transcript.push({ kind: 'message', message: message_ });
@@ -1432,6 +1510,12 @@ export class ChatStore {
         reasoning: event.message.reasoning ?? '',
         streaming: false,
         ...(event.message.step !== undefined ? { step: event.message.step } : {}),
+        // Stage 3c item 2: a user completion carrying the references the send
+        // queued (the core echoes them) — the appended bubble renders the
+        // thumbnails from them, the same as the optimistic path below.
+        ...(event.message.attachments !== undefined
+          ? { attachments: event.message.attachments }
+          : {}),
       };
       const messages = [...this.state.messages, appended];
       this.set({
@@ -1457,16 +1541,33 @@ export class ChatStore {
             // Stage 2g item 11: the step this message belongs to rides the
             // completion. Absent stays absent (an older core sends no step).
             ...(event.message.step !== undefined ? { step: event.message.step } : {}),
+            // Stage 3c item 2: a completion carrying the attachment references
+            // (the core echoes the queued ones on the user message) stamps the
+            // matched bubble — the optimistic user bubble already has them, and
+            // a bubble that had none gains them here. Absent stays absent.
+            ...(event.message.attachments !== undefined
+              ? { attachments: event.message.attachments }
+              : {}),
           }
         : message,
     );
     this.set({ messages, transcript: this.rebuildTranscriptFrom(this.state.toolCalls, messages) });
   }
 
-  /** Send a user message. Resolves with the core's answer. */
+  /**
+   * Send a user message. Resolves with the core's answer.
+   *
+   * Stage 3c item 2: the queued attachments (if any) ride along as
+   * `attachments` on the command — the references the main process already
+   * stored — and are cleared when the send succeeds. A send that fails keeps
+   * them, so Retry replays the same message with the same images. An
+   * attachment-only send (no text) is allowed: the core refuses a blank
+   * message with no attachments, so nothing blank can ever be stored.
+   */
   async send(text: string): Promise<CommandResult> {
     const trimmed = text.trim();
-    if (trimmed.length === 0) {
+    const attachments = this.state.pendingAttachments;
+    if (trimmed.length === 0 && attachments.length === 0) {
       return { ok: false, code: 'bad-request', message: 'Message must not be empty' };
     }
     if (this.state.running) {
@@ -1480,7 +1581,7 @@ export class ChatStore {
     const failed = this.state.messages.find(
       (message) => message.role === 'user' && message.failed !== undefined,
     );
-    if (failed !== undefined && failed.content === trimmed) {
+    if (failed !== undefined && failed.content === trimmed && attachments.length === 0) {
       return {
         ok: false,
         code: 'bad-request',
@@ -1494,6 +1595,9 @@ export class ChatStore {
       content: trimmed,
       reasoning: '',
       streaming: false,
+      // Stage 3c item 2: the queued references ride on the optimistic bubble,
+      // so the thumbnail appears the moment the user hits Send.
+      ...(attachments.length > 0 ? { attachments: [...attachments] } : {}),
     };
 
     const newMessages = [...this.state.messages, userMessage];
@@ -1503,6 +1607,9 @@ export class ChatStore {
       running: true,
       error: undefined,
       status: 'connecting',
+      // Stage 3c item 2: the queue is cleared optimistically; a failed send
+      // restores it below so Retry can replay the same message with images.
+      ...(attachments.length > 0 ? { pendingAttachments: [] } : {}),
     });
 
     const result = await this.connection.send({
@@ -1510,10 +1617,18 @@ export class ChatStore {
       agentId: this.agentId,
       chatId: this.chatId,
       text: trimmed,
+      // Stage 3c item 2: absent (not an empty array) on a text-only send —
+      // the exact shape the protocol had before images.
+      ...(attachments.length > 0 ? { attachments } : {}),
     });
     // Surface a failed result in the UI instead of returning it silently.
     if (!result.ok) {
       this.recordFailure(result);
+      // Stage 3c item 2: a failed send keeps the attachments queued, so the
+      // user can retry the same message with the same images.
+      if (attachments.length > 0) {
+        this.set({ pendingAttachments: attachments });
+      }
     }
     return result;
   }
@@ -1554,12 +1669,33 @@ export class ChatStore {
       agentId: this.agentId,
       chatId: this.chatId,
       text: failed.content,
+      // Stage 3c item 2: a failed message that carried attachments replays
+      // them — the references are already stored, so the replay is exact.
+      ...(failed.attachments !== undefined && failed.attachments.length > 0
+        ? { attachments: failed.attachments }
+        : {}),
     });
     // Surface a failed result in the UI instead of returning it silently.
     if (!result.ok) {
       this.recordFailure(result);
     }
     return result;
+  }
+
+  /**
+   * Stage 3c item 2: queue one stored attachment reference for the NEXT
+   * message. The reference came from the main process (the renderer never
+   * holds the bytes past the save), so the queue is references only.
+   */
+  addPendingAttachment(ref: AttachmentRefUi): void {
+    this.set({ pendingAttachments: [...this.state.pendingAttachments, ref] });
+  }
+
+  /** Stage 3c item 2: drop one queued reference (the chip's remove button). */
+  removePendingAttachment(name: string): void {
+    this.set({
+      pendingAttachments: this.state.pendingAttachments.filter((ref) => ref.name !== name),
+    });
   }
 
   /**
@@ -2643,7 +2779,15 @@ export class ChatStore {
     return result;
   }
 
-  /** Delete a chat forever (messages and approvals cascade). No undo. */
+  /**
+   * Delete a chat forever (messages and approvals cascade). No undo.
+   *
+   * Stage 3c item 2: the chat's attachment FILES go too — delete-forever
+   * removes them, trash keeps them. The removal goes through the shell to the
+   * main process (the renderer never writes files); it runs after the core's
+   * delete succeeds, and a failed removal never fails the delete (the rows
+   * are gone either way — the files are the residue, logged not raised).
+   */
   async deleteChat(chatId: string): Promise<CommandResult> {
     const result = await this.connection.send({
       type: 'delete-chat',
@@ -2652,6 +2796,14 @@ export class ChatStore {
     });
     if (!result.ok) {
       this.recordFailure(result);
+      return result;
+    }
+    if (this.attachments !== undefined) {
+      try {
+        await this.attachments.removeChatAttachments(chatId);
+      } catch {
+        // The rows are gone; a leftover file is residue, not a failure.
+      }
     }
     return result;
   }

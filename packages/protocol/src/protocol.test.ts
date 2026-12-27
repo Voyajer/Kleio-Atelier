@@ -168,8 +168,42 @@ describe('commands', () => {
     expect(() => commandSchema.parse({ type: 'stop' })).toThrow();
   });
 
-  it('rejects an empty message', () => {
-    expect(() => commandSchema.parse({ ...base, type: 'send-message', text: '' })).toThrow();
+  // Stage 3c item 2: the empty-text contract moved from the SCHEMA to the
+  // CORE. The wire allows an empty text (an image-only send carries none);
+  // `runChat` refuses a blank message with no attachments, so nothing blank
+  // can ever be stored or sent. The schema test now pins the WIRE rule and
+  // the attachment-only shape.
+  it('allows an empty text on the wire (the core refuses a blank with no attachments)', () => {
+    expect(commandSchema.parse({ ...base, type: 'send-message', text: '' }).type).toBe(
+      'send-message',
+    );
+  });
+
+  it('parses a send-message carrying attachment references', () => {
+    const parsed = commandSchema.parse({
+      ...base,
+      type: 'send-message',
+      text: '',
+      attachments: [
+        { name: 'shot.png', mime: 'image/png', size: 1024, hash: 'abc123', width: 8, height: 8 },
+      ],
+    });
+    expect(parsed.type).toBe('send-message');
+    if (parsed.type === 'send-message') {
+      expect(parsed.attachments).toHaveLength(1);
+      expect(parsed.attachments?.[0]?.name).toBe('shot.png');
+    }
+  });
+
+  it('rejects an attachment reference with a bad mime', () => {
+    expect(() =>
+      commandSchema.parse({
+        ...base,
+        type: 'send-message',
+        text: 'look',
+        attachments: [{ name: 'x.txt', mime: 'text/plain', size: 1, hash: 'h' }],
+      }),
+    ).toThrow();
   });
 });
 

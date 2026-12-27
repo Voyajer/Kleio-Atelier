@@ -74,12 +74,27 @@ export interface ApprovalNotePart {
   callId?: string;
 }
 
-/** An attachment reference (stage 3c fills this in). */
+/**
+ * The image types Kleio accepts (stage 3c item 2), by sniffed MIME. The
+ * parser narrows `mime` to this union so a stored part can never carry a
+ * type the wire schema would reject.
+ */
+export const ATTACHMENT_MIMES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'] as const;
+
+export type AttachmentMime = (typeof ATTACHMENT_MIMES)[number];
+
+/** Is `value` an accepted attachment MIME? */
+export function isAttachmentMime(value: unknown): value is AttachmentMime {
+  return typeof value === 'string' && (ATTACHMENT_MIMES as readonly string[]).includes(value);
+}
+
+/** An attachment reference (stage 3c item 2). */
 export interface AttachmentRefPart {
   kind: 'attachment_ref';
   /** The attachment's stored file name under the chat's attachments folder. */
   name: string;
-  mime: string;
+  /** The type sniffed from the file's CONTENT (never the extension). */
+  mime: AttachmentMime;
   size: number;
   /** sha256 of the file bytes. */
   hash: string;
@@ -217,7 +232,7 @@ function asAttachmentRefPart(record: Record<string, unknown>): AttachmentRefPart
   const hash = record.hash;
   if (
     typeof name !== 'string' ||
-    typeof mime !== 'string' ||
+    !isAttachmentMime(mime) ||
     typeof size !== 'number' ||
     typeof hash !== 'string'
   ) {

@@ -3791,3 +3791,109 @@ describe('ChatStore markdown toggles (stage 3b fix pass item 3, decision 043)', 
     expect(store.getState().markdownToggles).toEqual({});
   });
 });
+
+// Stage 3c item 2: attachments end to end through the fake connection and the
+// store. The store's job here: queue → send → clear on success, restore on
+// failure, replay on retry, and keep the references on the bubble.
+describe('ChatStore: image attachments (stage 3c item 2)', () => {
+  const ref = {
+    name: 'shot.png',
+    mime: 'image/png' as const,
+    size: 1024,
+    hash: 'abc123',
+    width: 8,
+    height: 8,
+  };
+
+  it('queues an attachment, clears the queue on a successful send, and rides it on the command', async () => {
+    const { connection, store } = setup({ replyChunks: ['ok'], rowIds: ['row-user'] });
+    store.addPendingAttachment(ref);
+    expect(store.getState().pendingAttachments).toEqual([ref]);
+
+    await store.send('look at this');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    expect(store.getState().pendingAttachments).toEqual([]);
+    const sentMessage = connection.sent.find((command) => command.type === 'send-message');
+    expect(sentMessage).toBeDefined();
+    if (sentMessage?.type === 'send-message') {
+      expect(sentMessage.attachments).toEqual([ref]);
+    }
+    // The optimistic bubble carries the references (the thumbnail renders
+    // immediately), and the user-message completion from the fake confirms it.
+    const user = store.getState().messages.find((message) => message.role === 'user');
+    expect(user?.attachments).toEqual([ref]);
+    expect(user?.rowId).toBe('row-user');
+    // The assistant reply follows — one user message, one assistant message.
+    expect(store.getState().messages.map((message) => message.role)).toEqual(['user', 'assistant']);
+  });
+
+  it('an attachment-only send (no text) is allowed and sent', async () => {
+    const { connection, store } = setup({ replyChunks: ['ok'] });
+    store.addPendingAttachment(ref);
+
+    const result = await store.send('   ');
+    expect(result.ok).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    const sentMessage = connection.sent.find((command) => command.type === 'send-message');
+    if (sentMessage?.type === 'send-message') {
+      expect(sentMessage.text).toBe('');
+      expect(sentMessage.attachments).toEqual([ref]);
+    }
+    const user = store.getState().messages.find((message) => message.role === 'user');
+    expect(user?.content).toBe('');
+    expect(user?.attachments).toEqual([ref]);
+  });
+
+  it('a text-only send carries NO attachments field (the exact shape today)', async () => {
+    const { connection, store } = setup({ replyChunks: ['ok'] });
+    await store.send('plain text');
+    await new Promise((resolve) => setTimeout(resolve, 5));
+
+    const sentMessage = connection.sent.find((command) => command.type === 'send-message');
+    if (sentMessage?.type === 'send-message') {
+      expect(sentMessage.attachments).toBeUndefined();
+    }
+    const user = store.getState().messages.find((message) => message.role === 'user');
+    expect(user?.attachments).toBeUndefined();
+  });
+
+  it('a failed turn keeps the references on the message; Retry replays them', async () => {
+    const { connection, store } = setup({
+      failWith: { code: 'server-unreachable', message: 'Cannot reach the server' },
+    });
+    store.addPendingAttachment(ref);
+
+    await store.send('look at this');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    // The failed marker is on the user message with the references intact.
+    const user = store.getState().messages.find((message) => message.role === 'user');
+    expect(user?.failed).toBeDefined();
+    expect(user?.attachments).toEqual([ref]);
+
+    // The reference lives on the message (the core replays it from its
+    // history), so a Retry replays the same image without the queue.
+    await store.retry();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    const retryCommand = connection.sent
+      .filter((command) => command.type === 'send-message')
+      .at(-1);
+    if (retryCommand?.type === 'send-message') {
+      expect(retryCommand.attachments).toEqual([ref]);
+    }
+  });
+
+  it('removePendingAttachment drops exactly one queued reference', () => {
+    const { store } = setup();
+    const second = { ...ref, name: 'other.gif', mime: 'image/gif' as const };
+    store.addPendingAttachment(ref);
+    store.addPendingAttachment(second);
+    expect(store.getState().pendingAttachments).toHaveLength(2);
+
+    store.removePendingAttachment('shot.png');
+    expect(store.getState().pendingAttachments).toEqual([second]);
+  });
+});

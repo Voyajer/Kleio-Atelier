@@ -5,7 +5,7 @@
  * This file runs in a separate process with no Electron renderer APIs, which is
  * the point: the core never learns about the UI (DESIGN.md section 1).
  */
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
@@ -214,6 +214,22 @@ const service = createAgentService({
   // in the utility process; the core never imports it. Backups go under
   // `<dataDir>/backups` (STAGE-2.md 2c item 5).
   fs: createNodeFsHost(),
+  // Stage 3c item 2: the chat's attachment FILES go with delete-forever and
+  // the 30-day purge — the core never touches Node fs (decision 008), so the
+  // removal is injected HERE, in the utility process that owns the real fs.
+  // A failure is logged, never raised: the rows are gone either way.
+  onAttachmentsRemoved: (chatId: string) => {
+    const folder = join(
+      dataDir,
+      'attachments',
+      chatId.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 128),
+    );
+    try {
+      rmSync(folder, { recursive: true, force: true });
+    } catch (error) {
+      console.error('[core] attachment removal failed:', error);
+    }
+  },
   backupsDir: join(dataDir, 'backups'),
   // Stage 2c item 6 (decision 018(b)): the DEFAULT working folder for a chat
   // that has not set one is the user's home. The core never imports `node:os`

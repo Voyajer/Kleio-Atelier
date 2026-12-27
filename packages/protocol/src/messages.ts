@@ -55,6 +55,31 @@ export const chatToolCallSchema = z.object({
  * address. The core strips it before a request goes to the model (see
  * `toModelMessages`), so it never rides the wire to a server.
  */
+/**
+ * Stage 3c item 2: one attachment reference — the main process saved the file
+ * under `<data>/attachments/<chat id>/` and returns exactly this. `name` is
+ * the SANITIZED stored file name (never a user-controlled path); `mime` is
+ * the type sniffed from the file's CONTENT (PNG/JPEG/WebP/GIF), not the
+ * extension the file arrived with; `hash` is the sha256 of the stored bytes
+ * (hex); `width`/`height` are the sniffed dimensions, absent when the format
+ * carries none.
+ *
+ * Lives here (not in commands.ts) because the stored history references it
+ * too: a user message's `attachments` field and the `attachment_ref` part
+ * are the SAME shape, and the wire message carries it so the UI can render
+ * the thumbnail again after a restart.
+ */
+export const attachmentRefSchema = z.object({
+  name: z.string().min(1),
+  mime: z.enum(['image/png', 'image/jpeg', 'image/webp', 'image/gif']),
+  size: z.number().int().min(0),
+  hash: z.string().min(1),
+  width: z.number().int().positive().optional(),
+  height: z.number().int().positive().optional(),
+});
+
+export type AttachmentRef = z.infer<typeof attachmentRefSchema>;
+
 export const chatMessageSchema = z.object({
   role: roleSchema,
   content: z.string(),
@@ -70,6 +95,15 @@ export const chatMessageSchema = z.object({
    * exactly how the UI knows the message is not yet addressable.
    */
   rowId: z.string().min(1).optional(),
+  /**
+   * Stage 3c item 2: the attachment references this message carries (a user
+   * message sent with images). OPTIONAL and ADDITIVE, like `reasoning`: the
+   * stored history keeps the structured form, and the UI renders the inline
+   * thumbnail from it. It is a KLEIO field — `toModelMessages` strips it
+   * before a request goes to the model (stage 3c item 4 builds the real
+   * `image_url` parts from the stored `attachment_ref` parts).
+   */
+  attachments: z.array(attachmentRefSchema).optional(),
 });
 
 export type Role = z.infer<typeof roleSchema>;
@@ -87,8 +121,11 @@ export type ChatMessage = z.infer<typeof chatMessageSchema>;
  */
 export function toModelMessages(messages: readonly ChatMessage[]): ChatMessage[] {
   return messages.map((message) => {
-    if (message.rowId === undefined) return message;
-    const { rowId: _rowId, ...wire } = message;
+    // Stage 3c item 2: `attachments` is a Kleio field too — the real image
+    // parts are built from the stored `attachment_ref` parts at request time
+    // (stage 3c item 4), so the field never rides the wire as-is.
+    if (message.rowId === undefined && message.attachments === undefined) return message;
+    const { rowId: _rowId, attachments: _attachments, ...wire } = message;
     return wire;
   });
 }

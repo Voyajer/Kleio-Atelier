@@ -12,6 +12,12 @@ import {
 } from '@kleio/core';
 import type { Command, CommandResult, ConnectionConfig } from '@kleio/protocol';
 
+import {
+  readAttachment,
+  removeChatAttachments,
+  saveAttachment,
+  type SaveAttachmentRef,
+} from './attachments.js';
 import { runAllChecks } from './doctor.js';
 import { CoreProcess } from './core-process.js';
 import { createControlSocket, type ControlSocket } from './control-socket.js';
@@ -293,6 +299,98 @@ function registerIpc(): void {
         return await exportChat(chatId, format);
       } catch (error) {
         console.error('[main] export failed:', error);
+        return { ok: false };
+      }
+    },
+  );
+
+  /**
+   * Stage 3c item 2: save one image attachment. The renderer hands over the
+   * image BYTES (a paste, a drop or an attach); the main process sniffs the
+   * type from the content, enforces the 20 MB cap, sanitizes the name,
+   * computes the hash and dimensions, writes the file under
+   * `<data>/attachments/<chat id>/` and returns the reference. The renderer
+   * never writes files (DESIGN.md section 3). Returns the reference or a
+   * classified refusal — never raw bytes.
+   */
+  ipcMain.handle(
+    IPC.saveAttachment,
+    async (
+      _event,
+      chatId: unknown,
+      bytes: unknown,
+      fileName: unknown,
+    ): Promise<
+      { ok: true; ref: SaveAttachmentRef } | { ok: false; code: string; message: string }
+    > => {
+      if (typeof chatId !== 'string' || chatId.length === 0) {
+        return { ok: false, code: 'bad-request', message: 'A chat id is required.' };
+      }
+      if (!(bytes instanceof Uint8Array)) {
+        return { ok: false, code: 'bad-request', message: 'The image bytes are missing.' };
+      }
+      const name = typeof fileName === 'string' ? fileName : undefined;
+      try {
+        return await saveAttachment(chatId, bytes, name);
+      } catch (error) {
+        console.error('[main] attachment save failed:', error);
+        return { ok: false, code: 'io', message: 'Could not save the attachment.' };
+      }
+    },
+  );
+
+  /**
+   * Stage 3c item 2: read one attachment back as a base64 data URL (the
+   * inline thumbnail and the click-for-larger view). The name is
+   * re-sanitized, the bytes are sniffed again, and only a sniffable image is
+   * returned — as a data URL, never a file path the window could navigate to
+   * (stage 3c item 7: the attachments folder is never served outside the app).
+   */
+  ipcMain.handle(
+    IPC.readAttachment,
+    async (
+      _event,
+      chatId: unknown,
+      name: unknown,
+    ): Promise<
+      | { ok: true; dataUrl: string; ref: SaveAttachmentRef }
+      | { ok: false; code: string; message: string }
+    > => {
+      if (typeof chatId !== 'string' || chatId.length === 0) {
+        return { ok: false, code: 'bad-request', message: 'A chat id is required.' };
+      }
+      if (typeof name !== 'string' || name.length === 0) {
+        return { ok: false, code: 'bad-request', message: 'An attachment name is required.' };
+      }
+      try {
+        const result = await readAttachment(chatId, name);
+        if (!result.ok) return result;
+        return {
+          ok: true,
+          dataUrl: `data:${result.ref.mime};base64,${Buffer.from(result.bytes).toString('base64')}`,
+          ref: result.ref,
+        };
+      } catch (error) {
+        console.error('[main] attachment read failed:', error);
+        return { ok: false, code: 'io', message: 'Could not read the attachment.' };
+      }
+    },
+  );
+
+  /**
+   * Stage 3c item 2: delete every attachment file of one chat (delete-forever
+   * removes the files; trash keeps them). Fire-and-forget from the UI's point
+   * of view — the result only says whether the removal ran.
+   */
+  ipcMain.handle(
+    IPC.removeChatAttachments,
+    async (_event, chatId: unknown): Promise<{ ok: boolean }> => {
+      if (typeof chatId !== 'string' || chatId.length === 0) return { ok: false };
+      try {
+        await removeChatAttachments(chatId);
+        return { ok: true };
+      } catch (error) {
+        console.error('[main] attachment cleanup failed:', error);
         return { ok: false };
       }
     },

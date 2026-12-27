@@ -6,6 +6,7 @@ import type { Database } from './database.js';
 import { newUuidv7, type Uuidv7Options } from './ids.js';
 import {
   type ApprovalNotePart,
+  type AttachmentRefPart,
   type MessagePart,
   parseParts,
   serialiseParts,
@@ -379,6 +380,20 @@ function partsFromMessage(
     return [markerNote];
   }
   const parts: MessagePart[] = [{ kind: 'text', text: message.content }];
+  // Stage 3c item 2: a user message that carried attachments stores them as
+  // `attachment_ref` parts AFTER the text part — the stored history keeps the
+  // structured form (the spec), and the snapshot rebuilds the wire field.
+  for (const ref of message.attachments ?? []) {
+    parts.push({
+      kind: 'attachment_ref',
+      name: ref.name,
+      mime: ref.mime,
+      size: ref.size,
+      hash: ref.hash,
+      ...(ref.width !== undefined ? { width: ref.width } : {}),
+      ...(ref.height !== undefined ? { height: ref.height } : {}),
+    });
+  }
   if (message.role === 'assistant' && meta?.reasoning !== undefined) {
     parts.push({ kind: 'reasoning', text: meta.reasoning });
   }
@@ -554,7 +569,22 @@ function messageFromParts(
       return { role: 'user', content: noteMessageBody(note.text) };
     }
     const text = parts.find((part) => part.kind === 'text');
-    return { role: 'user', content: text !== undefined ? text.text : '' };
+    const message: ChatMessage = { role: 'user', content: text !== undefined ? text.text : '' };
+    // Stage 3c item 2: the stored `attachment_ref` parts rebuild the wire
+    // `attachments` field, so the UI can render the thumbnail again after a
+    // restart. Absent stays absent — the exact shape today.
+    const refs = parts.filter((part): part is AttachmentRefPart => part.kind === 'attachment_ref');
+    if (refs.length > 0) {
+      message.attachments = refs.map((part) => ({
+        name: part.name,
+        mime: part.mime,
+        size: part.size,
+        hash: part.hash,
+        ...(part.width !== undefined ? { width: part.width } : {}),
+        ...(part.height !== undefined ? { height: part.height } : {}),
+      }));
+    }
+    return message;
   }
 
   if (role === 'assistant') {

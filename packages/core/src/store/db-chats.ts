@@ -30,6 +30,14 @@ export interface DbChatStoreOptions {
   now?: () => number;
   /** Id generator (UUIDv7) for `allocateChatId`. Injected in tests. */
   newId?: Uuidv7Options;
+  /**
+   * Stage 3c item 2: called after a chat row is deleted FOREVER (delete-forever
+   * or the 30-day purge) so the host can remove the chat's attachment files.
+   * The core never touches Node fs (decision 008), so the removal is injected;
+   * a failure is logged by the caller, never raised here — the rows are gone
+   * either way. Absent means no cleanup (the files are residue).
+   */
+  onChatRemoved?: (chatId: string) => void;
 }
 
 /** The live-state seam the list uses for its badges (the agent service fills it). */
@@ -240,6 +248,12 @@ export function createDbChatStore(db: Database, options: DbChatStoreOptions = {}
     // messages and approvals carry ON DELETE CASCADE (migrations.ts), so the
     // cascade removes every row that pointed at this chat.
     const result = db.prepare(`DELETE FROM chats WHERE id = ?`).run(chatId);
+    // Stage 3c item 2: the chat's attachment FILES go too — delete-forever
+    // removes them, trash keeps them. The removal is injected (the host owns
+    // the real fs); a failure is logged by the caller, never raised here.
+    if (result.changes > 0 && options.onChatRemoved !== undefined) {
+      options.onChatRemoved(chatId);
+    }
     return result.changes > 0;
   };
 
@@ -247,9 +261,21 @@ export function createDbChatStore(db: Database, options: DbChatStoreOptions = {}
     // The same cascade as deleteForever, applied to every chat that has been
     // in the trash for at least 30 days. A chat restored before the purge ran
     // has `trashed_at = null` and is never touched.
+    // Stage 3c item 2: collect the purged ids FIRST so the attachment removal
+    // runs after the rows are gone (the purge deletes many chats at once).
+    const ids = db
+      .prepare(`SELECT id FROM chats WHERE trashed_at IS NOT NULL AND trashed_at <= ?`)
+      .all(before)
+      .map((row) => (typeof row.id === 'string' ? row.id : undefined))
+      .filter((id): id is string => id !== undefined);
     const result = db
       .prepare(`DELETE FROM chats WHERE trashed_at IS NOT NULL AND trashed_at <= ?`)
       .run(before);
+    if (result.changes > 0 && options.onChatRemoved !== undefined) {
+      for (const id of ids) {
+        options.onChatRemoved(id);
+      }
+    }
     return result.changes;
   };
 

@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { App, ChatStore } from '@kleio/ui';
 
 import {
+  createAttachmentBridge,
   createDoctorBridge,
   createEmergencyStopBridge,
   createExportBridge,
@@ -28,7 +29,18 @@ function main(): void {
   const doctor = createDoctorBridge(api);
   const konsole = createKonsoleImportBridge(api);
   const exporter = createExportBridge(api);
-  const store = new ChatStore(connection, { agentId: 'main', chatId: 'main' }, secrets, emergency);
+  // Stage 3c item 2: the attachment surface. Paste, drop and the attach
+  // button hand the image BYTES here; the bridge goes through the preload to
+  // the main process, which sniffs, caps, sanitizes, hashes and stores under
+  // `<data>/attachments/<chat id>/`. The renderer never writes files.
+  const attachmentBridge = createAttachmentBridge(api);
+  const store = new ChatStore(
+    connection,
+    { agentId: 'main', chatId: 'main' },
+    secrets,
+    emergency,
+    attachmentBridge,
+  );
 
   createRoot(container).render(
     <StrictMode>
@@ -37,6 +49,12 @@ function main(): void {
         doctor={doctor}
         konsoleImport={konsole.konsoleImport}
         exportChat={(chatId, format) => exporter.exportChat(chatId, format)}
+        attachments={{
+          save: (chatId, bytes, fileName) =>
+            attachmentBridge.saveAttachment(chatId, bytes, fileName),
+          read: (chatId, name) => attachmentBridge.readAttachment(chatId, name),
+          removeChatAttachments: (chatId) => attachmentBridge.removeChatAttachments(chatId),
+        }}
       />
     </StrictMode>,
   );
