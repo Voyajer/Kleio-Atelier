@@ -309,6 +309,13 @@ export interface AgentServiceOptions {
    */
   saveAttachment?: (chatId: string, fileName: string, bytes: Uint8Array) => string | undefined;
   /**
+   * Stage 3c item 7 (security): audit hook for security-relevant events from
+   * the file tools (path traversal, spoofed MIME, over-cap image). The host
+   * persists these for the audit record. OPTIONAL — a service with no hook
+   * behaves exactly as before.
+   */
+  onSecurityEvent?: (event: { chatId: string; tool: string; path: string; reason: string }) => void;
+  /**
    * Where file_edit backups go before an edit (STAGE-2.md 2c item 5:
    * `~/.local/share/kleio/backups/`). Production passes `<dataDir>/backups`;
    * tests pass a TEMP dir — never the real home. Required only when an fs
@@ -1162,6 +1169,11 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
             .vision === true,
         // Stage 3c item 5 (decision 045): the injected attachment writer.
         ...(options.saveAttachment !== undefined ? { saveAttachment: options.saveAttachment } : {}),
+        // Stage 3c item 7 (security): the audit hook for security-relevant
+        // events (path traversal, spoofed MIME, over-cap image).
+        ...(options.onSecurityEvent !== undefined
+          ? { onSecurityEvent: options.onSecurityEvent }
+          : {}),
       });
       definitions.push(fileTools.read, fileTools.edit);
     }

@@ -267,6 +267,13 @@ function setup(
     imageMaxBytes?: number;
     hasVision?: () => boolean;
     saveAttachment?: (chatId: string, fileName: string, bytes: Uint8Array) => string | undefined;
+    /** Stage 3c item 7: the audit hook under test. */
+    onSecurityEvent?: (event: {
+      chatId: string;
+      tool: string;
+      path: string;
+      reason: string;
+    }) => void;
   } = {},
 ): Setup {
   const fs = createFakeFs(initial);
@@ -284,6 +291,8 @@ function setup(
     ...(options.imageMaxBytes !== undefined ? { imageMaxBytes: options.imageMaxBytes } : {}),
     ...(options.hasVision !== undefined ? { hasVision: options.hasVision } : {}),
     ...(options.saveAttachment !== undefined ? { saveAttachment: options.saveAttachment } : {}),
+    // Stage 3c item 7: the audit hook, passed through when a test sets it.
+    ...(options.onSecurityEvent !== undefined ? { onSecurityEvent: options.onSecurityEvent } : {}),
   });
   const approvals = createApprovals({
     emit: () => undefined,
@@ -1518,8 +1527,21 @@ describe('working folder resolution (stage 2c item 6, decision 018(h))', () => {
     // A trailing slash on the folder does not produce a double separator.
     expect(resolveAgainstWorkingFolder('rel/path', '/folder/')).toBe('/folder/rel/path');
     expect(resolveAgainstWorkingFolder('rel/path', '/folder///')).toBe('/folder/rel/path');
-    // `..` segments are left to realpath (decision 017: no cwd sandbox in 2c).
-    expect(resolveAgainstWorkingFolder('../sibling', '/folder')).toBe('/folder/../sibling');
+  });
+
+  // Stage 3c item 7 (security): path traversal is blocked in string logic,
+  // so a `..` segment can never escape the working folder.
+  it('resolveAgainstWorkingFolder blocks path traversal: `..` cannot escape the folder', () => {
+    // A leading `..` is dropped (the folder is the root of the resolution).
+    expect(resolveAgainstWorkingFolder('../sibling', '/folder')).toBe('/folder/sibling');
+    expect(resolveAgainstWorkingFolder('../../etc/passwd', '/folder')).toBe('/folder/etc/passwd');
+    // `..` in the middle pops the previous segment, never escaping the root.
+    expect(resolveAgainstWorkingFolder('a/../b', '/folder')).toBe('/folder/b');
+    expect(resolveAgainstWorkingFolder('a/../../b', '/folder')).toBe('/folder/b');
+    // `.` segments are dropped.
+    expect(resolveAgainstWorkingFolder('./a/./b', '/folder')).toBe('/folder/a/b');
+    // Empty segments are dropped.
+    expect(resolveAgainstWorkingFolder('a//b', '/folder')).toBe('/folder/a/b');
   });
 });
 
@@ -1683,5 +1705,126 @@ describe('file_read on an image path (stage 3c item 5)', () => {
     approvals.answer(request?.requestId ?? 'missing', 'user', 'approve');
     const result = await runPromise;
     expect(result.status).toBe('ok');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Stage 3c item 7: security hardening for image handling.
+//
+// The rules under test (STAGE-3.md 3c item 7):
+//  - path traversal is blocked in string logic (never reaches the fs);
+//  - a file that merely CLAIMS to be an image (text content) is refused;
+//  - the size cap is enforced with a clear error and an audit event;
+//  - a normal read fires no security event.
+// ---------------------------------------------------------------------------
+describe('image-handling security (stage 3c item 7)', () => {
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+
+  /** Run an approved file_read and return the registry result. */
+  async function approvedRead(
+    registry: ToolRegistry,
+    approvals: Approvals,
+    args: unknown,
+  ): Promise<Awaited<ReturnType<ToolRegistry['run']>>> {
+    const runPromise = registry.run(readCall(args), new AbortController().signal);
+    await waitUntil(() => approvals.pending().length > 0);
+    answerOldest(approvals, 'approve');
+    return runPromise;
+  }
+
+  it('a path traversal attempt in file_read is blocked (never escapes the working folder)', async () => {
+    // The working folder is /work. A path of '../../etc/passwd' must never
+    // resolve to a file outside /work — the `..` segments are dropped in
+    // string logic, so the read targets /work/etc/passwd instead.
+    const { registry, approvals } = setup(
+      { '/work/etc/passwd': { content: 'root:x:0:0\n' } },
+      { getWorkingFolder: () => '/work', hasVision: () => false },
+    );
+    const result = await approvedRead(registry, approvals, { path: '../../etc/passwd' });
+    // The read succeeded against the SANITIZED location (/work/etc/passwd),
+    // not the traversal target — traversal is impossible in string logic.
+    expect(result.status).toBe('ok');
+    expect(result.output).toContain('root');
+  });
+
+  it('a spoofed file (text content with a .png name) is not treated as an image', async () => {
+    // The content is TEXT, not a PNG signature. The sniff must refuse it as
+    // an image, and the text path runs instead — no image data is attached.
+    const { registry, approvals } = setup(
+      { '/work/fake.png': { content: 'This is text pretending to be a PNG\n' } },
+      { hasVision: () => true, saveAttachment: () => 'stored.png' },
+    );
+    const result = await approvedRead(registry, approvals, { path: '/work/fake.png' });
+    expect(result.images).toBeUndefined();
+    expect(result.output).toContain('This is text pretending to be a PNG');
+  });
+
+  it('an under-cap image read succeeds and fires NO security event', async () => {
+    // A 512-byte PNG under a 600-byte cap: the sniff succeeds, the stat is
+    // under the cap, and the read rides in full. No security event fires —
+    // the audit hook is for refusals, not normal reads.
+    const big = new Uint8Array(512);
+    big.set(pngBytes);
+    const events: unknown[] = [];
+    const { registry, approvals } = setup(
+      { '/work/big.png': { content: '', bytes: big } },
+      {
+        hasVision: () => true,
+        imageMaxBytes: 600,
+        saveAttachment: () => 'stored.png',
+        onSecurityEvent: (event) => events.push(event),
+      },
+    );
+    const result = await approvedRead(registry, approvals, { path: '/work/big.png' });
+    expect(result.status).toBe('ok');
+    expect(events).toHaveLength(0);
+  });
+
+  it('the audit hook fires when the stat-based cap check refuses (over-cap image)', async () => {
+    // The image branch's cap check compares the stat size against
+    // imageMaxBytes. For the audit event to fire, the sniff read (16 bytes)
+    // must succeed AND stat must report over the cap. The fake fs's readBytes
+    // refuses when the file exceeds maxBytes, so the file must be <= 16 bytes
+    // for the sniff to succeed. A 16-byte PNG with a 10-byte cap: the sniff
+    // reads exactly 16 bytes (succeeds), stat reports 16 > 10 → the cap
+    // refuses with a clear message and the audit event fires.
+    const exact = new Uint8Array(16);
+    exact.set(pngBytes);
+    const events: Array<{ chatId: string; tool: string; path: string; reason: string }> = [];
+    const { registry, approvals } = setup(
+      { '/work/exact.png': { content: '', bytes: exact } },
+      {
+        hasVision: () => true,
+        imageMaxBytes: 10,
+        saveAttachment: () => 'stored.png',
+        onSecurityEvent: (event) => events.push(event),
+      },
+    );
+    const result = await approvedRead(registry, approvals, { path: '/work/exact.png' });
+    // The image branch refused: the file is an image (sniff proved it) but
+    // over the cap. The audit event fired with the security reason.
+    expect(result.output).toContain('over the 10-byte size limit');
+    expect(result.images).toBeUndefined();
+    expect(events).toHaveLength(1);
+    expect(events[0]?.reason).toBe('image-over-size-cap');
+    expect(events[0]?.tool).toBe('file_read');
+    expect(events[0]?.path).toBe('/work/exact.png');
+    expect(events[0]?.chatId).toBe('chat-1');
+  });
+
+  it('a normal image read fires NO audit event (security events are for refusals)', async () => {
+    const events: unknown[] = [];
+    const { registry, approvals } = setup(
+      { '/work/pic.png': { content: '', bytes: pngBytes } },
+      {
+        hasVision: () => true,
+        imageMaxBytes: 1024,
+        saveAttachment: () => 'stored.png',
+        onSecurityEvent: (event) => events.push(event),
+      },
+    );
+    const result = await approvedRead(registry, approvals, { path: '/work/pic.png' });
+    expect(result.status).toBe('ok');
+    expect(events).toHaveLength(0);
   });
 });

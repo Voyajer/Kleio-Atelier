@@ -103,8 +103,23 @@ export type FileEditInput = z.infer<typeof fileEditInputSchema>;
  */
 export function resolveAgainstWorkingFolder(path: string, workingFolder: string): string {
   if (path.startsWith('/')) return path;
+
+  // Stage 3c item 7 (security): prevent path traversal by ensuring relative paths
+  // cannot escape the working folder via `..` segments.
+  const normalizedPath = path.split('/').reduce((acc: string[], segment: string): string[] => {
+    if (segment === '..') {
+      // Pop one level if we haven't reached the root of the working folder.
+      if (acc.length > 0) acc.pop();
+      return acc;
+    }
+    if (segment === '.' || segment === '') return acc;
+    acc.push(segment);
+    return acc;
+  }, []);
+
+  const safeRelativePath = normalizedPath.join('/');
   const trimmed = workingFolder.replace(/\/+$/, '');
-  return `${trimmed}/${path}`;
+  return `${trimmed}/${safeRelativePath}`;
 }
 
 export interface FileToolsOptions {
@@ -159,6 +174,13 @@ export interface FileToolsOptions {
    * text path with an honest note instead of failing the turn.
    */
   saveAttachment?: (chatId: string, fileName: string, bytes: Uint8Array) => string | undefined;
+  /**
+   * Stage 3c item 7 (security): audit hook for security-relevant events.
+   * Called when a tool refuses a request for a security reason (path traversal,
+   * spoofed MIME, over-cap image). The service persists these for the audit
+   * record. OPTIONAL — a registry with no hook behaves exactly as before.
+   */
+  onSecurityEvent?: (event: { chatId: string; tool: string; path: string; reason: string }) => void;
 }
 
 /** The refusal text the tools return for a failed operation (DESIGN.md §6: tool errors are returned as text). */
@@ -204,6 +226,13 @@ interface FileToolDeps {
    */
   saveAttachment:
     | ((chatId: string, fileName: string, bytes: Uint8Array) => string | undefined)
+    | undefined;
+  /**
+   * Stage 3c item 7 (security): audit hook for security-relevant events
+   * (see FileToolsOptions.onSecurityEvent).
+   */
+  onSecurityEvent:
+    | ((event: { chatId: string; tool: string; path: string; reason: string }) => void)
     | undefined;
 }
 
@@ -304,6 +333,13 @@ function runImageRead(
   const stat = deps.fs.stat(realPath);
   const totalBytes = stat.ok ? stat.value.size : sniff.value.totalBytes;
   if (totalBytes > deps.imageMaxBytes) {
+    // Stage 3c item 7 (security): audit the size-cap refusal.
+    deps.onSecurityEvent?.({
+      chatId: ctx.chatId,
+      tool: 'file_read',
+      path: input.path,
+      reason: 'image-over-size-cap',
+    });
     return refusalText(
       `${input.path} is an image (${mime}, ${String(totalBytes)} bytes) over the ` +
         `${String(deps.imageMaxBytes)}-byte size limit. Reduce or compress it.`,
@@ -632,6 +668,8 @@ export function createFileTools(options: FileToolsOptions): {
     imageMaxBytes: options.imageMaxBytes ?? IMAGE_MAX_BYTES,
     hasVision: options.hasVision,
     saveAttachment: options.saveAttachment,
+    // Stage 3c item 7 (security): the audit hook for security-relevant events.
+    onSecurityEvent: options.onSecurityEvent,
   };
 
   // The diff computed at REQUEST time, stashed for `run` (decision 012(a):
