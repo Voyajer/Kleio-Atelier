@@ -199,15 +199,49 @@ function callIdsOfRows(rows: readonly MessageRow[]): Set<string> {
 }
 
 /**
+ * The attachment file names a set of rows references (stage 3c): every
+ * `attachment_ref` and `tool_image_ref` part on the rows' parts. Both part
+ * kinds name a stored file under the chat's attachments folder, so both are
+ * candidates for removal when the row that referenced them goes away.
+ */
+function attachmentNamesOfRows(rows: readonly MessageRow[]): Set<string> {
+  const names = new Set<string>();
+  for (const row of rows) {
+    const parts = parseParts(row.parts_json);
+    if (parts === undefined) continue;
+    for (const part of parts) {
+      if (part.kind === 'attachment_ref' || part.kind === 'tool_image_ref') {
+        names.add(part.name);
+      }
+    }
+  }
+  return names;
+}
+
+/**
  * The result of a single-message deletion (decision 044): which rows went and
  * whether any of them ran tools. `removedToolCalls` is what the confirmation
  * uses to say honestly that deleting does NOT undo anything on the computer.
+ *
+ * Stage 3c (decision 044's consequence, item 8's requirement):
+ * `removedAttachmentNames` are the attachment files the deletion ORPHANED —
+ * referenced by a removed row and by NO remaining row of the chat. The caller
+ * removes those files (through the injected fs seam, decision 008) so an
+ * image can never ride the context window again through a file nothing in the
+ * history points at. A file another surviving message still references is
+ * NOT listed and is NOT removed.
  */
 export interface DeleteOneResult {
   /** The ids of the rows removed (the addressed row plus its step/group). */
   removedIds: string[];
   /** True when any removed row carried a tool call — the warning trigger. */
   removedToolCalls: boolean;
+  /**
+   * Attachment file names no surviving row references any more (sorted).
+   * Empty when nothing was orphaned, or when a survivor still references the
+   * file — the file stays for the survivor.
+   */
+  removedAttachmentNames: string[];
 }
 
 /**
@@ -309,17 +343,28 @@ export function deleteMessageById(
     }
   }
   const removedRows = rows.filter((row) => removeIds.has(row.id));
+  const keptRows = rows.filter((row) => !removeIds.has(row.id));
   const removedToolCalls = removedRows.some((row) => {
     const parts = parseParts(row.parts_json);
     return parts?.some((part) => part.kind === 'tool_call') === true;
   });
+  // Stage 3c: the attachment files this deletion ORPHANS — referenced by a
+  // removed row and by no surviving row. A file another kept message still
+  // references stays (it must: the survivor's wire rebuild reads it).
+  const removedAttachmentNames = new Set<string>(attachmentNamesOfRows(removedRows));
+  const keptAttachmentNames = attachmentNamesOfRows(keptRows);
+  for (const name of keptAttachmentNames) removedAttachmentNames.delete(name);
   const removedIds = removedRows.map((row) => row.id);
   db.transaction(() => {
     for (const id of removedIds) {
       db.prepare(`DELETE FROM messages WHERE id = ? AND chat_id = ?`).run(id, chatId);
     }
   });
-  return { removedIds, removedToolCalls };
+  return {
+    removedIds,
+    removedToolCalls,
+    removedAttachmentNames: [...removedAttachmentNames].sort(),
+  };
 }
 
 /**

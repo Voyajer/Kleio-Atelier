@@ -277,6 +277,15 @@ export interface AgentServiceOptions {
    */
   onAttachmentsRemoved?: (chatId: string) => void | Promise<void>;
   /**
+   * Stage 3c (decision 044's consequence): remove ONE attachment file of a
+   * chat after a message deletion orphaned it — the file no surviving message
+   * references, so it can never ride the context window again. Same injected
+   * shape as `onAttachmentsRemoved` (decision 008: the core never touches
+   * Node fs); the desktop host implements it with the real fs. Absent means
+   * no per-file cleanup — the file is residue, logged not raised.
+   */
+  onAttachmentFileRemoved?: (chatId: string, fileName: string) => void | Promise<void>;
+  /**
    * Stage 3c item 6: read one attachment's stored bytes for the describeImage
    * fallback (the vision-model path). Same injected shape as
    * `readAttachmentBytes` (decision 008: the core never touches Node fs), but
@@ -2806,6 +2815,27 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     // honestly that deleting does NOT undo anything on the computer.
     const removed = deleteMessageById(options.database, command.chatId, command.messageId);
     if (removed === undefined) return unknownMessageIdResult();
+    // Stage 3c (decision 044's consequence): the attachment files no surviving
+    // message references go too — the image can never ride the context window
+    // again through a file nothing in the history points at. A file another
+    // surviving message still references is NOT in the list and stays. The
+    // removal goes through the injected callback (decision 008: the core never
+    // touches Node fs); a failure is logged, never raised — the rows are gone
+    // either way, exactly like the delete-forever path.
+    if (options.onAttachmentFileRemoved !== undefined) {
+      for (const fileName of removed.removedAttachmentNames) {
+        try {
+          const result = options.onAttachmentFileRemoved(command.chatId, fileName);
+          if (result instanceof Promise) {
+            void result.catch(() => {
+              /* residue, not a failure */
+            });
+          }
+        } catch {
+          /* residue, not a failure */
+        }
+      }
+    }
     emitChatsChanged(command.chatId, 'activity');
     return { ok: true, ...(removed.removedToolCalls ? { removedToolCalls: true } : {}) };
   };

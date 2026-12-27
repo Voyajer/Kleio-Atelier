@@ -230,6 +230,25 @@ const service = createAgentService({
       console.error('[core] attachment removal failed:', error);
     }
   },
+  // Stage 3c (decision 044's consequence): remove ONE attachment file a
+  // message deletion orphaned — the core reports which files no surviving
+  // message references; the real fs lives here (decision 008). The name is
+  // sanitized with the same rule as the reader below, so a stored name can
+  // never escape the folder. A failure is logged, never raised: the rows are
+  // gone either way.
+  onAttachmentFileRemoved: (chatId: string, fileName: string) => {
+    const folder = join(
+      dataDir,
+      'attachments',
+      chatId.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 128),
+    );
+    const path = join(folder, fileName.replace(/[^a-zA-Z0-9._-]/g, '-'));
+    try {
+      rmSync(path, { force: true });
+    } catch (error) {
+      console.error('[core] attachment file removal failed:', error);
+    }
+  },
   // Stage 3c item 4 (decision 045): read one attachment's stored bytes, so
   // the request builder can expand a stored attachment_ref into the OpenAI
   // image_url data-URL part when the model has the vision flag. Returns

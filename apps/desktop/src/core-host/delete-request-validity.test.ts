@@ -187,11 +187,14 @@ interface Harness {
 function harness(options: {
   client?: ReturnType<typeof createFakeModel>;
   tools?: Parameters<typeof createAgentService>[0]['tools'];
+  /** Extra options for createAgentService (the attachment-removal callbacks). */
+  service?: Partial<Parameters<typeof createAgentService>[0]>;
 }): Harness {
   const db = openDb();
   const client = options.client ?? createFakeModel({ textChunks: ['reply'] });
   const events: CoreEvent[] = [];
   const listeners = new Set<(event: CoreEvent) => void>();
+  const { service: extraService, ...rest } = options;
   const service = createAgentService({
     emit: (event) => {
       events.push(event);
@@ -200,7 +203,8 @@ function harness(options: {
     createClient: () => client,
     agentId: AGENT_ID,
     database: db,
-    ...(options.tools !== undefined ? { tools: options.tools } : {}),
+    ...(rest.tools !== undefined ? { tools: rest.tools } : {}),
+    ...(extraService ?? {}),
   });
   const connection: CoreConnection = {
     ready: true,
@@ -470,6 +474,136 @@ describe('A3: the next model request stays valid after any deletion (decision 04
     // The next request is well-formed (the group's removal left no orphan).
     await sendAndSettle(h, 'second');
     assertRequestWellFormed(lastRequestMessages(h));
+  });
+
+  // Stage 3c (decision 044's consequence): deleting a message removes the
+  // attachment FILES it orphaned — the image can never ride the context window
+  // again through a file nothing in the history points at. A file another
+  // surviving message still references is NOT removed (the CRITICAL half).
+  describe('attachment cleanup on delete-message (stage 3c)', () => {
+    const ref = {
+      name: 'photo.png',
+      mime: 'image/png' as const,
+      size: 68,
+      hash: 'a'.repeat(64),
+    };
+
+    /** A vision-capable fake, so an image send passes the no-vision gate. */
+    function visionClient(): ReturnType<typeof createFakeModel> {
+      return createFakeModel({ textChunks: ['reply'], capabilities: { vision: true } });
+    }
+
+    it('deleting the only carrier calls the removal for its attachment', async () => {
+      const removed: Array<{ chatId: string; fileName: string }> = [];
+      const h = harness({
+        client: visionClient(),
+        service: {
+          onAttachmentFileRemoved: (chatId, fileName) => {
+            removed.push({ chatId, fileName });
+          },
+        },
+      });
+      await connect(h);
+      h.store.addPendingAttachment(ref);
+      await sendAndSettle(h, 'look at this');
+
+      const before = storedRows(h.db);
+      const carrier = before.find((row) => row.role === 'user' && textOf(row) === 'look at this');
+      expect(carrier).toBeDefined();
+      const result = await h.store.deleteMessage(carrier!.id);
+      expect(result.ok).toBe(true);
+
+      // Nothing else references photo.png, so the removal fired for it.
+      expect(removed).toEqual([{ chatId: CHAT_ID, fileName: 'photo.png' }]);
+    });
+
+    it('deleting one of two carriers does NOT remove the shared file', async () => {
+      // The CRITICAL case: two messages carry the same attachment. Deleting
+      // ONE must leave the file alone — the survivor's wire rebuild reads it.
+      const removed: Array<{ chatId: string; fileName: string }> = [];
+      const h = harness({
+        client: visionClient(),
+        service: {
+          onAttachmentFileRemoved: (chatId, fileName) => {
+            removed.push({ chatId, fileName });
+          },
+        },
+      });
+      await connect(h);
+      h.store.addPendingAttachment(ref);
+      await sendAndSettle(h, 'first');
+      h.store.addPendingAttachment(ref);
+      await sendAndSettle(h, 'again');
+
+      const before = storedRows(h.db);
+      const carriers = before.filter(
+        (row) => row.role === 'user' && row.partsJson.includes('photo.png'),
+      );
+      expect(carriers).toHaveLength(2);
+      const result = await h.store.deleteMessage(carriers[0]!.id);
+      expect(result.ok).toBe(true);
+
+      // No removal: the surviving message still references the file.
+      expect(removed).toEqual([]);
+      // And the survivor's stored row still carries the reference.
+      const after = storedRows(h.db);
+      const survivor = after.find((row) => row.role === 'user' && textOf(row) === 'again');
+      expect(survivor).toBeDefined();
+      expect(survivor!.partsJson).toContain('photo.png');
+    });
+
+    it('deleting the LAST carrier removes the file', async () => {
+      const removed: Array<{ chatId: string; fileName: string }> = [];
+      const h = harness({
+        client: visionClient(),
+        service: {
+          onAttachmentFileRemoved: (chatId, fileName) => {
+            removed.push({ chatId, fileName });
+          },
+        },
+      });
+      await connect(h);
+      h.store.addPendingAttachment(ref);
+      await sendAndSettle(h, 'first');
+      h.store.addPendingAttachment(ref);
+      await sendAndSettle(h, 'again');
+
+      const before = storedRows(h.db);
+      const carriers = before.filter(
+        (row) => row.role === 'user' && row.partsJson.includes('photo.png'),
+      );
+      expect(carriers).toHaveLength(2);
+      // Delete BOTH carriers, one at a time.
+      expect((await h.store.deleteMessage(carriers[0]!.id)).ok).toBe(true);
+      expect(removed).toEqual([]); // the second carrier still references it
+      const afterFirst = storedRows(h.db);
+      const lastCarrier = afterFirst.find(
+        (row) => row.role === 'user' && row.partsJson.includes('photo.png'),
+      );
+      expect(lastCarrier).toBeDefined();
+      expect((await h.store.deleteMessage(lastCarrier!.id)).ok).toBe(true);
+
+      // Now nothing references it: the removal fired.
+      expect(removed).toEqual([{ chatId: CHAT_ID, fileName: 'photo.png' }]);
+    });
+
+    it('a plain text deletion never calls the removal', async () => {
+      const removed: Array<{ chatId: string; fileName: string }> = [];
+      const h = harness({
+        service: {
+          onAttachmentFileRemoved: (chatId, fileName) => {
+            removed.push({ chatId, fileName });
+          },
+        },
+      });
+      await connect(h);
+      await sendAndSettle(h, 'hello');
+      const before = storedRows(h.db);
+      const user = before.find((row) => row.role === 'user');
+      expect(user).toBeDefined();
+      expect((await h.store.deleteMessage(user!.id)).ok).toBe(true);
+      expect(removed).toEqual([]);
+    });
   });
 
   it('delete-from-here keeps the request valid and removes everything after', async () => {

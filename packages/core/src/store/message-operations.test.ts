@@ -246,6 +246,18 @@ const toolCall = (callId: string): string =>
   ]);
 const toolResult = (callId: string): string =>
   JSON.stringify([{ kind: 'tool_result', callId, status: 'ok', output: 'done' }]);
+/** Stage 3c: a user message carrying one attachment reference. */
+const withAttachment = (text: string, name: string): string =>
+  JSON.stringify([
+    { kind: 'text', text },
+    { kind: 'attachment_ref', name, mime: 'image/png', size: 68, hash: 'abc' },
+  ]);
+/** Stage 3c: a tool result part carrying one tool-image reference. */
+const toolImageResult = (callId: string, name: string): string =>
+  JSON.stringify([
+    { kind: 'tool_result', callId, status: 'ok', output: 'image attached below' },
+    { kind: 'tool_image_ref', name, mime: 'image/png', size: 68, hash: 'abc', callId },
+  ]);
 
 describe('row-id addressed message operations (decision 043)', () => {
   it('edits the row the id names, ignoring every other row in the chat', () => {
@@ -327,6 +339,87 @@ describe('row-id addressed message operations (decision 043)', () => {
     ]);
     const removed = deleteMessageById(db, CHAT, 'row-2');
     expect(removed?.removedToolCalls).toBe(true);
+  });
+
+  // Stage 3c (decision 044's consequence): the deletion reports the attachment
+  // files it ORPHANED — referenced by a removed row and by no surviving row —
+  // so the caller can remove them and the image can never ride the context
+  // window again. A file another surviving message still references is NOT
+  // reported and stays.
+  describe('removedAttachmentNames (stage 3c: attachment cleanup on delete)', () => {
+    it('reports the attachment file when nothing else references it', () => {
+      const db = new FakeStoreDatabase([
+        { chat_id: CHAT, seq: 0, role: 'user', parts_json: withAttachment('look', 'photo.png') },
+        { chat_id: CHAT, seq: 1, role: 'assistant', parts_json: TEXT('nice image') },
+      ]);
+      const removed = deleteMessageById(db, CHAT, 'row-1');
+      expect(removed?.removedAttachmentNames).toEqual(['photo.png']);
+    });
+
+    it('reports NOTHING when another surviving message references the same file', () => {
+      // The CRITICAL case: two messages carry the same attachment (the user
+      // sent it twice, or a paste was replayed). Deleting ONE must not orphan
+      // the file — the survivor's wire rebuild still reads it.
+      const db = new FakeStoreDatabase([
+        { chat_id: CHAT, seq: 0, role: 'user', parts_json: withAttachment('first', 'photo.png') },
+        { chat_id: CHAT, seq: 1, role: 'assistant', parts_json: TEXT('one') },
+        { chat_id: CHAT, seq: 2, role: 'user', parts_json: withAttachment('again', 'photo.png') },
+        { chat_id: CHAT, seq: 3, role: 'assistant', parts_json: TEXT('two') },
+      ]);
+      const removed = deleteMessageById(db, CHAT, 'row-1');
+      expect(removed?.removedAttachmentNames).toEqual([]);
+      // And symmetrically: deleting the SECOND carrier keeps the file too.
+      const db2 = new FakeStoreDatabase([
+        { chat_id: CHAT, seq: 0, role: 'user', parts_json: withAttachment('first', 'photo.png') },
+        { chat_id: CHAT, seq: 1, role: 'user', parts_json: withAttachment('again', 'photo.png') },
+      ]);
+      const removed2 = deleteMessageById(db2, CHAT, 'row-2');
+      expect(removed2?.removedAttachmentNames).toEqual([]);
+    });
+
+    it('reports only the orphaned files when one deletion carries several', () => {
+      const db = new FakeStoreDatabase([
+        {
+          chat_id: CHAT,
+          seq: 0,
+          role: 'user',
+          parts_json: JSON.stringify([
+            { kind: 'text', text: 'two images' },
+            { kind: 'attachment_ref', name: 'a.png', mime: 'image/png', size: 1, hash: 'h1' },
+            { kind: 'attachment_ref', name: 'b.png', mime: 'image/png', size: 2, hash: 'h2' },
+          ]),
+        },
+        { chat_id: CHAT, seq: 1, role: 'user', parts_json: withAttachment('shared', 'b.png') },
+        { chat_id: CHAT, seq: 2, role: 'assistant', parts_json: TEXT('ok') },
+      ]);
+      const removed = deleteMessageById(db, CHAT, 'row-1');
+      // a.png went with the deleted row and nothing else references it;
+      // b.png survives through row-3.
+      expect(removed?.removedAttachmentNames).toEqual(['a.png']);
+    });
+
+    it('reports a tool image the deleted tool step produced', () => {
+      const db = new FakeStoreDatabase([
+        { chat_id: CHAT, seq: 0, role: 'user', parts_json: TEXT('read the image') },
+        { chat_id: CHAT, seq: 1, role: 'assistant', parts_json: toolCall('call-1') },
+        { chat_id: CHAT, seq: 2, role: 'tool', parts_json: toolImageResult('call-1', 'shot.png') },
+        { chat_id: CHAT, seq: 3, role: 'assistant', parts_json: TEXT('done') },
+      ]);
+      // Deleting the tool RESULT row pulls the call row with it (decision
+      // 044's step rule); the image file the step produced is orphaned.
+      const removed = deleteMessageById(db, CHAT, 'row-3');
+      expect(removed?.removedIds.sort()).toEqual(['row-2', 'row-3'].sort());
+      expect(removed?.removedAttachmentNames).toEqual(['shot.png']);
+    });
+
+    it('reports NOTHING for a plain text deletion (the exact shape today)', () => {
+      const db = new FakeStoreDatabase([
+        { chat_id: CHAT, seq: 0, role: 'user', parts_json: TEXT('first') },
+        { chat_id: CHAT, seq: 1, role: 'assistant', parts_json: TEXT('answer') },
+      ]);
+      const removed = deleteMessageById(db, CHAT, 'row-2');
+      expect(removed?.removedAttachmentNames).toEqual([]);
+    });
   });
 
   it('deleting a swiped reply removes ALL of its candidates', () => {

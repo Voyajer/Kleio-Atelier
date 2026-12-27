@@ -232,6 +232,50 @@ describe('message operations (stage 3b items 6, 7, decision 043) against real sq
     expect(storedRows(db, 'chat-2')).toHaveLength(0);
   });
 
+  // Stage 3c (decision 044's consequence): the deletion reports the attachment
+  // files it ORPHANED against the REAL database — a file no surviving row
+  // references. The CRITICAL half: a file another surviving message still
+  // references is NOT reported, so the caller keeps it and the survivor's wire
+  // rebuild can still read the bytes.
+  it('delete-message reports the attachment file when nothing else references it', () => {
+    const db = openDb();
+    const history = createDbHistory(db, 'chat-1');
+    history.append({
+      role: 'user',
+      content: 'look at this',
+      attachments: [{ name: 'photo.png', mime: 'image/png', size: 68, hash: 'abc' }],
+    });
+    history.append({ role: 'assistant', content: 'nice image' });
+
+    const firstRowId = rowIds(db, 'chat-1')[0] as string;
+    const removed = deleteMessageById(db, 'chat-1', firstRowId);
+    expect(removed?.removedAttachmentNames).toEqual(['photo.png']);
+  });
+
+  it('delete-message reports NOTHING when another surviving message references the file', () => {
+    // The CRITICAL case: two messages carry the same attachment. Deleting ONE
+    // must not orphan the file — the survivor's wire rebuild still reads it.
+    const db = openDb();
+    const history = createDbHistory(db, 'chat-1');
+    const ref = { name: 'photo.png', mime: 'image/png' as const, size: 68, hash: 'abc' };
+    history.append({ role: 'user', content: 'first', attachments: [ref] });
+    history.append({ role: 'assistant', content: 'one' });
+    history.append({ role: 'user', content: 'again', attachments: [ref] });
+    history.append({ role: 'assistant', content: 'two' });
+
+    const before = storedRows(db, 'chat-1');
+    expect(before).toHaveLength(4);
+    // Sanity: BOTH carriers stored the reference (the structured form).
+    expect(before.filter((row) => row.partsJson.includes('photo.png'))).toHaveLength(2);
+
+    const firstRowId = before[0]?.id as string;
+    const removed = deleteMessageById(db, 'chat-1', firstRowId);
+    expect(removed?.removedAttachmentNames).toEqual([]);
+    // The survivor's row still carries the reference — the stored truth.
+    const survivor = storedRows(db, 'chat-1').find((row) => row.id === before[2]?.id);
+    expect(survivor?.partsJson).toContain('photo.png');
+  });
+
   it('an id from ANOTHER chat is unknown here: the operation changes nothing', () => {
     // Decision 043's scoping rule: the id must resolve WITHIN the chat the
     // command names. A real row id from a different chat is still an unknown id
