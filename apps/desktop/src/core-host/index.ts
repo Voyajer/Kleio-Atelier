@@ -5,7 +5,7 @@
  * This file runs in a separate process with no Electron renderer APIs, which is
  * the point: the core never learns about the UI (DESIGN.md section 1).
  */
-import { mkdirSync, rmSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
@@ -228,6 +228,24 @@ const service = createAgentService({
       rmSync(folder, { recursive: true, force: true });
     } catch (error) {
       console.error('[core] attachment removal failed:', error);
+    }
+  },
+  // Stage 3c item 4 (decision 045): read one attachment's stored bytes, so
+  // the request builder can expand a stored attachment_ref into the OpenAI
+  // image_url data-URL part when the model has the vision flag. Returns
+  // undefined when the file cannot be read — fail-closed: the attachment is
+  // dropped from the wire and the text still rides.
+  readAttachmentBytes: (chatId: string, fileName: string): Uint8Array | undefined => {
+    const folder = join(
+      dataDir,
+      'attachments',
+      chatId.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 128),
+    );
+    const path = join(folder, fileName.replace(/[^a-zA-Z0-9._-]/g, '-'));
+    try {
+      return readFileSync(path);
+    } catch {
+      return undefined;
     }
   },
   backupsDir: join(dataDir, 'backups'),

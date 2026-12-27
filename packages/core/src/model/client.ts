@@ -78,6 +78,30 @@ export interface WireMessage {
       arguments: string;
     };
   }>;
+  /**
+   * Stage 3c item 4 (decision 045): the Kleio fields that ride at runtime.
+   * The service hands the wire builder stored messages whose runtime shape
+   * carries these; the wire builder consumes and strips them. Declaring them
+   * optional keeps `WireMessage` structurally compatible with the stored
+   * `ChatMessage` so a recorded request can be inspected without a cast.
+   */
+  reasoning?: string;
+  rowId?: string;
+  attachments?: ReadonlyArray<{
+    name: string;
+    mime: string;
+    size: number;
+    hash: string;
+    width?: number;
+    height?: number;
+  }>;
+  toolImages?: ReadonlyArray<{
+    name: string;
+    mime: string;
+    size: number;
+    hash: string;
+    callId: string;
+  }>;
 }
 
 /** What one `stream` call was asked with. */

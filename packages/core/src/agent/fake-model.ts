@@ -1,34 +1,13 @@
-import type { ChatMessage, DetectedCapabilities } from '@kleio/protocol';
+import type { DetectedCapabilities } from '@kleio/protocol';
 
-import type { ModelClient, StreamChunk, StreamRequest, StreamUsage } from '../model/client.js';
+import type {
+  ModelClient,
+  StreamChunk,
+  StreamRequest,
+  StreamUsage,
+  WireMessage,
+} from '../model/client.js';
 import type { ModelError } from '../model/client.js';
-
-/**
- * Convert a WireMessage to a ChatMessage for test inspection.
- * WireMessage.content can be string | ContentPart[], but tests expect string,
- * so multimodal content is flattened to its concatenated text parts.
- *
- * Everything ELSE on the message is preserved verbatim: the service hands
- * `ChatMessage[]` to `client.stream` (structurally compatible with
- * `WireMessage[]`), so runtime messages carry the Kleio fields (`reasoning`,
- * `attachments`, `rowId`) that the `WireMessage` type does not declare. Tests
- * assert on those fields (reasoning ride-the-wire, attachment replay), so this
- * conversion must not drop them — it only normalises `content`.
- */
-function wireToChatMessage(wire: StreamRequest['messages'][0]): ChatMessage {
-  const content =
-    typeof wire.content === 'string'
-      ? wire.content
-      : wire.content
-          .filter((part): part is { type: 'text'; text: string } => part.type === 'text')
-          .map((part) => part.text)
-          .join('\n');
-
-  // Destructure out the raw content so the spread carries every other field
-  // (declared AND undeclared-but-present at runtime) unchanged.
-  const { content: _raw, ...rest } = wire;
-  return { ...rest, content };
-}
 
 /** One scripted model response step (stage 2b item 2). */
 export interface FakeModelStep {
@@ -105,25 +84,29 @@ export interface FakeModelOptions {
   resolvedBaseUrl?: string;
 }
 
+/** One request recorded by the fake (stage 3c item 4: the wire shape). */
+export interface RecordedRequest {
+  /** The messages AS SENT on the wire (content may be string | ContentPart[]). */
+  readonly messages: WireMessage[];
+  readonly model: string;
+  readonly temperature?: number;
+  readonly tools?: StreamRequest['tools'];
+}
+
 export interface FakeModel extends ModelClient {
-  /** Messages the fake was asked with, oldest request first. */
-  readonly requests: Array<{
-    messages: ChatMessage[];
-    model: string;
-    temperature?: number;
-    tools?: StreamRequest['tools'];
-  }>;
+  /**
+   * Requests the fake was asked with, oldest first. `messages` is the EXACT
+   * wire shape (stage 3c item 4): multimodal content stays `ContentPart[]`,
+   * and the Kleio fields (`reasoning`, `attachments`, `toolImages`, `rowId`)
+   * that ride at runtime are preserved by {@link wireToChatMessage}.
+   */
+  readonly requests: RecordedRequest[];
   /** How many chunks were actually delivered before a stop. */
   deliveredChunks: number;
 }
 
 export function createFakeModel(options: FakeModelOptions = {}): FakeModel {
-  const requests: Array<{
-    messages: ChatMessage[];
-    model: string;
-    temperature?: number;
-    tools?: StreamRequest['tools'];
-  }> = [];
+  const requests: RecordedRequest[] = [];
   let deliveredChunks = 0;
   let stepIndex = 0;
   let utilityStepIndex = 0;
@@ -234,9 +217,11 @@ export function createFakeModel(options: FakeModelOptions = {}): FakeModel {
       req: StreamRequest,
       signal: AbortSignal,
     ): AsyncGenerator<StreamChunk, StreamUsage | undefined> {
+      // Record the EXACT wire shape (stage 3c item 4): multimodal content
+      // stays ContentPart[] so tests can assert on image_url parts, and the
+      // Kleio fields that ride at runtime are preserved verbatim.
       requests.push({
         ...req,
-        messages: req.messages.map(wireToChatMessage),
         ...(req.tools !== undefined ? { tools: req.tools } : {}),
       });
 

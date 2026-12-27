@@ -10,6 +10,7 @@ import {
   createAgentService,
   createFakeModel,
   defineTool,
+  getTextContent,
   migrate,
   serialiseParts,
   type AgentService,
@@ -17,6 +18,7 @@ import {
   type FsHost,
   type PtyHost,
   type SqlValue,
+  type WireMessage,
 } from '@kleio/core';
 import type {
   ChatMessage,
@@ -293,7 +295,8 @@ describe('db-backed history: the five stored-history scenarios (stage 3a item 2)
     // been streamed yet when it is built); the STORED rows prove the reply.
     const wire = h.client.requests[0]?.messages;
     expect(wire?.at(-1)?.role).toBe('user');
-    expect(wire?.at(-1)?.content).toBe('hi');
+    const lastWire = wire?.at(-1);
+    expect(lastWire === undefined ? '' : getTextContent(lastWire)).toBe('hi');
 
     // get-state rebuilds the same conversation from the DB rows.
     const state = await h.service.handle({ ...base, type: 'get-state' });
@@ -1496,7 +1499,7 @@ describe('db-backed state: the title flow (stage 3a item 6, decision 035)', () =
    * call is identified by its OWN system prompt (the title flow's prompt, the
    * one that starts 'You name chats.'), which no chat turn ever carries.
    */
-  function isTitleCall(req: { messages: Array<{ role: string; content: string }> }): boolean {
+  function isTitleCall(req: { messages: WireMessage[] }): boolean {
     const first = req.messages[0];
     return first?.role === 'system' && first.content === titleSystemPrompt();
   }

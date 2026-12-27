@@ -61,6 +61,33 @@ export interface ToolResultPart {
 }
 
 /**
+ * A tool-produced image reference (stage 3c item 4), stored on the tool's
+ * result part AFTER the `tool_result` part. The image BYTES are never
+ * stored — the reference names the chat's attachment file, exactly like a
+ * user attachment — so the stored history keeps the structured form and the
+ * wire rebuilds the `image_url` part from the file at request time.
+ *
+ * The wire rule (decision 045): OpenAI tool messages are text-only, so a
+ * tool image is sent as the tool message text ("image attached below")
+ * followed by a clearly marked USER-role message carrying the image, with
+ * the tool-image marker line leading it — the same marker rules as the
+ * approval note (the marker is stripped from all tool output, so a tool
+ * cannot imitate it).
+ */
+export interface ToolImageRefPart {
+  kind: 'tool_image_ref';
+  /** The image's stored file name under the chat's attachments folder. */
+  name: string;
+  /** The type sniffed from the file's CONTENT (never the extension). */
+  mime: AttachmentMime;
+  size: number;
+  /** sha256 of the file bytes. */
+  hash: string;
+  /** The tool call that produced the image. */
+  callId: string;
+}
+
+/**
  * An approval-note part: the marked user-role note that rides with an
  * approval decision. Stored as such and rendered as a note, not as a user
  * message (stage 3a item 2).
@@ -104,7 +131,13 @@ export interface AttachmentRefPart {
 
 /** Every typed part kind. */
 export type MessagePart =
-  TextPart | ReasoningPart | ToolCallPart | ToolResultPart | ApprovalNotePart | AttachmentRefPart;
+  | TextPart
+  | ReasoningPart
+  | ToolCallPart
+  | ToolResultPart
+  | ApprovalNotePart
+  | AttachmentRefPart
+  | ToolImageRefPart;
 
 /** The part `kind` discriminators, as a const array for validation. */
 export const MESSAGE_PART_KINDS = [
@@ -114,6 +147,7 @@ export const MESSAGE_PART_KINDS = [
   'tool_result',
   'approval_note',
   'attachment_ref',
+  'tool_image_ref',
 ] as const;
 
 /** Is `value` a known part kind? */
@@ -169,6 +203,8 @@ function asPart(value: unknown): MessagePart | undefined {
       return asApprovalNotePart(record);
     case 'attachment_ref':
       return asAttachmentRefPart(record);
+    case 'tool_image_ref':
+      return asToolImageRefPart(record);
   }
 }
 
@@ -222,6 +258,25 @@ function asApprovalNotePart(record: Record<string, unknown>): ApprovalNotePart |
   return typeof callId === 'string'
     ? { kind: 'approval_note', decision, text, callId }
     : { kind: 'approval_note', decision, text };
+}
+
+/** A `tool_image_ref` part: name, mime, size, hash, callId. */
+function asToolImageRefPart(record: Record<string, unknown>): ToolImageRefPart | undefined {
+  const name = record.name;
+  const mime = record.mime;
+  const size = record.size;
+  const hash = record.hash;
+  const callId = record.callId;
+  if (
+    typeof name !== 'string' ||
+    !isAttachmentMime(mime) ||
+    typeof size !== 'number' ||
+    typeof hash !== 'string' ||
+    typeof callId !== 'string'
+  ) {
+    return undefined;
+  }
+  return { kind: 'tool_image_ref', name, mime, size, hash, callId };
 }
 
 /** An `attachment_ref` part: name, mime, size, hash, optional dimensions. */

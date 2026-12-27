@@ -1,12 +1,28 @@
 import type { ChatMessage } from '@kleio/protocol';
-import type { WireMessage } from '../model/client.js';
+
+import { TOOL_IMAGE_MARKER_LINE } from '../tools/note-marker.js';
+import type { ContentPart, WireMessage } from '../model/client.js';
 
 /**
- * Stage 3c item 4: wire format helpers for image parts.
+ * Stage 3c item 4: wire format helpers for image parts (decision 045).
  *
  * When a model has the vision flag, image attachments are sent on the wire as
- * OpenAI `image_url` parts with base64 data URLs. This module provides the pure
- * functions to convert attachments and tool images into wire message content.
+ * OpenAI `image_url` parts with base64 data URLs. This module provides the
+ * pure functions that turn stored chat messages (which carry KLEIO reference
+ * fields, never bytes) into the messages the request builder sends:
+ *
+ * - A USER message with attachments becomes one multimodal message: text
+ *   part first, then one `image_url` part per attachment whose bytes could
+ *   be read. An attachment that cannot be read is dropped fail-closed (the
+ *   text still rides; a missing file never fails the turn).
+ * - A TOOL message with `toolImages` stays TEXT-ONLY (OpenAI tool messages
+ *   are text-only), and each image becomes a SEPARATE, clearly marked
+ *   user-role message after it: the tool-image marker line first, then the
+ *   `image_url` part. The marker is stripped from all tool output, so a tool
+ *   cannot imitate the message (the approval-note marker rule, applied to
+ *   images).
+ * - When vision is OFF, images are NOT sent at all: the text rides alone
+ *   (the no-vision prompt of item 6 decides what the user sees instead).
  */
 
 /**
@@ -22,6 +38,10 @@ export function bytesToBase64(bytes: Uint8Array): string {
     const hasB1 = i + 1 < bytes.length;
     const hasB2 = i + 2 < bytes.length;
     const b1 = hasB1 ? (bytes[i + 1] ?? 0) : 0;
+    // RFC 4648: the third character encodes the LOW 2 bits of b1 and the
+    // HIGH 4 bits of b2. When b2 is absent (a 1-byte tail) its contribution
+    // must be ZERO, not the byte value — `b2 >> 6` on the 0 fallback is
+    // already 0, but a real b2 must not leak into the padding character.
     const b2 = hasB2 ? (bytes[i + 2] ?? 0) : 0;
     i += 3;
 
@@ -57,80 +77,120 @@ export interface ToWireMessagesOptions {
 }
 
 /**
- * Convert a chat message to a wire message, adding image parts when vision is
- * on and the message has attachments.
+ * The marker-leading user-role message that carries a tool image
+ * (decision 045): the marker line is the FIRST line, then the image part.
+ * Stored and rebuilt through the `tool_image_ref` part; the marker is
+ * stripped from every tool output before it is sent, so a tool cannot
+ * forge this message.
+ */
+export function toolImageUserMessage(dataUrl: string): WireMessage {
+  const body = `${TOOL_IMAGE_MARKER_LINE}\n`;
+  return {
+    role: 'user',
+    content: [
+      { type: 'text', text: body },
+      { type: 'image_url', image_url: { url: dataUrl } },
+    ],
+  };
+}
+
+/**
+ * Convert ONE chat message to the wire message(s) it becomes. One input
+ * message becomes one output message in the common case; a tool message
+ * with images becomes the text-only tool message FOLLOWED BY one marked
+ * user-role message per image (decision 045 — OpenAI tool messages are
+ * text-only, so the image cannot ride the tool result itself).
  *
  * Stage 3c item 4: images go to the model as OpenAI `image_url` parts with a
  * base64 data URL, only when the model has the vision flag. When vision is off,
  * image attachments are NOT sent (the text rides alone).
  */
-export function toWireMessage(message: ChatMessage, options: ToWireMessagesOptions): WireMessage {
+export function toWireMessagesWithToolImages(
+  message: ChatMessage,
+  options: ToWireMessagesOptions,
+): WireMessage[] {
   const { vision, readAttachmentBytes, chatId } = options;
 
-  // If no attachments or vision is off, pass through as string content
-  if (!message.attachments || message.attachments.length === 0 || !vision) {
-    return {
-      role: message.role,
-      content: message.content,
-      ...(message.tool_calls !== undefined ? { tool_calls: message.tool_calls } : {}),
-      ...(message.tool_call_id !== undefined ? { tool_call_id: message.tool_call_id } : {}),
-      ...(message.name !== undefined ? { name: message.name } : {}),
-    };
-  }
-
-  // Build multimodal content with text and image parts
-  const contentParts: Array<
-    { type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } }
-  > = [];
-
-  // Add text part if content exists
-  if (message.content) {
-    contentParts.push({ type: 'text', text: message.content });
-  }
-
-  // Add image parts for each attachment
-  for (const attachment of message.attachments) {
-    if (readAttachmentBytes && chatId) {
-      const bytes = readAttachmentBytes(chatId, attachment.name);
-      if (bytes) {
-        const dataUrl = attachmentDataUrl(attachment.mime, bytes);
-        contentParts.push({
-          type: 'image_url',
-          image_url: { url: dataUrl },
-        });
-      }
-    }
-  }
-
-  // If we have image parts, use multimodal content; otherwise fall back to string
-  if (contentParts.length > 0 && contentParts.some((p) => p.type === 'image_url')) {
-    return {
-      role: message.role,
-      content: contentParts,
-      ...(message.tool_calls !== undefined ? { tool_calls: message.tool_calls } : {}),
-      ...(message.tool_call_id !== undefined ? { tool_call_id: message.tool_call_id } : {}),
-      ...(message.name !== undefined ? { name: message.name } : {}),
-    };
-  }
-
-  // Fallback: text-only message
-  return {
+  // The stored KLEIO fields ride on the wire message for the client (and the
+  // fake, in tests) to inspect; the OpenAI client builds its body from the
+  // declared wire fields, so they never reach the server.
+  const base = (content: WireMessage['content']): WireMessage => ({
     role: message.role,
-    content: message.content,
+    content,
     ...(message.tool_calls !== undefined ? { tool_calls: message.tool_calls } : {}),
     ...(message.tool_call_id !== undefined ? { tool_call_id: message.tool_call_id } : {}),
     ...(message.name !== undefined ? { name: message.name } : {}),
-  };
+    ...(message.attachments !== undefined ? { attachments: message.attachments } : {}),
+    ...(message.toolImages !== undefined ? { toolImages: message.toolImages } : {}),
+    ...(message.reasoning !== undefined ? { reasoning: message.reasoning } : {}),
+    ...(message.rowId !== undefined ? { rowId: message.rowId } : {}),
+  });
+
+  // No attachments/images, or vision off: the text rides alone.
+  const hasUserImages = (message.attachments?.length ?? 0) > 0;
+  const hasToolImages = (message.toolImages?.length ?? 0) > 0;
+  if (!vision || (!hasUserImages && !hasToolImages)) {
+    return [base(message.content)];
+  }
+
+  if (
+    message.role === 'tool' &&
+    hasToolImages &&
+    readAttachmentBytes !== undefined &&
+    chatId !== undefined
+  ) {
+    // Decision 045: the tool message stays text-only; every image becomes a
+    // separate marked user-role message after it.
+    const out: WireMessage[] = [base(message.content)];
+    for (const ref of message.toolImages ?? []) {
+      const bytes = readAttachmentBytes(chatId, ref.name);
+      if (bytes !== undefined) {
+        out.push(toolImageUserMessage(attachmentDataUrl(ref.mime, bytes)));
+      }
+    }
+    return out;
+  }
+
+  if (hasUserImages && readAttachmentBytes !== undefined && chatId !== undefined) {
+    // A user message: one multimodal message, text part first, then one
+    // image_url part per readable attachment (fail-closed: an unreadable
+    // attachment is dropped, the text still rides).
+    const parts: ContentPart[] = [];
+    if (message.content.length > 0) {
+      parts.push({ type: 'text', text: message.content });
+    }
+    for (const attachment of message.attachments ?? []) {
+      const bytes = readAttachmentBytes(chatId, attachment.name);
+      if (bytes !== undefined) {
+        parts.push({
+          type: 'image_url',
+          image_url: { url: attachmentDataUrl(attachment.mime, bytes) },
+        });
+      }
+    }
+    const hasImagePart = parts.some((part) => part.type === 'image_url');
+    if (hasImagePart) {
+      return [base(parts)];
+    }
+  }
+
+  // Fallback: text-only (vision off, or every image unreadable).
+  return [base(message.content)];
 }
 
 /**
- * Convert an array of chat messages to wire messages.
- * This is a 1:1 mapping: one input message becomes one output message.
- * Messages are never merged or reordered.
+ * Convert an array of chat messages to wire messages. A tool message with
+ * images expands to the text-only tool message PLUS one marked user-role
+ * message per image; every other message maps 1:1. Messages are never
+ * merged or reordered.
  */
 export function toWireMessages(
   messages: ChatMessage[],
   options: ToWireMessagesOptions,
 ): WireMessage[] {
-  return messages.map((message) => toWireMessage(message, options));
+  const out: WireMessage[] = [];
+  for (const message of messages) {
+    out.push(...toWireMessagesWithToolImages(message, options));
+  }
+  return out;
 }

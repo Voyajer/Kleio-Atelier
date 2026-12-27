@@ -25,6 +25,7 @@ export {
   type FakeModel,
   type FakeModelOptions,
   type FakeModelStep,
+  type RecordedRequest,
 } from './agent/fake-model.js';
 export { createGuidance, type Guidance } from './agent/guidance.js';
 export {
@@ -106,6 +107,12 @@ export {
   type StreamRequest,
   type StreamUsage,
   type ToolSpec,
+  type WireMessage,
+  type ContentPart,
+  getTextContent,
+  getFirstImageUrl,
+  hasImageParts,
+  isMultimodalContent,
 } from './model/client.js';
 export { createOpenAiClient, type OpenAiClientOptions } from './model/openai-client.js';
 export {

@@ -2,8 +2,16 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { createAgentService, createFakeModel, defineTool, migrate, parseParts } from '@kleio/core';
-import type { ChatMessage, Command, CommandResult, CoreEvent } from '@kleio/protocol';
+import {
+  createAgentService,
+  createFakeModel,
+  defineTool,
+  getTextContent,
+  migrate,
+  parseParts,
+  type WireMessage,
+} from '@kleio/core';
+import type { Command, CommandResult, CoreEvent } from '@kleio/protocol';
 import { ChatStore } from '@kleio/ui';
 import type { Connection } from '@kleio/ui';
 import { z } from 'zod';
@@ -107,10 +115,10 @@ function textOf(row: StoredRow): string {
  * message before the first user message, and every tool result answered by a
  * preceding assistant tool_calls entry.
  */
-function assertRequestWellFormed(messages: readonly ChatMessage[]): void {
+function assertRequestWellFormed(messages: readonly WireMessage[]): void {
   let seenUser = false;
   let lastAssistantIds: Set<string> | undefined;
-  let previous: ChatMessage | undefined;
+  let previous: WireMessage | undefined;
   for (const message of messages) {
     if (message.role === 'system') continue;
     if (!seenUser && message.role === 'assistant') {
@@ -139,11 +147,11 @@ function assertRequestWellFormed(messages: readonly ChatMessage[]): void {
   }
 }
 
-function hasToolCalls(message: ChatMessage): boolean {
+function hasToolCalls(message: WireMessage): boolean {
   return message.tool_calls !== undefined && message.tool_calls.length > 0;
 }
 
-function calledIds(message: ChatMessage): Set<string> {
+function calledIds(message: WireMessage): Set<string> {
   const ids = new Set<string>();
   if (message.tool_calls !== undefined) {
     for (const call of message.tool_calls) ids.add(call.id);
@@ -254,7 +262,7 @@ async function sendAndSettle(h: Harness, text: string): Promise<CommandResult> {
 }
 
 /** The messages of the LAST request the fake server received. */
-function lastRequestMessages(h: Harness): ChatMessage[] {
+function lastRequestMessages(h: Harness): WireMessage[] {
   const last = h.client.requests.at(-1);
   if (last === undefined) throw new Error('the fake server received no request');
   return last.messages;
@@ -295,7 +303,7 @@ describe('A3: the next model request stays valid after any deletion (decision 04
     // the two consecutive assistant replies the deletion left in a row).
     const assistantTexts = request
       .filter((message) => message.role === 'assistant')
-      .map((m) => m.content);
+      .map((m) => getTextContent(m));
     expect(
       assistantTexts.some(
         (text) => text.split('\n').filter((part) => part === 'reply').length >= 2,

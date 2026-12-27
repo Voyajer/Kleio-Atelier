@@ -80,6 +80,19 @@ export const attachmentRefSchema = z.object({
 
 export type AttachmentRef = z.infer<typeof attachmentRefSchema>;
 
+/**
+ * Stage 3c item 4: one tool-produced image reference. Same shape as an
+ * `AttachmentRef` plus the `callId` of the tool call that produced it.
+ * Lives on a tool message's wire shape so the stored history keeps the
+ * structured form (the `tool_image_ref` part) and the request builder turns
+ * it into the marked user-role image message (decision 045).
+ */
+export const toolImageRefSchema = attachmentRefSchema.extend({
+  callId: z.string().min(1),
+});
+
+export type ToolImageRef = z.infer<typeof toolImageRefSchema>;
+
 export const chatMessageSchema = z.object({
   role: roleSchema,
   content: z.string(),
@@ -104,6 +117,14 @@ export const chatMessageSchema = z.object({
    * `image_url` parts from the stored `attachment_ref` parts).
    */
   attachments: z.array(attachmentRefSchema).optional(),
+  /**
+   * Stage 3c item 4: the images a TOOL produced with this message (a tool
+   * role message whose tool returned images). OPTIONAL and ADDITIVE, a
+   * KLEIO field like `attachments`: the request builder turns each ref into
+   * the marked user-role image message (decision 045) and strips this field
+   * before the message rides the wire.
+   */
+  toolImages: z.array(toolImageRefSchema).optional(),
 });
 
 export type Role = z.infer<typeof roleSchema>;
@@ -124,8 +145,17 @@ export function toModelMessages(messages: readonly ChatMessage[]): ChatMessage[]
     // Stage 3c item 2: `attachments` is a Kleio field too — the real image
     // parts are built from the stored `attachment_ref` parts at request time
     // (stage 3c item 4), so the field never rides the wire as-is.
-    if (message.rowId === undefined && message.attachments === undefined) return message;
-    const { rowId: _rowId, attachments: _attachments, ...wire } = message;
+    // Stage 3c item 4: `toolImages` is the same kind of field (decision
+    // 045) — the request builder turns each ref into the marked user-role
+    // image message.
+    if (
+      message.rowId === undefined &&
+      message.attachments === undefined &&
+      message.toolImages === undefined
+    ) {
+      return message;
+    }
+    const { rowId: _rowId, attachments: _attachments, toolImages: _toolImages, ...wire } = message;
     return wire;
   });
 }

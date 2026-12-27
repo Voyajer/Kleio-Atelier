@@ -1,11 +1,19 @@
 import type { ChatMessage, ErrorCode } from '@kleio/protocol';
 
-import type { ModelClient, StreamChunk, StreamUsage, ToolSpec } from '../model/client.js';
+import type {
+  ModelClient,
+  StreamChunk,
+  StreamUsage,
+  ToolSpec,
+  WireMessage,
+} from '../model/client.js';
 import { isAbortError, ModelError } from '../model/client.js';
 import type { History, HistoryAppendMeta } from '../history/in-memory-history.js';
 import type { PartialWriter } from '../store/partial-writer.js';
 import type { EventSeqSink } from './event-seq.js';
 import type { Guidance } from './guidance.js';
+import { toWireMessages, type ToWireMessagesOptions } from './image-parts.js';
+import { isAttachmentMime, type ToolImageRefPart } from '../store/parts.js';
 import { normaliseRequestMessages } from './request-shape.js';
 import type { ToolCall, ToolCallResult, ToolRegistry } from '../tools/tools.js';
 import { noteMessageBody } from '../tools/note-marker.js';
@@ -90,6 +98,15 @@ export interface RunTurnOptions {
    * partials — the in-memory path, unchanged.
    */
   partial?: PartialWriter;
+  /**
+   * Stage 3c item 4 (decision 045): the wire-format options for image
+   * parts. `vision` decides whether image attachments are sent as OpenAI
+   * `image_url` parts at all; `readAttachmentBytes` + `chatId` read the
+   * stored image files (injected, decision 008: the core never touches
+   * Node fs). ABSENT means the turn is text-only: every message rides as
+   * plain string content, the exact pre-3c shape.
+   */
+  wire?: ToWireMessagesOptions;
 }
 
 /** The assistant message reported by `message-completed`. */
@@ -525,10 +542,16 @@ async function runModelStep(
 ): Promise<TurnResult | undefined> {
   const { client, signal, partial } = options;
   events.streaming();
+  // Stage 3c item 4 (decision 045): the wire conversion happens HERE, at the
+  // one place that builds the request body — the stored history and every
+  // event keep the structured KLEIO form (attachments / toolImages refs),
+  // and only the bytes-to-data-URL expansion lives on the wire. No wire
+  // options means the exact pre-3c shape: plain string content, 1:1.
+  const wireMessages: WireMessage[] = toWireMessages(messages, options.wire ?? { vision: false });
   try {
     const stream = client.stream(
       {
-        messages,
+        messages: wireMessages,
         model: options.model,
         ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
         ...(options.tools !== undefined ? { tools: advertisedTools(options.tools) } : {}),
@@ -576,14 +599,47 @@ function buildAssistantToolCallsMessage(output: TurnOutput, step: number): ChatM
  * the tool `name`) — NOT as user-role text. The content stays the registry's
  * own text, which on the success path is already inside the untrusted-data
  * envelope (envelope.ts); fix 2 makes that envelope impossible to escape.
+ *
+ * Stage 3c item 4 (decision 045): when the tool produced images, the message
+ * carries the references in `toolImages` — the STORED structured form. The
+ * bytes never ride the message; the wire builder expands each ref into a
+ * marked user-role image message after this text-only tool message, and only
+ * when the model has the vision flag.
  */
 function buildToolResultMessage(call: ToolCall, result: ToolCallResult): ChatMessage {
-  return {
+  const message: ChatMessage = {
     role: 'tool',
     content: result.output,
     tool_call_id: call.id,
     name: result.toolName,
   };
+  if (result.images !== undefined && result.images.length > 0) {
+    const refs: ToolImageRefPart[] = [];
+    for (const image of result.images) {
+      // Fail-closed (decision 045): only images whose MIME is a known
+      // attachment type become refs; the text output still rides.
+      if (isAttachmentMime(image.mime)) {
+        refs.push({
+          kind: 'tool_image_ref',
+          name: image.fileName,
+          mime: image.mime,
+          size: image.bytes.length,
+          hash: image.hash,
+          callId: call.id,
+        });
+      }
+    }
+    if (refs.length > 0) {
+      message.toolImages = refs.map((ref) => ({
+        name: ref.name,
+        mime: ref.mime,
+        size: ref.size,
+        hash: ref.hash,
+        callId: ref.callId,
+      }));
+    }
+  }
+  return message;
 }
 
 /**

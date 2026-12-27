@@ -7,10 +7,13 @@ import {
   createFakeModel,
   defineTool,
   formatChatExport,
+  getTextContent,
   migrate,
   type AgentService,
   type Database,
   type FakeModel,
+  type RecordedRequest,
+  type WireMessage,
 } from '@kleio/core';
 import type { CommandResult, CoreEvent } from '@kleio/protocol';
 import { z } from 'zod';
@@ -199,10 +202,8 @@ function lastAssistantRowId(db: Database, chatId = 'chat-1'): string {
  * user message — the same shape the fake's own utility routing recognises).
  * `at(-1)` is usually the title call: the title flow fires after every turn.
  */
-function lastTurnRequest(
-  client: FakeModel,
-): { messages: Array<{ role: string; content?: string }> } | undefined {
-  const isUtility = (request: { messages: Array<{ role: string }> }): boolean =>
+function lastTurnRequest(client: FakeModel): RecordedRequest | undefined {
+  const isUtility = (request: RecordedRequest): boolean =>
     request.messages.length === 2 &&
     request.messages[0]?.role === 'system' &&
     request.messages[1]?.role === 'user';
@@ -211,6 +212,11 @@ function lastTurnRequest(
     if (request !== undefined && !isUtility(request)) return request;
   }
   return undefined;
+}
+
+/** The text content of a wire message (string or concatenated text parts). */
+function wireText(message: WireMessage | undefined): string {
+  return message === undefined ? '' : getTextContent(message);
 }
 
 describe('swipe candidates end-to-end (decision 042, stage 3b fix pass)', () => {
@@ -275,8 +281,8 @@ describe('swipe candidates end-to-end (decision 042, stage 3b fix pass)', () => 
     const request = lastTurnRequest(client);
     expect(request).toBeDefined();
     const seen = (request?.messages ?? []).filter((message) => message.role === 'assistant');
-    expect(seen.some((message) => message.content === 'first reply')).toBe(true);
-    expect(seen.some((message) => message.content === 'second reply')).toBe(false);
+    expect(seen.some((message) => wireText(message) === 'first reply')).toBe(true);
+    expect(seen.some((message) => wireText(message) === 'second reply')).toBe(false);
   });
 
   it('regenerate again adds another candidate, still one active', async () => {
@@ -392,8 +398,8 @@ describe('swipe candidates end-to-end (decision 042, stage 3b fix pass)', () => 
     await send(restarted, 'hello again');
     const request = lastTurnRequest(restartedClient);
     const seen = (request?.messages ?? []).filter((message) => message.role === 'assistant');
-    expect(seen.some((message) => message.content === 'second reply')).toBe(true);
-    expect(seen.some((message) => message.content === 'first reply')).toBe(false);
+    expect(seen.some((message) => wireText(message) === 'second reply')).toBe(true);
+    expect(seen.some((message) => wireText(message) === 'first reply')).toBe(false);
   });
 
   it('export contains only the active candidate', async () => {

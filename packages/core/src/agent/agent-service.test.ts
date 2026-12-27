@@ -19,7 +19,7 @@ import {
   systemPromptLayersFor,
 } from './agent-service.js';
 import { createFakeModel, type FakeModelOptions } from './fake-model.js';
-import { ModelError } from '../model/client.js';
+import { getTextContent, ModelError, type WireMessage } from '../model/client.js';
 import { createApprovals } from '../approvals/approvals.js';
 import { NOTE_MARKER_LINE } from '../tools/note-marker.js';
 import { toConnectionConfig, toPersistedConfig } from '../settings/settings-store.js';
@@ -671,8 +671,8 @@ describe('failed turns and retry (item 6)', () => {
    * "global system prompt on the wire" describe block below.
    */
   function conversationOf(client: {
-    requests: Array<{ messages: Array<{ role: string; content: string }> }>;
-  }): Array<{ role: string; content: string }> {
+    requests: Array<{ messages: Array<WireMessage> }>;
+  }): Array<WireMessage> {
     return (client.requests[0]?.messages ?? []).filter((message) => message.role !== 'system');
   }
 
@@ -1868,22 +1868,22 @@ describe('the production tool path (stage 2b carry-over 2 and 3)', () => {
     // The note is a SEPARATE marked user-role message (STAGE-2.md 2a item 7):
     // the marker line leads the content, the note text follows.
     const noteMessage = secondRequest?.messages.find((message) =>
-      message.content.startsWith(NOTE_MARKER_LINE),
+      getTextContent(message).startsWith(NOTE_MARKER_LINE),
     );
     expect(noteMessage?.role).toBe('user');
-    expect(noteMessage?.content).toContain('yes, but differently next time');
+    expect(getTextContent(noteMessage!)).toContain('yes, but differently next time');
     // And it comes AFTER the tool result, not inside it: the result message is
     // the untrusted envelope, and the marker does not appear in any tool output.
     const resultIndex = secondRequest?.messages.findIndex((message) =>
-      message.content.includes('hello from the model'),
+      getTextContent(message).includes('hello from the model'),
     );
     const noteIndex = secondRequest?.messages.findIndex((message) =>
-      message.content.startsWith(NOTE_MARKER_LINE),
+      getTextContent(message).startsWith(NOTE_MARKER_LINE),
     );
     expect(resultIndex).toBeGreaterThanOrEqual(0);
     expect(noteIndex).toBeGreaterThan(resultIndex ?? -1);
     const resultMessage = secondRequest?.messages[resultIndex ?? -1];
-    expect(resultMessage?.content).not.toContain(NOTE_MARKER_LINE);
+    expect(getTextContent(resultMessage!)).not.toContain(NOTE_MARKER_LINE);
   });
 
   it('a deny with a note rides with the refusal — no action, no note message', async () => {
@@ -1906,10 +1906,14 @@ describe('the production tool path (stage 2b carry-over 2 and 3)', () => {
     const secondRequest = client.requests[1];
     // The refusal carries the note; a denial has no action, so there is NO
     // separate marked note message (the note never rides as a user-role marker).
-    const refusal = secondRequest?.messages.find((message) => message.content.includes('denied'));
-    expect(refusal?.content).toContain('never mind');
+    const refusal = secondRequest?.messages.find((message) =>
+      getTextContent(message).includes('denied'),
+    );
+    expect(getTextContent(refusal!)).toContain('never mind');
     expect(
-      secondRequest?.messages.some((message) => message.content.startsWith(NOTE_MARKER_LINE)),
+      secondRequest?.messages.some((message) =>
+        getTextContent(message).startsWith(NOTE_MARKER_LINE),
+      ),
     ).toBe(false);
 
     const finished = events.find((event) => event.type === 'turn-finished');

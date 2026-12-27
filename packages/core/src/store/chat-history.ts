@@ -10,6 +10,7 @@ import {
   type MessagePart,
   parseParts,
   serialiseParts,
+  type ToolImageRefPart,
   type ToolResultPart,
   type ToolResultStatus,
 } from './parts.js';
@@ -373,7 +374,22 @@ function partsFromMessage(
   meta: HistoryAppendMeta | undefined,
 ): MessagePart[] {
   if (message.role === 'tool') {
-    return [toolResultPart(message)];
+    // Stage 3c item 4 (decision 045): a tool message that produced images
+    // stores the refs as `tool_image_ref` parts AFTER the `tool_result`
+    // part — the stored history keeps the structured form, and the request
+    // builder turns each ref into the marked user-role image message.
+    const parts: MessagePart[] = [toolResultPart(message)];
+    for (const ref of message.toolImages ?? []) {
+      parts.push({
+        kind: 'tool_image_ref',
+        name: ref.name,
+        mime: ref.mime,
+        size: ref.size,
+        hash: ref.hash,
+        callId: ref.callId,
+      });
+    }
+    return parts;
   }
   const markerNote = userNote(message);
   if (markerNote !== undefined) {
@@ -560,6 +576,19 @@ function messageFromParts(
       tool_call_id: result.callId,
     };
     if (result.name !== undefined) message.name = result.name;
+    // Stage 3c item 4 (decision 045): the stored `tool_image_ref` parts
+    // rebuild the wire `toolImages` field, so a restart keeps the tool
+    // image references. Absent stays absent — the exact shape today.
+    const images = parts.filter((part): part is ToolImageRefPart => part.kind === 'tool_image_ref');
+    if (images.length > 0) {
+      message.toolImages = images.map((part) => ({
+        name: part.name,
+        mime: part.mime,
+        size: part.size,
+        hash: part.hash,
+        callId: part.callId,
+      }));
+    }
     return message;
   }
 

@@ -81,7 +81,11 @@ import {
   truncateAfterMessageId,
 } from '../store/message-operations.js';
 import { createDbSearchStore, type DbSearchStore } from '../store/db-search.js';
-import { preserveReasoningFor, type ModelProfiles } from '../store/model-profiles.js';
+import {
+  preserveReasoningFor,
+  resolveCapabilities,
+  type ModelProfiles,
+} from '../store/model-profiles.js';
 import { parseParts } from '../store/parts.js';
 import { createPartialWriter } from '../store/partial-writer.js';
 import {
@@ -271,6 +275,17 @@ export interface AgentServiceOptions {
    * raised) — the same fail-closed shape as the fs condition.
    */
   onAttachmentsRemoved?: (chatId: string) => void | Promise<void>;
+  /**
+   * Stage 3c item 4 (decision 045): read one attachment's stored bytes, so
+   * the request builder can expand a stored `attachment_ref` into the OpenAI
+   * `image_url` data-URL part when the model has the vision flag. Returns
+   * `undefined` when the file cannot be read — fail-closed: the attachment
+   * is dropped from the wire and the text still rides, a missing file never
+   * fails the turn. Absent means no attachment is ever sent on the wire
+   * (the in-memory/test path). The core never touches Node fs (decision
+   * 008); the desktop host implements this with the real fs.
+   */
+  readAttachmentBytes?: (chatId: string, fileName: string) => Uint8Array | undefined;
   /**
    * Where file_edit backups go before an edit (STAGE-2.md 2c item 5:
    * `~/.local/share/kleio/backups/`). Production passes `<dataDir>/backups`;
@@ -1464,6 +1479,21 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       // behaviour is wired and proven at the loop level.
       takeGuidance: chat.guidance.takeGuidance,
       ...(partial !== undefined ? { partial } : {}),
+      // Stage 3c item 4 (decision 045): the wire-format options for image
+      // parts. The vision flag is the RESOLVED capability (manual profile
+      // wins over the server's detection; absent means "the user has not
+      // said" — fail-closed, images are NOT sent). The attachment bytes are
+      // read through the injected reader; a chat with no reader sends text
+      // only.
+      wire: {
+        vision:
+          resolveCapabilities(options.modelProfiles, config.model, state.detectedCapabilities)
+            .vision === true,
+        ...(options.readAttachmentBytes !== undefined
+          ? { readAttachmentBytes: options.readAttachmentBytes }
+          : {}),
+        chatId,
+      },
     });
 
     chat.controller = null;

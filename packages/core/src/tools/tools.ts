@@ -62,14 +62,24 @@ export type ToolRunResult = string | Record<string, unknown>;
  * can produce image data (e.g. a file_read on an image path) returns this
  * object instead of a string. The registry detects it, wraps the text output
  * as usual, and attaches the image bytes for the loop to send on the wire.
+ *
+ * `name` is the SANITIZED stored file name under the chat's attachments
+ * folder (the tool saves the bytes through the injected attachment writer —
+ * decision 045: the bytes never ride the message, the reference does), and
+ * `hash` is the sha256 of those bytes, so the stored `tool_image_ref` part
+ * carries the same identity fields as a user `attachment_ref` part.
  */
 export interface ToolImageResult {
   /** Discriminator so the registry can detect image results. */
   readonly __kleioImage: true;
   /** The tool that produced this image (e.g. "file_read"). */
   readonly name: string;
-  /** The MIME type of the image (e.g. "image/png"). */
+  /** The sanitized stored file name under `<data>/attachments/<chat id>/`. */
+  readonly fileName: string;
+  /** The MIME type of the image (e.g. "image/png"), sniffed from content. */
   readonly mime: string;
+  /** sha256 of the stored bytes, hex-encoded. */
+  readonly hash: string;
   /** The raw image bytes. */
   readonly bytes: Uint8Array;
 }

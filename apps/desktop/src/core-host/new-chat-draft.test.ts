@@ -2,8 +2,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { createAgentService, createFakeModel, migrate } from '@kleio/core';
-import type { ChatMessage, Command, CommandResult, CoreEvent } from '@kleio/protocol';
+import { createAgentService, createFakeModel, getTextContent, migrate } from '@kleio/core';
+import type { Command, CommandResult, CoreEvent } from '@kleio/protocol';
 import type { PtyHandle, PtySubscription } from '@kleio/core';
 import { ChatStore } from '@kleio/ui';
 import type { Connection } from '@kleio/ui';
@@ -513,8 +513,8 @@ describe('item 5: "+ New" switches to a visibly empty chat and stores nothing', 
     // not in its request (the histories are per chat).
     const request = h.client.requests.at(-1);
     const userTexts = (request?.messages ?? [])
-      .filter((message: ChatMessage) => message.role === 'user')
-      .map((message: ChatMessage) => message.content);
+      .filter((message) => message.role === 'user')
+      .map((message) => getTextContent(message));
     expect(userTexts).toContain('the first message of the new chat');
     expect(userTexts).not.toContain('a real conversation');
   });
