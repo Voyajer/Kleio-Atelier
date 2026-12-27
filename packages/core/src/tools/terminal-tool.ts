@@ -724,30 +724,35 @@ export function createTerminalTool(options: TerminalToolOptions): ToolDefinition
         case 'send_input': {
           const resolved = await resolveTerminalId(manager, ctx, input, options);
           if (!resolved.ok) return resolved.refusal;
-          const terminalId = resolved.terminalId;
-          const written = manager.write(terminalId, input.text);
+          const written = manager.write(resolved.terminalId, input.text);
           if (!written.ok) return refusalText(written.message);
-          return plainResult(`Input sent to terminal ${terminalId}.`);
+          return plainResult(`Input sent to terminal ${resolved.terminalId}.`);
         }
-        case 'interrupt': {
-          const resolved = await resolveTerminalId(manager, ctx, input, options);
-          if (!resolved.ok) return resolved.refusal;
-          const terminalId = resolved.terminalId;
-          const interrupted = manager.interrupt(terminalId);
-          if (!interrupted.ok) return refusalText(interrupted.message);
-          return plainResult(`Ctrl-C sent to terminal ${terminalId}; the shell stays open.`);
-        }
+        case 'interrupt':
         case 'close': {
           const resolved = await resolveTerminalId(manager, ctx, input, options);
           if (!resolved.ok) return resolved.refusal;
-          const terminalId = resolved.terminalId;
-          const closed = manager.kill(terminalId);
-          if (!closed.ok) return refusalText(closed.message);
-          return plainResult(`Terminal ${terminalId} closed.`);
+          return interruptOrClose(manager, resolved.terminalId, input.action);
         }
         case 'list':
           return listTerminals(manager, ctx);
       }
     },
   });
+}
+
+/**
+ * The `interrupt` and `close` actions share their shape: resolve the target
+ * terminal, act on it, and report honestly. Extracted so `run` stays readable.
+ */
+function interruptOrClose(
+  manager: TerminalManager,
+  terminalId: string,
+  action: 'interrupt' | 'close',
+): ToolRunResult {
+  const outcome = action === 'interrupt' ? manager.interrupt(terminalId) : manager.kill(terminalId);
+  if (!outcome.ok) return refusalText(outcome.message);
+  return action === 'interrupt'
+    ? plainResult(`Ctrl-C sent to terminal ${terminalId}; the shell stays open.`)
+    : plainResult(`Terminal ${terminalId} closed.`);
 }

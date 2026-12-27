@@ -108,6 +108,56 @@ function wirePayloads(frames: string[]): string[] {
   return frames.map((one) => one.replace(/^data:\s*/, ''));
 }
 
+/** One streamed tool-call delta, as the wire chunk carries it. */
+interface StreamedToolCallDelta {
+  id?: string;
+  function?: { arguments?: string };
+}
+
+/**
+ * Fold one streamed tool-call delta into the reassembly state: a delta that
+ * carries a new call id starts a new entry (recorded in `order` if unseen),
+ * and a delta that carries argument text appends to the current entry.
+ */
+function foldToolCallDelta(
+  delta: StreamedToolCallDelta,
+  state: { order: string[]; byId: Map<string, string>; currentId: string | undefined },
+): void {
+  const { id, function: fn } = delta;
+  if (typeof id === 'string' && id.length > 0) {
+    state.currentId = id;
+    if (!state.byId.has(id)) state.order.push(id);
+  }
+  if (state.currentId !== undefined && typeof fn?.arguments === 'string') {
+    state.byId.set(state.currentId, (state.byId.get(state.currentId) ?? '') + fn.arguments);
+  }
+}
+
+/**
+ * Reassemble the streamed tool-call arguments: they travel as 4-character
+ * fragments (decision 010), so no literal substring of the arguments ever
+ * appears contiguously in one payload. Concatenate the `function.arguments`
+ * deltas per call id, preserving first-seen order.
+ */
+function reassembleToolCallArgs(payloads: string[]): {
+  order: string[];
+  byId: Map<string, string>;
+} {
+  const state = { order: [] as string[], byId: new Map<string, string>(), currentId: undefined };
+  for (const payload of payloads) {
+    if (!payload.startsWith('{')) continue;
+    const chunk = JSON.parse(payload) as {
+      choices?: Array<{ delta?: { tool_calls?: StreamedToolCallDelta[] } }>;
+    };
+    for (const choice of chunk.choices ?? []) {
+      for (const call of choice.delta?.tool_calls ?? []) {
+        foldToolCallDelta(call, state);
+      }
+    }
+  }
+  return { order: state.order, byId: state.byId };
+}
+
 describe('the tool-call frames (decision 010 wire shape)', () => {
   it('splits the arguments into partial fragments across chunks', () => {
     const payload = JSON.stringify({ text: 'hello from the fake model' });
@@ -938,37 +988,12 @@ describe('the stage 2c scenarios (terminal + file tools)', () => {
   }
 
   /**
-   * Reassemble the streamed tool-call arguments: they travel as 4-character
-   * fragments (decision 010), so no literal substring of the arguments ever
-   * appears contiguously in one payload. Concatenate the `function.arguments`
-   * deltas per call id and return every call's arguments as one string (a
-   * single tool call per stream, so one entry in practice).
+   * Reassemble the streamed tool-call arguments and return every call's
+   * arguments as one string (a single tool call per stream, so one entry in
+   * practice).
    */
   function streamedArgs(payloads: string[]): string[] {
-    const order: string[] = [];
-    const byId = new Map<string, string>();
-    let currentId: string | undefined;
-    for (const payload of payloads) {
-      if (!payload.startsWith('{')) continue;
-      const chunk = JSON.parse(payload) as {
-        choices?: Array<{
-          delta?: {
-            tool_calls?: Array<{ id?: string; function?: { arguments?: string } }>;
-          };
-        }>;
-      };
-      for (const choice of chunk.choices ?? []) {
-        for (const call of choice.delta?.tool_calls ?? []) {
-          if (typeof call.id === 'string' && call.id.length > 0) {
-            currentId = call.id;
-            if (!byId.has(call.id)) order.push(call.id);
-          }
-          if (currentId !== undefined && typeof call.function?.arguments === 'string') {
-            byId.set(currentId, (byId.get(currentId) ?? '') + call.function.arguments);
-          }
-        }
-      }
-    }
+    const { order, byId } = reassembleToolCallArgs(payloads);
     return order.map((id) => byId.get(id) ?? '');
   }
 
@@ -1563,33 +1588,9 @@ describe('the stage 2d scenarios (rules)', () => {
       ],
     };
   }
-
   /** The reassembled streamed arguments of the first call in a stream. */
   function firstStreamedArgs(payloads: string[]): string {
-    const order: string[] = [];
-    const byId = new Map<string, string>();
-    let currentId: string | undefined;
-    for (const payload of payloads) {
-      if (!payload.startsWith('{')) continue;
-      const chunk = JSON.parse(payload) as {
-        choices?: Array<{
-          delta?: {
-            tool_calls?: Array<{ id?: string; function?: { arguments?: string } }>;
-          };
-        }>;
-      };
-      for (const choice of chunk.choices ?? []) {
-        for (const call of choice.delta?.tool_calls ?? []) {
-          if (typeof call.id === 'string' && call.id.length > 0) {
-            currentId = call.id;
-            if (!byId.has(call.id)) order.push(call.id);
-          }
-          if (currentId !== undefined && typeof call.function?.arguments === 'string') {
-            byId.set(currentId, (byId.get(currentId) ?? '') + call.function.arguments);
-          }
-        }
-      }
-    }
+    const { order, byId } = reassembleToolCallArgs(payloads);
     return byId.get(order[0] ?? '') ?? '';
   }
 

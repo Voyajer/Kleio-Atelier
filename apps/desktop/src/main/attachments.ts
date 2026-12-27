@@ -131,6 +131,91 @@ function matches(bytes: Uint8Array, offset: number, signature: readonly number[]
   return signature.every((value, index) => byteAt(bytes, offset + index) === value);
 }
 
+/** Dimensions when both are present and positive — else the image alone. */
+function withDimensions(
+  mime: AttachmentMime,
+  width: number | undefined,
+  height: number | undefined,
+): SniffedImage {
+  return width !== undefined && height !== undefined && width > 0 && height > 0
+    ? { mime, width, height }
+    : { mime };
+}
+
+/** PNG: signature `\x89PNG\r\n\x1a\n` then IHDR — width/height big-endian at offsets 16/20. */
+function sniffPng(bytes: Uint8Array): SniffedImage | undefined {
+  if (!matches(bytes, 0, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) return undefined;
+  return withDimensions('image/png', be32(bytes, 16), be32(bytes, 20));
+}
+
+/** JPEG: start-of-image marker `\xFF\xD8\xFF`; dimensions stay absent without walking the marker chain. */
+function sniffJpeg(bytes: Uint8Array): SniffedImage | undefined {
+  if (!matches(bytes, 0, [0xff, 0xd8, 0xff])) return undefined;
+  return { mime: 'image/jpeg' };
+}
+
+/**
+ * WebP `VP8 ` (lossy): the frame header at offset 26 carries width/height
+ * (14-bit, little endian) at offsets 26/28.
+ */
+function webpVp8(bytes: Uint8Array): SniffedImage {
+  const width = le16(bytes, 26);
+  const height = le16(bytes, 28);
+  return width !== undefined && height !== undefined && width > 0 && height > 0
+    ? { mime: 'image/webp', width: width & 0x3fff, height: height & 0x3fff }
+    : { mime: 'image/webp' };
+}
+
+/**
+ * WebP `VP8L` (lossless): dimensions are packed in 14-bit fields (value + 1)
+ * starting at offset 21, little endian 32-bit.
+ */
+function webpVp8l(bytes: Uint8Array): SniffedImage {
+  const bits = be32(bytes, 21);
+  if (bits === undefined) return { mime: 'image/webp' };
+  const packed = bits + 1;
+  const width = packed & 0x3fff;
+  const height = (packed >>> 14) & 0x3fff;
+  return width > 0 && height > 0 ? { mime: 'image/webp', width, height } : { mime: 'image/webp' };
+}
+
+/** WebP `VP8X` (extended): canvas size at offsets 24/27 (24-bit little endian, +1). */
+function webpVp8x(bytes: Uint8Array): SniffedImage {
+  const width = le24(bytes, 24);
+  const height = le24(bytes, 27);
+  return width !== undefined && height !== undefined
+    ? { mime: 'image/webp', width: width + 1, height: height + 1 }
+    : { mime: 'image/webp' };
+}
+
+/** WebP: `RIFF` .... `WEBP`, then a four-character variant. */
+function sniffWebp(bytes: Uint8Array): SniffedImage | undefined {
+  if (
+    !matches(bytes, 0, [0x52, 0x49, 0x46, 0x46]) ||
+    !matches(bytes, 8, [0x57, 0x45, 0x42, 0x50])
+  ) {
+    return undefined;
+  }
+  const variant = String.fromCharCode(
+    bytes[12] ?? 0,
+    bytes[13] ?? 0,
+    bytes[14] ?? 0,
+    bytes[15] ?? 0,
+  );
+  if (variant === 'VP8 ') return webpVp8(bytes);
+  if (variant === 'VP8L') return webpVp8l(bytes);
+  if (variant === 'VP8X') return webpVp8x(bytes);
+  return undefined;
+}
+
+/** GIF: `GIF87a` or `GIF89a`, then the logical screen descriptor at offset 6 — width/height little endian. */
+function sniffGif(bytes: Uint8Array): SniffedImage | undefined {
+  const isGif87a = matches(bytes, 0, [0x47, 0x49, 0x46, 0x38, 0x37, 0x61]);
+  const isGif89a = matches(bytes, 0, [0x47, 0x49, 0x46, 0x38, 0x39, 0x61]);
+  if (!isGif87a && !isGif89a) return undefined;
+  return withDimensions('image/gif', le16(bytes, 6), le16(bytes, 8));
+}
+
 /**
  * Sniff an image type from the bytes (stage 3c item 2: "identify the type by
  * content, not extension"). Returns undefined for anything that is not one
@@ -147,73 +232,7 @@ function matches(bytes: Uint8Array, offset: number, signature: readonly number[]
  * GIF:  `GIF87a`/`GIF89a`, then the logical screen descriptor (little endian).
  */
 export function sniffImage(bytes: Uint8Array): SniffedImage | undefined {
-  // PNG: signature `\x89PNG\r\n\x1a\n` then IHDR — width/height big-endian
-  // at offsets 16/20.
-  if (matches(bytes, 0, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) {
-    const width = be32(bytes, 16);
-    const height = be32(bytes, 20);
-    return width !== undefined && height !== undefined && width > 0 && height > 0
-      ? { mime: 'image/png', width, height }
-      : { mime: 'image/png' };
-  }
-  // JPEG: start-of-image marker `\xFF\xD8\xFF`.
-  if (matches(bytes, 0, [0xff, 0xd8, 0xff])) {
-    return { mime: 'image/jpeg' };
-  }
-  // WebP: `RIFF` .... `WEBP`, then a four-character variant.
-  if (matches(bytes, 0, [0x52, 0x49, 0x46, 0x46]) && matches(bytes, 8, [0x57, 0x45, 0x42, 0x50])) {
-    const variant = String.fromCharCode(
-      bytes[12] ?? 0,
-      bytes[13] ?? 0,
-      bytes[14] ?? 0,
-      bytes[15] ?? 0,
-    );
-    if (variant === 'VP8 ') {
-      // Lossy: frame header at offset 26 carries width/height (14-bit,
-      // little endian) at offsets 26/28.
-      const width = le16(bytes, 26);
-      const height = le16(bytes, 28);
-      return width !== undefined && height !== undefined && width > 0 && height > 0
-        ? { mime: 'image/webp', width: width & 0x3fff, height: height & 0x3fff }
-        : { mime: 'image/webp' };
-    }
-    if (variant === 'VP8L') {
-      // Lossless: dimensions are packed in 14-bit fields (value + 1) starting
-      // at offset 21, little endian 32-bit.
-      const bits = be32(bytes, 21);
-      if (bits !== undefined) {
-        const packed = bits + 1;
-        const width = packed & 0x3fff;
-        const height = (packed >>> 14) & 0x3fff;
-        return width > 0 && height > 0
-          ? { mime: 'image/webp', width, height }
-          : { mime: 'image/webp' };
-      }
-      return { mime: 'image/webp' };
-    }
-    if (variant === 'VP8X') {
-      // Extended: canvas size at offsets 24/27 (24-bit little endian, +1).
-      const width = le24(bytes, 24);
-      const height = le24(bytes, 27);
-      return width !== undefined && height !== undefined
-        ? { mime: 'image/webp', width: width + 1, height: height + 1 }
-        : { mime: 'image/webp' };
-    }
-    return undefined;
-  }
-  // GIF: `GIF87a` or `GIF89a`, then the logical screen descriptor at offset 6
-  // — width/height little endian.
-  if (
-    matches(bytes, 0, [0x47, 0x49, 0x46, 0x38, 0x37, 0x61]) ||
-    matches(bytes, 0, [0x47, 0x49, 0x46, 0x38, 0x39, 0x61])
-  ) {
-    const width = le16(bytes, 6);
-    const height = le16(bytes, 8);
-    return width !== undefined && height !== undefined && width > 0 && height > 0
-      ? { mime: 'image/gif', width, height }
-      : { mime: 'image/gif' };
-  }
-  return undefined;
+  return sniffPng(bytes) ?? sniffJpeg(bytes) ?? sniffWebp(bytes) ?? sniffGif(bytes);
 }
 
 /**

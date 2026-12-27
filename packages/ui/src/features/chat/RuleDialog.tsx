@@ -152,7 +152,7 @@ export function RuleDialog({ segments, onSave, onCancel }: RuleDialogProps): Rea
 
           return (
             <div
-              key={index}
+              key={segment.text}
               className={`rule-dialog-segment${isSelected ? ' rule-dialog-segment-selected' : ''}`}
               data-testid={`rule-dialog-segment-${index}`}
             >
@@ -183,7 +183,7 @@ export function RuleDialog({ segments, onSave, onCancel }: RuleDialogProps): Rea
                 <div className="rule-dialog-word-chips" data-testid={`rule-dialog-chips-${index}`}>
                   {segment.words.map((word, wordIndex) => (
                     <button
-                      key={wordIndex}
+                      key={word}
                       type="button"
                       className={`rule-dialog-chip${wordIndex < prefixLength ? ' rule-dialog-chip-selected' : ''}`}
                       onClick={() => handleWordChipClick(index, wordIndex + 1)}

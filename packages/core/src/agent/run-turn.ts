@@ -829,20 +829,9 @@ async function runToolPhase(
     // Stage 2e item 3: the repeated-invalid-arguments brake. The count lives
     // ACROSS STEPS (the `brake` is owned by runTurn); the THIRD consecutive
     // invalid-arguments result for one tool ends the turn as a normal
-    // stop-with-notice — never an error event, never a bad-request code. The
-    // current call's own invalid-arguments result is already recorded above;
-    // every call AFTER it in this step's assistant message gets the brake's
-    // "not run" result, and the whole phase is recorded so no tool_call id is
-    // orphaned in the history.
+    // stop-with-notice — never an error event, never a bad-request code.
     if (brake.record(call.name, result.status)) {
-      messages.push(buildToolResultMessage(callSpec, result));
-      for (let skipped = index + 1; skipped < output.toolCalls.length; skipped += 1) {
-        const skippedCall = output.toolCalls[skipped];
-        if (skippedCall === undefined) continue;
-        messages.push(buildSkippedToolMessage(skipped, skippedCall, step, BRAKE_SKIPPED_TEXT));
-      }
-      recordPhaseMessages(history, messages, phaseMeta('complete'));
-      return { messages, result: 'invalid-arguments-brake', ran: true };
+      return finishBrakePhase(messages, output, callSpec, result, step, index, history, phaseMeta);
     }
 
     // (b) The tool's own text, marked as untrusted data, goes back as a
@@ -896,6 +885,33 @@ async function runToolPhase(
 }
 
 /**
+ * Stage 2e item 3: the brake's end-of-turn path. The current call's own
+ * invalid-arguments result is already recorded; every call AFTER it gets the
+ * brake's "not run" result, the whole phase is recorded so no tool_call id is
+ * orphaned in the history, and the turn ends as a normal stop-with-notice.
+ * Extracted from `runToolPhase` for cognitive complexity.
+ */
+function finishBrakePhase(
+  messages: ChatMessage[],
+  output: TurnOutput,
+  callSpec: ToolCall,
+  result: ToolCallResult,
+  step: number,
+  index: number,
+  history: History,
+  phaseMeta: (status: 'complete' | 'incomplete') => HistoryAppendMeta,
+): { messages: ChatMessage[]; result: TurnResult; ran: boolean } {
+  messages.push(buildToolResultMessage(callSpec, result));
+  for (let skipped = index + 1; skipped < output.toolCalls.length; skipped += 1) {
+    const skippedCall = output.toolCalls[skipped];
+    if (skippedCall === undefined) continue;
+    messages.push(buildSkippedToolMessage(skipped, skippedCall, step, BRAKE_SKIPPED_TEXT));
+  }
+  recordPhaseMessages(history, messages, phaseMeta('complete'));
+  return { messages, result: 'invalid-arguments-brake', ran: true };
+}
+
+/**
  * Append a "not run" result message for every call from `fromIndex` on — the
  * calls the loop never reached because the user stopped. The text is the
  * registry's own stop text and the message carries the call's id and name,
@@ -915,6 +931,29 @@ function recordSkippedToolCalls(
     if (call === undefined) continue;
     messages.push(buildSkippedToolMessage(index, call, step));
   }
+}
+
+/**
+ * Drain the queued guidance into the request and the history (STAGE-2.md
+ * item 2; stage 3a item 2: the append carries the turn id and the step it was
+ * drained at). Returns the request messages with the guidance appended.
+ * Extracted from `runTurn` for cognitive complexity.
+ */
+function appendGuidance(
+  history: History,
+  options: RunTurnOptions,
+  guidance: ChatMessage[],
+  messages: ChatMessage[],
+  step: number,
+): ChatMessage[] {
+  const guidanceMeta: HistoryAppendMeta = {
+    ...(options.turnId !== undefined ? { turnId: options.turnId } : {}),
+    step,
+  };
+  for (const message of guidance) {
+    history.append(message, guidanceMeta);
+  }
+  return [...messages, ...guidance];
 }
 
 /**
@@ -1000,14 +1039,7 @@ export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
     // drained at, so the DB history stamps the row like every other message.
     const guidance = options.takeGuidance?.() ?? [];
     if (guidance.length > 0) {
-      messages = [...messages, ...guidance];
-      const guidanceMeta: HistoryAppendMeta = {
-        ...(options.turnId !== undefined ? { turnId: options.turnId } : {}),
-        step,
-      };
-      for (const message of guidance) {
-        history.append(message, guidanceMeta);
-      }
+      messages = appendGuidance(history, options, guidance, messages, step);
     }
 
     output.text = '';

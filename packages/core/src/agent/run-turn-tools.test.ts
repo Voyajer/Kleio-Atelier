@@ -2431,6 +2431,32 @@ describe('the rule note lands in history (stage 2d item 2)', () => {
   });
 });
 
+/** Helper to collect tool call IDs from assistant messages */
+function collectToolCallIds(messages: Array<{ tool_calls?: Array<{ id: string }> }>): Set<string> {
+  const ids = new Set<string>();
+  for (const msg of messages) {
+    if (msg.tool_calls) {
+      for (const call of msg.tool_calls) {
+        ids.add(call.id);
+      }
+    }
+  }
+  return ids;
+}
+
+/** Helper to collect tool result IDs from tool messages */
+function collectToolResultIds(
+  messages: Array<{ role: string; tool_call_id?: string }>,
+): Set<string> {
+  const ids = new Set<string>();
+  for (const msg of messages) {
+    if (msg.role === 'tool' && msg.tool_call_id) {
+      ids.add(msg.tool_call_id);
+    }
+  }
+  return ids;
+}
+
 /**
  * Stage 2h fix pass item 3: one assistant message per model step. This is the
  * comprehensive test proving that a multi-step turn produces exactly one
@@ -2525,22 +2551,9 @@ describe('one assistant message per step (stage 2h fix pass item 3)', () => {
     expect(assistantMessages[7]?.content).toBe('Final answer after all tools.');
     expect(assistantMessages[7]?.tool_calls).toBeUndefined();
 
-    // Verify all tool calls are paired with tool results
-    const toolCallIds = new Set<string>();
-    for (const msg of assistantMessages) {
-      if (msg.tool_calls) {
-        for (const call of msg.tool_calls) {
-          toolCallIds.add(call.id);
-        }
-      }
-    }
-
-    const toolResultIds = new Set<string>();
-    for (const msg of snapshot) {
-      if (msg.role === 'tool' && msg.tool_call_id) {
-        toolResultIds.add(msg.tool_call_id);
-      }
-    }
+    // Verify all tool calls are paired with tool results using helpers
+    const toolCallIds = collectToolCallIds(assistantMessages);
+    const toolResultIds = collectToolResultIds(snapshot);
 
     // Every tool call should have a matching result
     for (const callId of toolCallIds) {

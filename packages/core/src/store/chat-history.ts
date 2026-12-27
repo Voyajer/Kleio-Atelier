@@ -562,96 +562,107 @@ function noteFrom(text: string): { note?: string } {
  * Returns `undefined` only when the row's role cannot produce a message
  * (an unknown role — never written by this module).
  */
+/**
+ * The `tool` row rebuild (decision 045): the `tool_result` part carries the
+ * output verbatim; the stored `tool_image_ref` parts rebuild the wire
+ * `toolImages` field. Undefined when the row has no result part.
+ */
+function toolMessageFromParts(parts: MessagePart[]): ChatMessage | undefined {
+  const result = parts.find((part): part is ToolResultPart => part.kind === 'tool_result');
+  if (result === undefined) return undefined;
+  const message: ChatMessage = {
+    role: 'tool',
+    content: result.output,
+    tool_call_id: result.callId,
+  };
+  if (result.name !== undefined) message.name = result.name;
+  const images = parts.filter((part): part is ToolImageRefPart => part.kind === 'tool_image_ref');
+  if (images.length > 0) {
+    message.toolImages = images.map((part) => ({
+      name: part.name,
+      mime: part.mime,
+      size: part.size,
+      hash: part.hash,
+      callId: part.callId,
+    }));
+  }
+  return message;
+}
+
+/**
+ * The `user` row rebuild: an `approval_note` part becomes the marked
+ * user-role message (through `noteMessageBody` so the marker stays the FIRST
+ * line); otherwise the stored `attachment_ref` parts rebuild the wire
+ * `attachments` field (stage 3c item 2).
+ */
+function userMessageFromParts(parts: MessagePart[]): ChatMessage {
+  const note = parts.find((part): part is ApprovalNotePart => part.kind === 'approval_note');
+  if (note !== undefined) {
+    return { role: 'user', content: noteMessageBody(note.text) };
+  }
+  const text = parts.find((part) => part.kind === 'text');
+  const message: ChatMessage = { role: 'user', content: text !== undefined ? text.text : '' };
+  const refs = parts.filter((part): part is AttachmentRefPart => part.kind === 'attachment_ref');
+  if (refs.length > 0) {
+    message.attachments = refs.map((part) => ({
+      name: part.name,
+      mime: part.mime,
+      size: part.size,
+      hash: part.hash,
+      ...(part.width !== undefined ? { width: part.width } : {}),
+      ...(part.height !== undefined ? { height: part.height } : {}),
+    }));
+  }
+  return message;
+}
+
+/**
+ * The `assistant` row rebuild: text, the `tool_calls` array in order, and the
+ * `reasoning` field ONLY when the per-model preserve setting is on (default
+ * off: absent, the shape today).
+ */
+function assistantMessageFromParts(parts: MessagePart[], keepReasoning: boolean): ChatMessage {
+  const text = parts.find((part) => part.kind === 'text');
+  const reasoning = parts.find((part) => part.kind === 'reasoning');
+  const calls = parts.filter((part) => part.kind === 'tool_call');
+  const message: ChatMessage = {
+    role: 'assistant',
+    content: text !== undefined ? text.text : '',
+  };
+  if (calls.length > 0) {
+    message.tool_calls = calls.map((part) => {
+      if (part.kind !== 'tool_call') {
+        throw new Error('unreachable: narrowed above');
+      }
+      return {
+        id: part.callId,
+        type: 'function' as const,
+        function: { name: part.name, arguments: part.arguments },
+      };
+    });
+  }
+  if (keepReasoning && reasoning !== undefined && reasoning.kind === 'reasoning') {
+    message.reasoning = reasoning.text;
+  }
+  return message;
+}
+
 function messageFromParts(
   role: string,
   parts: MessagePart[],
   keepReasoning: boolean,
 ): ChatMessage | undefined {
-  if (role === 'tool') {
-    const result = parts.find((part): part is ToolResultPart => part.kind === 'tool_result');
-    if (result === undefined) return undefined;
-    const message: ChatMessage = {
-      role: 'tool',
-      content: result.output,
-      tool_call_id: result.callId,
-    };
-    if (result.name !== undefined) message.name = result.name;
-    // Stage 3c item 4 (decision 045): the stored `tool_image_ref` parts
-    // rebuild the wire `toolImages` field, so a restart keeps the tool
-    // image references. Absent stays absent — the exact shape today.
-    const images = parts.filter((part): part is ToolImageRefPart => part.kind === 'tool_image_ref');
-    if (images.length > 0) {
-      message.toolImages = images.map((part) => ({
-        name: part.name,
-        mime: part.mime,
-        size: part.size,
-        hash: part.hash,
-        callId: part.callId,
-      }));
-    }
-    return message;
-  }
-
-  if (role === 'user') {
-    const note = parts.find((part): part is ApprovalNotePart => part.kind === 'approval_note');
-    if (note !== undefined) {
-      return { role: 'user', content: noteMessageBody(note.text) };
-    }
-    const text = parts.find((part) => part.kind === 'text');
-    const message: ChatMessage = { role: 'user', content: text !== undefined ? text.text : '' };
-    // Stage 3c item 2: the stored `attachment_ref` parts rebuild the wire
-    // `attachments` field, so the UI can render the thumbnail again after a
-    // restart. Absent stays absent — the exact shape today.
-    const refs = parts.filter((part): part is AttachmentRefPart => part.kind === 'attachment_ref');
-    if (refs.length > 0) {
-      message.attachments = refs.map((part) => ({
-        name: part.name,
-        mime: part.mime,
-        size: part.size,
-        hash: part.hash,
-        ...(part.width !== undefined ? { width: part.width } : {}),
-        ...(part.height !== undefined ? { height: part.height } : {}),
-      }));
-    }
-    return message;
-  }
-
-  if (role === 'assistant') {
-    const text = parts.find((part) => part.kind === 'text');
-    const reasoning = parts.find((part) => part.kind === 'reasoning');
-    const calls = parts.filter((part) => part.kind === 'tool_call');
-    const message: ChatMessage = {
-      role: 'assistant',
-      content: text !== undefined ? text.text : '',
-    };
-    if (calls.length > 0) {
-      message.tool_calls = calls.map((part) => {
-        if (part.kind !== 'tool_call') {
-          throw new Error('unreachable: narrowed above');
-        }
-        return {
-          id: part.callId,
-          type: 'function' as const,
-          function: { name: part.name, arguments: part.arguments },
-        };
-      });
-    }
-    if (keepReasoning && reasoning !== undefined && reasoning.kind === 'reasoning') {
-      message.reasoning = reasoning.text;
-    }
-    return message;
-  }
-
+  if (role === 'tool') return toolMessageFromParts(parts);
+  if (role === 'user') return userMessageFromParts(parts);
+  if (role === 'assistant') return assistantMessageFromParts(parts, keepReasoning);
   if (role === 'system') {
     const text = parts.find((part) => part.kind === 'text');
     return { role: 'system', content: text !== undefined ? text.text : '' };
   }
-
   if (role === 'local_note') {
     const text = parts.find((part) => part.kind === 'text');
     return { role: 'local_note', content: text !== undefined ? text.text : '' };
   }
-
   return undefined;
 }
 

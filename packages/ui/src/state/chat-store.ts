@@ -1230,6 +1230,77 @@ export class ChatStore {
   }
 
   /**
+   * One `local_note` row of a stored history (stage 3b fix item 5, decision
+   * 034): a slash-command reply like `/help` becomes a UiMessage with role
+   * `local_note`, matching how the live path handles it in `finishMessage`
+   * (the message-completed handler appends it to the messages list).
+   * Extracted from `hydrateFromHistory` for complexity.
+   */
+  private hydrateLocalNote(
+    message: ChatMessage,
+    messages: UiMessage[],
+    transcript: TranscriptEntry[],
+  ): void {
+    const message_: UiMessage = {
+      id: this.newId('local-note'),
+      ...(message.rowId !== undefined ? { rowId: message.rowId } : {}),
+      role: 'local_note',
+      content: message.content,
+      reasoning: '',
+      streaming: false,
+    };
+    messages.push(message_);
+    transcript.push({ kind: 'message', message: message_ });
+  }
+
+  /**
+   * One `user` row of a stored history: an approval note becomes a note
+   * entry, a real user message becomes a bubble carrying the stored row id
+   * (decision 043), the incomplete mark (decision 032) and any attachments
+   * (stage 3c item 2). Extracted from `hydrateFromHistory` for complexity.
+   */
+  private hydrateUser(
+    message: ChatMessage,
+    index: number,
+    incomplete: Set<number>,
+    messages: UiMessage[],
+    transcript: TranscriptEntry[],
+  ): void {
+    if (message.content.startsWith(NOTE_MARKER_LINE)) {
+      // An approval note: a note entry in the transcript, never a user
+      // bubble. The note text is what follows the marker line.
+      const markerEnd = message.content.indexOf('\n');
+      const note = markerEnd === -1 ? '' : message.content.slice(markerEnd + 1);
+      transcript.push({
+        kind: 'note',
+        note,
+        id: this.newId('note'),
+      });
+      return;
+    }
+    const message_: UiMessage = {
+      id: this.newId('user'),
+      // Decision 043: the stored row id, so the bubble the view renders can
+      // be addressed for edit/delete. Absent on a message the core sent
+      // without one (an older core) — such a bubble offers no operation.
+      ...(message.rowId !== undefined ? { rowId: message.rowId } : {}),
+      role: 'user',
+      content: message.content,
+      reasoning: '',
+      streaming: false,
+      ...(incomplete.has(index) ? { incomplete: true } : {}),
+      // Stage 3c item 2: a stored user message that carried attachments
+      // restores them — the references are on the wire message, so the
+      // thumbnail renders again after a restart.
+      ...(message.attachments !== undefined && message.attachments.length > 0
+        ? { attachments: message.attachments }
+        : {}),
+    };
+    messages.push(message_);
+    transcript.push({ kind: 'message', message: message_ });
+  }
+
+  /**
    * Stage 3a item 2: hydrate the transcript from the STORED history
    * (the `get-state` result). This replaces the stage-2e anchoring for the
    * RESTORED path: the stored order IS the conversation order (seq), so
@@ -1259,55 +1330,12 @@ export class ChatStore {
     const incomplete = new Set(incompleteIndices);
 
     history.forEach((message, index) => {
-      // Stage 3b fix item 5 (decision 034): a stored `local_note` (a slash-command reply like `/help`)
-      // becomes a UiMessage with role `local_note`, matching how the live path handles it in
-      // `finishMessage` (the message-completed handler appends it to the messages list).
       if (message.role === 'local_note') {
-        const message_: UiMessage = {
-          id: this.newId('local-note'),
-          ...(message.rowId !== undefined ? { rowId: message.rowId } : {}),
-          role: 'local_note',
-          content: message.content,
-          reasoning: '',
-          streaming: false,
-        };
-        messages.push(message_);
-        transcript.push({ kind: 'message', message: message_ });
+        this.hydrateLocalNote(message, messages, transcript);
         return;
       }
       if (message.role === 'user') {
-        if (message.content.startsWith(NOTE_MARKER_LINE)) {
-          // An approval note: a note entry in the transcript, never a user
-          // bubble. The note text is what follows the marker line.
-          const markerEnd = message.content.indexOf('\n');
-          const note = markerEnd === -1 ? '' : message.content.slice(markerEnd + 1);
-          transcript.push({
-            kind: 'note',
-            note,
-            id: this.newId('note'),
-          });
-          return;
-        }
-        const message_: UiMessage = {
-          id: this.newId('user'),
-          // Decision 043: the stored row id, so the bubble the view renders can
-          // be addressed for edit/delete. Absent on a message the core sent
-          // without one (an older core) — such a bubble offers no operation.
-          ...(message.rowId !== undefined ? { rowId: message.rowId } : {}),
-          role: 'user',
-          content: message.content,
-          reasoning: '',
-          streaming: false,
-          ...(incomplete.has(index) ? { incomplete: true } : {}),
-          // Stage 3c item 2: a stored user message that carried attachments
-          // restores them — the references are on the wire message, so the
-          // thumbnail renders again after a restart.
-          ...(message.attachments !== undefined && message.attachments.length > 0
-            ? { attachments: message.attachments }
-            : {}),
-        };
-        messages.push(message_);
-        transcript.push({ kind: 'message', message: message_ });
+        this.hydrateUser(message, index, incomplete, messages, transcript);
         return;
       }
       if (message.role === 'assistant') {

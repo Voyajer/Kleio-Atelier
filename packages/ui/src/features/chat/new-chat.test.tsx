@@ -21,15 +21,11 @@ function setup(options: Parameters<typeof createFakeConnection>[0] = {}) {
  * Render a ChatView wired to a store, re-rendering on every state change.
  * Mirrors the pattern in chat-view.test.tsx.
  */
-function renderChat(
-  store: ChatStore,
-  props: { draftChatId?: string; focusComposerNonce?: number } = {},
-) {
+function renderChat(store: ChatStore, props: { draftChatId?: string } = {}) {
   const view = render(
     <ChatView
       state={store.getState()}
       draftChatId={props.draftChatId}
-      focusComposerNonce={props.focusComposerNonce}
       onSend={() => undefined}
       onRetry={() => undefined}
       onStop={() => undefined}
@@ -46,7 +42,6 @@ function renderChat(
       <ChatView
         state={state}
         draftChatId={props.draftChatId}
-        focusComposerNonce={props.focusComposerNonce}
         onSend={() => undefined}
         onRetry={() => undefined}
         onStop={() => undefined}
@@ -69,34 +64,47 @@ describe('item 5 clauses 2 + 3: composer focus and highlighted draft row', () =>
     const { store } = setup();
     // Start in a draft state: the store has a draftChatId set.
     store.setDraftChat(DRAFT_ID);
-    renderChat(store, { draftChatId: DRAFT_ID, focusComposerNonce: 1 });
+    renderChat(store, { draftChatId: DRAFT_ID });
 
     // The composer textarea must be the focused element.
     const composer = screen.getByTestId('composer');
     expect(document.activeElement).toBe(composer);
   });
 
-  it('CLAUSE 2: the focus nonce re-focuses the composer on every "+ New"', () => {
+  it('CLAUSE 2: switching back to the draft re-focuses the composer', () => {
     const { store } = setup();
     store.setDraftChat(DRAFT_ID);
     const { view, unsubscribe } = renderChat(store, {
       draftChatId: DRAFT_ID,
-      focusComposerNonce: 1,
     });
 
     const composer = screen.getByTestId('composer');
     expect(document.activeElement).toBe(composer);
 
-    // Simulate the user clicking away (blur), then "+ New" again (nonce bump).
+    // Simulate the user clicking away (blur), then switching to another chat
+    // and back — the layout effect on `draftChatId` must re-focus.
     (composer as HTMLTextAreaElement).blur();
     expect(document.activeElement).not.toBe(composer);
 
-    // Bump the nonce and re-render — the effect must re-focus.
+    view.rerender(
+      <ChatView
+        state={store.getState()}
+        draftChatId={undefined}
+        onSend={() => undefined}
+        onRetry={() => undefined}
+        onStop={() => undefined}
+        onOpenSettings={() => undefined}
+        onOpenTerminal={() => undefined}
+        onAnswerApproval={() => undefined}
+        onUpdateApprovalNote={() => undefined}
+        onPauseApprovalTimer={() => undefined}
+        onResumeApprovalTimer={() => undefined}
+      />,
+    );
     view.rerender(
       <ChatView
         state={store.getState()}
         draftChatId={DRAFT_ID}
-        focusComposerNonce={2}
         onSend={() => undefined}
         onRetry={() => undefined}
         onStop={() => undefined}

@@ -981,43 +981,8 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       const clientCfg: ConnectionConfig =
         utility !== undefined ? { provider: utility.provider, model: utility.model } : config;
       const model = utility?.model ?? config.model;
-      // A fresh controller per title call: the flow's own short timeout lives
-      // in `requestTitle`; this signal only lets an in-flight call be abandoned
-      // when the flow decides to stop (it never does today, but the seam is
-      // honest — the call is never tied to the chat's turn controller, which is
-      // already null by the time the flow runs).
-      const answer = await requestTitle(
-        clientFor(clientCfg),
-        {
-          system: titleSystemPrompt(),
-          userText: titleUserText(firstUser),
-          model,
-        },
-        new AbortController().signal,
-      );
 
-      chat.titleState = foldTitleAnswer(chat.titleState, answer);
-      if (answer.ok) {
-        // A real title: write it as an AUTO title (typed titles stay theirs).
-        if (chatStore.setAutoTitle(chatId, answer.title)) {
-          emitChatsChanged(chatId, 'renamed');
-        }
-        return;
-      }
-      if (!answer.none) {
-        // A failed call: silent in the UI, logged (the spec). The try count
-        // moved on; the next reply tries again.
-        options.onLog?.(`title call failed for chat ${chatId}`);
-        return;
-      }
-      // NONE (or the third try of any kind): give up after three and show the
-      // start of the first message — but only while the row is still untitled.
-      if (chat.titleState.settled && chatStore.get(chatId)?.title.trim().length === 0) {
-        const fallback = fallbackTitle(firstUser);
-        if (fallback.length > 0 && chatStore.setAutoTitle(chatId, fallback)) {
-          emitChatsChanged(chatId, 'renamed');
-        }
-      }
+      await settleTitleFlow(chatId, chat, firstUser, clientCfg, model);
     } catch (error) {
       // The flow is fire-and-forget: a late database error (the process is
       // shutting down, the row was deleted under it) must be LOGGED, never
@@ -1026,6 +991,47 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       options.onLog?.(
         `title flow failed for chat ${chatId}: ${error instanceof Error ? error.message : String(error)}`,
       );
+    }
+  };
+
+  const settleTitleFlow = async (
+    chatId: string,
+    chat: ChatState,
+    firstUser: string,
+    clientCfg: ConnectionConfig,
+    model: string,
+  ): Promise<void> => {
+    const answer = await requestTitle(
+      clientFor(clientCfg),
+      {
+        system: titleSystemPrompt(),
+        userText: titleUserText(firstUser),
+        model,
+      },
+      new AbortController().signal,
+    );
+
+    chat.titleState = foldTitleAnswer(chat.titleState, answer);
+    if (answer.ok) {
+      // A real title: write it as an AUTO title (typed titles stay theirs).
+      if (chatStore?.setAutoTitle(chatId, answer.title)) {
+        emitChatsChanged(chatId, 'renamed');
+      }
+      return;
+    }
+    if (!answer.none) {
+      // A failed call: silent in the UI, logged (the spec). The try count
+      // moved on; the next reply tries again.
+      options.onLog?.(`title call failed for chat ${chatId}`);
+      return;
+    }
+    // NONE (or the third try of any kind): give up after three and show the
+    // start of the first message — but only while the row is still untitled.
+    if (chat.titleState.settled && chatStore?.get(chatId)?.title.trim().length === 0) {
+      const fallback = fallbackTitle(firstUser);
+      if (fallback.length > 0 && chatStore?.setAutoTitle(chatId, fallback)) {
+        emitChatsChanged(chatId, 'renamed');
+      }
     }
   };
 
@@ -1470,120 +1476,16 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     return text.trim().length > 0 ? `${text.trim()}\n\n${body}` : body;
   };
 
-  const runChat = async (
+  const runTurnForChat = async (
     chatId: string,
-    text: string,
-    attachments: AttachmentRef[] = [],
-  ): Promise<CommandResult> => {
-    const chat = chatState(chatId);
-    if (chat.controller) {
-      return {
-        ok: false,
-        code: 'bad-request',
-        message: 'A reply is already running. Stop it first.',
-      };
-    }
-
-    // Stage 3c item 2: the protocol relaxes `text.min(1)` for an image-only
-    // send, so the core is the one that refuses a blank message with no
-    // attachments — nothing blank is ever stored or sent.
-    if (text.trim().length === 0 && attachments.length === 0) {
-      return { ok: false, code: 'bad-request', message: 'Message must not be empty' };
-    }
-
+    chat: ChatState,
+    controller: AbortController,
+    turnId: string,
+    isRetry: boolean,
+    replayedText: string,
+    replayedAttachments: AttachmentRef[],
+  ): Promise<string> => {
     const failed = failedTurns.get(chatId);
-    // A retry: replay the message that is ALREADY in the history. The user
-    // message is not appended again, so the model's view still contains it once
-    // (the invariant). A retry while a queued attempt is running is refused —
-    // one attempt per failed turn at a time.
-    const isRetry = failed !== undefined;
-    if (isRetry && failed?.queued) {
-      return {
-        ok: false,
-        code: 'bad-request',
-        message: 'A retry is already running.',
-      };
-    }
-    const replayedText = isRetry ? failed.text : text;
-    // Stage 3c item 2: a retry replays the message that is ALREADY stored —
-    // its attachments are part of that row, so the command's attachments are
-    // ignored on a retry (the stored references are the truth).
-    const replayedAttachments = isRetry ? (failed.attachments ?? []) : attachments;
-    if (isRetry && failed) failed.queued = true;
-
-    // Stage 3c item 6: the no-vision gate. A send that carries images to a
-    // model WITHOUT vision is refused with the marker BEFORE anything is
-    // stored (a retry is exempt — the user already decided). When a vision
-    // model is configured, the images are described through it instead and
-    // the description rides as a labelled text part.
-    if (!isRetry && replayedAttachments.length > 0) {
-      const hasVision =
-        resolveCapabilities(options.modelProfiles, config.model, state.detectedCapabilities)
-          .vision === true;
-      if (!hasVision) {
-        const described = await describeImagesForSend(chatId, text, replayedAttachments);
-        if (described !== undefined) {
-          // The described text replaces the message; the images are NOT sent.
-          return runChat(chatId, described, []);
-        }
-        return { ok: false, code: 'bad-request', message: NO_VISION_MARKER };
-      }
-    }
-
-    const controller = new AbortController();
-    chat.controller = controller;
-    chat.turns += 1;
-    // Stage 3a item 2: one turn id per turn, stamped on every message row the
-    // turn writes (the user message, the assistant reply, the tool phase).
-    // Generated here — the one place that knows a turn started — so the DB
-    // history's rows are queryable as a unit. A retry replays the user
-    // message that is ALREADY stored, so it gets no second append; the turn
-    // id still identifies the new attempt's rows.
-    const turnId = `turn-${chatId}-${chat.turns}`;
-    if (!isRetry) {
-      // Stage 3b fix pass (decision 042): the user has moved on. Delete the
-      // non-active candidates of every swipe group in this chat BEFORE the new
-      // user message is appended — once the user sends the next message the
-      // other candidates are discarded, and the active candidate stays.
-      if (options.database !== undefined) {
-        cleanupSwipeCandidates(options.database, chatId);
-      }
-      const userMeta: HistoryAppendMeta = { turnId };
-      // Stage 3c item 2: the user message carries the attachment references —
-      // the DB history stores them as `attachment_ref` parts (the structured
-      // form the spec asks for), and the snapshot rebuilds the wire field.
-      const userRowId = chat.history.append(
-        {
-          role: 'user',
-          content: replayedText,
-          ...(replayedAttachments.length > 0 ? { attachments: replayedAttachments } : {}),
-        },
-        userMeta,
-      );
-      // Decision 043: the user message IS a stored row from the moment it is
-      // appended, so its `message-completed` carries the row id and the
-      // optimistic bubble learns its address immediately — Edit and Delete are
-      // offered on it the moment it appears, with no reload. The event id IS
-      // the stored row id: the store's optimistic bubble (its own id scheme)
-      // is replaced by the stored message carrying the id, so there is exactly
-      // one user bubble and it is addressable. Absent on a history with no
-      // rows (the in-memory path) — the honest "not addressable".
-      if (userRowId !== undefined) {
-        emitFor(chatId, {
-          type: 'message-completed',
-          message: {
-            id: userRowId,
-            role: 'user',
-            content: replayedText,
-            rowId: userRowId,
-            // Stage 3c item 2: the references ride the completion, so the
-            // optimistic bubble renders the thumbnail without a reload.
-            ...(replayedAttachments.length > 0 ? { attachments: replayedAttachments } : {}),
-          },
-        });
-      }
-    }
-
     const messageId = `msg-${chat.turns}`;
     emitFor(chatId, { type: 'status', status: 'connecting' });
 
@@ -1672,8 +1574,157 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     if (result === 'done') {
       void runTitleFlow(chatId);
     }
-    void result;
+    return result;
+  };
+
+  const checkVisionForSend = async (
+    chatId: string,
+    isRetry: boolean,
+    replayedAttachments: AttachmentRef[],
+    text: string,
+  ): Promise<CommandResult | undefined> => {
+    // Stage 3c item 6: the no-vision gate. A send that carries images to a
+    // model WITHOUT vision is refused with the marker BEFORE anything is
+    // stored (a retry is exempt — the user already decided). When a vision
+    // model is configured, the images are described through it instead and
+    // the description rides as a labelled text part.
+    if (!isRetry && replayedAttachments.length > 0) {
+      const hasVision =
+        resolveCapabilities(options.modelProfiles, config.model, state.detectedCapabilities)
+          .vision === true;
+      if (!hasVision) {
+        const described = await describeImagesForSend(chatId, text, replayedAttachments);
+        if (described !== undefined) {
+          // The described text replaces the message; the images are NOT sent.
+          return runChat(chatId, described, []);
+        }
+        return { ok: false, code: 'bad-request', message: NO_VISION_MARKER };
+      }
+    }
+    return undefined;
+  };
+
+  const runChat = async (
+    chatId: string,
+    text: string,
+    attachments: AttachmentRef[] = [],
+  ): Promise<CommandResult> => {
+    const chat = chatState(chatId);
+    if (chat.controller) {
+      return {
+        ok: false,
+        code: 'bad-request',
+        message: 'A reply is already running. Stop it first.',
+      };
+    }
+
+    // Stage 3c item 2: the protocol relaxes `text.min(1)` for an image-only
+    // send, so the core is the one that refuses a blank message with no
+    // attachments — nothing blank is ever stored or sent.
+    if (text.trim().length === 0 && attachments.length === 0) {
+      return { ok: false, code: 'bad-request', message: 'Message must not be empty' };
+    }
+
+    const failed = failedTurns.get(chatId);
+    // A retry: replay the message that is ALREADY in the history. The user
+    // message is not appended again, so the model's view still contains it once
+    // (the invariant). A retry while a queued attempt is running is refused —
+    // one attempt per failed turn at a time.
+    const isRetry = failed !== undefined;
+    if (isRetry && failed?.queued) {
+      return {
+        ok: false,
+        code: 'bad-request',
+        message: 'A retry is already running.',
+      };
+    }
+    const replayedText = isRetry ? failed.text : text;
+    // Stage 3c item 2: a retry replays the message that is ALREADY stored —
+    // its attachments are part of that row, so the command's attachments are
+    // ignored on a retry (the stored references are the truth).
+    const replayedAttachments = isRetry ? (failed.attachments ?? []) : attachments;
+    if (isRetry && failed) failed.queued = true;
+
+    const visionCheck = await checkVisionForSend(chatId, isRetry, replayedAttachments, text);
+    if (visionCheck !== undefined) {
+      return visionCheck;
+    }
+
+    const controller = new AbortController();
+    chat.controller = controller;
+    chat.turns += 1;
+    // Stage 3a item 2: one turn id per turn, stamped on every message row the
+    // turn writes (the user message, the assistant reply, the tool phase).
+    // Generated here — the one place that knows a turn started — so the DB
+    // history's rows are queryable as a unit. A retry replays the user
+    // message that is ALREADY stored, so it gets no second append; the turn
+    // id still identifies the new attempt's rows.
+    const turnId = `turn-${chatId}-${chat.turns}`;
+    if (!isRetry) {
+      await appendUserMessageForChat(chatId, chat, turnId, replayedText, replayedAttachments);
+    }
+
+    await runTurnForChat(
+      chatId,
+      chat,
+      controller,
+      turnId,
+      isRetry,
+      replayedText,
+      replayedAttachments,
+    );
+
     return { ok: true };
+  };
+
+  const appendUserMessageForChat = async (
+    chatId: string,
+    chat: ChatState,
+    turnId: string,
+    replayedText: string,
+    replayedAttachments: AttachmentRef[],
+  ): Promise<void> => {
+    // Stage 3b fix pass (decision 042): the user has moved on. Delete the
+    // non-active candidates of every swipe group in this chat BEFORE the new
+    // user message is appended — once the user sends the next message the
+    // other candidates are discarded, and the active candidate stays.
+    if (options.database !== undefined) {
+      cleanupSwipeCandidates(options.database, chatId);
+    }
+    const userMeta: HistoryAppendMeta = { turnId };
+    // Stage 3c item 2: the user message carries the attachment references —
+    // the DB history stores them as `attachment_ref` parts (the structured
+    // form the spec asks for), and the snapshot rebuilds the wire field.
+    const userRowId = chat.history.append(
+      {
+        role: 'user',
+        content: replayedText,
+        ...(replayedAttachments.length > 0 ? { attachments: replayedAttachments } : {}),
+      },
+      userMeta,
+    );
+    // Decision 043: the user message IS a stored row from the moment it is
+    // appended, so its `message-completed` carries the row id and the
+    // optimistic bubble learns its address immediately — Edit and Delete are
+    // offered on it the moment it appears, with no reload. The event id IS
+    // the stored row id: the store's optimistic bubble (its own id scheme)
+    // is replaced by the stored message carrying the id, so there is exactly
+    // one user bubble and it is addressable. Absent on a history with no
+    // rows (the in-memory path) — the honest "not addressable".
+    if (userRowId !== undefined) {
+      emitFor(chatId, {
+        type: 'message-completed',
+        message: {
+          id: userRowId,
+          role: 'user',
+          content: replayedText,
+          rowId: userRowId,
+          // Stage 3c item 2: the references ride the completion, so the
+          // optimistic bubble renders the thumbnail without a reload.
+          ...(replayedAttachments.length > 0 ? { attachments: replayedAttachments } : {}),
+        },
+      });
+    }
   };
 
   /**
@@ -2401,34 +2452,229 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     return { ok: true };
   };
 
-  const handle = async (raw: unknown): Promise<CommandResult> => {
-    const parsed = commandSchema.safeParse(raw);
-    if (!parsed.success) {
-      return {
-        ok: false,
-        code: 'invalid-command',
-        message: parsed.error.issues.map((issue) => issue.message).join('; ') || 'Invalid command',
-      };
-    }
+  const handleChatCommand = async (chatId: string, command: Command): Promise<CommandResult> => {
+    const simpleDelegations: Partial<
+      Record<Command['type'], (cmd: Command) => Promise<CommandResult> | CommandResult>
+    > = {
+      'apply-settings': async (cmd: Command) => {
+        if (cmd.type !== 'apply-settings')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        return applySettings(chatId, cmd.result);
+      },
+      'apply-rules': async (cmd: Command) => {
+        if (cmd.type !== 'apply-rules')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        return applyRules(cmd);
+      },
+      'set-api-key': async (cmd: Command) => {
+        if (cmd.type !== 'set-api-key')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        // Out-of-band key delivery from the main process (never in a result or
+        // event). Empty value clears it; the result is the plain {ok: true}.
+        storeApiKey(cmd.value, cmd.purpose);
+        return { ok: true };
+      },
+      'test-connection': async (cmd: Command) => {
+        if (cmd.type !== 'test-connection')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        return testConnection(chatId, cmd.config);
+      },
+      'stop-all': () => {
+        // Emergency stop (STAGE-2.md item 2): abort every running turn and
+        // cancel every pending approval. Delivered by the main process when
+        // the control socket receives `stop` — it must work while the UI is
+        // frozen, so this path never touches the renderer.
+        emergencyStopImpl();
+        return { ok: true };
+      },
+      'terminal-input': async (cmd: Command) => {
+        if (cmd.type !== 'terminal-input')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        return handleTerminalInput(cmd);
+      },
+      'terminal-list': async (cmd: Command) => {
+        if (cmd.type !== 'terminal-list')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        return handleTerminalList(cmd);
+      },
+      'terminal-read': async (cmd: Command) => {
+        if (cmd.type !== 'terminal-read')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        return handleTerminalRead(cmd);
+      },
+      'terminal-resize': async (cmd: Command) => {
+        if (cmd.type !== 'terminal-resize')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        return handleTerminalResize(cmd);
+      },
+      'set-working-folder': async (cmd: Command) => {
+        if (cmd.type !== 'set-working-folder')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        return handleSetWorkingFolder(cmd);
+      },
+      'create-rule': async (cmd: Command) => {
+        if (cmd.type !== 'create-rule')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        return handleCreateRule(cmd);
+      },
+      'edit-rule': async (cmd: Command) => {
+        if (cmd.type !== 'edit-rule')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        return handleEditRule(cmd);
+      },
+      'delete-rule': async (cmd: Command) => {
+        if (cmd.type !== 'delete-rule')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        return handleDeleteRule(cmd);
+      },
+      'list-rules': async (cmd: Command) => {
+        if (cmd.type !== 'list-rules')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        return handleListRules(cmd);
+      },
+      'list-chats': async (cmd: Command) => {
+        if (cmd.type !== 'list-chats')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        return handleListChats(cmd);
+      },
+      'create-chat': async (cmd: Command) => {
+        if (cmd.type !== 'create-chat')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        return handleCreateChat(cmd);
+      },
+      'open-chat': async (cmd: Command) => {
+        if (cmd.type !== 'open-chat')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        return handleOpenChat(cmd);
+      },
+      'rename-chat': async (cmd: Command) => {
+        if (cmd.type !== 'rename-chat')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        return handleRenameChat(cmd);
+      },
+      'pin-chat': async (cmd: Command) => {
+        if (cmd.type !== 'pin-chat')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        return handlePinChat(cmd);
+      },
+      'archive-chat': async (cmd: Command) => {
+        if (cmd.type !== 'archive-chat')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        return handleArchiveChat(cmd);
+      },
+      'trash-chat': async (cmd: Command) => {
+        if (cmd.type !== 'trash-chat')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        return handleTrashChat(cmd);
+      },
+      'delete-chat': async (cmd: Command) => {
+        if (cmd.type !== 'delete-chat')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        return handleDeleteChat(cmd);
+      },
+      'regenerate-title': async (cmd: Command) => {
+        if (cmd.type !== 'regenerate-title')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        return await handleRegenerateTitle(cmd);
+      },
+      search: async (cmd: Command) => {
+        if (cmd.type !== 'search')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        return handleSearch(cmd);
+      },
+      'edit-message': async (cmd: Command) => {
+        if (cmd.type !== 'edit-message')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        return handleEditMessage(cmd);
+      },
+      'delete-message': async (cmd: Command) => {
+        if (cmd.type !== 'delete-message')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        return handleDeleteMessage(cmd);
+      },
+      'delete-from-here': async (cmd: Command) => {
+        if (cmd.type !== 'delete-from-here')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        return handleDeleteFromHere(cmd);
+      },
+      'regenerate-from': async (cmd: Command) => {
+        if (cmd.type !== 'regenerate-from')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        return handleRegenerateFrom(cmd);
+      },
+      'branch-from': async (cmd: Command) => {
+        if (cmd.type !== 'branch-from')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        return handleBranchFrom(cmd);
+      },
+      'export-chat': async (cmd: Command) => {
+        if (cmd.type !== 'export-chat')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        return handleExportChat(cmd);
+      },
+      'swipe-regenerate': async (cmd: Command) => {
+        if (cmd.type !== 'swipe-regenerate')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        return await handleSwipeRegenerate(cmd);
+      },
+      'swipe-switch': async (cmd: Command) => {
+        if (cmd.type !== 'swipe-switch')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        return handleSwipeSwitch(cmd);
+      },
+      'set-markdown-toggle': async (cmd: Command) => {
+        if (cmd.type !== 'set-markdown-toggle')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        return handleSetMarkdownToggle(cmd);
+      },
+      'answer-approval': async (cmd: Command) => {
+        if (
+          cmd.type !== 'answer-approval' &&
+          cmd.type !== 'pause-approval-timer' &&
+          cmd.type !== 'resume-approval-timer'
+        ) {
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        }
+        return handleApprovalCommand(cmd);
+      },
+      'pause-approval-timer': async (cmd: Command) => {
+        if (
+          cmd.type !== 'answer-approval' &&
+          cmd.type !== 'pause-approval-timer' &&
+          cmd.type !== 'resume-approval-timer'
+        ) {
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        }
+        return handleApprovalCommand(cmd);
+      },
+      'resume-approval-timer': async (cmd: Command) => {
+        if (
+          cmd.type !== 'answer-approval' &&
+          cmd.type !== 'pause-approval-timer' &&
+          cmd.type !== 'resume-approval-timer'
+        ) {
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        }
+        return handleApprovalCommand(cmd);
+      },
+    };
 
-    const command: Command = parsed.data;
-    const chatId = command.chatId;
-
-    switch (command.type) {
-      case 'send-message': {
+    // Commands that need special handling (not simple delegations)
+    const specialHandlers: Partial<
+      Record<Command['type'], (cmd: Command) => Promise<CommandResult> | CommandResult>
+    > = {
+      'send-message': async (cmd: Command) => {
+        if (cmd.type !== 'send-message')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
         // Stage 3b item 9: a slash command is handled by the core, never sent
         // to the model. `handleSlashText` returns a marker bad-request for the
         // "not a command" / "unknown command" cases so the UI can decide; a
         // known command is handled here and the model is never called.
-        const dispatch = dispatchSlashCommand(command.text);
+        const dispatch = dispatchSlashCommand(cmd.text);
         // Stage 3c item 2: a slash command with attachments is refused — the
         // attachments would be silently dropped, and a command is never a
         // message. The references stay queued for the next real send.
-        if (
-          dispatch.kind === 'handled' &&
-          command.attachments !== undefined &&
-          command.attachments.length > 0
-        ) {
+        if (dispatch.kind === 'handled' && (cmd.attachments?.length ?? 0) > 0) {
           return {
             ok: false,
             code: 'bad-request',
@@ -2436,29 +2682,30 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
           };
         }
         if (dispatch.kind === 'handled') {
-          return handleSlashText(chatId, command.text);
+          return handleSlashText(chatId, cmd.text);
         }
         if (dispatch.kind === 'unknown') {
           // The UI must confirm before an unknown `/…` is sent as text.
           return { ok: false, code: 'bad-request', message: '__UNKNOWN_SLASH_COMMAND__' };
         }
-        return runChat(chatId, command.text, command.attachments ?? []);
-      }
+        return runChat(chatId, cmd.text, cmd.attachments ?? []);
+      },
 
-      case 'stop': {
+      stop: async () => {
         const chat = chatState(chatId);
         if (chat.controller) {
           chat.controller.abort();
           emitFor(chatId, { type: 'status', status: 'stopped' });
         }
         return { ok: true };
-      }
+      },
 
-      case 'get-connection':
-        return { ok: true, config, state };
+      'get-connection': () => ({ ok: true, config, state }),
 
-      case 'set-connection': {
-        const parsedConfig = connectionConfigSchema.safeParse(command.config);
+      'set-connection': async (cmd: Command) => {
+        if (cmd.type !== 'set-connection')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        const parsedConfig = connectionConfigSchema.safeParse(cmd.config);
         if (!parsedConfig.success) {
           return {
             ok: false,
@@ -2469,28 +2716,9 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         applyConfig(parsedConfig.data);
         const nextState = await probe(chatId, config);
         return { ok: true, config, state: nextState };
-      }
+      },
 
-      case 'apply-settings':
-        return applySettings(chatId, command.result);
-
-      case 'apply-rules':
-        // Stage 2d item 2: the persisted rules the main process read at startup.
-        // Replaced into the store as-is (ids are stable); a corrupt file emits
-        // a notice and starts with no rules — the same shape as the settings
-        // load problem.
-        return applyRules(command);
-
-      case 'set-api-key':
-        // Out-of-band key delivery from the main process (never in a result or
-        // event). Empty value clears it; the result is the plain {ok: true}.
-        storeApiKey(command.value, command.purpose);
-        return { ok: true };
-
-      case 'test-connection':
-        return testConnection(chatId, command.config);
-
-      case 'list-models': {
+      'list-models': async () => {
         const controller = new AbortController();
         try {
           const models = await clientFor(config).listModels(controller.signal);
@@ -2503,8 +2731,9 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
             message: error instanceof Error ? error.message : String(error),
           };
         }
-      }
-      case 'get-state': {
+      },
+
+      'get-state': () => {
         const chat = chatState(chatId);
         // Decision 043: the UI's read carries the stored row id on every
         // message (and includes local_note rows, which the model never sees).
@@ -2542,160 +2771,45 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
           ...(swipeGroups.length > 0 ? { swipeGroups } : {}),
           ...(Object.keys(markdownToggles).length > 0 ? { markdownToggles } : {}),
         };
-      }
+      },
 
-      case 'reset-history': {
+      'reset-history': (cmd: Command) => {
+        if (cmd.type !== 'reset-history')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
         const chat = chatState(chatId);
-        chat.history.replaceAll(command.history);
+        chat.history.replaceAll(cmd.history);
         return { ok: true };
-      }
+      },
+    };
 
-      case 'answer-approval':
-      case 'pause-approval-timer':
-      case 'resume-approval-timer':
-        // The three approval commands, handled by one helper (see above).
-        return handleApprovalCommand(command);
+    // Merge all handlers into one lookup table
+    const handlers: Partial<
+      Record<Command['type'], (cmd: Command) => Promise<CommandResult> | CommandResult>
+    > = { ...simpleDelegations, ...specialHandlers };
 
-      case 'stop-all':
-        // Emergency stop (STAGE-2.md item 2): abort every running turn and
-        // cancel every pending approval. Delivered by the main process when
-        // the control socket receives `stop` — it must work while the UI is
-        // frozen, so this path never touches the renderer.
-        emergencyStopImpl();
-        return { ok: true };
-
-      case 'terminal-input':
-        // Stage 2c item 1 (decision 013): handled by one helper (see above),
-        // keeping `handle`'s switch flat.
-        return handleTerminalInput(command);
-
-      case 'terminal-list':
-        // Stage 2c item 4 (decision 016): the tab strip's catch-up list.
-        return handleTerminalList(command);
-
-      case 'terminal-read':
-        // Stage 2c item 4 (decision 016): the tab's catch-up read since a
-        // cursor (decision 013's ring-buffer path).
-        return handleTerminalRead(command);
-
-      case 'terminal-resize':
-        // Stage 2c item 4 (decision 016): the pty resize for a tab that
-        // changed size.
-        return handleTerminalResize(command);
-
-      case 'set-working-folder':
-        // Stage 2c item 6 (decision 018): the USER's working-folder setting.
-        // Validated (exists + is a directory) through the injected FsHost; on
-        // success the chat's folder is updated and announced through the
-        // `working-folder-changed` event. USER-ONLY: no tool action reaches
-        // this handler (decision 018(f)).
-        return handleSetWorkingFolder(command);
-
-      case 'create-rule':
-        // Stage 2d item 2: create an Always/Never rule. USER-ONLY — the model
-        // has no path to this handler (no tool carries a rule field).
-        return handleCreateRule(command);
-
-      case 'edit-rule':
-        // Stage 2d item 2: edit a rule's words and/or decision.
-        return handleEditRule(command);
-
-      case 'delete-rule':
-        // Stage 2d item 2: delete a rule.
-        return handleDeleteRule(command);
-
-      case 'list-rules':
-        // Stage 2d item 2: list the stored rules for the UI.
-        return handleListRules(command);
-
-      case 'list-chats':
-        // Stage 3a item 5 (decision 034): the chat list for the panel.
-        return handleListChats(command);
-
-      case 'create-chat':
-        // Stage 3a item 5: allocate a chat id lazily (no row written).
-        return handleCreateChat(command);
-
-      case 'open-chat':
-        // Stage 3a item 5: open a chat (load it, record last-open, clear unread).
-        return handleOpenChat(command);
-
-      case 'rename-chat':
-        // Stage 3a item 5: rename a chat (stamps title_source 'user').
-        return handleRenameChat(command);
-
-      case 'pin-chat':
-        // Stage 3a item 5: pin / unpin a chat.
-        return handlePinChat(command);
-
-      case 'archive-chat':
-        // Stage 3a item 5: archive / unarchive a chat.
-        return handleArchiveChat(command);
-
-      case 'trash-chat':
-        // Stage 3a item 5: trash / restore a chat.
-        return handleTrashChat(command);
-
-      case 'delete-chat':
-        // Stage 3a item 5: delete a chat forever (messages + approvals cascade).
-        return handleDeleteChat(command);
-
-      case 'regenerate-title':
-        // Stage 3a item 6: regenerate the title on demand (never a typed title).
-        return await handleRegenerateTitle(command);
-
-      case 'search':
-        // Stage 3a item 7: search the FTS5 index (titles + message text).
-        return handleSearch(command);
-
-      case 'edit-message':
-        // Stage 3b item 6: edit a user message in place.
-        return handleEditMessage(command);
-
-      case 'delete-message':
-        // Decision 044 (Part A item A1): delete ONE message (whole tool step,
-        // all swipe candidates).
-        return handleDeleteMessage(command);
-
-      case 'delete-from-here':
-        // Decision 044 (Part A item A2): delete the message and everything
-        // after it — its own command, its own confirmation.
-        return handleDeleteFromHere(command);
-
-      case 'regenerate-from':
-        // Stage 3b item 6: regenerate from a specific message.
-        return handleRegenerateFrom(command);
-
-      case 'branch-from':
-        // Stage 3b item 7: branch from a specific message to create a new chat.
-        return handleBranchFrom(command);
-
-      case 'export-chat':
-        // Stage 3b item 8: export chat history in markdown or JSON format.
-        return handleExportChat(command);
-
-      case 'swipe-regenerate':
-        // Stage 3b fix pass (decision 042): swipe the latest reply.
-        return await handleSwipeRegenerate(command);
-
-      case 'swipe-switch':
-        // Stage 3b fix pass (decision 042): switch the active candidate.
-        return handleSwipeSwitch(command);
-
-      case 'set-markdown-toggle':
-        // Stage 3b fix pass (item 3): persist the per-message markdown/raw
-        // preference in the database (the markdown_toggle column).
-        return handleSetMarkdownToggle(command);
-
-      default: {
-        const exhaustive: never = command;
-        return {
-          ok: false,
-          code: 'invalid-command',
-          message: `Unknown command ${JSON.stringify(exhaustive)}`,
-        };
-      }
+    const handler = handlers[command.type];
+    if (handler === undefined) {
+      return {
+        ok: false,
+        code: 'invalid-command',
+        message: `Unknown command ${JSON.stringify(command)}`,
+      };
     }
+    return handler(command);
+  };
+
+  const handle = async (raw: unknown): Promise<CommandResult> => {
+    const parsed = commandSchema.safeParse(raw);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        code: 'invalid-command',
+        message: parsed.error.issues.map((issue) => issue.message).join('; ') || 'Invalid command',
+      };
+    }
+
+    const command: Command = parsed.data;
+    return handleChatCommand(command.chatId, command);
   };
 
   /**
@@ -2960,71 +3074,13 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       .get(command.messageId, command.chatId);
     const addressedId = addressed?.id;
     if (typeof addressedId !== 'string') return unknownMessageIdResult();
-    // The addressed row must be the last assistant reply of a no-tools turn.
-    const last = db
-      .prepare(`SELECT id, role FROM messages WHERE chat_id = ? ORDER BY seq DESC LIMIT 1`)
-      .get(command.chatId);
-    if (last === undefined || last.role !== 'assistant') {
+
+    const preconditionCheck = checkSwipePreconditions(db, command, addressedId);
+    if (!preconditionCheck.ok) {
       return { ok: false, code: 'bad-request', message: 'Only the latest reply can be swiped' };
     }
-    const lastId = last.id;
-    if (typeof lastId !== 'string' || addressedId !== lastId) {
-      return { ok: false, code: 'bad-request', message: 'Only the latest reply can be swiped' };
-    }
-    // A turn that ran tool calls does not swipe (decision 042). The tool calls
-    // do NOT sit on the final reply row: the model asks for tools on an
-    // earlier STEP of the same turn, and the tool results are role:"tool"
-    // rows. The turn's own rows (matching the reply's turn_id) are the ones
-    // that prove the tool phase ran — any tool_call part on them, or a single
-    // tool-result row, refuses the swipe.
-    const turnRow = db
-      .prepare(`SELECT turn_id FROM messages WHERE id = ? AND chat_id = ?`)
-      .get(lastId, command.chatId);
-    const replyTurnId = turnRow?.turn_id;
-    if (typeof replyTurnId === 'string') {
-      const turnRows = db
-        .prepare(`SELECT parts_json, role FROM messages WHERE chat_id = ? AND turn_id = ?`)
-        .all(command.chatId, replyTurnId);
-      let ranTools = false;
-      let toolResultRows = 0;
-      for (const turnRow of turnRows) {
-        const role = turnRow.role;
-        const partsJson = turnRow.parts_json;
-        if (typeof role === 'string' && role === 'tool') {
-          toolResultRows += 1;
-        }
-        if (typeof partsJson === 'string') {
-          const parts = parseParts(partsJson);
-          if (parts?.some((part) => part.kind === 'tool_call') === true) {
-            ranTools = true;
-          }
-        }
-      }
-      if (ranTools || toolResultRows > 0) {
-        return {
-          ok: false,
-          code: 'bad-request',
-          message: 'A reply whose turn ran tools cannot be swiped; use Regenerate',
-        };
-      }
-    }
-    // The user message that produced this reply — the re-run replays it.
-    const userRow = db
-      .prepare(
-        `SELECT parts_json FROM messages
-          WHERE chat_id = ? AND role = 'user' AND seq < (SELECT seq FROM messages WHERE id = ?)
-          ORDER BY seq DESC LIMIT 1`,
-      )
-      .get(command.chatId, lastId);
-    const userPartsJson = userRow?.parts_json;
-    if (typeof userPartsJson !== 'string') {
-      return { ok: false, code: 'bad-request', message: 'No user message before this reply' };
-    }
-    const userParts = parseParts(userPartsJson);
-    const userText = userParts?.find((part) => part.kind === 'text');
-    if (userText === undefined || userText.kind !== 'text') {
-      return { ok: false, code: 'bad-request', message: 'No user message before this reply' };
-    }
+    const { lastId, userText } = preconditionCheck;
+
     // Turn the existing reply into candidate 1 of a group (idempotent: an
     // existing group is reused, so a second swipe does not split it).
     const groupId = createSwipeGroup(db, command.chatId, lastId);
@@ -3095,6 +3151,79 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       void runTitleFlow(command.chatId);
     }
     return { ok: true, swipeGroups: swipeGroupsFor(command.chatId) };
+  };
+
+  const checkSwipePreconditions = (
+    db: Database,
+    command: SwipeRegenerateCommand,
+    addressedId: string,
+  ): { ok: true; lastId: string; userText: { kind: 'text'; text: string } } | { ok: false } => {
+    // The addressed row must be the last assistant reply of a no-tools turn.
+    const last = db
+      .prepare(`SELECT id, role FROM messages WHERE chat_id = ? ORDER BY seq DESC LIMIT 1`)
+      .get(command.chatId);
+    if (last === undefined || last.role !== 'assistant') {
+      return { ok: false };
+    }
+    const lastId = last.id;
+    if (typeof lastId !== 'string' || addressedId !== lastId) {
+      return { ok: false };
+    }
+    // A turn that ran tool calls does not swipe (decision 042). The tool calls
+    // do NOT sit on the final reply row: the model asks for tools on an
+    // earlier STEP of the same turn, and the tool results are role:"tool"
+    // rows. The turn's own rows (matching the reply's turn_id) are the ones
+    // that prove the tool phase ran — any tool_call part on them, or a single
+    // tool-result row, refuses the swipe.
+    if (checkToolPhaseRan(db, command.chatId, lastId)) {
+      return { ok: false };
+    }
+    // The user message that produced this reply — the re-run replays it.
+    const userRow = db
+      .prepare(
+        `SELECT parts_json FROM messages
+          WHERE chat_id = ? AND role = 'user' AND seq < (SELECT seq FROM messages WHERE id = ?)
+          ORDER BY seq DESC LIMIT 1`,
+      )
+      .get(command.chatId, lastId);
+    const userPartsJson = userRow?.parts_json;
+    if (typeof userPartsJson !== 'string') {
+      return { ok: false };
+    }
+    const userParts = parseParts(userPartsJson);
+    const userText = userParts?.find((part) => part.kind === 'text');
+    if (userText === undefined || userText.kind !== 'text') {
+      return { ok: false };
+    }
+    return { ok: true, lastId, userText };
+  };
+
+  const checkToolPhaseRan = (db: Database, chatId: string, lastId: string): boolean => {
+    const turnRow = db
+      .prepare(`SELECT turn_id FROM messages WHERE id = ? AND chat_id = ?`)
+      .get(lastId, chatId);
+    const replyTurnId = turnRow?.turn_id;
+    if (typeof replyTurnId !== 'string') return false;
+
+    const turnRows = db
+      .prepare(`SELECT parts_json, role FROM messages WHERE chat_id = ? AND turn_id = ?`)
+      .all(chatId, replyTurnId);
+    let ranTools = false;
+    let toolResultRows = 0;
+    for (const turnRow of turnRows) {
+      const role = turnRow.role;
+      const partsJson = turnRow.parts_json;
+      if (typeof role === 'string' && role === 'tool') {
+        toolResultRows += 1;
+      }
+      if (typeof partsJson === 'string') {
+        const parts = parseParts(partsJson);
+        if (parts?.some((part) => part.kind === 'tool_call') === true) {
+          ranTools = true;
+        }
+      }
+    }
+    return ranTools || toolResultRows > 0;
   };
 
   /**

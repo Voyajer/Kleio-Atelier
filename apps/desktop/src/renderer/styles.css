@@ -38,6 +38,90 @@ body {
   font-size: 14px;
 }
 
+/*
+ * Generic button rules first: a bare `button` (0,0,1) must not descend below
+ * the class-based rules further down, so it is declared here, before any
+ * compound selector (biome noDescendingSpecificity). The cascade resolves by
+ * specificity first, so a later `.class button` rule still wins over these.
+ */
+button {
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px 14px;
+  cursor: pointer;
+  font: inherit;
+}
+
+button:hover {
+  border-color: var(--accent);
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/*
+ * Component button rules, grouped here with the generic button rules so the
+ * specificity order never descends (biome noDescendingSpecificity): a bare
+ * `button` (0,0,1) and a `.class button` (0,1,1) must not follow a
+ * higher-specificity selector. The cascade resolves by specificity first, so
+ * a later compound rule (e.g. `.approval-buttons button:hover`, 0,2,1) still
+ * wins over these regardless of source order.
+ */
+.error-banner button {
+  background: none;
+  border: none;
+  color: inherit;
+  font-size: 16px;
+  padding: 0 4px;
+}
+
+.approval-buttons button {
+  padding: 8px 16px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--panel-2);
+  color: var(--text);
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.rule-dialog-buttons button {
+  padding: 8px 16px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--panel-2);
+  color: var(--text);
+  cursor: pointer;
+  font-size: 13px;
+}
+
+.message-actions button {
+  font-size: 11px;
+  padding: 2px 8px;
+}
+
+.attachment-error button {
+  background: none;
+  border: none;
+  color: var(--danger);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0 2px;
+}
+
+.message-edit textarea {
+  width: 100%;
+  min-height: 60px;
+  font-family: inherit;
+  font-size: 13px;
+}
+
 .app {
   display: flex;
   flex-direction: column;
@@ -704,25 +788,6 @@ button.chat-menu-button:hover {
   border-color: var(--danger);
 }
 
-button {
-  background: var(--panel-2);
-  color: var(--text);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 6px 14px;
-  cursor: pointer;
-  font: inherit;
-}
-
-button:hover {
-  border-color: var(--accent);
-}
-
-button:disabled {
-  opacity: 0.5;
-  cursor: default;
-}
-
 button.primary {
   background: var(--accent);
   border-color: var(--accent);
@@ -749,15 +814,6 @@ button.danger {
   color: var(--danger);
   background: color-mix(in srgb, var(--danger) 10%, transparent);
   overflow-wrap: anywhere;
-}
-
-/* The dismiss button inside the banner. */
-.error-banner button {
-  background: none;
-  border: none;
-  color: inherit;
-  font-size: 16px;
-  padding: 0 4px;
 }
 
 /*
@@ -1214,17 +1270,6 @@ button.danger {
   justify-content: flex-end;
 }
 
-.approval-buttons button {
-  padding: 8px 16px;
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  background: var(--panel-2);
-  color: var(--text);
-  cursor: pointer;
-  font-size: 13px;
-  font-weight: 500;
-}
-
 .approval-buttons button:hover {
   background: var(--border);
 }
@@ -1550,17 +1595,6 @@ button.danger {
   margin-top: 8px;
 }
 
-.rule-dialog-buttons button {
-  padding: 8px 16px;
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  background: var(--panel-2);
-  color: var(--text);
-  cursor: pointer;
-  font-size: 13px;
-  font-weight: 500;
-}
-
 .rule-dialog-buttons button:hover {
   background: var(--border);
 }
@@ -1706,24 +1740,12 @@ button.danger {
   margin-top: 4px;
 }
 
-.message-actions button {
-  font-size: 11px;
-  padding: 2px 8px;
-}
-
 .message-edit {
   display: flex;
   flex-direction: column;
   gap: 4px;
   width: 100%;
   margin-top: 4px;
-}
-
-.message-edit textarea {
-  width: 100%;
-  min-height: 60px;
-  font-family: inherit;
-  font-size: 13px;
 }
 
 .message-confirm {
@@ -1913,16 +1935,6 @@ button.danger {
   background: transparent;
   color: var(--danger);
   font-size: 12px;
-}
-
-.attachment-error button {
-  background: none;
-  border: none;
-  color: var(--danger);
-  font-size: 14px;
-  line-height: 1;
-  cursor: pointer;
-  padding: 0 2px;
 }
 
 /* The attach button (📎) and its hidden picker. */

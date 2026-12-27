@@ -70,6 +70,147 @@ export interface DbSearchStore {
   search(query: string, options?: SearchOptions): SearchHit[];
 }
 
+/** A search hit row from the message scans (the columns both message queries share). */
+interface MessageSearchRow {
+  message_id: unknown;
+  chat_id: unknown;
+  title: unknown;
+  parts_json: unknown;
+  is_active: unknown;
+}
+
+/**
+ * Title hits: join chat_search back to chats. The section filter is applied
+ * here (the index has no section column; the row does).
+ */
+function collectTitleHits(
+  db: Database,
+  phrase: string,
+  limit: number,
+  options: SearchOptions,
+  query: string,
+): SearchHit[] {
+  const titleRows = db
+    .prepare(
+      `SELECT c.id AS chat_id, c.title AS title
+         FROM chat_search
+         JOIN chats c ON c.rowid = chat_search.rowid
+        WHERE chat_search MATCH ?
+        LIMIT ?`,
+    )
+    .all(phrase, limit);
+  const hits: SearchHit[] = [];
+  for (const row of titleRows) {
+    const chatId = row.chat_id;
+    const title = row.title;
+    if (typeof chatId !== 'string' || typeof title !== 'string') continue;
+    if (!options.includeArchived && !isSectionActive(db, chatId)) continue;
+    hits.push({
+      chatId,
+      messageId: undefined,
+      chatTitle: title,
+      snippet: markSnippet(title, query),
+      kind: 'title',
+    });
+  }
+  return hits;
+}
+
+/**
+ * Message hits: text parts (always).
+ *
+ * Stage 3b fix pass (decision 042): a non-active swipe candidate is
+ * NEVER a hit. The FTS5 index carries every text row regardless of
+ * `is_active` (the trigger cannot see the column), so the filter is
+ * applied here, at query time: the row's `is_active` is read and a
+ * candidate that lost the swipe (is_active = 0) is skipped.
+ */
+function collectMessageHits(
+  db: Database,
+  phrase: string,
+  limit: number,
+  options: SearchOptions,
+  query: string,
+): SearchHit[] {
+  const messageRows = db
+    .prepare(
+      `SELECT m.id AS message_id, m.chat_id AS chat_id, c.title AS title,
+              m.parts_json AS parts_json, m.is_active AS is_active
+         FROM message_search
+         JOIN messages m ON m.rowid = message_search.rowid
+         JOIN chats c ON c.id = m.chat_id
+        WHERE message_search MATCH ?
+        LIMIT ?`,
+    )
+    .all(phrase, limit) as unknown as MessageSearchRow[];
+  const hits: SearchHit[] = [];
+  for (const row of messageRows) {
+    const messageId = row.message_id;
+    const chatId = row.chat_id;
+    const partsJson = row.parts_json;
+    if (typeof messageId !== 'string' || typeof chatId !== 'string') continue;
+    // A non-active swipe candidate is not searchable (decision 042).
+    if (row.is_active === 0) continue;
+    if (!options.includeArchived && !isSectionActive(db, chatId)) continue;
+    if (typeof partsJson !== 'string') continue;
+    const snippet = textSnippet(partsJson, query);
+    if (snippet === undefined) continue;
+    hits.push({
+      chatId,
+      messageId,
+      chatTitle: typeof row.title === 'string' ? row.title : '',
+      snippet,
+      kind: 'message',
+    });
+  }
+  return hits;
+}
+
+/**
+ * Tool output: a second pass over the tool_result parts when toggled. The
+ * index does not carry tool output (the trigger indexes text parts only),
+ * so this scans the stored parts_json directly — the honest fallback for a
+ * toggle that is off by default and used rarely.
+ */
+function collectToolOutputHits(
+  db: Database,
+  limit: number,
+  options: SearchOptions,
+  query: string,
+): SearchHit[] {
+  const toolRows = db
+    .prepare(
+      `SELECT m.id AS message_id, m.chat_id AS chat_id, c.title AS title,
+              m.parts_json AS parts_json, m.is_active AS is_active
+         FROM messages m
+         JOIN chats c ON c.id = m.chat_id
+        WHERE m.parts_json LIKE '%"tool_result"%'
+        LIMIT ?`,
+    )
+    .all(limit) as unknown as MessageSearchRow[];
+  const hits: SearchHit[] = [];
+  for (const row of toolRows) {
+    const messageId = row.message_id;
+    const chatId = row.chat_id;
+    const partsJson = row.parts_json;
+    if (typeof messageId !== 'string' || typeof chatId !== 'string') continue;
+    // A non-active swipe candidate is not searchable (decision 042).
+    if (row.is_active === 0) continue;
+    if (typeof partsJson !== 'string') continue;
+    if (!options.includeArchived && !isSectionActive(db, chatId)) continue;
+    const snippet = toolResultSnippet(partsJson, query);
+    if (snippet === undefined) continue;
+    hits.push({
+      chatId,
+      messageId,
+      chatTitle: typeof row.title === 'string' ? row.title : '',
+      snippet,
+      kind: 'message',
+    });
+  }
+  return hits;
+}
+
 /**
  * Create the search store. `db` must already be migrated (the FTS5 tables and
  * their triggers exist from migration 1/3).
@@ -79,110 +220,13 @@ export function createDbSearchStore(db: Database): DbSearchStore {
     const phrase = sanitiseQuery(query);
     if (phrase.length === 0) return [];
     const limit = options.limit ?? 50;
-    const hits: SearchHit[] = [];
-
-    // Title hits: join chat_search back to chats. The section filter is applied
-    // here (the index has no section column; the row does).
-    const titleRows = db
-      .prepare(
-        `SELECT c.id AS chat_id, c.title AS title
-           FROM chat_search
-           JOIN chats c ON c.rowid = chat_search.rowid
-          WHERE chat_search MATCH ?
-          LIMIT ?`,
-      )
-      .all(phrase, limit);
-    for (const row of titleRows) {
-      const chatId = row.chat_id;
-      const title = row.title;
-      if (typeof chatId !== 'string' || typeof title !== 'string') continue;
-      if (!options.includeArchived && !isSectionActive(db, chatId)) continue;
-      hits.push({
-        chatId,
-        messageId: undefined,
-        chatTitle: title,
-        snippet: markSnippet(title, query),
-        kind: 'title',
-      });
-    }
-
-    // Message hits: text parts (always) plus tool output when toggled.
-    //
-    // Stage 3b fix pass (decision 042): a non-active swipe candidate is
-    // NEVER a hit. The FTS5 index carries every text row regardless of
-    // `is_active` (the trigger cannot see the column), so the filter is
-    // applied here, at query time: the row's `is_active` is read and a
-    // candidate that lost the swipe (is_active = 0) is skipped.
-    const messageRows = db
-      .prepare(
-        `SELECT m.id AS message_id, m.chat_id AS chat_id, c.title AS title,
-                m.parts_json AS parts_json, m.is_active AS is_active
-           FROM message_search
-           JOIN messages m ON m.rowid = message_search.rowid
-           JOIN chats c ON c.id = m.chat_id
-          WHERE message_search MATCH ?
-          LIMIT ?`,
-      )
-      .all(phrase, limit);
-    for (const row of messageRows) {
-      const messageId = row.message_id;
-      const chatId = row.chat_id;
-      const title = row.title;
-      const partsJson = row.parts_json;
-      const isActive = row.is_active;
-      if (typeof messageId !== 'string' || typeof chatId !== 'string') continue;
-      // A non-active swipe candidate is not searchable (decision 042).
-      if (isActive === 0) continue;
-      if (!options.includeArchived && !isSectionActive(db, chatId)) continue;
-      if (typeof partsJson !== 'string') continue;
-      const snippet = textSnippet(partsJson, query);
-      if (snippet === undefined) continue;
-      hits.push({
-        chatId,
-        messageId,
-        chatTitle: typeof title === 'string' ? title : '',
-        snippet,
-        kind: 'message',
-      });
-    }
-
-    // Tool output: a second pass over the tool_result parts when toggled. The
-    // index does not carry tool output (the trigger indexes text parts only),
-    // so this scans the stored parts_json directly — the honest fallback for a
-    // toggle that is off by default and used rarely.
+    const hits = [
+      ...collectTitleHits(db, phrase, limit, options, query),
+      ...collectMessageHits(db, phrase, limit, options, query),
+    ];
     if (options.includeToolOutput === true) {
-      const toolRows = db
-        .prepare(
-          `SELECT m.id AS message_id, m.chat_id AS chat_id, c.title AS title,
-                  m.parts_json AS parts_json, m.is_active AS is_active
-             FROM messages m
-             JOIN chats c ON c.id = m.chat_id
-            WHERE m.parts_json LIKE '%"tool_result"%'
-            LIMIT ?`,
-        )
-        .all(limit);
-      for (const row of toolRows) {
-        const messageId = row.message_id;
-        const chatId = row.chat_id;
-        const partsJson = row.parts_json;
-        const isActive = row.is_active;
-        if (typeof messageId !== 'string' || typeof chatId !== 'string') continue;
-        // A non-active swipe candidate is not searchable (decision 042).
-        if (isActive === 0) continue;
-        if (typeof partsJson !== 'string') continue;
-        if (!options.includeArchived && !isSectionActive(db, chatId)) continue;
-        const snippet = toolResultSnippet(partsJson, query);
-        if (snippet === undefined) continue;
-        hits.push({
-          chatId,
-          messageId,
-          chatTitle: typeof row.title === 'string' ? row.title : '',
-          snippet,
-          kind: 'message',
-        });
-      }
+      hits.push(...collectToolOutputHits(db, limit, options, query));
     }
-
     return hits.slice(0, limit);
   };
 

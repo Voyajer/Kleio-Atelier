@@ -1025,6 +1025,80 @@ async function checkDeleteFromHere(ctx) {
 }
 
 /**
+ * Extract the LAST request block from the fake server's log. The server
+ * prefixes every log line with "[fake-tools] " and writes one line per
+ * message: `chat request #N message[i] role: "content" tool_calls=[id, ...]`.
+ * Returns the lines of the last request block (empty when the log is absent
+ * or carries no request).
+ */
+function lastRequestBlock(log) {
+  const requestBlocks = [];
+  let currentBlock = [];
+  for (const line of log.split('\n')) {
+    const match = line.match(/^\[fake-tools\] chat request #(\d+) message\[(\d+)\] (.*)$/);
+    if (match !== null) {
+      const index = Number(match[2]);
+      if (index !== currentBlock.length) {
+        if (currentBlock.length > 0) requestBlocks.push(currentBlock);
+        currentBlock = [];
+      }
+      currentBlock[index] = match[3];
+    } else if (line.startsWith('[fake-tools] chat request #')) {
+      if (currentBlock.length > 0) requestBlocks.push(currentBlock);
+      currentBlock = [];
+    }
+  }
+  if (currentBlock.length > 0) requestBlocks.push(currentBlock);
+  return requestBlocks.at(-1) ?? [];
+}
+
+/**
+ * Parse one server history line into `{ role, content, toolCallIds }`. The
+ * server's line format is `role: "content" tool_calls=[id, ...]`; the tool id
+ * rides in the content as `tool_call_id`-free (the log does not carry it), so
+ * the orphan check only runs when tool_calls are present to compare against.
+ */
+function parseHistoryLine(line) {
+  const roleMatch = line.match(/^(\w+):/);
+  const contentMatch = line.match(/: "((?:[^"\\]|\\.)*)"/);
+  const callsMatch = line.match(/tool_calls=\[([^\]]*)\]/);
+  return {
+    role: roleMatch === null ? '?' : roleMatch[1],
+    content: contentMatch === null ? '' : contentMatch[1],
+    toolCallIds:
+      callsMatch === null || callsMatch[1] === ''
+        ? []
+        : callsMatch[1].split(',').map((id) => id.trim()),
+  };
+}
+
+/**
+ * Classify a parsed request for well-formedness: consecutive user messages,
+ * an assistant message before the first user message, and orphan tool results
+ * (a `tool` line following an assistant with NO tool_calls — the shape a
+ * deleted call leaves). The server rejects malformed requests with a distinct
+ * reason, so a well-formed log means the repair worked.
+ */
+function analyseRequestShape(parsed) {
+  const firstUserIndex = parsed.findIndex((m) => m.role === 'user');
+  // An assistant message BEFORE the first user message (a chat that starts
+  // with an assistant row after a deletion). System prompts may legally lead.
+  const assistantBeforeFirstUser =
+    firstUserIndex !== -1 && parsed.slice(0, firstUserIndex).some((m) => m.role === 'assistant');
+  let consecutiveUsers = false;
+  for (let i = 1; i < parsed.length; i += 1) {
+    if (parsed[i]?.role === 'user' && parsed[i - 1]?.role === 'user') consecutiveUsers = true;
+  }
+  let orphanToolResults = 0;
+  let lastAssistantHadCalls = false;
+  for (const message of parsed) {
+    if (message.role === 'assistant') lastAssistantHadCalls = message.toolCallIds.length > 0;
+    if (message.role === 'tool' && !lastAssistantHadCalls) orphanToolResults += 1;
+  }
+  return { consecutiveUsers, assistantBeforeFirstUser, orphanToolResults };
+}
+
+/**
  * Check A3 (decision 044) — the next model request stays VALID after any
  * deletion. After deleting a MIDDLE user message and sending a new one, the
  * fake server's request log carries a well-formed request: no two user
@@ -1107,64 +1181,10 @@ async function checkSendAfterDelete(ctx) {
   } catch {
     /* no log */
   }
-  const requestBlocks = [];
-  let currentBlock = [];
-  for (const line of log.split('\n')) {
-    // The server prefixes every log line with "[fake-tools] ".
-    const match = line.match(/^\[fake-tools\] chat request #(\d+) message\[(\d+)\] (.*)$/);
-    if (match !== null) {
-      const index = Number(match[2]);
-      if (index !== currentBlock.length) {
-        if (currentBlock.length > 0) requestBlocks.push(currentBlock);
-        currentBlock = [];
-      }
-      currentBlock[index] = match[3];
-    } else if (line.startsWith('[fake-tools] chat request #')) {
-      if (currentBlock.length > 0) requestBlocks.push(currentBlock);
-      currentBlock = [];
-    }
-  }
-  if (currentBlock.length > 0) requestBlocks.push(currentBlock);
-  const lastRequest = requestBlocks.at(-1) ?? [];
-  // One entry per request message. The server's line format is
-  // `role: "content" tool_calls=[id, ...]`; the tool id rides in the
-  // content as `tool_call_id`-free (the log does not carry it), so the
-  // orphan check only runs when tool_calls are present to compare against.
-  const parsed = lastRequest.map((line) => {
-    const roleMatch = line.match(/^(\w+):/);
-    const contentMatch = line.match(/: "((?:[^"\\]|\\.)*)"/);
-    const callsMatch = line.match(/tool_calls=\[([^\]]*)\]/);
-    return {
-      role: roleMatch === null ? '?' : roleMatch[1],
-      content: contentMatch === null ? '' : contentMatch[1],
-      toolCallIds:
-        callsMatch === null || callsMatch[1] === ''
-          ? []
-          : callsMatch[1].split(',').map((id) => id.trim()),
-    };
-  });
-  const firstUserIndex = parsed.findIndex((m) => m.role === 'user');
-  // An assistant message BEFORE the first user message (a chat that starts
-  // with an assistant row after a deletion). System prompts may legally lead.
-  const assistantBeforeFirstUser =
-    firstUserIndex !== -1 && parsed.slice(0, firstUserIndex).some((m) => m.role === 'assistant');
-  let consecutiveUsers = false;
-  for (let i = 1; i < parsed.length; i += 1) {
-    if (parsed[i]?.role === 'user' && parsed[i - 1]?.role === 'user') consecutiveUsers = true;
-  }
-  // Orphan tool results: a `tool` line whose call id is not asked by the
-  // immediately preceding assistant message. The log line for a tool result
-  // carries the RESULT TEXT, not the call id, so the pairing is checked by
-  // the server's own rejection (a malformed request is rejected with a
-  // distinct reason, logged as "REJECTED"); this driver's count stays 0
-  // unless a tool line follows an assistant with NO tool_calls at all,
-  // which is the shape a deleted call leaves.
-  let orphanToolResults = 0;
-  let lastAssistantHadCalls = false;
-  for (const message of parsed) {
-    if (message.role === 'assistant') lastAssistantHadCalls = message.toolCallIds.length > 0;
-    if (message.role === 'tool' && !lastAssistantHadCalls) orphanToolResults += 1;
-  }
+  const lastRequest = lastRequestBlock(log);
+  const parsed = lastRequest.map(parseHistoryLine);
+  const { consecutiveUsers, assistantBeforeFirstUser, orphanToolResults } =
+    analyseRequestShape(parsed);
   const requestWellFormed =
     !consecutiveUsers &&
     !assistantBeforeFirstUser &&

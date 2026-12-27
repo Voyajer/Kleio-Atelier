@@ -102,10 +102,9 @@ export function App({
   // Stage 3a item 5 (decision 034): the chat the view shows. The store's own
   // chatId is the anchor; the panel opens other chats through the store.
   const [activeChatId, setActiveChatId] = useState<string>('chat-1');
-  // Stage 3b fix pass (item 5): bumped every time the visible chat becomes a
-  // DRAFT, so ChatView focuses its composer even though the element is
-  // already mounted (an `autoFocus` attribute would fire on mount only).
-  const [composerNonce, setComposerNonce] = useState(0);
+  // Stage 3b fix pass (item 5): ChatView focuses its composer whenever the
+  // visible chat BECOMES a draft (the layout effect on `draftChatId`), so no
+  // nonce is needed — the prop change itself is the signal.
 
   useEffect(() => {
     store.attach();
@@ -177,7 +176,6 @@ export function App({
         if (result.ok && 'chatId' in result) {
           setActiveChatId(result.chatId);
           store.setDraftChat(result.chatId);
-          setComposerNonce((nonce) => nonce + 1);
         }
       });
   }, [store]);
@@ -267,7 +265,6 @@ export function App({
           // Stage 3b fix pass (item 5): the draft chat's visible identity and
           // the composer focus. Only set while the visible chat is a draft.
           draftChatId={state.draftChatId === activeChatId ? state.draftChatId : undefined}
-          focusComposerNonce={composerNonce}
           onSend={(text) => void store.send(text)}
           // Stage 3c item 6: the no-vision prompt. Set when the core refuses a
           // send that carries images to a model without vision; the view

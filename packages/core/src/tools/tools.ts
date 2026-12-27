@@ -609,202 +609,285 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
       // is delivered after the tool result in a clearly separate user-role
       // message"). A deny note is NOT captured: the refusal carries it, and a
       // denial has no action for a note to follow.
-      let approveNote: string | undefined;
-      let approvalRequestId: string | undefined;
-      // Stage 2d item 2 (DESIGN.md §7): the tool's rule check runs BEFORE the
-      // approval request — a covered call never reaches the registry. The check
-      // only READS the tool's rule store; creating, editing and deleting rules
-      // travel through the rule commands, which no tool can reach.
-      const covered = tool.ruleCheck?.(validated.data);
-      // Stage 2d fix item 1: a Never rule is REFUSED, not asked (DESIGN.md §7:
-      // "Never rules beat everything"). The registry refuses WITHOUT
-      // registering an approval request and returns the blocked text with the
-      // existing `denied` status — the exact shape the loop already delivers
-      // for any other denial, so the blocked result reaches the model and the
-      // history like any other tool result. No workaround is suggested.
-      const blocked = blockedResultFor(covered, base);
-      if (blocked !== undefined) {
-        log(`tools.run: ${call.name} blocked by a Never rule`);
-        return blocked;
+      const approvalOutcome = await handleApprovalForTool(call, base, tool, validated.data, signal);
+      if (approvalOutcome.earlyReturn !== undefined) {
+        return approvalOutcome.earlyReturn;
       }
-      const coveredByRule = covered?.outcome === 'always';
-      // Stage 2g item 9: the per-action approval policy. `approvalFor` (when
-      // the tool has one) answers whether THIS action asks; without it the
-      // tool-level `approval` field decides, exactly as before.
-      const asksForThisCall =
-        tool.approvalFor !== undefined
-          ? tool.approvalFor(validated.data)
-          : (tool.approval ?? 'always') === 'always';
-      if (asksForThisCall && !coveredByRule) {
-        // Decision 012's seam: the tool composes the box's text when it has
-        // `approvalText` (the terminal tool's `run` shows EXACTLY the
-        // command text); otherwise the original expressions apply unchanged.
-        // One helper call replaces the two inline expressions, so `run` does
-        // not grow.
-        const approval = approvalFieldsFor(tool, validated.data);
-        // Stage 2d item 2 (DESIGN.md §7): the tool's rule suggestion rides on
-        // the request, so the UI can offer an editable "Always" button. Pure
-        // data — it never decides anything, and absent means no button.
-        const ruleSuggestion = tool.ruleSuggestion?.(validated.data);
-        // Stage 2g item 1: the per-segment split rides on the request too, so
-        // the UI can offer one row per segment. Absent for an unparseable line
-        // or an action rules do not cover, and the UI falls back to the single
-        // suggestion row when it is.
-        const segments = tool.segments?.(validated.data);
-        log(`tools.run: ${call.name} requesting approval`);
-        const settled = options.approvals.request({
-          chatId: options.chatId,
-          agentId: options.agentId,
-          tool: tool.name,
-          summary: approval.summary,
-          exactAction: approval.exactAction,
-          // Stage 2g item 8: the agent's reason rides ONLY when the tool's
-          // approvalText carried one (the model supplied it). The registry
-          // never fabricates a justification: absent stays absent, and the
-          // UI shows nothing where there is no reason.
-          ...(approval.justification !== undefined
-            ? { justification: approval.justification }
-            : {}),
-          // Stage 2g item 3: the call's id rides on the request so the UI can
-          // anchor the approval card to THIS call's tool line inline. The loop
-          // emitted `tool-call-started` (same id) before running the call, so
-          // the started event is already on its way when the approval is
-          // registered. Absent stays absent (a server that sent no call id).
-          ...(call.id.length > 0 ? { callId: call.id } : {}),
-          ...(ruleSuggestion !== undefined ? { ruleSuggestion } : {}),
-          ...(segments !== undefined ? { segments } : {}),
-        });
-        const decision = await waitForSettled(settled, signal, timeoutMs, log, call.name);
-        if (decision === undefined) {
-          // The signal aborted while waiting: the request is cancelled by the
-          // registry's own cancelAll (emergency stop) or left pending for a
-          // later answer; either way the call does not run.
-          return { ...base, status: 'stopped', output: STOPPED_TEXT };
-        }
-        approvalRequestId = decision.requestId;
-        if (decision.decision === 'deny') {
-          log(`tools.run: ${call.name} denied by the user`);
-          // The refusal carries the note (STAGE-2.md 2a item 7: "A deny note
-          // goes back with the refusal"). The result ALSO carries it as its
-          // `note` (stage 2e item 6): the loop delivers a note as a marked
-          // message AFTER an ACTION, and a denial has no action, so the note
-          // is never queued as a message — but the finished EVENT shows it on
-          // the tool line, styled as the user's denial. The loop's queueing
-          // rule is unchanged (it only queues for `status: 'ok'`).
-          return {
-            ...base,
-            status: 'denied',
-            output: `The user denied this action.${
-              decision.note !== undefined ? ` Their note: ${decision.note}` : ''
-            }`,
-            ...(decision.note !== undefined ? { note: decision.note } : {}),
-            requestId: decision.requestId,
-          };
-        }
-        if (decision.decision === 'defer') {
-          // Expiry defers, never denies (DESIGN.md §7): the call reports it is
-          // still pending and the loop continues with unrelated work.
-          log(`tools.run: ${call.name} deferred (still pending)`);
-          return {
-            ...base,
-            status: 'deferred',
-            output: `This action is still waiting for the user's decision (deferred, not denied).${
-              decision.note !== undefined ? ` Their note: ${decision.note}` : ''
-            }`,
-            ...(decision.note !== undefined ? { note: decision.note } : {}),
-            requestId: decision.requestId,
-          };
-        }
-        if (decision.decision === 'dismiss') {
-          // Stage 2b fix 3 (decision 009): the request was deferred and the user
-          // dismissed it. The core dropped it, so the call does NOT run — this is
-          // the honest "not run" outcome the caller receives. The text says what
-          // happened and what to do next, so the model can decide to ask again.
-          // Stage 2e item 6: the result ALSO carries the dismissal note when the
-          // user typed one, so the finished event shows it on the tool line
-          // styled as the user's dismissal (the deferred/dismissed kind). The
-          // loop queues NO marked note message for a dismissal — it never ran.
-          log(`tools.run: ${call.name} dismissed (not run)`);
-          return {
-            ...base,
-            status: 'not-run',
-            output: `Not run: the user dismissed this deferred request. Ask the agent to try again if you still want this action.`,
-            ...(decision.note !== undefined ? { note: decision.note } : {}),
-            requestId: decision.requestId,
-          };
-        }
-        // approve: fall through and run, exactly as shown.
-        approveNote = decision.note;
-        log(`tools.run: ${call.name} approved by the user`);
-      }
+      const { approveNote, approvalRequestId, covered, coveredByRule } = approvalOutcome;
 
       // (3) The run itself, bounded by the timeout and the stop signal.
-      try {
-        const ctx: ToolContext = {
-          chatId: options.chatId,
-          agentId: options.agentId,
-          callId: call.id,
-          approvals: options.approvals,
-          wait: <T>(promise: Promise<T>, cancellation: T): Promise<T> =>
-            waitForSettled(promise, signal, timeoutMs, log, call.name).then(
-              (value): T => value ?? cancellation,
-            ),
-        };
-        log(`tools.run: ${call.name} running`);
-        const raw = await waitOrAbort(tool.run(validated.data, ctx), signal);
-        if (raw === undefined) {
-          return { ...base, status: 'stopped', output: STOPPED_TEXT };
-        }
-        // Stage 3c item 4: detect image results. A tool that returns an image
-        // object carries its bytes in `images`; the text output says "image
-        // attached below" and the loop sends the image on the wire.
-        if (typeof raw === 'object' && raw !== null && '__kleioImage' in raw) {
-          const imageResult = raw as unknown as ToolImageResult;
-          const output = untrustedEnvelope(
-            trimOutput(
-              `Image attached (${imageResult.mime}, ${imageResult.bytes.length} bytes)`,
-              maxOutputChars,
-            ),
-          );
-          log(`tools.run: ${call.name} finished with image (${output.length} chars)`);
-          const ruleNote = coveredByRule && covered !== undefined ? covered.note : undefined;
-          return {
-            ...base,
-            status: 'ok',
-            output,
-            ...(approveNote !== undefined ? { note: approveNote } : {}),
-            ...(ruleNote !== undefined ? { note: ruleNote } : {}),
-            ...(approvalRequestId !== undefined ? { requestId: approvalRequestId } : {}),
-            images: [imageResult],
-          };
-        }
-        // (4) Trim, keeping start and end. (5) Wrap as untrusted data, with
-        // the note marker stripped first (note-marker.ts / envelope.ts).
-        const output = untrustedEnvelope(trimOutput(resultToText(raw), maxOutputChars));
-        log(`tools.run: ${call.name} finished (${output.length} chars)`);
-        // Stage 2d item 2: a rule-covered run carries the visible "ran under
-        // rule X" line as its note, so it lands in history with the result and
-        // the chat shows what happened and why (DESIGN.md §7).
-        const ruleNote = coveredByRule && covered !== undefined ? covered.note : undefined;
-        return {
-          ...base,
-          status: 'ok',
-          output,
-          ...(approveNote !== undefined ? { note: approveNote } : {}),
-          ...(ruleNote !== undefined ? { note: ruleNote } : {}),
-          ...(approvalRequestId !== undefined ? { requestId: approvalRequestId } : {}),
-        };
-      } catch (error) {
-        // (5) A tool error is a readable result, never a throw across the wire.
-        const message = error instanceof Error ? error.message : String(error);
-        log(`tools.run: ${call.name} failed: ${message}`);
-        return {
-          ...base,
-          status: 'error',
-          output: `Tool "${call.name}" failed: ${message}`,
-        };
-      }
+      return runToolWithTimeout(call, base, tool, validated.data, signal, {
+        approveNote,
+        approvalRequestId,
+        covered,
+        coveredByRule: coveredByRule ?? false,
+      });
     },
+  };
+
+  /**
+   * Handle the approval flow for a tool call: rule check, approval request,
+   * and decision handling. Returns early if the call should not run, or the
+   * approval metadata if it should proceed.
+   */
+  const handleApprovalForTool = async (
+    call: ToolCall,
+    base: { callId: string; toolName: string },
+    tool: ToolDefinition<z.ZodType>,
+    validatedData: z.infer<typeof tool.input>,
+    signal: AbortSignal,
+  ): Promise<{
+    earlyReturn?: ToolCallResult;
+    approveNote?: string;
+    approvalRequestId?: string;
+    covered?: ReturnType<NonNullable<ToolDefinition<z.ZodType>['ruleCheck']>>;
+    coveredByRule?: boolean;
+  }> => {
+    // Stage 2d item 2 (DESIGN.md §7): the tool's rule check runs BEFORE the
+    // approval request — a covered call never reaches the registry. The check
+    // only READS the tool's rule store; creating, editing and deleting rules
+    // travel through the rule commands, which no tool can reach.
+    const covered = tool.ruleCheck?.(validatedData);
+    // Stage 2d fix item 1: a Never rule is REFUSED, not asked (DESIGN.md §7:
+    // "Never rules beat everything"). The registry refuses WITHOUT
+    // registering an approval request and returns the blocked text with the
+    // existing `denied` status — the exact shape the loop already delivers
+    // for any other denial, so the blocked result reaches the model and the
+    // history like any other tool result. No workaround is suggested.
+    const blocked = blockedResultFor(covered, base);
+    if (blocked !== undefined) {
+      log(`tools.run: ${call.name} blocked by a Never rule`);
+      return { earlyReturn: blocked };
+    }
+    const coveredByRule = covered?.outcome === 'always';
+    // Stage 2g item 9: the per-action approval policy. `approvalFor` (when
+    // the tool has one) answers whether THIS action asks; without it the
+    // tool-level `approval` field decides, exactly as before.
+    const asksForThisCall =
+      tool.approvalFor !== undefined
+        ? tool.approvalFor(validatedData)
+        : (tool.approval ?? 'always') === 'always';
+    if (!asksForThisCall || coveredByRule) {
+      return { covered, coveredByRule };
+    }
+
+    const decision = await requestApprovalDecision(call, base, tool, validatedData, signal);
+    if (decision === undefined) {
+      // The signal aborted while waiting: the request is cancelled by the
+      // registry's own cancelAll (emergency stop) or left pending for a
+      // later answer; either way the call does not run.
+      return { earlyReturn: { ...base, status: 'stopped', output: STOPPED_TEXT } };
+    }
+    const early = resultFromDecision(base, decision);
+    if (early !== undefined) {
+      return { earlyReturn: early };
+    }
+    // approve: fall through and run, exactly as shown.
+    log(`tools.run: ${call.name} approved by the user`);
+    return {
+      approveNote: decision.note,
+      approvalRequestId: decision.requestId,
+      covered,
+      coveredByRule,
+    };
+  };
+
+  /** Request approval and wait for the user's decision; undefined when aborted. */
+  const requestApprovalDecision = async (
+    call: ToolCall,
+    _base: { callId: string; toolName: string },
+    tool: ToolDefinition<z.ZodType>,
+    validatedData: z.infer<typeof tool.input>,
+    signal: AbortSignal,
+  ): Promise<{ decision: string; note?: string; requestId: string } | undefined> => {
+    // Decision 012's seam: the tool composes the box's text when it has
+    // `approvalText` (the terminal tool's `run` shows EXACTLY the
+    // command text); otherwise the original expressions apply unchanged.
+    // One helper call replaces the two inline expressions, so `run` does
+    // not grow.
+    const approval = approvalFieldsFor(tool, validatedData);
+    // Stage 2d item 2 (DESIGN.md §7): the tool's rule suggestion rides on
+    // the request, so the UI can offer an editable "Always" button. Pure
+    // data — it never decides anything, and absent means no button.
+    const ruleSuggestion = tool.ruleSuggestion?.(validatedData);
+    // Stage 2g item 1: the per-segment split rides on the request too, so
+    // the UI can offer one row per segment. Absent for an unparseable line
+    // or an action rules do not cover, and the UI falls back to the single
+    // suggestion row when it is.
+    const segments = tool.segments?.(validatedData);
+    log(`tools.run: ${call.name} requesting approval`);
+    const settled = options.approvals.request({
+      chatId: options.chatId,
+      agentId: options.agentId,
+      tool: tool.name,
+      summary: approval.summary,
+      exactAction: approval.exactAction,
+      // Stage 2g item 8: the agent's reason rides ONLY when the tool's
+      // approvalText carried one (the model supplied it). The registry
+      // never fabricates a justification: absent stays absent, and the
+      // UI shows nothing where there is no reason.
+      ...(approval.justification !== undefined ? { justification: approval.justification } : {}),
+      // Stage 2g item 3: the call's id rides on the request so the UI can
+      // anchor the approval card to THIS call's tool line inline. The loop
+      // emitted `tool-call-started` (same id) before running the call, so
+      // the started event is already on its way when the approval is
+      // registered. Absent stays absent (a server that sent no call id).
+      ...(call.id.length > 0 ? { callId: call.id } : {}),
+      ...(ruleSuggestion !== undefined ? { ruleSuggestion } : {}),
+      ...(segments !== undefined ? { segments } : {}),
+    });
+    return waitForSettled(settled, signal, timeoutMs, log, call.name);
+  };
+
+  /** Turn a settled approval decision into a non-approve tool result, or undefined to run. */
+  const resultFromDecision = (
+    base: { callId: string; toolName: string },
+    decision: { decision: string; note?: string; requestId: string },
+  ): ToolCallResult | undefined => {
+    if (decision.decision === 'deny') {
+      log(`tools.run: ${base.toolName} denied by the user`);
+      // The refusal carries the note (STAGE-2.md 2a item 7: "A deny note
+      // goes back with the refusal"). The result ALSO carries it as its
+      // `note` (stage 2e item 6): the loop delivers a note as a marked
+      // message AFTER an ACTION, and a denial has no action, so the note
+      // is never queued as a message — but the finished EVENT shows it on
+      // the tool line, styled as the user's denial. The loop's queueing
+      // rule is unchanged (it only queues for `status: 'ok'`).
+      return {
+        ...base,
+        status: 'denied',
+        output: `The user denied this action.${
+          decision.note !== undefined ? ` Their note: ${decision.note}` : ''
+        }`,
+        ...(decision.note !== undefined ? { note: decision.note } : {}),
+        requestId: decision.requestId,
+      };
+    }
+    if (decision.decision === 'defer') {
+      // Expiry defers, never denies (DESIGN.md §7): the call reports it is
+      // still pending and the loop continues with unrelated work.
+      log(`tools.run: ${base.toolName} deferred (still pending)`);
+      return {
+        ...base,
+        status: 'deferred',
+        output: `This action is still waiting for the user's decision (deferred, not denied).${
+          decision.note !== undefined ? ` Their note: ${decision.note}` : ''
+        }`,
+        ...(decision.note !== undefined ? { note: decision.note } : {}),
+        requestId: decision.requestId,
+      };
+    }
+    if (decision.decision === 'dismiss') {
+      // Stage 2b fix 3 (decision 009): the request was deferred and the user
+      // dismissed it. The core dropped it, so the call does NOT run — this is
+      // the honest "not run" outcome the caller receives. The text says what
+      // happened and what to do next, so the model can decide to ask again.
+      // Stage 2e item 6: the result ALSO carries the dismissal note when the
+      // user typed one, so the finished event shows it on the tool line
+      // styled as the user's dismissal (the deferred/dismissed kind). The
+      // loop queues NO marked note message for a dismissal — it never ran.
+      log(`tools.run: ${base.toolName} dismissed (not run)`);
+      return {
+        ...base,
+        status: 'not-run',
+        output: `Not run: the user dismissed this deferred request. Ask the agent to try again if you still want this action.`,
+        ...(decision.note !== undefined ? { note: decision.note } : {}),
+        requestId: decision.requestId,
+      };
+    }
+    return undefined;
+  };
+
+  /**
+   * Run a tool with timeout and stop-signal handling, wrapping the result
+   * in the untrusted envelope and carrying approval/rule metadata.
+   */
+  const runToolWithTimeout = async (
+    call: ToolCall,
+    base: { callId: string; toolName: string },
+    tool: ToolDefinition<z.ZodType>,
+    validatedData: z.infer<typeof tool.input>,
+    signal: AbortSignal,
+    meta: {
+      approveNote?: string;
+      approvalRequestId?: string;
+      covered?: ReturnType<NonNullable<ToolDefinition<z.ZodType>['ruleCheck']>>;
+      coveredByRule: boolean;
+    },
+  ): Promise<ToolCallResult> => {
+    const { approveNote, approvalRequestId, covered, coveredByRule } = meta;
+    // Helper to extract rule note from rule check result
+    const ruleNoteFor = (
+      coveredByRule: boolean,
+      covered: ReturnType<NonNullable<ToolDefinition<z.ZodType>['ruleCheck']>> | undefined,
+    ): string | undefined =>
+      coveredByRule && covered !== undefined && 'note' in covered ? covered.note : undefined;
+    // Helper to build image result
+    const buildImageResult = (
+      raw: unknown,
+      base: { callId: string; toolName: string },
+      note?: string,
+      requestId?: string,
+    ): ToolCallResult => {
+      const imageResult = raw as unknown as ToolImageResult;
+      return {
+        ...base,
+        status: 'ok',
+        output: untrustedEnvelope(
+          trimOutput(
+            `Image attached (${imageResult.mime}, ${imageResult.bytes.length} bytes)`,
+            maxOutputChars,
+          ),
+        ),
+        ...(note !== undefined ? { note } : {}),
+        ...(requestId !== undefined ? { requestId } : {}),
+        images: [imageResult],
+      };
+    };
+    // (3) The run itself, bounded by the timeout and the stop signal.
+    try {
+      const ctx: ToolContext = {
+        chatId: options.chatId,
+        agentId: options.agentId,
+        callId: call.id,
+        approvals: options.approvals,
+        wait: <T>(promise: Promise<T>, cancellation: T): Promise<T> =>
+          waitForSettled(promise, signal, timeoutMs, log, call.name).then(
+            (value): T => value ?? cancellation,
+          ),
+      };
+      log(`tools.run: ${call.name} running`);
+      const raw = await waitOrAbort(tool.run(validatedData, ctx), signal);
+      if (raw === undefined) {
+        return { ...base, status: 'stopped', output: STOPPED_TEXT };
+      }
+      // Stage 3c item 4: detect image results.
+      if (typeof raw === 'object' && raw !== null && '__kleioImage' in raw) {
+        return buildImageResult(raw, base, ruleNoteFor(coveredByRule, covered), approvalRequestId);
+      }
+      // (4) Trim, keeping start and end. (5) Wrap as untrusted data.
+      const output = untrustedEnvelope(trimOutput(resultToText(raw), maxOutputChars));
+      log(`tools.run: ${call.name} finished (${output.length} chars)`);
+      return {
+        ...base,
+        status: 'ok',
+        output,
+        ...(approveNote !== undefined ? { note: approveNote } : {}),
+        ...(ruleNoteFor(coveredByRule, covered) !== undefined
+          ? { note: ruleNoteFor(coveredByRule, covered) }
+          : {}),
+        ...(approvalRequestId !== undefined ? { requestId: approvalRequestId } : {}),
+      };
+    } catch (error) {
+      // (5) A tool error is a readable result.
+      const message = error instanceof Error ? error.message : String(error);
+      log(`tools.run: ${call.name} failed: ${message}`);
+      return {
+        ...base,
+        status: 'error',
+        output: `Tool "${call.name}" failed: ${message}`,
+      };
+    }
   };
 
   return registry;

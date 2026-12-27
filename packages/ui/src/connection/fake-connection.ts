@@ -415,6 +415,149 @@ export function createFakeConnection(options: FakeConnectionOptions = {}): FakeC
     return { ok: true };
   };
 
+  /**
+   * The terminal commands (`terminal-list`, `terminal-read`, `terminal-resize`,
+   * `terminal-input`). Extracted from `send` to keep its cognitive complexity
+   * down; each case's semantics are unchanged.
+   */
+  const terminalCommandResult = (command: Command): CommandResult | undefined => {
+    switch (command.type) {
+      case 'terminal-list': {
+        // An empty chat answers with an empty list — not an error (the
+        // "empty is not an error" rule, same as `list-models`).
+        const terminals = terminalsFor(command.chatId).map((terminal) =>
+          infoOf(command.chatId, terminal),
+        );
+        return { ok: true, terminals };
+      }
+      case 'terminal-read': {
+        // The late-tab catch-up path (decision 013): replay the fake ring
+        // since the cursor, with the honest truncation flag. An unknown
+        // terminal is an error, exactly as the core's manager reports it.
+        const terminal = terminalsFor(command.chatId).find(
+          (entry) => entry.id === command.terminalId,
+        );
+        if (!terminal) {
+          return {
+            ok: false,
+            code: 'invalid-command',
+            message: `Unknown terminal ${command.terminalId}`,
+          };
+        }
+        const output = terminal.output ?? '';
+        const truncated = terminal.truncated ?? false;
+        const data = truncated ? output : output.slice(command.cursor);
+        return { ok: true, data, cursor: output.length, truncated };
+      }
+      case 'terminal-resize': {
+        // The fake has no pty; recording the request is the point (the UI's
+        // job is only to SEND it). An unknown terminal is an error.
+        const terminal = terminalsFor(command.chatId).find(
+          (entry) => entry.id === command.terminalId,
+        );
+        if (!terminal) {
+          return {
+            ok: false,
+            code: 'invalid-command',
+            message: `Unknown terminal ${command.terminalId}`,
+          };
+        }
+        return { ok: true };
+      }
+      case 'terminal-input': {
+        // Decision 013: typed bytes travel ONLY on this command — the fake
+        // records the command (via `sent`) and keeps nothing else, mirroring
+        // the core: no log, no event, no history.
+        return { ok: true };
+      }
+      default:
+        return undefined;
+    }
+  };
+
+  /**
+   * The message-row commands the fake answers without stored rows of its own
+   * (swipe and row-id addressing, decision 043): the command is recorded (via
+   * `sent`), and a scripted unknown id is refused the way the core refuses it.
+   */
+  const rowCommandResult = (command: Command): CommandResult | undefined => {
+    switch (command.type) {
+      case 'swipe-regenerate':
+      case 'swipe-switch': {
+        // The fake has no stored rows of its own: it answers with the
+        // scripted groups (the UI's job is only to SEND the command and
+        // render what comes back), mirroring the search case above. An
+        // unknown id is refused the way the core refuses it (decision 043).
+        if (options.unknownMessageId !== undefined) return unknownMessageIdResult();
+        return { ok: true, swipeGroups: options.swipeGroups ?? [] };
+      }
+      case 'set-markdown-toggle': {
+        // Stage 3b fix pass (item 3): the fake accepts the command (the UI's
+        // job here is only to SEND it and render what the core reports back).
+        // A test that needs the real persistence drives the real core.
+        // Decision 043: the id is the stored row id, and an unknown one is an
+        // error that changes nothing.
+        if (options.unknownMessageId !== undefined) return unknownMessageIdResult();
+        return { ok: true };
+      }
+      case 'edit-message':
+      case 'delete-message':
+      case 'delete-from-here':
+      case 'regenerate-from':
+      case 'branch-from': {
+        // Decision 043: the fake has no stored rows, so it records the
+        // command (which is what a UI test asserts — the id it SENT) and,
+        // when the test asked for a refusal, refuses it like the core does.
+        if (options.unknownMessageId !== undefined) return unknownMessageIdResult();
+        return { ok: true };
+      }
+      default:
+        return undefined;
+    }
+  };
+
+  /**
+   * The `send-message` command: the busy guard, the scripted image refusal
+   * (stage 3c item 6), the user-message completion mirror (stage 3c item 2)
+   * and the scripted reply kickoff. Extracted from `send` for complexity.
+   */
+  const sendMessageResult = (
+    command: Extract<Command, { type: 'send-message' }>,
+  ): CommandResult => {
+    if (running) {
+      return { ok: false, code: 'bad-request', message: 'A reply is already running.' };
+    }
+    // Stage 3c item 6: a fake refusal of an image send — the real core
+    // refuses it with the no-vision marker when the model lacks vision.
+    if (
+      options.refuseImageSend === true &&
+      command.attachments !== undefined &&
+      command.attachments.length > 0
+    ) {
+      return { ok: false, code: 'bad-request', message: '__NO_VISION__' };
+    }
+    // Stage 3c item 2: a send that carried attachment references is
+    // mirrored by the real core's user-message completion — one
+    // `message-completed` for the stored user message (references and
+    // row id included) BEFORE the scripted assistant reply starts. The
+    // optimistic bubble the store appended is confirmed by it, never
+    // duplicated (finishMessage matches it by role/content).
+    if (command.attachments !== undefined && command.attachments.length > 0) {
+      emitFor({
+        type: 'message-completed',
+        message: {
+          id: `msg-${nextSeq()}`,
+          role: 'user',
+          content: command.text,
+          ...(options.rowIds !== undefined ? { rowId: nextRowId() } : {}),
+          attachments: command.attachments,
+        },
+      });
+    }
+    pending = runReply();
+    return { ok: true };
+  };
+
   const connection: FakeConnection = {
     get ready(): boolean {
       return true;
@@ -433,40 +576,8 @@ export function createFakeConnection(options: FakeConnectionOptions = {}): FakeC
       }
 
       switch (command.type) {
-        case 'send-message': {
-          if (running) {
-            return { ok: false, code: 'bad-request', message: 'A reply is already running.' };
-          }
-          // Stage 3c item 2: a send that carried attachment references is
-          // mirrored by the real core's user-message completion — one
-          // `message-completed` for the stored user message (references and
-          // row id included) BEFORE the scripted assistant reply starts. The
-          // optimistic bubble the store appended is confirmed by it, never
-          // duplicated (finishMessage matches it by role/content).
-          // Stage 3c item 6: a fake refusal of an image send — the real core
-          // refuses it with the no-vision marker when the model lacks vision.
-          if (
-            options.refuseImageSend === true &&
-            command.attachments !== undefined &&
-            command.attachments.length > 0
-          ) {
-            return { ok: false, code: 'bad-request', message: '__NO_VISION__' };
-          }
-          if (command.attachments !== undefined && command.attachments.length > 0) {
-            emitFor({
-              type: 'message-completed',
-              message: {
-                id: `msg-${nextSeq()}`,
-                role: 'user',
-                content: command.text,
-                ...(options.rowIds !== undefined ? { rowId: nextRowId() } : {}),
-                attachments: command.attachments,
-              },
-            });
-          }
-          pending = runReply();
-          return { ok: true };
-        }
+        case 'send-message':
+          return sendMessageResult(command);
         case 'stop': {
           abortCurrent?.();
           return { ok: true };
@@ -508,35 +619,6 @@ export function createFakeConnection(options: FakeConnectionOptions = {}): FakeC
             swipeGroups: options.swipeGroups ?? [],
             markdownToggles: options.markdownToggles ?? {},
           };
-        case 'swipe-regenerate':
-        case 'swipe-switch': {
-          // The fake has no stored rows of its own: it answers with the
-          // scripted groups (the UI's job is only to SEND the command and
-          // render what comes back), mirroring the search case above. An
-          // unknown id is refused the way the core refuses it (decision 043).
-          if (options.unknownMessageId !== undefined) return unknownMessageIdResult();
-          return { ok: true, swipeGroups: options.swipeGroups ?? [] };
-        }
-        case 'set-markdown-toggle': {
-          // Stage 3b fix pass (item 3): the fake accepts the command (the UI's
-          // job here is only to SEND it and render what the core reports back).
-          // A test that needs the real persistence drives the real core.
-          // Decision 043: the id is the stored row id, and an unknown one is an
-          // error that changes nothing.
-          if (options.unknownMessageId !== undefined) return unknownMessageIdResult();
-          return { ok: true };
-        }
-        case 'edit-message':
-        case 'delete-message':
-        case 'delete-from-here':
-        case 'regenerate-from':
-        case 'branch-from': {
-          // Decision 043: the fake has no stored rows, so it records the
-          // command (which is what a UI test asserts — the id it SENT) and,
-          // when the test asked for a refusal, refuses it like the core does.
-          if (options.unknownMessageId !== undefined) return unknownMessageIdResult();
-          return { ok: true };
-        }
         case 'reset-history':
           return { ok: true };
         case 'apply-settings':
@@ -551,54 +633,6 @@ export function createFakeConnection(options: FakeConnectionOptions = {}): FakeC
           // needs the core's behaviour drives the real registry in
           // `packages/core/src/approvals/approvals.test.ts`.
           return { ok: true };
-        case 'terminal-list': {
-          // An empty chat answers with an empty list — not an error (the
-          // "empty is not an error" rule, same as `list-models`).
-          const terminals = terminalsFor(command.chatId).map((terminal) =>
-            infoOf(command.chatId, terminal),
-          );
-          return { ok: true, terminals };
-        }
-        case 'terminal-read': {
-          // The late-tab catch-up path (decision 013): replay the fake ring
-          // since the cursor, with the honest truncation flag. An unknown
-          // terminal is an error, exactly as the core's manager reports it.
-          const terminal = terminalsFor(command.chatId).find(
-            (entry) => entry.id === command.terminalId,
-          );
-          if (!terminal) {
-            return {
-              ok: false,
-              code: 'invalid-command',
-              message: `Unknown terminal ${command.terminalId}`,
-            };
-          }
-          const output = terminal.output ?? '';
-          const truncated = terminal.truncated ?? false;
-          const data = truncated ? output : output.slice(command.cursor);
-          return { ok: true, data, cursor: output.length, truncated };
-        }
-        case 'terminal-resize': {
-          // The fake has no pty; recording the request is the point (the UI's
-          // job is only to SEND it). An unknown terminal is an error.
-          const terminal = terminalsFor(command.chatId).find(
-            (entry) => entry.id === command.terminalId,
-          );
-          if (!terminal) {
-            return {
-              ok: false,
-              code: 'invalid-command',
-              message: `Unknown terminal ${command.terminalId}`,
-            };
-          }
-          return { ok: true };
-        }
-        case 'terminal-input': {
-          // Decision 013: typed bytes travel ONLY on this command — the fake
-          // records the command (via `sent`) and keeps nothing else, mirroring
-          // the core: no log, no event, no history.
-          return { ok: true };
-        }
         case 'set-working-folder': {
           // Stage 2c item 6 (decision 018): the fake mirrors the core's
           // command — the UI's job is only to SEND it. The fake has no fs
@@ -616,8 +650,10 @@ export function createFakeConnection(options: FakeConnectionOptions = {}): FakeC
           // the real core in `apps/desktop/src/core-host/db-search.test.ts`.
           return { ok: true, hits: options.searchHits ?? [] };
         }
-        default:
-          return { ok: false, code: 'invalid-command', message: 'Unknown command' };
+        default: {
+          const delegated = terminalCommandResult(command) ?? rowCommandResult(command);
+          return delegated ?? { ok: false, code: 'invalid-command', message: 'Unknown command' };
+        }
       }
     },
 

@@ -7,6 +7,7 @@ import { capabilityBadges } from '../settings/SettingsForm.js';
 import type { AttachmentRefUi, ChatStoreState, UiMessage } from '../../state/chat-store.js';
 import { ApprovalBanner } from './ApprovalBanner.js';
 import { MarkdownRenderer, hasMarkdown } from './MarkdownRenderer.js';
+import type { SlashCommandUi } from './slash-commands.js';
 import { knownSlashCommand, matchingSlashCommands } from './slash-commands.js';
 import { ToolCallLine } from './ToolCallLine.js';
 
@@ -138,14 +139,6 @@ export interface ChatViewProps {
    * appeared to do nothing. Absent for a stored chat.
    */
   draftChatId?: string;
-  /**
-   * Stage 3b fix pass (item 5): focus the composer. Bumped by the caller
-   * (App) every time the visible chat becomes a draft, so the focus lands even
-   * when the composer element itself did not change identity — a `key` on the
-   * textarea would be the alternative, but a counter keeps the draft text and
-   * the scroll position of a stored chat untouched.
-   */
-  focusComposerNonce?: number;
   /**
    * Stage 3c item 6: the no-vision prompt state. When the user has queued an
    * image but the current model has NO vision, the composer shows a clear
@@ -882,6 +875,112 @@ function UsageLine({ usage }: { usage: ChatStoreState['lastUsage'] }): React.Rea
   );
 }
 
+/**
+ * Stage 3b item 9: the one-line confirmation for an unknown `/…`. Extracted
+ * from `ChatView` so the composer's keyboard handling stays out of the main
+ * component's cognitive complexity budget.
+ */
+function SlashConfirm({
+  text,
+  onSend,
+  onCancel,
+}: {
+  text: string;
+  onSend: (text: string) => void;
+  onCancel: () => void;
+}): React.ReactNode {
+  return (
+    <div className="slash-confirm" role="alertdialog" data-testid="slash-confirm">
+      <span>“{text}” is not a known command. Send it as a normal message?</span>
+      <button type="button" data-testid="slash-confirm-yes" onClick={() => onSend(text)}>
+        Send
+      </button>
+      <button type="button" data-testid="slash-confirm-no" onClick={onCancel}>
+        Cancel
+      </button>
+    </div>
+  );
+}
+
+/**
+ * The composer's slash-command autocomplete menu (stage 3b item 9). Extracted
+ * from `ChatView` for complexity; selection fills the draft with `/name `.
+ */
+function SlashMenu({
+  matches,
+  index,
+  onHover,
+  onSelect,
+}: {
+  matches: readonly SlashCommandUi[];
+  index: number;
+  onHover: (index: number) => void;
+  onSelect: (name: string) => void;
+}): React.ReactNode {
+  return (
+    <div className="slash-menu" data-testid="slash-menu" role="listbox">
+      {matches.map((command, commandIndex) => (
+        <button
+          key={command.name}
+          type="button"
+          role="option"
+          aria-selected={commandIndex === index}
+          data-testid={`slash-option-${command.name}`}
+          className={commandIndex === index ? 'slash-option active' : 'slash-option'}
+          onMouseEnter={() => onHover(commandIndex)}
+          onClick={() => {
+            onSelect(command.name);
+          }}
+        >
+          <span className="slash-name">/{command.name}</span>
+          <span className="slash-description">{command.description}</span>
+          {!command.implemented && <span className="slash-stage">not available yet</span>}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+/**
+ * The composer's key handling while the slash menu is open (stage 3b item 9):
+ * arrow keys move the selection, Enter/Tab selects, Escape clears. Returns
+ * true when the key was consumed by the menu. Extracted from `ChatView` for
+ * cognitive complexity.
+ */
+function handleSlashKeys(
+  event: React.KeyboardEvent<HTMLTextAreaElement>,
+  matches: readonly SlashCommandUi[],
+  index: number,
+  setIndex: (updater: (index: number) => number) => void,
+  setDraft: (draft: string) => void,
+): boolean {
+  if (matches.length === 0) return false;
+  if (event.key === 'ArrowDown') {
+    event.preventDefault();
+    setIndex(() => (index + 1) % matches.length);
+    return true;
+  }
+  if (event.key === 'ArrowUp') {
+    event.preventDefault();
+    setIndex(() => (index - 1 + matches.length) % matches.length);
+    return true;
+  }
+  if (event.key === 'Tab' || (event.key === 'Enter' && !event.shiftKey)) {
+    const selected = matches[index];
+    if (selected !== undefined) {
+      event.preventDefault();
+      setDraft(`/${selected.name} `);
+      return true;
+    }
+  }
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    setDraft('');
+    return true;
+  }
+  return false;
+}
+
 /** Clear states for server down, model loading and other errors. */
 function ErrorBanner({
   error,
@@ -914,10 +1013,257 @@ function ErrorBanner({
   );
 }
 
+/** Whether the scroller sits at (or within a few px of) the bottom. */
+function isScrollerAtBottom(node: HTMLDivElement): boolean {
+  return node.scrollHeight - node.scrollTop - node.clientHeight <= 24;
+}
+
+/** The total message content length of a transcript (the auto-scroll's signal). */
+function transcriptLength(transcript: ChatStoreState['transcript']): number {
+  return transcript.reduce(
+    (sum, entry) => sum + (entry.kind === 'message' ? entry.message.content.length : 0),
+    0,
+  );
+}
+
+/**
+ * The index of the FIRST transcript entry that is an anchored pending
+ * approval's card (stage 2g item 3), or -1 when none is anchored. Module-level
+ * so the component's cognitive complexity stays down; the match is the same
+ * one the inline-card render uses.
+ */
+function firstApprovalTranscriptIndex(
+  pendingApprovals: ChatStoreState['pendingApprovals'],
+  transcript: ChatStoreState['transcript'],
+): number {
+  for (const approval of pendingApprovals) {
+    if (approval.toolCallKey === undefined) continue;
+    const index = transcript.findIndex(
+      (entry) => entry.kind === 'tool-call' && String(entry.call.key) === approval.toolCallKey,
+    );
+    if (index >= 0) return index;
+  }
+  return -1;
+}
+
+/**
+ * The composer footer (stage 3c item 2): the queued attachment chips, the
+ * no-vision prompt, the attachment error, the attach button and its file
+ * picker, the slash-command menu, the message textarea and the send/stop
+ * button. Extracted from `ChatView` so the component's cognitive complexity
+ * stays under the cap; every piece of behaviour is unchanged.
+ */
+function ComposerFooter({
+  state,
+  draft,
+  setDraft,
+  slashMatches,
+  slashIndex,
+  setSlashIndex,
+  attachments,
+  noVisionPrompt,
+  attachmentError,
+  setAttachmentError,
+  dragOver,
+  setDragOver,
+  handlePaste,
+  handleDrop,
+  handleAttachFiles,
+  submit,
+  onStop,
+  composerRef,
+  fileInputRef,
+}: {
+  state: ChatStoreState;
+  draft: string;
+  setDraft: (draft: string) => void;
+  slashMatches: readonly SlashCommandUi[];
+  slashIndex: number;
+  setSlashIndex: (updater: (index: number) => number) => void;
+  attachments: ChatViewProps['attachments'];
+  noVisionPrompt: ChatViewProps['noVisionPrompt'];
+  attachmentError: string | undefined;
+  setAttachmentError: (error: string | undefined) => void;
+  dragOver: boolean;
+  setDragOver: (over: boolean) => void;
+  handlePaste: (event: React.ClipboardEvent) => void;
+  handleDrop: (event: React.DragEvent) => void;
+  handleAttachFiles: (files: FileList | null) => void;
+  submit: () => void;
+  onStop: () => void;
+  composerRef: React.RefObject<HTMLTextAreaElement | null>;
+  fileInputRef: React.RefObject<HTMLInputElement | null>;
+}): React.ReactNode {
+  return (
+    // The drag-and-drop handlers: the composer is a drop target for
+    // image files (stage 3c item 2). These are native drop events, not
+    // click affordances — the a11y rule about static elements does not
+    // apply to a drop zone, which has no keyboard equivalent by design.
+    // biome-ignore lint/a11y/noStaticElementInteractions: a drop zone is not a static element; drag events are its only interaction.
+    <footer
+      className={`composer${dragOver ? ' composer-dragover' : ''}`}
+      onPaste={handlePaste}
+      onDragOver={(event) => {
+        if (attachments === undefined) return;
+        event.preventDefault();
+        setDragOver(true);
+      }}
+      onDragLeave={() => setDragOver(false)}
+      onDrop={handleDrop}
+    >
+      {/* Stage 3c item 2: the queued attachments — one chip per reference,
+          each with a remove button. Shown above the composer so the user
+          sees exactly what will be sent. */}
+      {attachments !== undefined && attachments.pending.length > 0 && (
+        <div className="attachment-chips" data-testid="attachment-chips">
+          {attachments.pending.map((ref) => (
+            <span
+              key={ref.name}
+              className="attachment-chip"
+              data-testid={`attachment-chip-${ref.name}`}
+            >
+              <span className="attachment-chip-name">{ref.name}</span>
+              <button
+                type="button"
+                className="attachment-chip-remove"
+                data-testid={`attachment-remove-${ref.name}`}
+                aria-label={`Remove ${ref.name}`}
+                onClick={() => attachments.remove(ref.name)}
+              >
+                ×
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
+      {/* Stage 3c item 6: the no-vision prompt. When the user has queued an
+          image but the current model has NO vision, the composer shows a
+          clear prompt with the three choices: remove the image, send without
+          it, or use the configured vision model. Shown ABOVE the chips so
+          the user sees the warning before acting on the queue. */}
+      {noVisionPrompt?.visible === true && (
+        <div className="no-vision-prompt" role="alert" data-testid="no-vision-prompt">
+          <span>The current model ({noVisionPrompt.model}) cannot see images.</span>
+          <div className="no-vision-actions">
+            <button
+              type="button"
+              data-testid="no-vision-remove"
+              onClick={noVisionPrompt.onRemoveImages}
+            >
+              Remove image
+            </button>
+            <button
+              type="button"
+              data-testid="no-vision-send-without"
+              onClick={noVisionPrompt.onSendWithout}
+            >
+              Send without image
+            </button>
+            {noVisionPrompt.visionModel !== undefined && (
+              <button
+                type="button"
+                data-testid="no-vision-use-vision-model"
+                onClick={noVisionPrompt.onUseVisionModel}
+              >
+                Use vision model ({noVisionPrompt.visionModel})
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+      {/* Stage 3c item 2: the clear error for a refused attachment (over the
+          20 MB cap, an unsupported type, an empty file). Dismissible. */}
+      {attachmentError !== undefined && (
+        <div className="attachment-error" role="alert" data-testid="attachment-error">
+          <span>{attachmentError}</span>
+          <button
+            type="button"
+            data-testid="attachment-error-dismiss"
+            aria-label="Dismiss the attachment error"
+            onClick={() => setAttachmentError(undefined)}
+          >
+            ×
+          </button>
+        </div>
+      )}
+      {/* Stage 3c item 2: the attach button and its hidden file picker. The
+          picker accepts exactly the four sniffed types; the main process
+          sniffs the bytes again, so a lying extension is refused there. */}
+      {attachments !== undefined && (
+        <>
+          <button
+            type="button"
+            className="attach"
+            data-testid="attach-button"
+            aria-label="Attach an image"
+            onClick={() => fileInputRef.current?.click()}
+          >
+            📎
+          </button>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/png,image/jpeg,image/webp,image/gif"
+            multiple
+            data-testid="attach-input"
+            hidden
+            onChange={(event) => {
+              handleAttachFiles(event.target.files);
+              event.target.value = '';
+            }}
+          />
+        </>
+      )}
+      {/* Stage 3b item 9: the slash-command autocomplete. Shown while the
+          draft is a bare `/` or `/partial`; arrow keys move, Enter/Tab
+          selects, Escape clears. */}
+      {slashMatches.length > 0 && (
+        <SlashMenu
+          matches={slashMatches}
+          index={slashIndex}
+          onHover={(index) => setSlashIndex(() => index)}
+          onSelect={(name) => setDraft(`/${name} `)}
+        />
+      )}
+      <textarea
+        ref={composerRef}
+        value={draft}
+        placeholder="Message Kleio…"
+        aria-label="Message"
+        data-testid="composer"
+        onChange={(event) => setDraft(event.target.value)}
+        onKeyDown={(event) => {
+          if (handleSlashKeys(event, slashMatches, slashIndex, setSlashIndex, setDraft)) return;
+          if (event.key === 'Enter' && !event.shiftKey) {
+            event.preventDefault();
+            submit();
+          }
+        }}
+      />
+      {state.running ? (
+        <button type="button" className="stop" onClick={onStop}>
+          Stop
+        </button>
+      ) : (
+        <button
+          type="button"
+          className="send"
+          onClick={submit}
+          // Stage 3c item 2: an attachment-only send is enabled — the store
+          // refuses a blank message with no attachments, so nothing blank is
+          // ever stored or sent.
+          disabled={draft.trim().length === 0 && (attachments?.pending.length ?? 0) === 0}
+        >
+          Send
+        </button>
+      )}
+    </footer>
+  );
+}
+
 export function ChatView({
   state,
   draftChatId,
-  focusComposerNonce = 0,
   noVisionPrompt,
   onSend,
   onRetry,
@@ -963,14 +1309,10 @@ export function ChatView({
   // arrives off-screen does NOT move the viewport on its own.
   const firstApprovalRef = useRef<HTMLDivElement | null>(null);
 
-  /** Whether the scroller sits at (or within a few px of) the bottom. */
-  const isAtBottom = (node: HTMLDivElement): boolean =>
-    node.scrollHeight - node.scrollTop - node.clientHeight <= 24;
-
   const handleScroll = (): void => {
     const node = scrollRef.current;
     if (node === null) return;
-    atBottomRef.current = isAtBottom(node);
+    atBottomRef.current = isScrollerAtBottom(node);
   };
 
   // Follow the stream: scroll to the bottom when new content arrives, but ONLY
@@ -979,10 +1321,7 @@ export function ChatView({
   useEffect(() => {
     const node = scrollRef.current;
     if (!node) return;
-    const total = state.transcript.reduce(
-      (sum, entry) => sum + (entry.kind === 'message' ? entry.message.content.length : 0),
-      0,
-    );
+    const total = transcriptLength(state.transcript);
     if (total !== lastCount.current) {
       lastCount.current = total;
       if (atBottomRef.current) {
@@ -1003,23 +1342,10 @@ export function ChatView({
   }, [state.pendingApprovals.length]);
 
   // Stage 2g item 3: the pill above the composer scrolls to the FIRST waiting
-  // approval's card. The pill is the scroll target's only entry point, so the
-  // ref must land on the card that owns the earliest ANCHORED pending approval
-  // (an approval without a tool-call link has no inline card; its banner sits
-  // above the composer and needs no scrolling). The transcript carries no
-  // pending-approval flag, so the first card is found by scanning the
-  // transcript for the first tool-call entry whose key matches a pending
-  // approval — the same match the inline-card render above uses.
-  const findFirstApprovalIndex = (): number => {
-    for (const approval of state.pendingApprovals) {
-      if (approval.toolCallKey === undefined) continue;
-      const index = state.transcript.findIndex(
-        (entry) => entry.kind === 'tool-call' && String(entry.call.key) === approval.toolCallKey,
-      );
-      if (index >= 0) return index;
-    }
-    return -1;
-  };
+  // approval's card (the ref lands on the card found by
+  // `firstApprovalTranscriptIndex`).
+  const findFirstApprovalIndex = (): number =>
+    firstApprovalTranscriptIndex(state.pendingApprovals, state.transcript);
 
   /** The pill's action: scroll to the first waiting approval's card. */
   const scrollToFirstApproval = (): void => {
@@ -1056,20 +1382,25 @@ export function ChatView({
     draft.startsWith('/') && !draft.includes(' ') ? matchingSlashCommands(draft.slice(1)) : [];
   const [slashIndex, setSlashIndex] = useState(0);
 
-  useEffect(() => {
+  // The selection resets whenever the draft changes — derived state, so it is
+  // computed during render instead of in an effect (React's "adjusting state
+  // when props change" pattern; no extra commit, no effect dependency).
+  const [prevDraft, setPrevDraft] = useState(draft);
+  if (prevDraft !== draft) {
+    setPrevDraft(draft);
     setSlashIndex(0);
-  }, [draft]);
+  }
 
-  // Stage 3b fix pass (item 5): "+ New" focuses the composer. The effect runs
-  // on the nonce the caller bumps for every switch TO a draft chat, so the
-  // caret lands in the input even though the element was already mounted. It
-  // is a deliberate focus (the user asked for a new chat), never a steal: no
-  // other path bumps the nonce, so a stored chat's composer is left alone
-  // (decision 029(c) — no focus stealing).
+  // Stage 3b fix pass (item 5): "+ New" focuses the composer. The focus runs
+  // in a layout effect on the switch TO a draft chat, so the caret lands in
+  // the input even though the element was already mounted. It is a deliberate
+  // focus (the user asked for a new chat), never a steal: no other path
+  // changes `draftChatId` to a draft, so a stored chat's composer is left
+  // alone (decision 029(c) — no focus stealing).
   useLayoutEffect(() => {
     if (draftChatId === undefined) return;
     composerRef.current?.focus();
-  }, [draftChatId, focusComposerNonce]);
+  }, [draftChatId]);
 
   const submit = (): void => {
     const text = draft.trim();
@@ -1463,229 +1794,36 @@ export function ChatView({
 
       {/* Stage 3b item 9: the one-line confirmation for an unknown `/…`. */}
       {pendingConfirmation !== null && (
-        <div className="slash-confirm" role="alertdialog" data-testid="slash-confirm">
-          <span>“{pendingConfirmation}” is not a known command. Send it as a normal message?</span>
-          <button
-            type="button"
-            data-testid="slash-confirm-yes"
-            onClick={() => {
-              const text = pendingConfirmation;
-              setPendingConfirmation(null);
-              onSend(text);
-            }}
-          >
-            Send
-          </button>
-          <button
-            type="button"
-            data-testid="slash-confirm-no"
-            onClick={() => setPendingConfirmation(null)}
-          >
-            Cancel
-          </button>
-        </div>
-      )}
-      {/* The drag-and-drop handlers: the composer is a drop target for
-          image files (stage 3c item 2). These are native drop events, not
-          click affordances — the a11y rule about static elements does not
-          apply to a drop zone, which has no keyboard equivalent by design.
-          biome-ignore lint/a11y/noStaticElementInteractions: a drop zone is not a static element; drag events are its only interaction. */}
-      <footer
-        className={`composer${dragOver ? ' composer-dragover' : ''}`}
-        onPaste={handlePaste}
-        onDragOver={(event) => {
-          if (attachments === undefined) return;
-          event.preventDefault();
-          setDragOver(true);
-        }}
-        onDragLeave={() => setDragOver(false)}
-        onDrop={handleDrop}
-      >
-        {/* Stage 3c item 2: the queued attachments — one chip per reference,
-            each with a remove button. Shown above the composer so the user
-            sees exactly what will be sent. */}
-        {attachments !== undefined && attachments.pending.length > 0 && (
-          <div className="attachment-chips" data-testid="attachment-chips">
-            {attachments.pending.map((ref) => (
-              <span
-                key={ref.name}
-                className="attachment-chip"
-                data-testid={`attachment-chip-${ref.name}`}
-              >
-                <span className="attachment-chip-name">{ref.name}</span>
-                <button
-                  type="button"
-                  className="attachment-chip-remove"
-                  data-testid={`attachment-remove-${ref.name}`}
-                  aria-label={`Remove ${ref.name}`}
-                  onClick={() => attachments.remove(ref.name)}
-                >
-                  ×
-                </button>
-              </span>
-            ))}
-          </div>
-        )}
-        {/* Stage 3c item 6: the no-vision prompt. When the user has queued an
-            image but the current model has NO vision, the composer shows a
-            clear prompt with the three choices: remove the image, send without
-            it, or use the configured vision model. Shown ABOVE the chips so
-            the user sees the warning before acting on the queue. */}
-        {noVisionPrompt !== undefined && noVisionPrompt.visible && (
-          <div className="no-vision-prompt" role="alert" data-testid="no-vision-prompt">
-            <span>The current model ({noVisionPrompt.model}) cannot see images.</span>
-            <div className="no-vision-actions">
-              <button
-                type="button"
-                data-testid="no-vision-remove"
-                onClick={noVisionPrompt.onRemoveImages}
-              >
-                Remove image
-              </button>
-              <button
-                type="button"
-                data-testid="no-vision-send-without"
-                onClick={noVisionPrompt.onSendWithout}
-              >
-                Send without image
-              </button>
-              {noVisionPrompt.visionModel !== undefined && (
-                <button
-                  type="button"
-                  data-testid="no-vision-use-vision-model"
-                  onClick={noVisionPrompt.onUseVisionModel}
-                >
-                  Use vision model ({noVisionPrompt.visionModel})
-                </button>
-              )}
-            </div>
-          </div>
-        )}
-        {/* Stage 3c item 2: the clear error for a refused attachment (over the
-            20 MB cap, an unsupported type, an empty file). Dismissible. */}
-        {attachmentError !== undefined && (
-          <div className="attachment-error" role="alert" data-testid="attachment-error">
-            <span>{attachmentError}</span>
-            <button
-              type="button"
-              data-testid="attachment-error-dismiss"
-              aria-label="Dismiss the attachment error"
-              onClick={() => setAttachmentError(undefined)}
-            >
-              ×
-            </button>
-          </div>
-        )}
-        {/* Stage 3c item 2: the attach button and its hidden file picker. The
-            picker accepts exactly the four sniffed types; the main process
-            sniffs the bytes again, so a lying extension is refused there. */}
-        {attachments !== undefined && (
-          <>
-            <button
-              type="button"
-              className="attach"
-              data-testid="attach-button"
-              aria-label="Attach an image"
-              onClick={() => fileInputRef.current?.click()}
-            >
-              📎
-            </button>
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="image/png,image/jpeg,image/webp,image/gif"
-              multiple
-              data-testid="attach-input"
-              hidden
-              onChange={(event) => {
-                handleAttachFiles(event.target.files);
-                event.target.value = '';
-              }}
-            />
-          </>
-        )}
-        {/* Stage 3b item 9: the slash-command autocomplete. Shown while the
-            draft is a bare `/` or `/partial`; arrow keys move, Enter/Tab
-            selects, Escape clears. */}
-        {slashMatches.length > 0 && (
-          <div className="slash-menu" data-testid="slash-menu" role="listbox">
-            {slashMatches.map((command, index) => (
-              <button
-                key={command.name}
-                type="button"
-                role="option"
-                aria-selected={index === slashIndex}
-                data-testid={`slash-option-${command.name}`}
-                className={index === slashIndex ? 'slash-option active' : 'slash-option'}
-                onMouseEnter={() => setSlashIndex(index)}
-                onClick={() => {
-                  setDraft(`/${command.name} `);
-                }}
-              >
-                <span className="slash-name">/{command.name}</span>
-                <span className="slash-description">{command.description}</span>
-                {!command.implemented && <span className="slash-stage">not available yet</span>}
-              </button>
-            ))}
-          </div>
-        )}
-        <textarea
-          ref={composerRef}
-          value={draft}
-          placeholder="Message Kleio…"
-          aria-label="Message"
-          data-testid="composer"
-          onChange={(event) => setDraft(event.target.value)}
-          onKeyDown={(event) => {
-            if (slashMatches.length > 0) {
-              if (event.key === 'ArrowDown') {
-                event.preventDefault();
-                setSlashIndex((index) => (index + 1) % slashMatches.length);
-                return;
-              }
-              if (event.key === 'ArrowUp') {
-                event.preventDefault();
-                setSlashIndex((index) => (index - 1 + slashMatches.length) % slashMatches.length);
-                return;
-              }
-              if (event.key === 'Tab' || (event.key === 'Enter' && !event.shiftKey)) {
-                const selected = slashMatches[slashIndex];
-                if (selected !== undefined) {
-                  event.preventDefault();
-                  setDraft(`/${selected.name} `);
-                  return;
-                }
-              }
-              if (event.key === 'Escape') {
-                event.preventDefault();
-                setDraft('');
-                return;
-              }
-            }
-            if (event.key === 'Enter' && !event.shiftKey) {
-              event.preventDefault();
-              submit();
-            }
+        <SlashConfirm
+          text={pendingConfirmation}
+          onSend={(text) => {
+            setPendingConfirmation(null);
+            onSend(text);
           }}
+          onCancel={() => setPendingConfirmation(null)}
         />
-        {state.running ? (
-          <button type="button" className="stop" onClick={onStop}>
-            Stop
-          </button>
-        ) : (
-          <button
-            type="button"
-            className="send"
-            onClick={submit}
-            // Stage 3c item 2: an attachment-only send is enabled — the store
-            // refuses a blank message with no attachments, so nothing blank is
-            // ever stored or sent.
-            disabled={draft.trim().length === 0 && (attachments?.pending.length ?? 0) === 0}
-          >
-            Send
-          </button>
-        )}
-      </footer>
+      )}
+      <ComposerFooter
+        state={state}
+        draft={draft}
+        setDraft={setDraft}
+        slashMatches={slashMatches}
+        slashIndex={slashIndex}
+        setSlashIndex={setSlashIndex}
+        attachments={attachments}
+        noVisionPrompt={noVisionPrompt}
+        attachmentError={attachmentError}
+        setAttachmentError={setAttachmentError}
+        dragOver={dragOver}
+        setDragOver={setDragOver}
+        handlePaste={handlePaste}
+        handleDrop={handleDrop}
+        handleAttachFiles={handleAttachFiles}
+        submit={submit}
+        onStop={onStop}
+        composerRef={composerRef}
+        fileInputRef={fileInputRef}
+      />
     </section>
   );
 }

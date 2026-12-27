@@ -123,6 +123,22 @@ function resolveRow(db: Database, chatId: string, messageId: string): MessageRow
 }
 
 /**
+ * The call ids referenced by one row's parts (`tool_call` / `tool_result`
+ * only — the group identity of a tool step). Undefined parts yield nothing.
+ */
+function rowToolCallIds(row: MessageRow): string[] {
+  const parts = parseParts(row.parts_json);
+  if (parts === undefined) return [];
+  const ids: string[] = [];
+  for (const part of parts) {
+    if (part.kind === 'tool_call' || part.kind === 'tool_result') {
+      ids.push(part.callId);
+    }
+  }
+  return ids;
+}
+
+/**
  * The set of tool-call group ids (call ids) that a deletion must keep whole.
  *
  * A tool call lives as a `tool_call` part on an assistant row; its result lives
@@ -142,13 +158,7 @@ function expandDeletionToToolGroups(db: Database, chatId: string, keepThroughSeq
   const keptCallIds = new Set<string>();
   for (const row of rows) {
     if (row.seq > keepThroughSeq) continue;
-    const parts = parseParts(row.parts_json);
-    if (parts === undefined) continue;
-    for (const part of parts) {
-      if (part.kind === 'tool_call' || part.kind === 'tool_result') {
-        keptCallIds.add(part.callId);
-      }
-    }
+    for (const callId of rowToolCallIds(row)) keptCallIds.add(callId);
   }
   // Any row AFTER the cut that references a kept call id must also be kept,
   // or its counterpart would be deleted and orphaned. Walk forward to a fixpoint.
@@ -158,17 +168,9 @@ function expandDeletionToToolGroups(db: Database, chatId: string, keepThroughSeq
     changed = false;
     for (const row of rows) {
       if (row.seq <= boundary) continue;
-      const parts = parseParts(row.parts_json);
-      if (parts === undefined) continue;
-      for (const part of parts) {
-        if (
-          (part.kind === 'tool_call' || part.kind === 'tool_result') &&
-          keptCallIds.has(part.callId)
-        ) {
-          boundary = Math.max(boundary, row.seq);
-          changed = true;
-          break;
-        }
+      if (rowToolCallIds(row).some((callId) => keptCallIds.has(callId))) {
+        boundary = Math.max(boundary, row.seq);
+        changed = true;
       }
     }
   }
@@ -302,6 +304,42 @@ export function editMessageById(
  * Returns undefined when the id resolves to no row in this chat; otherwise the
  * deleted rows and whether any of them ran tools.
  */
+/**
+ * The ids to remove for one addressed row (decision 044): the target's own
+ * id, the call ids it links to, and (for a swipe candidate) every sibling of
+ * its group. Extracted from `deleteMessageById` for cognitive complexity.
+ */
+function removalIdsForRow(rows: readonly MessageRow[], target: MessageRow): Set<string> {
+  const removeIds = new Set<string>([target.id]);
+  for (const callId of callIdsOfRows([target])) removeIds.add(`call:${callId}`);
+  // A swipe candidate's group: every row sharing its parent_id goes too.
+  if (target.parent_id !== undefined && target.parent_id !== null) {
+    for (const row of rows) {
+      if (row.parent_id === target.parent_id) removeIds.add(row.id);
+    }
+  }
+  return removeIds;
+}
+
+/**
+ * The fixpoint expansion of a removal set: any row referencing a removed call
+ * id joins the removal, so a call, its results and its linked notes go
+ * together. Mutates `removeIds`; returns when no row joins any more.
+ */
+function expandRemovalToToolGroups(rows: readonly MessageRow[], removeIds: Set<string>): void {
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const row of rows) {
+      if (removeIds.has(row.id)) continue;
+      if (rowToolCallIds(row).some((callId) => removeIds.has(`call:${callId}`))) {
+        removeIds.add(row.id);
+        changed = true;
+      }
+    }
+  }
+}
+
 export function deleteMessageById(
   db: Database,
   chatId: string,
@@ -310,38 +348,10 @@ export function deleteMessageById(
   const target = resolveRow(db, chatId, messageId);
   if (target === undefined) return undefined;
   const rows = listRows(db, chatId);
-  // The ids to remove: the target's own id, the call ids it links to, and
-  // (for a candidate) every sibling of its swipe group.
-  const removeIds = new Set<string>([target.id]);
   const targetRow = rows.find((row) => row.id === target.id);
-  if (targetRow !== undefined) {
-    for (const callId of callIdsOfRows([targetRow])) removeIds.add(`call:${callId}`);
-  }
-  // A swipe candidate's group: every row sharing its parent_id goes too.
-  if (targetRow?.parent_id !== undefined && targetRow.parent_id !== null) {
-    for (const row of rows) {
-      if (row.parent_id === targetRow.parent_id) removeIds.add(row.id);
-    }
-  }
-  // Fixpoint: any row referencing a removed call id joins the removal, so a
-  // call, its results and its linked notes go together.
-  let changed = true;
-  while (changed) {
-    changed = false;
-    for (const row of rows) {
-      if (removeIds.has(row.id)) continue;
-      const parts = parseParts(row.parts_json);
-      if (parts === undefined) continue;
-      for (const part of parts) {
-        if (part.kind !== 'tool_call' && part.kind !== 'tool_result') continue;
-        if (removeIds.has(`call:${part.callId}`)) {
-          removeIds.add(row.id);
-          changed = true;
-          break;
-        }
-      }
-    }
-  }
+  if (targetRow === undefined) return undefined;
+  const removeIds = removalIdsForRow(rows, targetRow);
+  expandRemovalToToolGroups(rows, removeIds);
   const removedRows = rows.filter((row) => removeIds.has(row.id));
   const keptRows = rows.filter((row) => !removeIds.has(row.id));
   const removedToolCalls = removedRows.some((row) => {

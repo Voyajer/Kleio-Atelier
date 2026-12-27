@@ -982,9 +982,7 @@ function isTitleRequest(raw: string): boolean {
     return false;
   }
   const first = body.messages?.[0];
-  return (
-    first?.role === 'system' && contentText(first.content).startsWith('You name chats.')
-  );
+  return first?.role === 'system' && contentText(first.content).startsWith('You name chats.');
 }
 
 function inspectHistory(raw: string): {
@@ -1368,257 +1366,279 @@ function step2cAsk(
       label: 'follow-up',
     };
   }
-
   if (TERMINAL_SCENARIOS.includes(scenario)) {
-    // Every terminal scenario opens a terminal first (step 0), then drives
-    // the scenario's actions. `sudo-prompt` and `emergency-stop` run a command
-    // with the DEFAULT wait; `term-timeout` runs it with a SHORT wait.
-    // Stage 2g item 6 (term-failed-start): the FRESH turn's ask is the open
-    // itself, carrying a cwd that does not exist. The driver approves it and
-    // watches the honest failure: a refusal result, NO tab, no cap burn.
-    if (scenario === 'term-failed-start') {
-      if (freshTurn && toolResultCount === 0) {
-        // The FIRST fresh turn of the scenario: the model asks to open a
-        // terminal in the cwd that does NOT exist. The shell dies at once, the
-        // manager drops the terminal and announces terminal-closed — the honest
-        // failure the driver watches for.
-        return {
-          frames: buildToolCallFramesFor(
-            'call-e2e-term-open-bad',
-            'terminal',
-            JSON.stringify({ action: 'open', cwd: options.badCwd }),
-          ),
-          followUpLead: undefined,
-          label: 'terminal open (bad cwd) ask',
-        };
-      }
-      if (freshTurn) {
-        // A SECOND fresh turn after the refusal (the driver sends "open another
-        // terminal"): the ask carries NO cwd, so the open lands in the chat's
-        // default working folder and SUCCEEDS. This is the cap-not-burned half
-        // of item 6 made observable: the failed start left no zombie AND the
-        // chat can still open a terminal afterwards.
-        return {
-          frames: buildToolCallFramesFor(
-            'call-e2e-term-open-good',
-            'terminal',
-            JSON.stringify({ action: 'open' }),
-          ),
-          followUpLead: undefined,
-          label: 'terminal open (good cwd) ask',
-        };
-      }
-      // The refusal came back (mid-turn): the follow-up text completes the turn.
-      return {
-        frames: undefined,
-        followUpLead: 'The terminal failed to start. ',
-        label: 'follow-up',
-      };
-    }
-    if (freshTurn) {
-      return {
-        frames: buildToolCallFramesFor(
-          'call-e2e-term-open',
-          'terminal',
-          JSON.stringify({ action: 'open' }),
-        ),
-        followUpLead: undefined,
-        label: 'terminal open ask',
-      };
-    }
-    if (toolResultCount === 1) {
-      // Stage 2g item 7 (term-implicit-run): the run carries NO terminalId —
-      // the chat's single open terminal (from the step-0 open) is the target.
-      if (scenario === 'term-implicit-run') {
-        return {
-          frames: buildToolCallFramesFor(
-            'call-e2e-term-run-implicit',
-            'terminal',
-            JSON.stringify({ action: 'run', command: options.command }),
-          ),
-          followUpLead: undefined,
-          label: 'terminal run (implicit id) ask',
-        };
-      }
-      // Stage 2g item 9 (term-read-no-ask): the run ALSO carries NO terminalId
-      // (the chat's single terminal), so the driver approves it, then the read
-      // (toolResultCount === 2) follows with no approval of its own.
-      if (scenario === 'term-read-no-ask') {
-        return {
-          frames: buildToolCallFramesFor(
-            'call-e2e-term-run',
-            'terminal',
-            JSON.stringify({ action: 'run', command: options.command }),
-          ),
-          followUpLead: undefined,
-          label: 'terminal run (no id) ask',
-        };
-      }
-      if (scenario === 'term-open-run') {
-        return {
-          frames: buildToolCallFramesFor(
-            'call-e2e-term-run',
-            'terminal',
-            JSON.stringify({ action: 'run', terminalId, command: options.command }),
-          ),
-          followUpLead: undefined,
-          label: 'terminal run ask',
-        };
-      }
-      if (scenario === 'term-two-open') {
-        // The second open: a DIFFERENT call id, so the driver can approve both
-        // opens and observe two terminals in the workspace.
-        return {
-          frames: buildToolCallFramesFor(
-            'call-e2e-term-open-2',
-            'terminal',
-            JSON.stringify({ action: 'open' }),
-          ),
-          followUpLead: undefined,
-          label: 'terminal open (second) ask',
-        };
-      }
-      if (scenario === 'term-timeout') {
-        return {
-          frames: buildToolCallFramesFor(
-            'call-e2e-term-run',
-            'terminal',
-            JSON.stringify({
-              action: 'run',
-              terminalId,
-              command: options.longCommand,
-              timeoutMs: options.timeoutMs,
-            }),
-          ),
-          followUpLead: undefined,
-          label: 'terminal run (timeout) ask',
-        };
-      }
-      if (scenario === 'sudo-prompt') {
-        // The sudo program waits for the password: the run carries a SHORT
-        // wait bound (sudoTimeoutMs) so the call reports still-running WHILE
-        // the prompt waits (the driver then asks the read). The 30s default
-        // would make the read banner arrive far too late for the check.
-        return {
-          frames: buildToolCallFramesFor(
-            'call-e2e-term-run',
-            'terminal',
-            JSON.stringify({
-              action: 'run',
-              terminalId,
-              command: options.sudoCommand,
-              timeoutMs: options.sudoTimeoutMs,
-            }),
-          ),
-          followUpLead: undefined,
-          label: 'terminal run ask',
-        };
-      }
-      if (scenario === 'term-interrupt' || scenario === 'emergency-stop') {
-        return {
-          frames: buildToolCallFramesFor(
-            'call-e2e-term-run',
-            'terminal',
-            JSON.stringify({ action: 'run', terminalId, command: options.longCommand }),
-          ),
-          followUpLead: undefined,
-          label: 'terminal run ask',
-        };
-      }
-    }
-    if (toolResultCount === 2) {
-      // Stage 2g item 9 (term-read-no-ask): the read carries NO terminalId and
-      // asks for NO approval (read is an observation, stage 2g item 9). The
-      // driver watches the tool line go straight to ok with prose output.
-      if (scenario === 'term-read-no-ask') {
-        return {
-          frames: buildToolCallFramesFor(
-            'call-e2e-term-read-implicit',
-            'terminal',
-            JSON.stringify({ action: 'read' }),
-          ),
-          followUpLead: undefined,
-          label: 'terminal read (implicit id, no ask) ask',
-        };
-      }
-      if (scenario === 'term-timeout') {
-        // The read: the driver approves it only AFTER the long command
-        // finished, so the read returns MORE output.
-        return {
-          frames: buildToolCallFramesFor(
-            'call-e2e-term-read',
-            'terminal',
-            JSON.stringify({ action: 'read', terminalId }),
-          ),
-          followUpLead: undefined,
-          label: 'terminal read ask',
-        };
-      }
-      if (scenario === 'term-interrupt') {
-        return {
-          frames: buildToolCallFramesFor(
-            'call-e2e-term-interrupt',
-            'terminal',
-            JSON.stringify({ action: 'interrupt', terminalId }),
-          ),
-          followUpLead: undefined,
-          label: 'terminal interrupt ask',
-        };
-      }
-      if (scenario === 'sudo-prompt') {
-        // The read while the lock is held: the tool answers "waiting for the
-        // user to enter the password" (the driver scans for that text).
-        return {
-          frames: buildToolCallFramesFor(
-            'call-e2e-term-read',
-            'terminal',
-            JSON.stringify({ action: 'read', terminalId }),
-          ),
-          followUpLead: undefined,
-          label: 'terminal read (locked) ask',
-        };
-      }
-      if (scenario === 'emergency-stop') {
-        // The stop cut the run; if the driver sends another message the loop
-        // comes back here with the stop note. Answer with the follow-up text.
-        return {
-          frames: undefined,
-          followUpLead: 'The emergency stop interrupted the terminal run. ',
-          label: 'follow-up',
-        };
-      }
-    }
-    if (toolResultCount === 3 && scenario === 'term-interrupt') {
-      // The SECOND run: proves the shell stayed open AND that the second run
-      // waits for a NEW end marker (the stage 2c item 9 bug fix).
-      return {
-        frames: buildToolCallFramesFor(
-          'call-e2e-term-run-2',
-          'terminal',
-          JSON.stringify({ action: 'run', terminalId, command: options.secondCommand }),
-        ),
-        followUpLead: undefined,
-        label: 'terminal run (after interrupt) ask',
-      };
-    }
-    if (scenario === 'term-two-open' && toolResultCount >= 2) {
-      // Both opens approved: the follow-up text completes the turn.
-      return {
-        frames: undefined,
-        followUpLead: 'Both terminals opened. ',
-        label: 'follow-up',
-      };
-    }
-    // The follow-up text for every terminal scenario's last step.
-    return {
-      frames: undefined,
-      followUpLead: 'The terminal tool ran. ',
-      label: 'follow-up',
-    };
+    return step2cTerminalAsk(scenario, options, freshTurn, toolResultCount, terminalId);
   }
 
   // Unreachable: the caller only invokes this for a 2c scenario.
   return { frames: undefined, followUpLead: 'Done. ', label: 'follow-up' };
+}
+
+/** Build the ask for ONE step of a terminal scenario (step 0 open, run, read, ...). */
+function step2cTerminalAsk(
+  scenario: Scenario,
+  options: Options,
+  freshTurn: boolean,
+  toolResultCount: number,
+  terminalId: string,
+): StepAsk {
+  // Every terminal scenario opens a terminal first (step 0), then drives
+  // the scenario's actions. `sudo-prompt` and `emergency-stop` run a command
+  // with the DEFAULT wait; `term-timeout` runs it with a SHORT wait.
+  // Stage 2g item 6 (term-failed-start): the FRESH turn's ask is the open
+  // itself, carrying a cwd that does not exist. The driver approves it and
+  // watches the honest failure: a refusal result, NO tab, no cap burn.
+  if (scenario === 'term-failed-start') {
+    if (freshTurn && toolResultCount === 0) {
+      // The FIRST fresh turn of the scenario: the model asks to open a
+      // terminal in the cwd that does NOT exist. The shell dies at once, the
+      // manager drops the terminal and announces terminal-closed — the honest
+      // failure the driver watches for.
+      return {
+        frames: buildToolCallFramesFor(
+          'call-e2e-term-open-bad',
+          'terminal',
+          JSON.stringify({ action: 'open', cwd: options.badCwd }),
+        ),
+        followUpLead: undefined,
+        label: 'terminal open (bad cwd) ask',
+      };
+    }
+    if (freshTurn) {
+      // A SECOND fresh turn after the refusal (the driver sends "open another
+      // terminal"): the ask carries NO cwd, so the open lands in the chat's
+      // default working folder and SUCCEEDS. This is the cap-not-burned half
+      // of item 6 made observable: the failed start left no zombie AND the
+      // chat can still open a terminal afterwards.
+      return {
+        frames: buildToolCallFramesFor(
+          'call-e2e-term-open-good',
+          'terminal',
+          JSON.stringify({ action: 'open' }),
+        ),
+        followUpLead: undefined,
+        label: 'terminal open (good cwd) ask',
+      };
+    }
+    // The refusal came back (mid-turn): the follow-up text completes the turn.
+    return {
+      frames: undefined,
+      followUpLead: 'The terminal failed to start. ',
+      label: 'follow-up',
+    };
+  }
+  if (freshTurn) {
+    return {
+      frames: buildToolCallFramesFor(
+        'call-e2e-term-open',
+        'terminal',
+        JSON.stringify({ action: 'open' }),
+      ),
+      followUpLead: undefined,
+      label: 'terminal open ask',
+    };
+  }
+  if (toolResultCount === 1) {
+    return step2cRunAsk(scenario, options, terminalId);
+  }
+  if (toolResultCount === 2) {
+    return step2cReadAsk(scenario, terminalId);
+  }
+  if (toolResultCount === 3 && scenario === 'term-interrupt') {
+    // The SECOND run: proves the shell stayed open AND that the second run
+    // waits for a NEW end marker (the stage 2c item 9 bug fix).
+    return {
+      frames: buildToolCallFramesFor(
+        'call-e2e-term-run-2',
+        'terminal',
+        JSON.stringify({ action: 'run', terminalId, command: options.secondCommand }),
+      ),
+      followUpLead: undefined,
+      label: 'terminal run (after interrupt) ask',
+    };
+  }
+  if (scenario === 'term-two-open' && toolResultCount >= 2) {
+    // Both opens approved: the follow-up text completes the turn.
+    return {
+      frames: undefined,
+      followUpLead: 'Both terminals opened. ',
+      label: 'follow-up',
+    };
+  }
+  // The follow-up text for every terminal scenario's last step.
+  return {
+    frames: undefined,
+    followUpLead: 'The terminal tool ran. ',
+    label: 'follow-up',
+  };
+}
+
+/** Build the run ask (toolResultCount === 1) of a terminal scenario. */
+function step2cRunAsk(scenario: Scenario, options: Options, terminalId: string): StepAsk {
+  // Stage 2g item 7 (term-implicit-run): the run carries NO terminalId —
+  // the chat's single open terminal (from the step-0 open) is the target.
+  if (scenario === 'term-implicit-run') {
+    return {
+      frames: buildToolCallFramesFor(
+        'call-e2e-term-run-implicit',
+        'terminal',
+        JSON.stringify({ action: 'run', command: options.command }),
+      ),
+      followUpLead: undefined,
+      label: 'terminal run (implicit id) ask',
+    };
+  }
+  // Stage 2g item 9 (term-read-no-ask): the run ALSO carries NO terminalId
+  // (the chat's single terminal), so the driver approves it, then the read
+  // (toolResultCount === 2) follows with no approval of its own.
+  if (scenario === 'term-read-no-ask') {
+    return {
+      frames: buildToolCallFramesFor(
+        'call-e2e-term-run',
+        'terminal',
+        JSON.stringify({ action: 'run', command: options.command }),
+      ),
+      followUpLead: undefined,
+      label: 'terminal run (no id) ask',
+    };
+  }
+  if (scenario === 'term-open-run') {
+    return {
+      frames: buildToolCallFramesFor(
+        'call-e2e-term-run',
+        'terminal',
+        JSON.stringify({ action: 'run', terminalId, command: options.command }),
+      ),
+      followUpLead: undefined,
+      label: 'terminal run ask',
+    };
+  }
+  if (scenario === 'term-two-open') {
+    // The second open: a DIFFERENT call id, so the driver can approve both
+    // opens and observe two terminals in the workspace.
+    return {
+      frames: buildToolCallFramesFor(
+        'call-e2e-term-open-2',
+        'terminal',
+        JSON.stringify({ action: 'open' }),
+      ),
+      followUpLead: undefined,
+      label: 'terminal open (second) ask',
+    };
+  }
+  if (scenario === 'term-timeout') {
+    return {
+      frames: buildToolCallFramesFor(
+        'call-e2e-term-run',
+        'terminal',
+        JSON.stringify({
+          action: 'run',
+          terminalId,
+          command: options.longCommand,
+          timeoutMs: options.timeoutMs,
+        }),
+      ),
+      followUpLead: undefined,
+      label: 'terminal run (timeout) ask',
+    };
+  }
+  if (scenario === 'sudo-prompt') {
+    // The sudo program waits for the password: the run carries a SHORT
+    // wait bound (sudoTimeoutMs) so the call reports still-running WHILE
+    // the prompt waits (the driver then asks the read). The 30s default
+    // would make the read banner arrive far too late for the check.
+    return {
+      frames: buildToolCallFramesFor(
+        'call-e2e-term-run',
+        'terminal',
+        JSON.stringify({
+          action: 'run',
+          terminalId,
+          command: options.sudoCommand,
+          timeoutMs: options.sudoTimeoutMs,
+        }),
+      ),
+      followUpLead: undefined,
+      label: 'terminal run ask',
+    };
+  }
+  if (scenario === 'term-interrupt' || scenario === 'emergency-stop') {
+    return {
+      frames: buildToolCallFramesFor(
+        'call-e2e-term-run',
+        'terminal',
+        JSON.stringify({ action: 'run', terminalId, command: options.longCommand }),
+      ),
+      followUpLead: undefined,
+      label: 'terminal run ask',
+    };
+  }
+  return { frames: undefined, followUpLead: 'The terminal tool ran. ', label: 'follow-up' };
+}
+
+/** Build the read/interrupt/stop ask (toolResultCount === 2) of a terminal scenario. */
+function step2cReadAsk(scenario: Scenario, terminalId: string): StepAsk {
+  // Stage 2g item 9 (term-read-no-ask): the read carries NO terminalId and
+  // asks for NO approval (read is an observation, stage 2g item 9). The
+  // driver watches the tool line go straight to ok with prose output.
+  if (scenario === 'term-read-no-ask') {
+    return {
+      frames: buildToolCallFramesFor(
+        'call-e2e-term-read-implicit',
+        'terminal',
+        JSON.stringify({ action: 'read' }),
+      ),
+      followUpLead: undefined,
+      label: 'terminal read (implicit id, no ask) ask',
+    };
+  }
+  if (scenario === 'term-timeout') {
+    // The read: the driver approves it only AFTER the long command
+    // finished, so the read returns MORE output.
+    return {
+      frames: buildToolCallFramesFor(
+        'call-e2e-term-read',
+        'terminal',
+        JSON.stringify({ action: 'read', terminalId }),
+      ),
+      followUpLead: undefined,
+      label: 'terminal read ask',
+    };
+  }
+  if (scenario === 'term-interrupt') {
+    return {
+      frames: buildToolCallFramesFor(
+        'call-e2e-term-interrupt',
+        'terminal',
+        JSON.stringify({ action: 'interrupt', terminalId }),
+      ),
+      followUpLead: undefined,
+      label: 'terminal interrupt ask',
+    };
+  }
+  if (scenario === 'sudo-prompt') {
+    // The read while the lock is held: the tool answers "waiting for the
+    // user to enter the password" (the driver scans for that text).
+    return {
+      frames: buildToolCallFramesFor(
+        'call-e2e-term-read',
+        'terminal',
+        JSON.stringify({ action: 'read', terminalId }),
+      ),
+      followUpLead: undefined,
+      label: 'terminal read (locked) ask',
+    };
+  }
+  if (scenario === 'emergency-stop') {
+    // The stop cut the run; if the driver sends another message the loop
+    // comes back here with the stop note. Answer with the follow-up text.
+    return {
+      frames: undefined,
+      followUpLead: 'The emergency stop interrupted the terminal run. ',
+      label: 'follow-up',
+    };
+  }
+  return { frames: undefined, followUpLead: 'The terminal tool ran. ', label: 'follow-up' };
 }
 
 /**
@@ -1764,6 +1784,271 @@ export function createFakeToolsServer(options: Options) {
   // Stage 3a item 10: unique echo call ids per fresh turn under `title`.
   let echoCallSequence = 1;
 
+  /**
+   * Serve one /chat/completions request: inspect the history, log it, reject
+   * malformed step-2 requests, then dispatch by scenario. Extracted from the
+   * request handler so the handler stays a thin router.
+   */
+  const serveChatRequest = async (
+    raw: string,
+    response: ServerResponse,
+    log: (line: string) => void,
+  ): Promise<void> => {
+    chatRequests += 1;
+    const {
+      sawRefusal,
+      toolResultCount,
+      rejection,
+      freshTurn,
+      lastTerminalId,
+      refusalIsLastToolResult,
+    } = inspectHistory(raw);
+    // Stage 2b fix pass 3: log the request's MESSAGE HISTORY — one line
+    // per message, role + content (+ tool_call ids) — so a real-window
+    // run can PROVE what the conversation carried: e.g. that the second
+    // turn's request includes the first turn's final assistant answer.
+    // Logged before the validation so even a rejected request shows its
+    // contents. Dev-only output of a dev-only fake server; the traffic
+    // is scripted and local, so there are no secrets to hide.
+    const history = describeHistory(raw, options.fullLogContent);
+    for (const [index, line] of history.entries()) {
+      log(`chat request #${chatRequests} message[${index}] ${line}`);
+    }
+    // Stage 2b fix 1: a step-2 request (one carrying a tool result)
+    // whose conversation is malformed — no assistant tool_calls, a tool
+    // result pairing to no call, or an assistant tool_call id with no
+    // tool result — is REJECTED with a clear non-streaming error and a
+    // distinct reason string. The check runs BEFORE any stream starts,
+    // so a rejected request never produces a half-written SSE body.
+    if (rejection !== undefined) {
+      log(`chat request #${chatRequests}: REJECTED — ${rejection}`);
+      json(response, 400, {
+        error: {
+          message: `fake tools server rejected the request: ${rejection}`,
+          type: 'invalid_request_error',
+          code: rejection,
+        },
+      });
+      return;
+    }
+    // A FRESH turn: the request's LAST message is a genuine user message
+    // (the structural rule in `inspectHistory`), so this is the model's
+    // first ask for THIS turn and it streams the tool call — including a
+    // SECOND user message after a completed tool turn, whose history
+    // still carries the previous turn's tool results. A LATER request
+    // (the loop came back mid-phase with the tool result, the refusal or
+    // the approval note) streams the follow-up text. Decided from the
+    // request, never from server state, so a second run of the app
+    // against the same server is answered correctly.
+    // Stage 2e item 2: log the ADVERTISED TOOLS of this request (names
+    // only) so a real-window run can prove the echo gate: `tools=[echo]`
+    // with the double lock open, `tools=[]` with it closed. The list is
+    // read from the request body the app actually sent.
+    const advertisedTools = describeAdvertisedTools(raw);
+    log(
+      `chat request #${chatRequests}: scenario=${options.scenario} ` +
+        `freshTurn=${String(freshTurn)} toolResults=${String(toolResultCount)} ` +
+        `sawRefusal=${String(sawRefusal)} tools=[${advertisedTools.join(',')}]`,
+    );
+
+    await dispatchScenario(raw, response, log, {
+      sawRefusal,
+      toolResultCount,
+      freshTurn,
+      lastTerminalId,
+      refusalIsLastToolResult,
+    });
+  };
+
+  /** Dispatch one inspected chat request to its scenario handler. */
+  const dispatchScenario = async (
+    raw: string,
+    response: ServerResponse,
+    log: (line: string) => void,
+    inspection: {
+      sawRefusal: boolean;
+      toolResultCount: number;
+      freshTurn: boolean;
+      lastTerminalId: string | undefined;
+      refusalIsLastToolResult: boolean;
+    },
+  ): Promise<void> => {
+    const { sawRefusal, toolResultCount, freshTurn, lastTerminalId, refusalIsLastToolResult } =
+      inspection;
+
+    // The STAGE 2C scenarios: decided from the request's own history
+    // (the tool-result count + the terminal id the last result carried),
+    // stateless like the 2b scenarios. Every step's stream ENDS after
+    // its frames: the loop only reaches the tool phase (and its approval
+    // banner) once a stream has ended.
+    if (
+      TERMINAL_SCENARIOS.includes(options.scenario) ||
+      FILE_SCENARIOS.includes(options.scenario) ||
+      TERMINAL_SINGLE_SCENARIOS.includes(options.scenario)
+    ) {
+      const ask = step2cAsk(options.scenario, options, freshTurn, toolResultCount, lastTerminalId);
+      await stream2cStep(response, options, ask, sawRefusal, log);
+      return;
+    }
+
+    // The STAGE 2D scenarios: same stateless rule, plus the refusal
+    // signal so the re-request scenarios can tell "the loop came back
+    // with the refusal" from "the user sent a SECOND message" and
+    // re-ask the SAME command only on the second user turn.
+    if (RULE_SCENARIOS.includes(options.scenario)) {
+      const ask = step2dAsk(
+        options.scenario,
+        options,
+        freshTurn,
+        toolResultCount,
+        lastTerminalId,
+        refusalIsLastToolResult,
+      );
+      await stream2cStep(response, options, ask, sawRefusal, log);
+      return;
+    }
+
+    // The STAGE 2E transcript scenario: the 2d ask shape (open, run,
+    // re-run on a second user turn) — the driver decides the four note
+    // kinds, the server only scripts the ask sequence.
+    if (options.scenario === 'transcript') {
+      const ask = step2eAsk(
+        options.scenario,
+        options,
+        freshTurn,
+        toolResultCount,
+        lastTerminalId,
+        refusalIsLastToolResult,
+      );
+      await stream2cStep(response, options, ask, sawRefusal, log);
+      return;
+    }
+
+    await streamDefaultScenarioReply(raw, response, log, {
+      sawRefusal,
+      toolResultCount,
+      freshTurn,
+    });
+  };
+
+  /**
+   * Stream the reply for the default scenarios (title/plain/markdown echo,
+   * the fresh echo tool call, the stop scenario, and the follow-up text).
+   */
+  const streamDefaultScenarioReply = async (
+    raw: string,
+    response: ServerResponse,
+    log: (line: string) => void,
+    inspection: {
+      sawRefusal: boolean;
+      toolResultCount: number;
+      freshTurn: boolean;
+    },
+  ): Promise<void> => {
+    const { sawRefusal, toolResultCount, freshTurn } = inspection;
+
+    // Stage 3a item 10: the `title` scenario answers a TITLE-shaped
+    // request (system 'You name chats.') with the configured answer,
+    // so the real-window run can prove the title flow end to end. A
+    // chat-shaped request under this scenario behaves exactly like the
+    // approve scenario (the turn must complete for the flow to run).
+    if (isTitleRequest(raw)) {
+      log(
+        `chat request #${chatRequests}: title call answered with ${JSON.stringify(options.titleAnswer)}`,
+      );
+      const outcome = await streamFrames(
+        response,
+        buildTitleAnswerFrames(options.titleAnswer),
+        options.delayMs,
+      );
+      log(
+        `title stream finished: sent=${outcome.sent} disconnected=${String(outcome.disconnected)}`,
+      );
+      return;
+    }
+
+    // Stage 3a item 10: the `plain` scenario answers EVERY request
+    // with a short text reply — no tool call at all. The turn
+    // completes on the first model call, so a check that only needs a
+    // completed turn (chat rows, search hits, titles) runs with the
+    // dev gate closed, exactly as production behaves.
+    if (options.scenario === 'plain') {
+      const outcome = await streamFrames(
+        response,
+        buildToolFollowUpFrames('Plain reply. '),
+        options.delayMs,
+      );
+      log(
+        `plain stream finished: sent=${outcome.sent} disconnected=${String(outcome.disconnected)}`,
+      );
+      return;
+    }
+
+    // Stage 3b item 10: the `markdown` scenario answers EVERY request
+    // with the rich markdown reply — headings, list, code fence, table,
+    // math and a link — streamed in fragments. No tool call, so the
+    // rendering checks run with the dev gate closed.
+    if (options.scenario === 'markdown') {
+      const outcome = await streamFrames(response, buildMarkdownReplyFrames(), options.delayMs);
+      log(
+        `markdown stream finished: sent=${outcome.sent} disconnected=${String(outcome.disconnected)}`,
+      );
+      return;
+    }
+
+    // A FRESH turn: stream the echo tool call. Under the `title`
+    // scenario (stage 3a item 10) the call id is UNIQUE per fresh turn
+    // (call-e2e-echo-1, -2, -3, ...): a restart-recovery check kills the
+    // app mid-approval, so a SECOND fresh turn's orphaned call must NOT
+    // share an id with the FIRST turn's answered call — otherwise the
+    // stored history would carry the same call id twice and recovery's
+    // answered-call match (packages/core/src/store/recovery.ts
+    // orphanedCalls) would treat the orphan as answered. The first fresh
+    // turn keeps the original id so existing pinned tests still pass.
+    if (freshTurn && options.scenario !== 'stop') {
+      const callId =
+        options.scenario === 'title' ? `call-e2e-echo-${echoCallSequence}` : 'call-e2e-echo-1';
+      if (options.scenario === 'title') echoCallSequence += 1;
+      const argsPayload = JSON.stringify({ text: options.echoText });
+      const outcome = await streamFrames(
+        response,
+        buildToolCallFrames(callId, argsPayload),
+        options.delayMs,
+      );
+      log(
+        `tool-call stream finished: sent=${outcome.sent} disconnected=${String(outcome.disconnected)}`,
+      );
+      return;
+    }
+
+    // The `stop` scenario is a TWO-CALL multi-step turn:
+    //   request 1 (fresh):  the model asks for echo call #1;
+    //   request 2 (1 tool result): the model asks for echo call #2 — the
+    //     loop is now mid multi-step turn, and call #2's approval is the
+    //     window the emergency stop cuts;
+    //   request 3 (2 tool results): the follow-up text, if the stop never
+    //     happened. Both tool-call streams END after their frames: the
+    //     loop only reaches the tool phase once a stream has ended.
+    if (options.scenario === 'stop') {
+      await streamStopScenario(response, options, toolResultCount, sawRefusal, log);
+      return;
+    }
+
+    // A LATER request: the loop came back with the tool result (or the
+    // refusal). Answer with a short text reply so the turn can finish.
+    // Under the `title` scenario with --slow, the chat-shaped reply is
+    // the SLOW one (many frames) so a real-window check can kill the app
+    // mid-stream (stage 3a item 10).
+    const frames =
+      options.scenario === 'title' && options.slow
+        ? buildSlowFollowUpFrames()
+        : buildFollowUpFrames(options.echoText, sawRefusal);
+    const outcome = await streamFrames(response, frames, options.delayMs);
+    log(
+      `follow-up stream finished: sent=${outcome.sent} disconnected=${String(outcome.disconnected)}`,
+    );
+  };
+
   return createServer((request, response) => {
     const url = request.url ?? '/';
     const method = request.method ?? 'GET';
@@ -1796,225 +2081,7 @@ export function createFakeToolsServer(options: Options) {
       url.endsWith('/chat/completions')
     ) {
       void readBody(request)
-        .then(async (raw) => {
-          chatRequests += 1;
-          const {
-            sawRefusal,
-            toolResultCount,
-            rejection,
-            freshTurn,
-            lastTerminalId,
-            refusalIsLastToolResult,
-          } = inspectHistory(raw);
-          // Stage 2b fix pass 3: log the request's MESSAGE HISTORY — one line
-          // per message, role + content (+ tool_call ids) — so a real-window
-          // run can PROVE what the conversation carried: e.g. that the second
-          // turn's request includes the first turn's final assistant answer.
-          // Logged before the validation so even a rejected request shows its
-          // contents. Dev-only output of a dev-only fake server; the traffic
-          // is scripted and local, so there are no secrets to hide.
-          const history = describeHistory(raw, options.fullLogContent);
-          for (const [index, line] of history.entries()) {
-            log(`chat request #${chatRequests} message[${index}] ${line}`);
-          }
-          // Stage 2b fix 1: a step-2 request (one carrying a tool result)
-          // whose conversation is malformed — no assistant tool_calls, a tool
-          // result pairing to no call, or an assistant tool_call id with no
-          // tool result — is REJECTED with a clear non-streaming error and a
-          // distinct reason string. The check runs BEFORE any stream starts,
-          // so a rejected request never produces a half-written SSE body.
-          if (rejection !== undefined) {
-            log(`chat request #${chatRequests}: REJECTED — ${rejection}`);
-            json(response, 400, {
-              error: {
-                message: `fake tools server rejected the request: ${rejection}`,
-                type: 'invalid_request_error',
-                code: rejection,
-              },
-            });
-            return;
-          }
-          // A FRESH turn: the request's LAST message is a genuine user message
-          // (the structural rule in `inspectHistory`), so this is the model's
-          // first ask for THIS turn and it streams the tool call — including a
-          // SECOND user message after a completed tool turn, whose history
-          // still carries the previous turn's tool results. A LATER request
-          // (the loop came back mid-phase with the tool result, the refusal or
-          // the approval note) streams the follow-up text. Decided from the
-          // request, never from server state, so a second run of the app
-          // against the same server is answered correctly.
-          // Stage 2e item 2: log the ADVERTISED TOOLS of this request (names
-          // only) so a real-window run can prove the echo gate: `tools=[echo]`
-          // with the double lock open, `tools=[]` with it closed. The list is
-          // read from the request body the app actually sent.
-          const advertisedTools = describeAdvertisedTools(raw);
-          log(
-            `chat request #${chatRequests}: scenario=${options.scenario} ` +
-              `freshTurn=${String(freshTurn)} toolResults=${String(toolResultCount)} ` +
-              `sawRefusal=${String(sawRefusal)} tools=[${advertisedTools.join(',')}]`,
-          );
-
-          // The STAGE 2C scenarios: decided from the request's own history
-          // (the tool-result count + the terminal id the last result carried),
-          // stateless like the 2b scenarios. Every step's stream ENDS after
-          // its frames: the loop only reaches the tool phase (and its approval
-          // banner) once a stream has ended.
-          if (
-            TERMINAL_SCENARIOS.includes(options.scenario) ||
-            FILE_SCENARIOS.includes(options.scenario) ||
-            TERMINAL_SINGLE_SCENARIOS.includes(options.scenario)
-          ) {
-            const ask = step2cAsk(
-              options.scenario,
-              options,
-              freshTurn,
-              toolResultCount,
-              lastTerminalId,
-            );
-            await stream2cStep(response, options, ask, sawRefusal, log);
-            return;
-          }
-
-          // The STAGE 2D scenarios: same stateless rule, plus the refusal
-          // signal so the re-request scenarios can tell "the loop came back
-          // with the refusal" from "the user sent a SECOND message" and
-          // re-ask the SAME command only on the second user turn.
-          if (RULE_SCENARIOS.includes(options.scenario)) {
-            const ask = step2dAsk(
-              options.scenario,
-              options,
-              freshTurn,
-              toolResultCount,
-              lastTerminalId,
-              refusalIsLastToolResult,
-            );
-            await stream2cStep(response, options, ask, sawRefusal, log);
-            return;
-          }
-
-          // The STAGE 2E transcript scenario: the 2d ask shape (open, run,
-          // re-run on a second user turn) — the driver decides the four note
-          // kinds, the server only scripts the ask sequence.
-          if (options.scenario === 'transcript') {
-            const ask = step2eAsk(
-              options.scenario,
-              options,
-              freshTurn,
-              toolResultCount,
-              lastTerminalId,
-              refusalIsLastToolResult,
-            );
-            await stream2cStep(response, options, ask, sawRefusal, log);
-            return;
-          }
-
-          // Stage 3a item 10: the `title` scenario answers a TITLE-shaped
-          // request (system 'You name chats.') with the configured answer,
-          // so the real-window run can prove the title flow end to end. A
-          // chat-shaped request under this scenario behaves exactly like the
-          // approve scenario (the turn must complete for the flow to run).
-          if (isTitleRequest(raw)) {
-            log(
-              `chat request #${chatRequests}: title call answered with ${JSON.stringify(options.titleAnswer)}`,
-            );
-            const outcome = await streamFrames(
-              response,
-              buildTitleAnswerFrames(options.titleAnswer),
-              options.delayMs,
-            );
-            log(
-              `title stream finished: sent=${outcome.sent} disconnected=${String(outcome.disconnected)}`,
-            );
-            return;
-          }
-
-          // Stage 3a item 10: the `plain` scenario answers EVERY request
-          // with a short text reply — no tool call at all. The turn
-          // completes on the first model call, so a check that only needs a
-          // completed turn (chat rows, search hits, titles) runs with the
-          // dev gate closed, exactly as production behaves.
-          if (options.scenario === 'plain') {
-            const outcome = await streamFrames(
-              response,
-              buildToolFollowUpFrames('Plain reply. '),
-              options.delayMs,
-            );
-            log(
-              `plain stream finished: sent=${outcome.sent} disconnected=${String(outcome.disconnected)}`,
-            );
-            return;
-          }
-
-          // Stage 3b item 10: the `markdown` scenario answers EVERY request
-          // with the rich markdown reply — headings, list, code fence, table,
-          // math and a link — streamed in fragments. No tool call, so the
-          // rendering checks run with the dev gate closed.
-          if (options.scenario === 'markdown') {
-            const outcome = await streamFrames(
-              response,
-              buildMarkdownReplyFrames(),
-              options.delayMs,
-            );
-            log(
-              `markdown stream finished: sent=${outcome.sent} disconnected=${String(outcome.disconnected)}`,
-            );
-            return;
-          }
-
-          // A FRESH turn: stream the echo tool call. Under the `title`
-          // scenario (stage 3a item 10) the call id is UNIQUE per fresh turn
-          // (call-e2e-echo-1, -2, -3, ...): a restart-recovery check kills the
-          // app mid-approval, so a SECOND fresh turn's orphaned call must NOT
-          // share an id with the FIRST turn's answered call — otherwise the
-          // stored history would carry the same call id twice and recovery's
-          // answered-call match (packages/core/src/store/recovery.ts
-          // orphanedCalls) would treat the orphan as answered. The first fresh
-          // turn keeps the original id so existing pinned tests still pass.
-          if (freshTurn && options.scenario !== 'stop') {
-            const callId =
-              options.scenario === 'title'
-                ? `call-e2e-echo-${echoCallSequence}`
-                : 'call-e2e-echo-1';
-            if (options.scenario === 'title') echoCallSequence += 1;
-            const argsPayload = JSON.stringify({ text: options.echoText });
-            const outcome = await streamFrames(
-              response,
-              buildToolCallFrames(callId, argsPayload),
-              options.delayMs,
-            );
-            log(
-              `tool-call stream finished: sent=${outcome.sent} disconnected=${String(outcome.disconnected)}`,
-            );
-            return;
-          }
-
-          // The `stop` scenario is a TWO-CALL multi-step turn:
-          //   request 1 (fresh):  the model asks for echo call #1;
-          //   request 2 (1 tool result): the model asks for echo call #2 — the
-          //     loop is now mid multi-step turn, and call #2's approval is the
-          //     window the emergency stop cuts;
-          //   request 3 (2 tool results): the follow-up text, if the stop never
-          //     happened. Both tool-call streams END after their frames: the
-          //     loop only reaches the tool phase once a stream has ended.
-          if (options.scenario === 'stop') {
-            await streamStopScenario(response, options, toolResultCount, sawRefusal, log);
-            return;
-          }
-
-          // A LATER request: the loop came back with the tool result (or the
-          // refusal). Answer with a short text reply so the turn can finish.
-          // Under the `title` scenario with --slow, the chat-shaped reply is
-          // the SLOW one (many frames) so a real-window check can kill the app
-          // mid-stream (stage 3a item 10).
-          const frames =
-            options.scenario === 'title' && options.slow
-              ? buildSlowFollowUpFrames()
-              : buildFollowUpFrames(options.echoText, sawRefusal);
-          const outcome = await streamFrames(response, frames, options.delayMs);
-          log(
-            `follow-up stream finished: sent=${outcome.sent} disconnected=${String(outcome.disconnected)}`,
-          );
-        })
+        .then((raw) => serveChatRequest(raw, response, log))
         .catch((error: unknown) => {
           log(`chat request failed: ${error instanceof Error ? error.message : String(error)}`);
           if (!response.headersSent) {

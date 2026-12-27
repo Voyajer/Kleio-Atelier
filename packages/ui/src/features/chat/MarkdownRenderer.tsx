@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { marked } from 'marked';
 import katex from 'katex';
 import 'katex/dist/katex.min.css';
@@ -191,68 +191,105 @@ interface ContentBlock {
   complete: boolean;
 }
 
+/**
+ * The mutable state of the line scanner: which block is being accumulated,
+ * whether a code fence or table is open, and which fence marker closes it.
+ * Extracted so the scan loop stays small and readable.
+ */
+interface BlockScanState {
+  blocks: ContentBlock[];
+  currentBlock: string;
+  inFence: boolean;
+  inTable: boolean;
+  fenceMarker: string;
+}
+
+function isFenceLine(trimmed: string): boolean {
+  return trimmed.startsWith('```') || trimmed.startsWith('~~~');
+}
+
+function isTableLine(trimmed: string): boolean {
+  return trimmed.startsWith('|') && trimmed.endsWith('|');
+}
+
+/** Flush the accumulated block as an `other` block and reset the accumulator. */
+function flushBlock(state: BlockScanState): void {
+  if (state.currentBlock) {
+    state.blocks.push({ type: 'other', content: state.currentBlock, complete: true });
+    state.currentBlock = '';
+  }
+}
+
+/**
+ * Consume one line of fence syntax. Returns true when the line was fully
+ * consumed (a fence close, which does not join the current block).
+ */
+function scanFenceLine(state: BlockScanState, line: string, trimmed: string): boolean {
+  if (!isFenceLine(trimmed)) return false;
+  if (!state.inFence) {
+    // Start fence
+    state.inFence = true;
+    state.fenceMarker = trimmed.slice(0, 3);
+    flushBlock(state);
+    return false;
+  }
+  if (trimmed.startsWith(state.fenceMarker)) {
+    // End fence
+    state.inFence = false;
+    state.fenceMarker = '';
+    state.blocks.push({ type: 'fence', content: `${state.currentBlock}\n${line}`, complete: true });
+    state.currentBlock = '';
+    return true;
+  }
+  return false;
+}
+
+/** Consume one line of table syntax (simplified: `|` at start and end). */
+function scanTableLine(state: BlockScanState, line: string, trimmed: string): boolean {
+  if (state.inFence) return false;
+  if (isTableLine(trimmed)) {
+    if (!state.inTable) {
+      state.inTable = true;
+      flushBlock(state);
+    }
+    return false;
+  }
+  if (state.inTable) {
+    state.inTable = false;
+    state.blocks.push({ type: 'table', content: `${state.currentBlock}\n${line}`, complete: true });
+    state.currentBlock = '';
+    return true;
+  }
+  return false;
+}
+
 function splitIntoBlocks(text: string): ContentBlock[] {
-  const blocks: ContentBlock[] = [];
-  const lines = text.split('\n');
-  let currentBlock = '';
-  let inFence = false;
-  let inTable = false;
-  let fenceMarker = '';
+  const state: BlockScanState = {
+    blocks: [],
+    currentBlock: '',
+    inFence: false,
+    inTable: false,
+    fenceMarker: '',
+  };
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i] ?? '';
+  for (const line of text.split('\n')) {
     const trimmed = line.trim();
-
-    // Detect fence start/end
-    if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
-      const marker = trimmed.slice(0, 3);
-      if (!inFence) {
-        // Start fence
-        inFence = true;
-        fenceMarker = marker;
-        if (currentBlock) {
-          blocks.push({ type: 'other', content: currentBlock, complete: true });
-          currentBlock = '';
-        }
-      } else if (trimmed.startsWith(fenceMarker)) {
-        // End fence
-        inFence = false;
-        fenceMarker = '';
-        blocks.push({ type: 'fence', content: `${currentBlock}\n${line}`, complete: true });
-        currentBlock = '';
-        continue;
-      }
+    const consumed = scanFenceLine(state, line, trimmed) || scanTableLine(state, line, trimmed);
+    if (!consumed) {
+      state.currentBlock += (state.currentBlock ? '\n' : '') + line;
     }
-
-    // Detect table start/end (simplified: look for | at start and end)
-    if (!inFence && trimmed.startsWith('|') && trimmed.endsWith('|')) {
-      if (!inTable) {
-        inTable = true;
-        if (currentBlock) {
-          blocks.push({ type: 'other', content: currentBlock, complete: true });
-          currentBlock = '';
-        }
-      }
-    } else if (inTable && (!trimmed.startsWith('|') || !trimmed.endsWith('|'))) {
-      inTable = false;
-      blocks.push({ type: 'table', content: `${currentBlock}\n${line}`, complete: true });
-      currentBlock = '';
-      continue;
-    }
-
-    currentBlock += (currentBlock ? '\n' : '') + line;
   }
 
   // Add remaining content
-  if (currentBlock) {
-    blocks.push({
-      type: inFence ? 'fence' : inTable ? 'table' : 'other',
-      content: currentBlock,
-      complete: !inFence && !inTable,
+  if (state.currentBlock) {
+    state.blocks.push({
+      type: state.inFence ? 'fence' : state.inTable ? 'table' : 'other',
+      content: state.currentBlock,
+      complete: !state.inFence && !state.inTable,
     });
   }
 
-  return blocks;
+  return state.blocks;
 }
 
 /**
@@ -396,9 +433,10 @@ export function MarkdownRenderer({
   // button, a collapse control for long blocks, and lazy Shiki highlighting
   // (plain fallback when the language cannot be loaded). Done via a ref effect
   // on the rendered container so it works with the single HTML render path.
-  useEffect(() => {
-    const container = imageClickRef.current;
-    if (!container) return;
+  // The effect depends on `html`: every stream chunk replaces the container's
+  // DOM, and the `enhanced` guard below keeps re-scans cheap for blocks
+  // already enhanced.
+  const enhanceCodeBlocks = useCallback((container: HTMLDivElement): void => {
     const blocks = Array.from(container.querySelectorAll<HTMLElement>('pre.code-block'));
     for (const pre of blocks) {
       if (pre.dataset.enhanced === 'true') continue;
@@ -457,16 +495,24 @@ export function MarkdownRenderer({
       wrapper.appendChild(pre);
 
       // Lazy syntax highlighting; plain fallback when the language is unknown.
-      void highlightCode(rawText, lang).then((html) => {
-        if (html !== null && codeEl !== null) {
+      void highlightCode(rawText, lang).then((highlighted) => {
+        if (highlighted !== null && codeEl !== null) {
           // Shiki output is generated by our own highlighter from escaped
           // source text, not from model HTML, so it is safe to inject.
-          // biome-ignore lint/security/noDangerouslySetInnerHtml: Shiki output
-          pre.innerHTML = html;
+          pre.innerHTML = highlighted;
         }
       });
     }
-  }, [html]);
+  }, []);
+
+  useEffect(() => {
+    const container = imageClickRef.current;
+    if (!container) return;
+    // `html` drives the re-scan: every stream chunk replaces the container's
+    // DOM, and the `enhanced` guard inside keeps re-scans cheap.
+    void html;
+    enhanceCodeBlocks(container);
+  }, [html, enhanceCodeBlocks]);
 
   return (
     <div
