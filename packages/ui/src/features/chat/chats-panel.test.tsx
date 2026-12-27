@@ -69,6 +69,8 @@ function renderPanel(
     recoveryNotice: undefined,
     // Stage 3c item 2: no attachments queued until the user adds one.
     pendingAttachments: [],
+    // The id the store's commands carry (stage 3c item 2: the attachment id).
+    commandChatId: 'chat-1',
     // Stage 3c item 6: no no-vision prompt until the core refuses a send.
     noVisionPrompt: undefined,
     rules: [],

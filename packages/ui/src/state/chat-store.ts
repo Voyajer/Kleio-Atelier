@@ -594,8 +594,23 @@ export interface ChatStoreState {
    * Empty until the user adds one. Sent on `send-message` as `attachments`
    * and cleared when the message is sent (a send that fails keeps them — the
    * user can retry).
+   *
+   * The id the references were stored UNDER rides along: the shell's wire
+   * reader (`readAttachmentBytes`) resolves a reference against the chat id
+   * the send COMMAND carries, so a reference stored under a different id than
+   * the one the send uses is unreadable and fails closed (the image is
+   * dropped from the wire). The shell must save the files under THIS id, not
+   * a second one it invented for the panel.
    */
   pendingAttachments: AttachmentRefUi[];
+  /**
+   * The id the store's commands (`send-message` included) carry — the id the
+   * attachment files must be stored under so the core can read them back at
+   * request time. The store's own anchor, exposed read-only: it changes with
+   * `openChat` / `createChat`, so the shell re-saves nothing; it simply
+   * always writes where the next send will look.
+   */
+  commandChatId: string;
   /**
    * Stage 3c item 6: the no-vision prompt state. Set when the core refuses a
    * send that carries images to a model without vision (the
@@ -696,6 +711,9 @@ export class ChatStore {
     titleNotice: undefined,
     // Stage 3c item 2: no attachments queued until the user adds one.
     pendingAttachments: [],
+    // Placeholder: the constructor assigns the real anchor id right after the
+    // state literal runs (a field initializer cannot see the `ids` parameter).
+    commandChatId: '',
     // Stage 3c item 6: no no-vision prompt until the core refuses a send.
     noVisionPrompt: undefined,
   };
@@ -735,6 +753,10 @@ export class ChatStore {
   ) {
     this.agentId = ids.agentId;
     this.chatId = ids.chatId;
+    // The state literal above carries a placeholder (a field initializer runs
+    // before the constructor body); the real anchor id lands here, so the
+    // shell can save attachments under exactly the id the commands carry.
+    this.state.commandChatId = ids.chatId;
   }
 
   /** Whether an API key is currently stored in the keyring. */
@@ -2625,7 +2647,9 @@ export class ChatStore {
       // transcript, no approvals, no notices and no tabs of the old chat —
       // the honest state of a chat that has never run a turn.
       this.clearVisibleChat();
-      this.set({ draftChatId: result.chatId });
+      // The attachment id follows the anchor too: the shell must save the new
+      // chat's files under the id the next send carries (stage 3c item 2).
+      this.set({ draftChatId: result.chatId, commandChatId: this.chatId });
     }
     return result;
   }
@@ -2698,8 +2722,9 @@ export class ChatStore {
     // opened is a stored one (or at least not the draft the user abandoned).
     // This is what makes an abandoned draft VANISH from the UI: no phantom
     // empty chat is left selected, and there is no row to clean up because
-    // nothing was ever written.
-    this.set({ draftChatId: undefined });
+    // nothing was ever written. The attachment id follows the anchor: the
+    // shell saves this chat's files under the id its commands carry.
+    this.set({ draftChatId: undefined, commandChatId: this.chatId });
     // The carried-over gap: the opened chat's transcript REPLACES the visible
     // one, exactly as `load()` does for the anchored chat. An empty history
     // (a chat that never ran a turn) hydrates to an EMPTY transcript — the

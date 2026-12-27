@@ -3896,4 +3896,75 @@ describe('ChatStore: image attachments (stage 3c item 2)', () => {
     store.removePendingAttachment('shot.png');
     expect(store.getState().pendingAttachments).toEqual([second]);
   });
+
+  // Stage 3c item 8 (the real-window attach-image failure): the attachment
+  // surface must save the files under the id the store's COMMANDS carry —
+  // the core's wire reader resolves a reference against the chat id the
+  // `send-message` command carries, so a file saved under any other id is
+  // unreadable and fails closed (the image never reaches the wire).
+  it('commandChatId IS the id every send-message carries (the attachment folder)', async () => {
+    const { connection, store } = setup({ replyChunks: ['ok'] });
+    expect(store.getState().commandChatId).toBe('chat-1');
+
+    store.addPendingAttachment(ref);
+    await store.send('look at this');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    const sentMessage = connection.sent.find((command) => command.type === 'send-message');
+    if (sentMessage?.type === 'send-message') {
+      // The shell saves under `commandChatId`; the command carries the SAME id,
+      // so the wire reader finds the file. A second id here is the bug.
+      expect(sentMessage.chatId).toBe(store.getState().commandChatId);
+    }
+  });
+
+  it('commandChatId follows the anchor on open-chat and create-chat', async () => {
+    // The fake connection does not implement open-chat / create-chat, so this
+    // uses a small recording connection that answers both the way the core
+    // does (the same shape the chat-management tests use).
+    const commandsSent: Array<{ type: string; chatId?: string; newChatId?: string }> = [];
+    const connection = {
+      ready: true,
+      sent: [] as unknown[],
+      send: async (command: Command): Promise<CommandResult> => {
+        commandsSent.push(command as { type: string; chatId?: string; newChatId?: string });
+        if (command.type === 'create-chat') {
+          return { ok: true, chatId: (command as { newChatId: string }).newChatId };
+        }
+        if (command.type === 'open-chat') {
+          return {
+            ok: true,
+            chatId: command.chatId,
+            history: [],
+            running: false,
+            config: {
+              provider: {
+                id: 'test-provider',
+                name: 'Test provider',
+                type: 'openai-compatible',
+                baseUrl: 'https://api.example.com',
+              },
+              model: 'test-model',
+            },
+            state: { reachable: true, models: ['test-model'] },
+          };
+        }
+        return { ok: true };
+      },
+      onEvent: (): (() => void) => () => undefined,
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, { agentId: 'main', chatId: 'chat-1' });
+    store.attach();
+
+    // Opening a chat switches the anchor AND the command id together.
+    await store.openChat('chat-9');
+    expect(store.getState().commandChatId).toBe('chat-9');
+
+    // Creating a chat does the same (the fake answers create-chat with the id).
+    const created = await store.createChat('chat-new');
+    expect(created.ok).toBe(true);
+    expect(store.getState().commandChatId).toBe('chat-new');
+  });
 });

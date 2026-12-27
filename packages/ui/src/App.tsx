@@ -303,14 +303,20 @@ export function App({
           // Stage 3c item 2: the attachment surface. The queue lives in the
           // store (`pendingAttachments`) so a send carries it and a failed
           // send keeps it; the shell owns the bytes (never the renderer).
+          // The id the files are stored under is the store's COMMAND id
+          // (`commandChatId`), NOT `activeChatId`: the core's wire reader
+          // resolves a reference against the chat id the `send-message`
+          // command carries, so a file saved under any other id is unreadable
+          // and fails closed (the image never reaches the wire — the 3c
+          // attach-image failure, stage 3c item 8).
           attachments={
             attachments === undefined
               ? undefined
               : {
-                  chatId: activeChatId,
+                  chatId: state.commandChatId,
                   pending: state.pendingAttachments,
-                  save: (bytes, fileName) => attachments.save(activeChatId, bytes, fileName),
-                  read: (name) => attachments.read(activeChatId, name),
+                  save: (bytes, fileName) => attachments.save(state.commandChatId, bytes, fileName),
+                  read: (name) => attachments.read(state.commandChatId, name),
                   add: (ref) => store.addPendingAttachment(ref),
                   remove: (name) => store.removePendingAttachment(name),
                 }
