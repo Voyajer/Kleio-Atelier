@@ -5,7 +5,7 @@
  * This file runs in a separate process with no Electron renderer APIs, which is
  * the point: the core never learns about the UI (DESIGN.md section 1).
  */
-import { mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
@@ -245,6 +245,30 @@ const service = createAgentService({
     try {
       return readFileSync(path);
     } catch {
+      return undefined;
+    }
+  },
+  // Stage 3c item 5 (decision 045): persist an image a tool produced (a
+  // `file_read` on an image path) under the chat's attachments folder and
+  // return the sanitized stored file name. The core never touches Node fs
+  // (decision 008), so the write lives HERE, in the utility process. The
+  // name is sanitized with the same rule as the reader above, so a stored
+  // name can never escape the folder. `undefined` on failure — the tool
+  // then falls back to an honest text note instead of failing the turn.
+  saveAttachment: (chatId: string, fileName: string, bytes: Uint8Array): string | undefined => {
+    const folder = join(
+      dataDir,
+      'attachments',
+      chatId.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 128),
+    );
+    const safeName = fileName.replace(/[^a-zA-Z0-9._-]/g, '-');
+    const path = join(folder, safeName);
+    try {
+      mkdirSync(folder, { recursive: true });
+      writeFileSync(path, bytes);
+      return safeName;
+    } catch (error) {
+      console.error('[core] attachment write failed:', error);
       return undefined;
     }
   },

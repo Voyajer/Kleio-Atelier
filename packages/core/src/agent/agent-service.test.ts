@@ -2534,6 +2534,7 @@ describe('working folder per chat (stage 2c item 6, decision 018)', () => {
         return { ok: true, value: { size: 0, mtimeMs: 1_000_000, mode: 0o755 } };
       },
       readText: notImplemented,
+      readBytes: notImplemented,
       hashText: notImplemented,
       backupFile: notImplemented,
       writeTempThenRename: notImplemented,

@@ -148,6 +148,7 @@ function fakeFsHost(dirs: string[]): FsHost {
       return { ok: true as const, value: { size: 0, mtimeMs: 1_000_000, mode: 0o755 } };
     },
     readText: notImplemented,
+    readBytes: notImplemented,
     hashText: notImplemented,
     backupFile: notImplemented,
     writeTempThenRename: notImplemented,

@@ -65,6 +65,19 @@ export interface FsReadText {
 }
 
 /**
+ * What `readBytes` returns (stage 3c item 5): the raw bytes read (at most
+ * `maxBytes` of them) and the file's total size. Over-cap reads are
+ * refused (`'too-large'`) — an image is all-or-nothing, a truncated file is
+ * useless — so this shape carries no `truncated` flag.
+ */
+export interface FsReadBytes {
+  /** The bytes read (at most `maxBytes` bytes of the file). */
+  bytes: Uint8Array;
+  /** The file's total size in bytes. */
+  totalBytes: number;
+}
+
+/**
  * One file the tools can read, hash, back up and edit. All methods are
  * synchronous by contract (the file tools run inside one tool call; a small
  * file's read is not a workload that needs async).
@@ -107,6 +120,15 @@ export interface FsHost {
    * same-length edit elsewhere changes it.
    */
   hashText(path: string): FsResult<string>;
+  /**
+   * Read the file as raw bytes, capped at `maxBytes` (stage 3c item 5).
+   * Used by `file_read` to detect and return image content: the sniff only
+   * needs the first bytes, but a full read carries the whole image when the
+   * model has vision. Over-cap reads are refused with `'too-large'` (an
+   * image is all-or-nothing — a truncated PNG is useless), and the result
+   * carries the total size so the caller can refuse with an honest number.
+   */
+  readBytes(path: string, maxBytes: number): FsResult<FsReadBytes>;
   /**
    * Copy the file under `backupsDir` (decision 017(d)'s layout:
    * `<backupsDir>/<flattened-realpath>/<timestamp>-<basename>`) and return

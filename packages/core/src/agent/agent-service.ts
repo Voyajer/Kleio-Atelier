@@ -287,6 +287,17 @@ export interface AgentServiceOptions {
    */
   readAttachmentBytes?: (chatId: string, fileName: string) => Uint8Array | undefined;
   /**
+   * Stage 3c item 5 (decision 045): persist image bytes under the chat's
+   * attachments folder (`<dataDir>/attachments/<chat id>/`) and return the
+   * sanitized stored file name, so a `file_read` on an image path can
+   * return a `tool_image_ref` whose bytes the wire builder can expand.
+   * The core never touches Node fs (decision 008); the desktop host
+   * implements this with the real fs. `undefined` means the writer is not
+   * available — a vision-capable image read then falls back to an honest
+   * text note instead of failing the turn.
+   */
+  saveAttachment?: (chatId: string, fileName: string, bytes: Uint8Array) => string | undefined;
+  /**
    * Where file_edit backups go before an edit (STAGE-2.md 2c item 5:
    * `~/.local/share/kleio/backups/`). Production passes `<dataDir>/backups`;
    * tests pass a TEMP dir — never the real home. Required only when an fs
@@ -1114,6 +1125,20 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         // the CHAT's working folder, read through a getter so a change
         // between calls is picked up (the user sets it at any time).
         getWorkingFolder: () => workingFolderFor(chatId),
+        // Stage 3c item 5: the image cap comes from the live connection
+        // config (`attachmentMaxMb`, the same setting the attachment save
+        // enforces — stage 3c item 3); absent means the 20 MB default. The
+        // vision flag is the RESOLVED capability (manual profile wins over
+        // detection; absent means "the user has not said" — fail-closed, no
+        // image data). Both are GETTERS so a config change between calls is
+        // picked up (the user switches models / settings at any time).
+        imageMaxBytes:
+          config.attachmentMaxMb === undefined ? undefined : config.attachmentMaxMb * 1024 * 1024,
+        hasVision: () =>
+          resolveCapabilities(options.modelProfiles, config.model, state.detectedCapabilities)
+            .vision === true,
+        // Stage 3c item 5 (decision 045): the injected attachment writer.
+        ...(options.saveAttachment !== undefined ? { saveAttachment: options.saveAttachment } : {}),
       });
       definitions.push(fileTools.read, fileTools.edit);
     }

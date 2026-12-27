@@ -143,6 +143,28 @@ export function createNodeFsHost(): FsHost {
       return { ok: true, value: createHash('sha256').update(buffer).digest('hex') };
     },
 
+    // Stage 3c item 5: read the file as raw bytes, capped at `maxBytes`.
+    // Over-cap is refused ('too-large'), never truncated — an image is
+    // all-or-nothing. The total size rides so the caller can refuse with an
+    // honest number.
+    readBytes(path, maxBytes) {
+      let buffer: Buffer;
+      try {
+        buffer = readFileSync(path);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        return fail('not-found', `cannot read ${path}: ${message}`);
+      }
+      const totalBytes = buffer.length;
+      if (totalBytes > maxBytes) {
+        return fail(
+          'too-large',
+          `${path} is ${String(totalBytes)} bytes, over the ${String(maxBytes)}-byte limit`,
+        );
+      }
+      return { ok: true, value: { bytes: new Uint8Array(buffer), totalBytes } };
+    },
+
     backupFile(path, backupsDir) {
       try {
         const real = realpathSync(path);

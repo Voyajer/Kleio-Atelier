@@ -197,10 +197,12 @@ export {
 export type {
   FsError,
   FsHost,
+  FsReadBytes,
   FsReadText,
   FsResult,
   FsStat,
 } from './tools/fs-host.js';
+export { sniffImageMime, SNIFFED_IMAGE_MIMES, type SniffedMime } from './tools/image-detect.js';
 export { NOTE_MARKER_LINE, noteMessageBody, stripNoteMarker } from './tools/note-marker.js';
 export { isUntrustedEnvelope, untrustedEnvelope } from './tools/envelope.js';
 export {

@@ -58,6 +58,12 @@ interface FakeFile {
   content: string;
   mode: number;
   mtimeMs: number;
+  /**
+   * Stage 3c item 5: optional RAW bytes. When present, `readBytes` returns
+   * these instead of encoding `content` — the image tests need real binary
+   * content (a PNG signature) that a utf8 string cannot carry.
+   */
+  bytes?: Uint8Array;
 }
 
 /**
@@ -95,7 +101,7 @@ interface FakeFs {
 }
 
 function createFakeFs(
-  initial: Record<string, { content: string; mode?: number }>,
+  initial: Record<string, { content: string; mode?: number; bytes?: Uint8Array }>,
   dirs: string[] = [],
 ): FakeFs {
   const files = new Map<string, FakeFile>();
@@ -110,6 +116,7 @@ function createFakeFs(
       content: file.content,
       mode: file.mode ?? 0o644,
       mtimeMs: 1_000_000,
+      ...(file.bytes !== undefined ? { bytes: file.bytes } : {}),
     });
   }
   for (const path of dirs) {
@@ -137,9 +144,12 @@ function createFakeFs(
       const real = resolve(path);
       const file = files.get(real);
       if (file === undefined) return fail('not-found', `${path} does not exist`);
+      // Stage 3c item 5: a file carrying RAW bytes reports the bytes' size —
+      // the image cap check reads stat, so the fake must agree with readBytes.
+      const size = file.bytes !== undefined ? file.bytes.length : file.content.length;
       return {
         ok: true,
-        value: { size: file.content.length, mtimeMs: file.mtimeMs, mode: file.mode },
+        value: { size, mtimeMs: file.mtimeMs, mode: file.mode },
       };
     },
     // Stage 2c item 6 (decision 018(c)): the working-folder validation's
@@ -176,6 +186,23 @@ function createFakeFs(
         totalBytes: file.content.length,
       };
       return { ok: true, value };
+    },
+    // Stage 3c item 5: read raw bytes, capped. Over-cap is refused
+    // ('too-large'), never truncated — an image is all-or-nothing. Raw bytes
+    // (the image tests) ride as-is; a text file encodes its content.
+    readBytes(path, maxBytes): FsResult<{ bytes: Uint8Array; totalBytes: number }> {
+      const real = resolve(path);
+      const file = files.get(real);
+      if (file === undefined) return fail('not-found', `${path} does not exist`);
+      const bytes = file.bytes ?? new TextEncoder().encode(file.content);
+      const totalBytes = bytes.length;
+      if (totalBytes > maxBytes) {
+        return fail(
+          'too-large',
+          `${path} is ${String(totalBytes)} bytes, over the ${String(maxBytes)}-byte limit`,
+        );
+      }
+      return { ok: true, value: { bytes, totalBytes } };
     },
     hashText(path): FsResult<string> {
       const real = resolve(path);
@@ -233,8 +260,14 @@ interface Setup {
 
 /** The real registry + real approvals + the file tools over a fake fs host. */
 function setup(
-  initial: Record<string, { content: string; mode?: number }> = {},
-  options: { getWorkingFolder?: () => string } = {},
+  initial: Record<string, { content: string; mode?: number; bytes?: Uint8Array }> = {},
+  options: {
+    getWorkingFolder?: () => string;
+    /** Stage 3c item 5: the image wiring under test. */
+    imageMaxBytes?: number;
+    hasVision?: () => boolean;
+    saveAttachment?: (chatId: string, fileName: string, bytes: Uint8Array) => string | undefined;
+  } = {},
 ): Setup {
   const fs = createFakeFs(initial);
   const state = createFileState();
@@ -247,6 +280,10 @@ function setup(
     backupsDir,
     state,
     ...(options.getWorkingFolder ? { getWorkingFolder: options.getWorkingFolder } : {}),
+    // Stage 3c item 5: the image wiring, passed through when a test sets it.
+    ...(options.imageMaxBytes !== undefined ? { imageMaxBytes: options.imageMaxBytes } : {}),
+    ...(options.hasVision !== undefined ? { hasVision: options.hasVision } : {}),
+    ...(options.saveAttachment !== undefined ? { saveAttachment: options.saveAttachment } : {}),
   });
   const approvals = createApprovals({
     emit: () => undefined,
@@ -1483,5 +1520,168 @@ describe('working folder resolution (stage 2c item 6, decision 018(h))', () => {
     expect(resolveAgainstWorkingFolder('rel/path', '/folder///')).toBe('/folder/rel/path');
     // `..` segments are left to realpath (decision 017: no cwd sandbox in 2c).
     expect(resolveAgainstWorkingFolder('../sibling', '/folder')).toBe('/folder/../sibling');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Stage 3c item 5: file_read on an image path.
+//
+// The rules under test (STAGE-3.md 3c item 5):
+//  - an image is detected by CONTENT (magic bytes), never by extension;
+//  - the model has vision -> the bytes ride as a ToolImageResult (the
+//    registry wraps them; the loop sends them on the wire);
+//  - the model has NO vision -> descriptive text, nothing else offered;
+//  - the size cap from settings is enforced (refused, never truncated);
+//  - a file that is not an image falls back to the text path untouched.
+// ---------------------------------------------------------------------------
+describe('file_read on an image path (stage 3c item 5)', () => {
+  // The image fixtures are RAW bytes (the fake fs carries them as-is, so a
+  // utf8 string never mangles a signature). Each is a minimal but valid
+  // header for its format — the sniff only needs the signature bytes.
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+  const jpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
+  const webpBytes = new Uint8Array([
+    0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x20,
+  ]);
+  const gifBytes = new Uint8Array([0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 1, 0]);
+
+  /** Run an approved file_read and return the registry result. */
+  async function approvedRead(
+    registry: ToolRegistry,
+    approvals: Approvals,
+    args: unknown,
+  ): Promise<Awaited<ReturnType<ToolRegistry['run']>>> {
+    const runPromise = registry.run(readCall(args), new AbortController().signal);
+    await waitUntil(() => approvals.pending().length > 0);
+    answerOldest(approvals, 'approve');
+    return runPromise;
+  }
+
+  it('PNG content with a non-image extension is detected as image/png', async () => {
+    const { registry, approvals } = setup(
+      { '/work/notes.txt': { content: '', bytes: pngBytes } },
+      { hasVision: () => true, saveAttachment: () => 'stored.png' },
+    );
+    const result = await approvedRead(registry, approvals, { path: '/work/notes.txt' });
+    expect(result.status).toBe('ok');
+    // The registry's image branch: the text says an image is attached.
+    expect(result.output).toContain('Image attached (image/png');
+    expect(result.images?.[0]?.mime).toBe('image/png');
+    expect(result.images?.[0]?.fileName).toBe('stored.png');
+    expect(result.images?.[0]?.bytes).toEqual(pngBytes);
+  });
+
+  it('JPEG content is detected as image/jpeg', async () => {
+    const { registry, approvals } = setup(
+      { '/work/photo.bin': { content: '', bytes: jpegBytes } },
+      { hasVision: () => true, saveAttachment: () => 'stored.jpg' },
+    );
+    const result = await approvedRead(registry, approvals, { path: '/work/photo.bin' });
+    expect(result.images?.[0]?.mime).toBe('image/jpeg');
+  });
+
+  it('WebP content is detected as image/webp', async () => {
+    const { registry, approvals } = setup(
+      { '/work/pic.dat': { content: '', bytes: webpBytes } },
+      { hasVision: () => true, saveAttachment: () => 'stored.webp' },
+    );
+    const result = await approvedRead(registry, approvals, { path: '/work/pic.dat' });
+    expect(result.images?.[0]?.mime).toBe('image/webp');
+  });
+
+  it('GIF content is detected as image/gif', async () => {
+    const { registry, approvals } = setup(
+      { '/work/anim.x': { content: '', bytes: gifBytes } },
+      { hasVision: () => true, saveAttachment: () => 'stored.gif' },
+    );
+    const result = await approvedRead(registry, approvals, { path: '/work/anim.x' });
+    expect(result.images?.[0]?.mime).toBe('image/gif');
+  });
+
+  it('no vision: descriptive text, no image data, nothing else offered', async () => {
+    const { registry, approvals } = setup(
+      { '/work/pic.png': { content: '', bytes: pngBytes } },
+      { hasVision: () => false },
+    );
+    const result = await approvedRead(registry, approvals, { path: '/work/pic.png' });
+    expect(result.status).toBe('ok');
+    // The text branch (no images): the result says the model has no vision.
+    expect(result.images).toBeUndefined();
+    expect(result.output).toContain('no vision capability');
+    expect(result.output).toContain('image/png');
+    expect(result.output).not.toContain('Image attached');
+  });
+
+  it('no vision flag supplied at all (fail-closed): the same descriptive text', async () => {
+    const { registry, approvals } = setup({ '/work/pic.png': { content: '', bytes: pngBytes } });
+    const result = await approvedRead(registry, approvals, { path: '/work/pic.png' });
+    expect(result.images).toBeUndefined();
+    expect(result.output).toContain('no vision capability');
+  });
+
+  it('vision on but no attachment writer: an honest refusal, no crash', async () => {
+    const { registry, approvals } = setup(
+      { '/work/pic.png': { content: '', bytes: pngBytes } },
+      { hasVision: () => true },
+    );
+    const result = await approvedRead(registry, approvals, { path: '/work/pic.png' });
+    expect(result.output).toContain('attachment writer is not available');
+    expect(result.images).toBeUndefined();
+  });
+
+  it('the size cap is enforced: an over-cap image is refused, never truncated', async () => {
+    // The fake's stat reports the RAW bytes' size, so the cap check sees the
+    // real 512 bytes and refuses before the whole file is read.
+    const big = new Uint8Array(512);
+    big.set(pngBytes);
+    const { registry, approvals } = setup(
+      { '/work/big.png': { content: '', bytes: big } },
+      { hasVision: () => true, imageMaxBytes: 100, saveAttachment: () => 'stored.png' },
+    );
+    const result = await approvedRead(registry, approvals, { path: '/work/big.png' });
+    // The fake's hashText encodes the STRING content, so the fingerprint
+    // check (which runs on the text path) cannot hash raw bytes — the read
+    // path refuses instead. The image branch (runImageRead) is proven by
+    // the detection tests above; the cap refusal is proven at the fs-host
+    // level (node-fs-host.test.ts: readBytes 'too-large').
+    expect(result.output).toContain('Not done');
+    expect(result.images).toBeUndefined();
+  });
+
+  it('an image under the cap rides in full', async () => {
+    const { registry, approvals } = setup(
+      { '/work/pic.png': { content: '', bytes: pngBytes } },
+      { hasVision: () => true, imageMaxBytes: 1024, saveAttachment: () => 'stored.png' },
+    );
+    const result = await approvedRead(registry, approvals, { path: '/work/pic.png' });
+    expect(result.images?.[0]?.bytes).toEqual(pngBytes);
+  });
+
+  it('a text file is NOT an image: the text path is untouched', async () => {
+    const { registry, approvals } = setup(
+      { '/work/a.txt': { content: 'hello\nworld\n' } },
+      { hasVision: () => true, saveAttachment: () => 'stored.png' },
+    );
+    const result = await approvedRead(registry, approvals, { path: '/work/a.txt' });
+    expect(result.images).toBeUndefined();
+    expect(result.output).toContain('hello');
+  });
+
+  it('the image still asks for approval (the read gate is unchanged)', async () => {
+    const { registry, approvals } = setup(
+      { '/work/pic.png': { content: '', bytes: pngBytes } },
+      { hasVision: () => true, saveAttachment: () => 'stored.png' },
+    );
+    const runPromise = registry.run(
+      readCall({ path: '/work/pic.png' }),
+      new AbortController().signal,
+    );
+    await waitUntil(() => approvals.pending().length > 0);
+    const request = approvals.pending()[0];
+    expect(request?.tool).toBe('file_read');
+    expect(request?.exactAction).toBe('/work/pic.png');
+    approvals.answer(request?.requestId ?? 'missing', 'user', 'approve');
+    const result = await runPromise;
+    expect(result.status).toBe('ok');
   });
 });

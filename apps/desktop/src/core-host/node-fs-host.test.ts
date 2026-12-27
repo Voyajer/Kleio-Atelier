@@ -174,6 +174,30 @@ describe('node-fs host (real files, temp dirs)', () => {
     expect(read.message).toContain('nope.txt');
   });
 
+  // Stage 3c item 5: the raw-byte read the image path of file_read uses.
+  it('readBytes returns the file bytes and the total size', () => {
+    const host = createNodeFsHost();
+    const path = join(workDir, 'raw.bin');
+    const bytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]);
+    writeFileSync(path, bytes);
+    const read = host.readBytes(path, 1024);
+    expect(read.ok).toBe(true);
+    if (!read.ok) return;
+    expect(read.value.bytes).toEqual(bytes);
+    expect(read.value.totalBytes).toBe(8);
+  });
+
+  it('readBytes refuses an over-cap file (too-large), never truncates', () => {
+    const host = createNodeFsHost();
+    const path = join(workDir, 'over.bin');
+    writeFileSync(path, new Uint8Array(200));
+    const read = host.readBytes(path, 100);
+    expect(read.ok).toBe(false);
+    if (read.ok) return;
+    expect(read.reason).toBe('too-large');
+    expect(read.message).toContain('over the 100-byte limit');
+  });
+
   it('mkdirSync of the backups folder works (the backup creates its folder)', () => {
     const host = createNodeFsHost();
     const nested = join(workDir, 'nested', 'dir');
