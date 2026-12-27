@@ -1577,12 +1577,21 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     return result;
   };
 
-  const checkVisionForSend = async (
+  /**
+   * The no-vision gate (stage 3c item 6), WITHOUT the async wrapper: a
+   * text-only send (no attachments) returns `undefined` SYNCHRONOUSLY, so
+   * `runChat` keeps setting `chat.controller` in the same synchronous step as
+   * `handle` — an `async` wrapper here would defer that assignment by a
+   * microtask and a concurrent `get-state` would read `running: false` before
+   * the turn had even started. Only the image path (which awaits the vision
+   * model) returns a promise.
+   */
+  const checkVisionForSend = (
     chatId: string,
     isRetry: boolean,
     replayedAttachments: AttachmentRef[],
     text: string,
-  ): Promise<CommandResult | undefined> => {
+  ): CommandResult | undefined | Promise<CommandResult> => {
     // Stage 3c item 6: the no-vision gate. A send that carries images to a
     // model WITHOUT vision is refused with the marker BEFORE anything is
     // stored (a retry is exempt — the user already decided). When a vision
@@ -1593,12 +1602,13 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         resolveCapabilities(options.modelProfiles, config.model, state.detectedCapabilities)
           .vision === true;
       if (!hasVision) {
-        const described = await describeImagesForSend(chatId, text, replayedAttachments);
-        if (described !== undefined) {
-          // The described text replaces the message; the images are NOT sent.
-          return runChat(chatId, described, []);
-        }
-        return { ok: false, code: 'bad-request', message: NO_VISION_MARKER };
+        return describeImagesForSend(chatId, text, replayedAttachments).then((described) => {
+          if (described !== undefined) {
+            // The described text replaces the message; the images are NOT sent.
+            return runChat(chatId, described, []);
+          }
+          return { ok: false, code: 'bad-request', message: NO_VISION_MARKER };
+        });
       }
     }
     return undefined;
@@ -1645,9 +1655,12 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     const replayedAttachments = isRetry ? (failed.attachments ?? []) : attachments;
     if (isRetry && failed) failed.queued = true;
 
-    const visionCheck = await checkVisionForSend(chatId, isRetry, replayedAttachments, text);
+    // A text-only send resolves the gate SYNCHRONOUSLY (undefined), so the
+    // controller below is set in the same step as `handle` — the image path
+    // (which awaits the vision model) returns a promise and is awaited here.
+    const visionCheck = checkVisionForSend(chatId, isRetry, replayedAttachments, text);
     if (visionCheck !== undefined) {
-      return visionCheck;
+      return await visionCheck;
     }
 
     const controller = new AbortController();
@@ -1677,13 +1690,23 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     return { ok: true };
   };
 
-  const appendUserMessageForChat = async (
+  /**
+   * Append the user message and announce it — WITHOUT the async wrapper. The
+   * old `runChat` called `chat.history.append(...)` synchronously, so the
+   * `chats` row (created by `ensureChat` on the first write) and the
+   * `message-completed` event landed in the same step as `handle`. An `async`
+   * wrapper here defers both by a microtask: a concurrent `list-chats` would
+   * read the chat list before the row existed (the running-badge test) and a
+   * concurrent `get-state` would miss the turn. No `await` is needed inside —
+   * `history.append` and `emitFor` are synchronous.
+   */
+  const appendUserMessageForChat = (
     chatId: string,
     chat: ChatState,
     turnId: string,
     replayedText: string,
     replayedAttachments: AttachmentRef[],
-  ): Promise<void> => {
+  ): void => {
     // Stage 3b fix pass (decision 042): the user has moved on. Delete the
     // non-active candidates of every swipe group in this chat BEFORE the new
     // user message is appended — once the user sends the next message the
@@ -3077,7 +3100,11 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
 
     const preconditionCheck = checkSwipePreconditions(db, command, addressedId);
     if (!preconditionCheck.ok) {
-      return { ok: false, code: 'bad-request', message: 'Only the latest reply can be swiped' };
+      // The refusal carries the SPECIFIC reason (decision 042): a tool-turn
+      // reply is refused with its own message (the test pins that it mentions
+      // "tools"), a missing user message with its own, and anything else with
+      // the plain "not the latest" line.
+      return { ok: false, code: 'bad-request', message: preconditionCheck.message };
     }
     const { lastId, userText } = preconditionCheck;
 
@@ -3153,21 +3180,30 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     return { ok: true, swipeGroups: swipeGroupsFor(command.chatId) };
   };
 
+  /**
+   * The swipe preconditions (decision 042), as a discriminated result that
+   * CARRIES the refusal reason: the three failure kinds had three distinct
+   * messages before the lint refactor flattened them into one. A tool-turn
+   * reply says so (the test pins the word "tools"), a missing user message says
+   * so, and anything else is the plain "not the latest" line.
+   */
   const checkSwipePreconditions = (
     db: Database,
     command: SwipeRegenerateCommand,
     addressedId: string,
-  ): { ok: true; lastId: string; userText: { kind: 'text'; text: string } } | { ok: false } => {
+  ):
+    | { ok: true; lastId: string; userText: { kind: 'text'; text: string } }
+    | { ok: false; message: string } => {
     // The addressed row must be the last assistant reply of a no-tools turn.
     const last = db
       .prepare(`SELECT id, role FROM messages WHERE chat_id = ? ORDER BY seq DESC LIMIT 1`)
       .get(command.chatId);
     if (last === undefined || last.role !== 'assistant') {
-      return { ok: false };
+      return { ok: false, message: 'Only the latest reply can be swiped' };
     }
     const lastId = last.id;
     if (typeof lastId !== 'string' || addressedId !== lastId) {
-      return { ok: false };
+      return { ok: false, message: 'Only the latest reply can be swiped' };
     }
     // A turn that ran tool calls does not swipe (decision 042). The tool calls
     // do NOT sit on the final reply row: the model asks for tools on an
@@ -3176,7 +3212,10 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     // that prove the tool phase ran — any tool_call part on them, or a single
     // tool-result row, refuses the swipe.
     if (checkToolPhaseRan(db, command.chatId, lastId)) {
-      return { ok: false };
+      return {
+        ok: false,
+        message: 'A reply whose turn ran tools cannot be swiped; use Regenerate',
+      };
     }
     // The user message that produced this reply — the re-run replays it.
     const userRow = db
@@ -3188,12 +3227,12 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       .get(command.chatId, lastId);
     const userPartsJson = userRow?.parts_json;
     if (typeof userPartsJson !== 'string') {
-      return { ok: false };
+      return { ok: false, message: 'No user message before this reply' };
     }
     const userParts = parseParts(userPartsJson);
     const userText = userParts?.find((part) => part.kind === 'text');
     if (userText === undefined || userText.kind !== 'text') {
-      return { ok: false };
+      return { ok: false, message: 'No user message before this reply' };
     }
     return { ok: true, lastId, userText };
   };
