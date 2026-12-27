@@ -3,6 +3,8 @@ import {
   APPROVAL_TIMEOUT_DEFAULT_SECONDS,
   APPROVAL_TIMEOUT_MAX_SECONDS,
   APPROVAL_TIMEOUT_MIN_SECONDS,
+  ATTACHMENT_MAX_MB_MAX,
+  ATTACHMENT_MAX_MB_MIN,
   DEFAULT_SYSTEM_PROMPT,
   IDLE_TIMEOUT_DEFAULT_SECONDS,
   IDLE_TIMEOUT_MAX_SECONDS,
@@ -185,6 +187,13 @@ export interface Draft {
    * absence of one, never a utility model of its own).
    */
   utilityModel: string;
+  /**
+   * Stage 3c item 3: the user-set maximum attachment size, in megabytes.
+   * Blank (the default) means OFF: full resolution, no downscaling. A value
+   * bounds what Kleio stores and sends; the server may limit image tokens
+   * itself (said in the field's help text).
+   */
+  attachmentMaxMb: string;
 }
 
 const EMPTY_DRAFT: Draft = {
@@ -196,6 +205,7 @@ const EMPTY_DRAFT: Draft = {
   approvalTimeoutSeconds: '',
   utilityBaseUrl: '',
   utilityModel: '',
+  attachmentMaxMb: '',
 };
 
 /**
@@ -245,6 +255,9 @@ function toDraft(config: ConnectionConfig | undefined): Draft {
     // means "no utility model" — the two blank fields say so.
     utilityBaseUrl: config.utilityModel?.provider.baseUrl ?? '',
     utilityModel: config.utilityModel?.model ?? '',
+    // Stage 3c item 3: the attachment cap. Blank means off (full resolution,
+    // no downscaling) — the absence of a setting, never a value of its own.
+    attachmentMaxMb: config.attachmentMaxMb === undefined ? '' : String(config.attachmentMaxMb),
   };
 }
 
@@ -257,6 +270,21 @@ export function parseContextSizeOverride(field: string): number | undefined {
   if (field.trim().length === 0) return undefined;
   const value = Number(field);
   return Number.isInteger(value) && value > 0 ? value : undefined;
+}
+
+/**
+ * Stage 3c item 3: the attachment cap a typed field stands for. Blank,
+ * non-numeric, non-integer or out-of-bounds values all mean the same thing:
+ * OFF — no cap, full resolution, no downscaling. The cap is the ABSENCE of a
+ * setting by default, so a junk field never installs one the schema would
+ * refuse.
+ */
+export function parseAttachmentMaxMb(field: string): number | undefined {
+  if (field.trim().length === 0) return undefined;
+  const value = Number(field);
+  return Number.isInteger(value) && value >= ATTACHMENT_MAX_MB_MIN && value <= ATTACHMENT_MAX_MB_MAX
+    ? value
+    : undefined;
 }
 
 /**
@@ -475,6 +503,14 @@ export function draftToConfig(draft: Draft): ConnectionConfig {
     };
   }
 
+  // Stage 3c item 3: the attachment cap. Blank (or junk) means OFF — the
+  // field is dropped, so the config carries no cap and images are stored and
+  // sent at full resolution. The server may limit image tokens itself.
+  const attachmentMaxMb = parseAttachmentMaxMb(draft.attachmentMaxMb);
+  if (attachmentMaxMb !== undefined) {
+    config.attachmentMaxMb = attachmentMaxMb;
+  }
+
   // Stage 2g item 2: the terminal theme. Undefined means the default theme.
   if (draft.terminalTheme !== undefined) {
     config.terminalTheme = draft.terminalTheme;
@@ -615,6 +651,34 @@ function ModelsSection({
               });
             }}
             placeholder="utility-model"
+          />
+        </div>
+      </div>
+      {/* Stage 3c item 3: the attachment cap. Off by default (blank = full
+        resolution, no downscaling). The help text says the server may limit
+        image tokens itself — the cap bounds Kleio's side only. */}
+      <div className="settings-section" data-testid="attachment-cap-section">
+        <h3>Image attachments</h3>
+        <p className="settings-hint">
+          Images are sent at full resolution by default — nothing is ever downscaled. Set a maximum
+          size (in megabytes) to refuse larger images instead. Leave blank for no limit. Note: the
+          server may limit image tokens itself, even when Kleio sends the full image.
+        </p>
+        <div className="settings-field">
+          <label htmlFor="attachment-max-mb">Maximum image size (MB)</label>
+          <input
+            id="attachment-max-mb"
+            data-testid="attachment-max-mb"
+            type="text"
+            inputMode="numeric"
+            value={draft.attachmentMaxMb}
+            onChange={(event) => {
+              setDraft({
+                ...draft,
+                attachmentMaxMb: event.target.value,
+              });
+            }}
+            placeholder="blank = full resolution, no downscaling"
           />
         </div>
       </div>

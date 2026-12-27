@@ -47,6 +47,16 @@ let controlSocket: ControlSocket | null = null;
 let tray: TrayHandle | null = null;
 
 /**
+ * Stage 3c item 3: the last config the main process saw. The attachment cap
+ * (`attachmentMaxMb`) is enforced HERE, at save time — the cap lives in the
+ * settings file the main process owns, and the save happens in the main
+ * process too, so the config rides alongside rather than being re-read from
+ * disk on every paste. Updated at startup and on every config change; `null`
+ * means "no config seen yet" (the 20 MB default applies).
+ */
+let lastConfig: ConnectionConfig | null = null;
+
+/**
  * The emergency stop (STAGE-2.md item 2, completed by stage 2c item 4),
  * reachable from the control socket even while the UI is frozen. It never
  * goes through the renderer:
@@ -102,6 +112,7 @@ function settingsPath(): string {
 function startupSettingsCommand(): Command {
   const loaded = loadSettings(settingsPath());
   if (loaded.kind === 'loaded') {
+    lastConfig = loaded.config;
     return {
       type: 'apply-settings',
       agentId: 'main',
@@ -132,6 +143,13 @@ function startupSettingsCommand(): Command {
           ...(loaded.config.systemPrompt !== undefined
             ? { systemPrompt: loaded.config.systemPrompt }
             : {}),
+          // Stage 3c item 3: the attachment cap. Carried so the core's live
+          // config holds the same maximum the main process enforces at save
+          // time. Explicit spread, like the others; absent means full
+          // resolution (the default).
+          ...(loaded.config.attachmentMaxMb !== undefined
+            ? { attachmentMaxMb: loaded.config.attachmentMaxMb }
+            : {}),
         },
       },
     };
@@ -156,6 +174,9 @@ function startupSettingsCommand(): Command {
  * write is logged, never thrown into the core.
  */
 function onConfigChanged(config: ConnectionConfig): void {
+  // Stage 3c item 3: keep the cap in step with what the user just saved, so
+  // the next attachment save enforces the NEW maximum immediately.
+  lastConfig = config;
   try {
     saveSettings(settingsPath(), config);
   } catch (error) {
@@ -331,7 +352,10 @@ function registerIpc(): void {
       }
       const name = typeof fileName === 'string' ? fileName : undefined;
       try {
-        return await saveAttachment(chatId, bytes, name);
+        // Stage 3c item 3: the cap comes from the live config's
+        // `attachmentMaxMb` — absent means full resolution up to the 20 MB
+        // default, never a downscale.
+        return await saveAttachment(chatId, bytes, name, lastConfig ?? undefined);
       } catch (error) {
         console.error('[main] attachment save failed:', error);
         return { ok: false, code: 'io', message: 'Could not save the attachment.' };

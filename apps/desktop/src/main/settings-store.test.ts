@@ -62,6 +62,33 @@ describe('settings-store (main process)', () => {
     }
   });
 
+  /**
+   * Stage 3c item 3: the attachment cap survives the file round trip. Absent
+   * stays absent (the default: full resolution, no downscaling) — a cap is
+   * only ever what the user typed, never invented.
+   */
+  it('carries the attachment cap through the file round trip (stage 3c item 3)', () => {
+    const path = join(freshDir(), 'settings.json');
+    const withCap: ConnectionConfig = { ...CONFIG, attachmentMaxMb: 5 };
+    saveSettings(path, withCap);
+
+    const loaded = loadSettings(path);
+    expect(loaded.kind).toBe('loaded');
+    if (loaded.kind === 'loaded') {
+      expect(loaded.config.attachmentMaxMb).toBe(5);
+    }
+
+    // And without a cap the field stays ABSENT — never a zero, never a default
+    // written on the user's behalf.
+    const plain = join(freshDir(), 'settings.json');
+    saveSettings(plain, CONFIG);
+    const loadedPlain = loadSettings(plain);
+    expect(loadedPlain.kind).toBe('loaded');
+    if (loadedPlain.kind === 'loaded') {
+      expect(loadedPlain.config.attachmentMaxMb).toBeUndefined();
+    }
+  });
+
   it('persists no API key even when one is smuggled into the config object', () => {
     const path = join(freshDir(), 'settings.json');
     // A key can no longer ride the typed config (the schema dropped it), so

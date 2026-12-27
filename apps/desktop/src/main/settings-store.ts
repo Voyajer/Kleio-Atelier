@@ -83,6 +83,11 @@ export function loadSettings(filePath: string): SettingsFileResult {
     ...(persisted.systemPrompt !== undefined ? { systemPrompt: persisted.systemPrompt } : {}),
     // Stage 2g item 2: the terminal theme. Survives the round trip.
     ...(persisted.terminalTheme !== undefined ? { terminalTheme: persisted.terminalTheme } : {}),
+    // Stage 3c item 3: the user-set attachment cap. Survives the round trip;
+    // absent means full resolution, no downscaling (the default).
+    ...(persisted.attachmentMaxMb !== undefined
+      ? { attachmentMaxMb: persisted.attachmentMaxMb }
+      : {}),
   };
   return { kind: 'loaded', config };
 }

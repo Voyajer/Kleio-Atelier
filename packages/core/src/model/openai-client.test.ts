@@ -1416,4 +1416,51 @@ describe('base URL tolerance (item 3)', () => {
       await once(server, 'close');
     }
   });
+
+  /**
+   * Stage 3c item 3: full resolution by default. The client passes the
+   * message CONTENT through byte for byte — with no cap set there is no
+   * downscaling, no re-encoding and no trimming anywhere on the request path,
+   * so the bytes the user attached are the bytes the server receives. (The
+   * `image_url` part SHAPE is stage 3c item 4; this pins the passthrough the
+   * wire work must not break.)
+   */
+  it('sends message content through unchanged (no downscaling with the cap off)', async () => {
+    const sse = 'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n';
+    const { impl, calls } = stubFetch({ '/v1/chat/completions': { sse } });
+    const client = createOpenAiClient({ baseUrl: 'http://x/v1', fetchImpl: impl });
+
+    // Bytes that are NOT valid UTF-8 text on their own: a passthrough that
+    // re-encodes or trims would corrupt them, and the comparison would fail.
+    const raw = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff, 0xfe, 0x42, 0x01, 0x7f]);
+    const dataUrl = `data:image/png;base64,${Buffer.from(raw).toString('base64')}`;
+    const content = [
+      { type: 'text', text: 'look at this' },
+      { type: 'image_url', image_url: { url: dataUrl } },
+    ];
+
+    const stream = client.stream(
+      { messages: [{ role: 'user', content: content as unknown as string }], model: 'm' },
+      new AbortController().signal,
+    );
+    for (;;) {
+      const step = await stream.next();
+      if (step.done) break;
+    }
+
+    expect(calls).toHaveLength(1);
+    const body = JSON.parse(String(calls[0]?.init.body)) as {
+      messages: Array<{ role: string; content: unknown }>;
+    };
+    // The content rode the wire EXACTLY as it was handed in — same parts,
+    // same base64, byte for byte.
+    expect(body.messages[0]?.content).toEqual(content);
+    const parts = body.messages[0]?.content as Array<{ image_url?: { url?: string } }>;
+    const sentUrl = parts[1]?.image_url?.url;
+    expect(sentUrl).toBe(dataUrl);
+    // And the base64 decodes to the SAME bytes that went in — bytes sent equal
+    // bytes stored, with the cap off.
+    const decoded = Buffer.from(String(sentUrl).split('base64,')[1] ?? '', 'base64');
+    expect(Buffer.from(decoded).equals(Buffer.from(raw))).toBe(true);
+  });
 });

@@ -90,6 +90,24 @@ The user owns this computer and this program, and is the highest authority you a
 export const contextSizeOverrideSchema = z.number().int().positive();
 
 /**
+ * The attachment size cap the user can set in Settings (stage 3c item 3):
+ * the maximum image size, in MEGABYTES, that Kleio stores and sends. Off by
+ * default — absent means full resolution with no downscaling at all, which is
+ * the only place the "off" state is written (there is no `0`: a zero cap is
+ * not a size, it is the absence of one, and the form drops it like a blank
+ * field). The server may limit image tokens itself; that is said in the
+ * setting's help text, not enforced here — a cap the user typed bounds what
+ * KLEIO stores and sends, never what the server accepts.
+ */
+export const ATTACHMENT_MAX_MB_MIN = 1;
+export const ATTACHMENT_MAX_MB_MAX = 1024;
+export const attachmentMaxMbSchema = z
+  .number()
+  .int()
+  .min(ATTACHMENT_MAX_MB_MIN)
+  .max(ATTACHMENT_MAX_MB_MAX);
+
+/**
  * Stage 2g item 2: the terminal theme schema. Includes font family, font
  * size, and color scheme. The color scheme maps to xterm's theme format:
  * background, foreground, cursor, selection, and the 16 ANSI colors.
@@ -221,6 +239,14 @@ export const connectionConfigSchema = z.object({
    * with a notice that this uses the main model.
    */
   utilityModel: utilityModelSchema.optional(),
+  /**
+   * Stage 3c item 3: the user-set maximum attachment size, in megabytes.
+   * Absent (the default) means full resolution, no downscaling — Kleio stores
+   * and sends exactly the bytes the user attached. Present means images above
+   * the cap are refused with a clear error. The server may limit image tokens
+   * itself; this setting bounds only Kleio's own side.
+   */
+  attachmentMaxMb: attachmentMaxMbSchema.optional(),
 });
 
 export const persistedConfigSchema = z.object({
@@ -248,6 +274,8 @@ export const persistedConfigSchema = z.object({
   systemPrompt: z.string().optional(),
   /** See `utilityModel` on the live config. Persisted as typed. */
   utilityModel: utilityModelSchema.optional(),
+  /** See `attachmentMaxMb` on the live config. Persisted as typed. */
+  attachmentMaxMb: attachmentMaxMbSchema.optional(),
 });
 
 /**

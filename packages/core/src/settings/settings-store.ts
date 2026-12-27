@@ -119,6 +119,12 @@ export function toConnectionConfig(raw: unknown): SettingsLoadResult {
       ...(persisted.utilityModel !== undefined
         ? { utilityModel: { ...persisted.utilityModel } }
         : {}),
+      // Stage 3c item 3: the user-set attachment cap. Carried through so a
+      // saved cap survives startup. Absent means full resolution, no
+      // downscaling — the default state, never written as a zero.
+      ...(persisted.attachmentMaxMb !== undefined
+        ? { attachmentMaxMb: persisted.attachmentMaxMb }
+        : {}),
     },
   };
 }
@@ -186,6 +192,11 @@ export function toPersistedConfig(config: ConnectionConfig): PersistedConnection
       },
       model: config.utilityModel.model,
     };
+  }
+  // Stage 3c item 3: the attachment cap. Written only when the user set one;
+  // absent stays absent (the default: full resolution, no downscaling).
+  if (config.attachmentMaxMb !== undefined) {
+    persisted.attachmentMaxMb = config.attachmentMaxMb;
   }
   return persisted;
 }

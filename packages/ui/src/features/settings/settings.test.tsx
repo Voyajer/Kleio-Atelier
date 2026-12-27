@@ -15,6 +15,7 @@ import {
   capabilityBadges,
   contextSizePresentation,
   draftToConfig,
+  parseAttachmentMaxMb,
   parseContextSizeOverride,
   SettingsForm,
   type Draft,
@@ -31,6 +32,7 @@ function draft(overrides: Partial<Draft> = {}): Draft {
     approvalTimeoutSeconds: '',
     utilityBaseUrl: '',
     utilityModel: '',
+    attachmentMaxMb: '',
     ...overrides,
   };
 }
@@ -1724,5 +1726,72 @@ describe('capability badges (stage 3c item 1)', () => {
     openModels();
     expect(screen.getByTestId('capability-badges-section')).toBeTruthy();
     expect(screen.getByTestId('capability-badges')).toBeTruthy();
+  });
+});
+
+describe('attachment cap field (stage 3c item 3)', () => {
+  afterEach(cleanup);
+
+  const baseProps = {
+    config: undefined,
+    models: ['qwen3', 'llama'],
+    detectedContextSize: undefined,
+    connectionState: undefined,
+    contextSizeDetectionFailed: undefined,
+    probeStatus: 'unchecked' as const,
+    hasApiKey: false,
+    warning: undefined,
+    onSave: vi.fn(),
+    onTest: vi.fn(),
+    onRefreshModels: vi.fn(),
+    onSetApiKey: vi.fn(),
+    onClearApiKey: vi.fn(),
+    rules: [] as RuleUi[],
+    onClose: vi.fn(),
+  };
+
+  function openModels(): void {
+    fireEvent.click(screen.getByTestId('settings-nav-button-models'));
+  }
+
+  it('treats a blank or unusable cap field as no cap at all (full resolution)', () => {
+    // Blank is the DEFAULT state — the absence of a setting, never a zero.
+    for (const blank of ['', '   ', 'abc', '0', '-5', '1.5', '10000']) {
+      expect(parseAttachmentMaxMb(blank)).toBeUndefined();
+      expect(draftToConfig(draft({ attachmentMaxMb: blank })).attachmentMaxMb).toBeUndefined();
+    }
+  });
+
+  it('keeps a typed cap that is inside the protocol bounds', () => {
+    expect(parseAttachmentMaxMb('5')).toBe(5);
+    expect(draftToConfig(draft({ attachmentMaxMb: '5' })).attachmentMaxMb).toBe(5);
+    expect(draftToConfig(draft({ attachmentMaxMb: ' 1024 ' })).attachmentMaxMb).toBe(1024);
+  });
+
+  it('the cap section lives in the Models section, off by default', () => {
+    render(<SettingsForm {...baseProps} />);
+    openModels();
+    expect(screen.getByTestId('attachment-cap-section')).toBeTruthy();
+    const field = screen.getByTestId('attachment-max-mb') as HTMLInputElement;
+    // Off by default: the field starts blank — full resolution, no downscaling.
+    expect(field.value).toBe('');
+    // The help text says the server may limit image tokens itself.
+    expect(screen.getByTestId('attachment-cap-section').textContent).toContain('server may limit');
+  });
+
+  it('a saved cap comes back in the field', () => {
+    const config = {
+      provider: {
+        id: 'unsloth' as const,
+        name: 'Unsloth Studio',
+        type: 'openai-compatible' as const,
+        baseUrl: 'http://localhost:8888/v1',
+      },
+      model: 'qwen3',
+      attachmentMaxMb: 7,
+    };
+    render(<SettingsForm {...baseProps} config={config} />);
+    openModels();
+    expect((screen.getByTestId('attachment-max-mb') as HTMLInputElement).value).toBe('7');
   });
 });

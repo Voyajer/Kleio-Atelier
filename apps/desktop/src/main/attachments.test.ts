@@ -3,9 +3,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import type { ConnectionConfig } from '@kleio/protocol';
 
 import {
   ATTACHMENT_MAX_BYTES,
+  attachmentCapBytes,
   attachmentDataDir,
   hashBytes,
   readAttachment,
@@ -263,6 +265,73 @@ describe('saveAttachment (stage 3c item 2)', () => {
     expect(result.ok).toBe(true);
     const stored = readFileSync(join(dir, 'attachments', 'chat-1', 'exact.png.png'));
     expect(Buffer.from(stored).equals(Buffer.from(bytes))).toBe(true);
+  });
+});
+
+/** A minimal valid live config for the cap tests (stage 3c item 3). */
+function configWith(maxMb: number | undefined): ConnectionConfig {
+  return {
+    provider: {
+      id: 'unsloth',
+      name: 'Unsloth Studio',
+      type: 'openai-compatible',
+      baseUrl: 'http://localhost:8888/v1',
+    },
+    model: 'qwen3',
+    ...(maxMb !== undefined ? { attachmentMaxMb: maxMb } : {}),
+  };
+}
+
+describe('attachmentCapBytes (stage 3c item 3)', () => {
+  it('is the 20 MB default when no cap is set (full resolution, no downscaling)', () => {
+    expect(attachmentCapBytes(undefined)).toBe(ATTACHMENT_MAX_BYTES);
+    expect(attachmentCapBytes(configWith(undefined))).toBe(ATTACHMENT_MAX_BYTES);
+  });
+
+  it('is the user-set maximum in bytes when one is set', () => {
+    expect(attachmentCapBytes(configWith(5))).toBe(5 * 1024 * 1024);
+    expect(attachmentCapBytes(configWith(1024))).toBe(1024 * 1024 * 1024);
+  });
+
+  it('a cap of 0 or a negative value is NOT a cap — the default applies', () => {
+    // The schema refuses 0/negative, so the parse fails and the default wins:
+    // a junk setting never installs a cap nobody asked for.
+    expect(attachmentCapBytes(configWith(0))).toBe(ATTACHMENT_MAX_BYTES);
+    expect(attachmentCapBytes(configWith(-5))).toBe(ATTACHMENT_MAX_BYTES);
+  });
+});
+
+describe('saveAttachment with a user-set cap (stage 3c item 3)', () => {
+  it('refuses an image above the user cap with a clear error, writing nothing', async () => {
+    // 3 MB of bytes: above a 1 MB cap, below the 20 MB default.
+    const bytes = new Uint8Array(3 * 1024 * 1024);
+    bytes.set(PNG_SIGNATURE);
+    const result = await saveAttachment('chat-1', bytes, 'big.png', configWith(1));
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.code).toBe('too-large');
+      expect(result.message).toContain('too large');
+      expect(result.message).toContain(String(1024 * 1024));
+    }
+    expect(existsSync(join(dir, 'attachments', 'chat-1'))).toBe(false);
+  });
+
+  it('the user cap never downscales: what passes is stored byte-for-byte', async () => {
+    // The same image the 20 MB default would store is stored IDENTICALLY with
+    // a larger user cap — the cap only moves the refusal line, never the bytes.
+    const bytes = tinyPng();
+    const result = await saveAttachment('chat-1', bytes, 'exact.png', configWith(100));
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(result.ref.size).toBe(bytes.length);
+    const stored = readFileSync(join(dir, 'attachments', 'chat-1', 'exact.png.png'));
+    expect(Buffer.from(stored).equals(Buffer.from(bytes))).toBe(true);
+  });
+
+  it('the default cap still applies when the config carries no cap', async () => {
+    const huge = new Uint8Array(ATTACHMENT_MAX_BYTES + 1);
+    const result = await saveAttachment('chat-1', huge, 'huge.png', configWith(undefined));
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.code).toBe('too-large');
   });
 });
 

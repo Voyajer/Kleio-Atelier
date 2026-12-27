@@ -344,6 +344,31 @@ describe('connection config', () => {
     }
   });
 
+  /**
+   * Stage 3c item 3: the attachment cap. Absent is the default (full
+   * resolution, no downscaling); a cap is only ever a whole number of
+   * megabytes inside the protocol's bounds — 0 or a negative value is not a
+   * cap, it is the absence of one.
+   */
+  it('carries the attachment cap when set and has none when it is not', () => {
+    const base = {
+      provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://x/v1' },
+      model: 'm',
+    };
+    expect(connectionConfigSchema.parse(base).attachmentMaxMb).toBeUndefined();
+    expect(connectionConfigSchema.parse({ ...base, attachmentMaxMb: 5 }).attachmentMaxMb).toBe(5);
+  });
+
+  it('rejects an attachment cap outside the allowed bounds', () => {
+    const base = {
+      provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://x/v1' },
+      model: 'm',
+    };
+    for (const bad of [0, -1, 1.5, 10_000]) {
+      expect(() => connectionConfigSchema.parse({ ...base, attachmentMaxMb: bad })).toThrow();
+    }
+  });
+
   it('rejects an out-of-range temperature', () => {
     expect(() =>
       connectionConfigSchema.parse({

@@ -632,3 +632,65 @@ describe('utilityModel round trip (stage 3a item 6)', () => {
     }
   });
 });
+
+describe('attachmentMaxMb round trip (stage 3c item 3)', () => {
+  it('carries the attachment cap through toConnectionConfig', () => {
+    const result = toConnectionConfig({
+      provider: {
+        id: 'unsloth',
+        name: 'Unsloth Studio',
+        type: 'openai-compatible',
+        baseUrl: 'http://localhost:8888/v1',
+      },
+      model: 'qwen3',
+      attachmentMaxMb: 5,
+    });
+    expect('settings' in result).toBe(true);
+    if ('settings' in result) {
+      expect(result.settings.attachmentMaxMb).toBe(5);
+    }
+  });
+
+  it('writes the attachment cap to the persisted shape', () => {
+    const persisted = toPersistedConfig({
+      provider: {
+        id: 'unsloth',
+        name: 'Unsloth Studio',
+        type: 'openai-compatible',
+        baseUrl: 'http://localhost:8888/v1',
+      },
+      model: 'qwen3',
+      attachmentMaxMb: 5,
+    });
+    expect(persisted.attachmentMaxMb).toBe(5);
+  });
+
+  it('omits the attachment cap when not set (full resolution is the default)', () => {
+    const persisted = toPersistedConfig({
+      provider: {
+        id: 'unsloth',
+        name: 'Unsloth Studio',
+        type: 'openai-compatible',
+        baseUrl: 'http://localhost:8888/v1',
+      },
+      model: 'qwen3',
+    });
+    expect(persisted.attachmentMaxMb).toBeUndefined();
+  });
+
+  it('round-trips: a saved cap survives startup, and no cap stays absent', () => {
+    const text = serialiseSettings(toPersistedConfig({ ...FULL_CONFIG, attachmentMaxMb: 3 }));
+    const reloaded = toConnectionConfig(text);
+    expect('settings' in reloaded).toBe(true);
+    if ('settings' in reloaded) {
+      expect(reloaded.settings.attachmentMaxMb).toBe(3);
+    }
+
+    const plain = serialiseSettings(toPersistedConfig(FULL_CONFIG));
+    const reloadedPlain = toConnectionConfig(plain);
+    expect('settings' in reloadedPlain).toBe(true);
+    if ('settings' in reloadedPlain) {
+      expect(reloadedPlain.settings.attachmentMaxMb).toBeUndefined();
+    }
+  });
+});

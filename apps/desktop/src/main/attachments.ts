@@ -1,11 +1,14 @@
 /**
- * Stage 3c item 2: the attachment-saving module of the MAIN process.
+ * Stage 3c items 2 and 3: the attachment-saving module of the MAIN process.
  *
  * The renderer never writes files (DESIGN.md section 3): a pasted, dropped or
  * attached image is handed here as bytes over the `save-attachment` IPC
  * channel, and this module:
  *
- *  1. enforces the 20 MB cap (a clear error, nothing written);
+ *  1. enforces the size cap — full resolution by default (stage 3c item 3:
+ *     NO downscaling anywhere, ever; the cap only REFUSES an over-limit
+ *     image with a clear error), or the user-set maximum when the Settings
+ *     "Maximum image size (MB)" field holds one;
  *  2. sniffs the image type from the file's CONTENT — never the extension
  *     (PNG, JPEG, WebP, GIF first frame);
  *  3. sanitizes the file name (a pasted screenshot has no name at all; a
@@ -29,8 +32,30 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
-/** The attachment size cap (stage 3c item 2): 20 MB, default and only. */
+import { connectionConfigSchema, type ConnectionConfig } from '@kleio/protocol';
+
+/**
+ * The DEFAULT attachment size cap (stage 3c item 2): 20 MB. This is the
+ * bound when the user has NOT set a maximum in Settings — images are stored
+ * at full resolution up to this size and never downscaled (stage 3c item 3).
+ */
 export const ATTACHMENT_MAX_BYTES = 20 * 1024 * 1024;
+
+/** One megabyte, the unit of the user-set cap (stage 3c item 3). */
+const MB = 1024 * 1024;
+
+/**
+ * The effective size cap in BYTES for a save (stage 3c item 3): the
+ * user-set maximum when the live config carries one, else the 20 MB default.
+ * The setting never downscales anything — it only moves the line at which an
+ * image is refused; full resolution is the default state either way.
+ */
+export function attachmentCapBytes(config: ConnectionConfig | undefined): number {
+  if (config === undefined) return ATTACHMENT_MAX_BYTES;
+  const parsed = connectionConfigSchema.safeParse(config);
+  const maxMb = parsed.success ? parsed.data.attachmentMaxMb : undefined;
+  return maxMb === undefined ? ATTACHMENT_MAX_BYTES : maxMb * MB;
+}
 
 /** The image types Kleio accepts (stage 3c item 2), by sniffed MIME. */
 export const ATTACHMENT_MIMES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'] as const;
@@ -234,20 +259,25 @@ export function hashBytes(bytes: Uint8Array): string {
  * Save one attachment. `bytes` are the image bytes from the renderer (paste,
  * drop or attach); `fileName` is the renderer's suggested name (a paste has
  * none). Returns the reference, or a classified refusal — nothing is written
- * on a refusal.
+ * on a refusal. `config` is the live connection config whose
+ * `attachmentMaxMb` the cap comes from (stage 3c item 3); absent means the
+ * 20 MB default — full resolution, no downscaling.
  */
 export async function saveAttachment(
   chatId: string,
   bytes: Uint8Array,
   fileName: string | undefined,
+  config?: ConnectionConfig,
 ): Promise<SaveAttachmentResult> {
   // 1. The size cap — checked BEFORE anything else, so an over-cap file is
-  //    refused with a clear error and never written (stage 3c item 2).
-  if (bytes.length > ATTACHMENT_MAX_BYTES) {
+  //    refused with a clear error and never written (stage 3c item 2). The
+  //    cap is the user-set maximum when there is one, else 20 MB (item 3).
+  const cap = attachmentCapBytes(config);
+  if (bytes.length > cap) {
     return {
       ok: false,
       code: 'too-large',
-      message: `Image is too large (${String(bytes.length)} bytes). The limit is ${String(ATTACHMENT_MAX_BYTES)} bytes (20 MB).`,
+      message: `Image is too large (${String(bytes.length)} bytes). The limit is ${String(cap)} bytes (${String(Math.round(cap / MB))} MB).`,
     };
   }
   if (bytes.length === 0) {
