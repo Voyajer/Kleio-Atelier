@@ -25,6 +25,7 @@ function options(overrides: Partial<Options> = {}): Options {
     routes: 'both',
     quiet: true,
     fullLogContent: false,
+    vision: false,
     command: 'echo hello-from-terminal',
     longCommand: 'sleep 30',
     secondCommand: 'echo after-interrupt',
@@ -862,6 +863,50 @@ describe('route handling', () => {
     const response = await fetch(`${base}/nope`);
     expect(response.status).toBe(404);
     await response.text();
+  });
+
+  it('logs a multimodal content array as its text parts plus an [image_url] marker (stage 3c item 8)', async () => {
+    const logged: string[] = [];
+    const spy = vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+      logged.push(args.map((arg) => String(arg)).join(' '));
+    });
+    try {
+      const base = await start({ scenario: 'plain', delayMs: 0, quiet: false });
+      await ssePayloads(base, {
+        model: 'm',
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: 'what is this' },
+              { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } },
+            ],
+          },
+        ],
+        stream: true,
+      });
+    } finally {
+      spy.mockRestore();
+    }
+    const output = logged.join('\n');
+    // The text part rides, the image part shows as the marker, and the
+    // base64 data URL itself is NEVER in the log (noise, not proof).
+    expect(output).toContain('what is this [image_url]');
+    expect(output).not.toContain('data:image/png');
+  });
+
+  it('reports modalities.vision false by default and true with --vision (stage 3c item 8)', async () => {
+    const off = await start();
+    const offProps = (await (await fetch(`${off}/v1/props`)).json()) as {
+      modalities?: { vision?: boolean };
+    };
+    expect(offProps.modalities?.vision).toBe(false);
+
+    const on = await start({ vision: true });
+    const onProps = (await (await fetch(`${on}/v1/props`)).json()) as {
+      modalities?: { vision?: boolean };
+    };
+    expect(onProps.modalities?.vision).toBe(true);
   });
 });
 

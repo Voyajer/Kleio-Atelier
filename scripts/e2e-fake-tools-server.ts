@@ -166,6 +166,12 @@
  *   --quiet               do not log requests.               KLEIO_E2E_TOOLS_QUIET=1
  *   --full-log-content    log a message's whole content, untruncated.
  *                         KLEIO_E2E_TOOLS_FULL_LOG_CONTENT=1
+ *   --vision              report `modalities: { vision: true }` in /props, so
+ *                         the app's probe detects a model WITH vision (stage
+ *                         3c item 8: the real-window attach-image check needs
+ *                         a vision-capable server; the DEFAULT stays false,
+ *                         what every earlier check assumed).
+ *                         KLEIO_E2E_TOOLS_VISION=1
  *
  * Run it with `node --experimental-strip-types scripts/e2e-fake-tools-server.ts`
  * and point the app's Base URL at `http://127.0.0.1:<port>/v1` through the
@@ -235,6 +241,12 @@ interface Options {
    * the server with this on (fix pass item 5, item 2).
    */
   fullLogContent: boolean;
+  /**
+   * Stage 3c item 8: report `modalities: { vision: true }` in /props, so the
+   * app's probe detects a vision-capable model and an image send is allowed
+   * to reach the wire. The default false is what every earlier check assumed.
+   */
+  vision: boolean;
   /** The command the term-open-run scenario runs (turn 2). */
   command: string;
   /** The long command the timeout/interrupt/stop scenarios run. */
@@ -298,7 +310,7 @@ const MODELS = ['kleio-e2e-tools-8b', 'kleio-e2e-plain-8b'] as const;
  * by the same noise a real /props body carries, and `n_ctx` is deliberately
  * DIFFERENT from `n_ctx_train` so a wrong reader is visibly wrong.
  */
-function propsBody(contextSize: number): Record<string, unknown> {
+function propsBody(contextSize: number, vision: boolean): Record<string, unknown> {
   return {
     build_info: 'b4580-e2efake-tools',
     model_path: '/home/user/.config/unsloth/models/kleio-e2e-tools-8b-q4_k_m.gguf',
@@ -323,7 +335,10 @@ function propsBody(contextSize: number): Record<string, unknown> {
     },
     vocab: { type: 'bpe' },
     n_vocab: 151936,
-    modalities: { vision: false, audio: false },
+    // Stage 3c item 8: `--vision` flips this so the app's probe detects a
+    // vision-capable model. The default false is what every earlier check
+    // assumed.
+    modalities: { vision, audio: false },
   };
 }
 
@@ -442,6 +457,7 @@ function parseOptions(argv: string[]): Options {
     quiet: argv.includes('--quiet') || process.env.KLEIO_E2E_TOOLS_QUIET === '1',
     fullLogContent:
       argv.includes('--full-log-content') || process.env.KLEIO_E2E_TOOLS_FULL_LOG_CONTENT === '1',
+    vision: argv.includes('--vision') || process.env.KLEIO_E2E_TOOLS_VISION === '1',
     command: flag(argv, '--command', 'KLEIO_E2E_TOOLS_COMMAND') ?? 'echo hello-from-terminal',
     longCommand: flag(argv, '--long-command', 'KLEIO_E2E_TOOLS_LONG_COMMAND') ?? 'sleep 30',
     secondCommand:
@@ -737,10 +753,34 @@ function buildSecondToolCallFrames(callId: string, argsPayload: string): string[
  */
 interface WireMessage {
   role?: string;
-  content?: string;
+  /**
+   * Stage 3c item 8: a multimodal message carries an ARRAY of parts (text and
+   * `image_url`); a plain one carries a string. The request log and the
+   * history scan only ever read text out of it, so both shapes collapse to
+   * the string form here — the log then shows the text parts joined and an
+   * `[image_url]` marker per image part, which is what the driver asserts on.
+   */
+  content?: string | Array<{ type?: string; text?: string; image_url?: { url?: string } }>;
   tool_calls?: Array<{ id?: string; function?: { name?: string; arguments?: string } }>;
   tool_call_id?: string;
   name?: string;
+}
+
+/**
+ * Flatten one wire message's content to the text the log shows (stage 3c
+ * item 8): a string rides as-is; an array becomes its text parts joined with
+ * a space plus one `[image_url]` marker per image part (the base64 data URL
+ * itself is NEVER logged — it is noise, and the marker is the proof).
+ */
+function contentText(content: WireMessage['content']): string {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  const pieces: string[] = [];
+  for (const part of content) {
+    if (part?.type === 'text' && typeof part.text === 'string') pieces.push(part.text);
+    if (part?.type === 'image_url') pieces.push('[image_url]');
+  }
+  return pieces.join(' ');
 }
 
 /**
@@ -824,7 +864,7 @@ const TERMINAL_ID_PATTERN = /Terminal:\s*(term-\d+)|"terminalId"\s*:\s*"(term-\d
  */
 function scanMessage(message: WireMessage, scan: HistoryScan): void {
   const role = message.role ?? '';
-  const content = message.content ?? '';
+  const content = contentText(message.content);
 
   if (role === 'assistant' && Array.isArray(message.tool_calls) && message.tool_calls.length > 0) {
     scan.sawToolCalls = true;
@@ -900,7 +940,7 @@ function describeHistory(raw: string, fullLogContent = false): string[] {
   }
   return (body.messages ?? []).map((message) => {
     const role = message.role ?? '?';
-    const content = (message.content ?? '').replace(/\s+/g, ' ').trim();
+    const content = contentText(message.content).replace(/\s+/g, ' ').trim();
     const shown = fullLogContent || content.length <= 200 ? content : `${content.slice(0, 197)}...`;
     const calls =
       message.tool_calls !== undefined && message.tool_calls.length > 0
@@ -942,7 +982,9 @@ function isTitleRequest(raw: string): boolean {
     return false;
   }
   const first = body.messages?.[0];
-  return first?.role === 'system' && (first.content ?? '').startsWith('You name chats.');
+  return (
+    first?.role === 'system' && contentText(first.content).startsWith('You name chats.')
+  );
 }
 
 function inspectHistory(raw: string): {
@@ -1015,7 +1057,7 @@ function inspectHistory(raw: string): {
   const messages = body.messages ?? [];
   const last = messages.at(-1);
   const lastIsUser = last?.role === 'user';
-  const lastIsNote = lastIsUser && (last?.content ?? '').startsWith(NOTE_MARKER_PREFIX);
+  const lastIsNote = lastIsUser && contentText(last?.content).startsWith(NOTE_MARKER_PREFIX);
   const freshTurn = messages.length === 0 || (lastIsUser && !lastIsNote);
   // Stage 2d: the refusal signal for the re-request scenarios. The LAST tool
   // result of the request is the refusal when no later message answers or
@@ -1731,7 +1773,7 @@ export function createFakeToolsServer(options: Options) {
     log(`${method} ${url}`);
 
     if (method === 'GET' && routeIsServed(url, options.routes) && url.endsWith('/props')) {
-      json(response, 200, propsBody(REPORTED_CONTEXT_SIZE));
+      json(response, 200, propsBody(REPORTED_CONTEXT_SIZE, options.vision));
       return;
     }
 
