@@ -751,7 +751,10 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
         if (typeof raw === 'object' && raw !== null && '__kleioImage' in raw) {
           const imageResult = raw as unknown as ToolImageResult;
           const output = untrustedEnvelope(
-            trimOutput(`Image attached (${imageResult.mime}, ${imageResult.bytes.length} bytes)`, maxOutputChars),
+            trimOutput(
+              `Image attached (${imageResult.mime}, ${imageResult.bytes.length} bytes)`,
+              maxOutputChars,
+            ),
           );
           log(`tools.run: ${call.name} finished with image (${output.length} chars)`);
           const ruleNote = coveredByRule && covered !== undefined ? covered.note : undefined;

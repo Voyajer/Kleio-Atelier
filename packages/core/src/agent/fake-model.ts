@@ -1,7 +1,30 @@
 import type { ChatMessage, DetectedCapabilities } from '@kleio/protocol';
 
-import type { ModelClient, StreamChunk, StreamRequest, StreamUsage, WireMessage } from '../model/client.js';
+import type { ModelClient, StreamChunk, StreamRequest, StreamUsage } from '../model/client.js';
 import type { ModelError } from '../model/client.js';
+
+/**
+ * Convert a WireMessage to a ChatMessage for test inspection.
+ * WireMessage.content can be string | ContentPart[], but tests expect string.
+ * This extracts the text content from multimodal messages.
+ */
+function wireToChatMessage(wire: StreamRequest['messages'][0]): ChatMessage {
+  const content =
+    typeof wire.content === 'string'
+      ? wire.content
+      : wire.content
+          .filter((part): part is { type: 'text'; text: string } => part.type === 'text')
+          .map((part) => part.text)
+          .join('\n');
+
+  return {
+    role: wire.role,
+    content,
+    ...(wire.tool_calls !== undefined ? { tool_calls: wire.tool_calls } : {}),
+    ...(wire.tool_call_id !== undefined ? { tool_call_id: wire.tool_call_id } : {}),
+    ...(wire.name !== undefined ? { name: wire.name } : {}),
+  };
+}
 
 /** One scripted model response step (stage 2b item 2). */
 export interface FakeModelStep {
@@ -81,7 +104,7 @@ export interface FakeModelOptions {
 export interface FakeModel extends ModelClient {
   /** Messages the fake was asked with, oldest request first. */
   readonly requests: Array<{
-    messages: WireMessage[];
+    messages: ChatMessage[];
     model: string;
     temperature?: number;
     tools?: StreamRequest['tools'];
@@ -209,7 +232,7 @@ export function createFakeModel(options: FakeModelOptions = {}): FakeModel {
     ): AsyncGenerator<StreamChunk, StreamUsage | undefined> {
       requests.push({
         ...req,
-        messages: [...req.messages],
+        messages: req.messages.map(wireToChatMessage),
         ...(req.tools !== undefined ? { tools: req.tools } : {}),
       });
 

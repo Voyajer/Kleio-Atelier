@@ -435,9 +435,7 @@ function assertNoOrphans(db, chatId) {
 function rowText(row) {
   const parts = JSON.parse(row.partsJson);
   if (!Array.isArray(parts)) return '';
-  return parts
-    .map((part) => (typeof part.text === 'string' ? part.text : ''))
-    .join('\n');
+  return parts.map((part) => (typeof part.text === 'string' ? part.text : '')).join('\n');
 }
 
 // ---------------------------------------------------------------------------
@@ -836,8 +834,7 @@ async function checkDeleteOnlyChosen(ctx) {
   const atConfirm = await state(send);
   const confirm = atConfirm.confirmations.find((c) => c.testid === 'confirm-delete');
   const confirmShown = confirm !== undefined;
-  const toolWarningShown =
-    confirm !== undefined && confirm.text.includes('does NOT undo');
+  const toolWarningShown = confirm !== undefined && confirm.text.includes('does NOT undo');
   const shotConfirm = await screenshot(send, 'delete-3-confirm-dialog');
 
   // Confirm: the row goes away, and ONLY that row.
@@ -901,11 +898,7 @@ async function checkDeleteFromHere(ctx) {
 
   // --- Turn 1, then a SECOND turn, so rows exist after the delete target. ---
   await sendTurn(send, 'the first message');
-  await waitFor(
-    send,
-    (s) => s.messages.some((m) => m.role === 'assistant') && !s.hasStop,
-    30000,
-  );
+  await waitFor(send, (s) => s.messages.some((m) => m.role === 'assistant') && !s.hasStop, 30000);
   await sendTurn(send, 'a second message');
   await waitFor(
     send,
@@ -929,14 +922,19 @@ async function checkDeleteFromHere(ctx) {
   // row AND everything after it must go; the rows before it stay (a cut at
   // the very first row would delete the whole chat and prove nothing about
   // "everything after"). ---
-  const atDelete = await waitFor(send, (s) => rowIdOfAction(s, 'delete-from-here-') !== null, 15000);
+  const atDelete = await waitFor(
+    send,
+    (s) => rowIdOfAction(s, 'delete-from-here-') !== null,
+    15000,
+  );
   // The SECOND delete-from-here id: the second user bubble (seq 2), not the
   // first (seq 0) — a cut at the first row would delete the whole chat and
   // prove nothing about "everything after".
   const deleteFromIds = (atDelete.actions ?? []).filter(
     (testid) => typeof testid === 'string' && testid.startsWith('delete-from-here-'),
   );
-  const deleteFromId = deleteFromIds[1] === undefined ? null : deleteFromIds[1].slice('delete-from-here-'.length);
+  const deleteFromId =
+    deleteFromIds[1] === undefined ? null : deleteFromIds[1].slice('delete-from-here-'.length);
   if (deleteFromId === null) {
     record('delete-from-here', 'FAIL', { reason: 'no delete-from-here action in the DOM' });
     db.close();
@@ -948,7 +946,9 @@ async function checkDeleteFromHere(ctx) {
   const confirm = atConfirm.confirmations.find((c) => c.testid === 'confirm-delete-from');
   const ownDialogShown = confirm !== undefined;
   const ownWarningShown =
-    confirm !== undefined && confirm.text.includes('does NOT undo') && confirm.text.includes('everything after it');
+    confirm !== undefined &&
+    confirm.text.includes('does NOT undo') &&
+    confirm.text.includes('everything after it');
   // The PLAIN delete dialog must NOT be open at the same time: the two
   // actions have separate confirmations.
   const noPlainDialog = !atConfirm.confirmations.some((c) => c.testid === 'confirm-delete');
@@ -1147,10 +1147,7 @@ async function checkSendAfterDelete(ctx) {
   // An assistant message BEFORE the first user message (a chat that starts
   // with an assistant row after a deletion). System prompts may legally lead.
   const assistantBeforeFirstUser =
-    firstUserIndex !== -1 &&
-    parsed
-      .slice(0, firstUserIndex)
-      .some((m) => m.role === 'assistant');
+    firstUserIndex !== -1 && parsed.slice(0, firstUserIndex).some((m) => m.role === 'assistant');
   let consecutiveUsers = false;
   for (let i = 1; i < parsed.length; i += 1) {
     if (parsed[i]?.role === 'user' && parsed[i - 1]?.role === 'user') consecutiveUsers = true;
@@ -1169,7 +1166,10 @@ async function checkSendAfterDelete(ctx) {
     if (message.role === 'tool' && !lastAssistantHadCalls) orphanToolResults += 1;
   }
   const requestWellFormed =
-    !consecutiveUsers && !assistantBeforeFirstUser && orphanToolResults === 0 && lastRequest.length > 0;
+    !consecutiveUsers &&
+    !assistantBeforeFirstUser &&
+    orphanToolResults === 0 &&
+    lastRequest.length > 0;
   db.close();
 
   const passed = deleteRemoved && neighboursStored && requestWellFormed && lastRequest.length > 0;

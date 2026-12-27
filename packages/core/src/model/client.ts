@@ -59,8 +59,7 @@ export interface ToolSpec {
  * `image_url` parts.
  */
 export type ContentPart =
-  | { type: 'text'; text: string }
-  | { type: 'image_url'; image_url: { url: string } };
+  { type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } };
 
 /**
  * A message on the wire, potentially carrying image parts. This is the OpenAI
@@ -161,4 +160,51 @@ export class ModelError extends Error {
 /** True when the error came from an AbortSignal rather than the server. */
 export function isAbortError(error: unknown): boolean {
   return error instanceof Error && error.name === 'AbortError';
+}
+
+/**
+ * Helper to safely get text content from a WireMessage.
+ * Returns the string content if present, or extracts text from ContentPart[] if needed.
+ * This avoids type errors when code expects content to be a string.
+ */
+export function getTextContent(message: WireMessage): string {
+  if (typeof message.content === 'string') {
+    return message.content;
+  }
+  // Extract text parts from ContentPart[]
+  const textParts = message.content
+    .filter((part): part is { type: 'text'; text: string } => part.type === 'text')
+    .map((part) => part.text);
+  return textParts.join('\n');
+}
+
+/**
+ * Helper to safely get the first image URL from a WireMessage.
+ * Returns undefined if no image parts are present.
+ */
+export function getFirstImageUrl(message: WireMessage): string | undefined {
+  if (typeof message.content === 'string') {
+    return undefined;
+  }
+  const imagePart = message.content.find(
+    (part): part is { type: 'image_url'; image_url: { url: string } } => part.type === 'image_url',
+  );
+  return imagePart?.image_url.url;
+}
+
+/**
+ * Check if a WireMessage has any image parts.
+ */
+export function hasImageParts(message: WireMessage): boolean {
+  if (typeof message.content === 'string') {
+    return false;
+  }
+  return message.content.some((part) => part.type === 'image_url');
+}
+
+/**
+ * Check if a WireMessage content is multimodal (array of parts).
+ */
+export function isMultimodalContent(message: WireMessage): boolean {
+  return Array.isArray(message.content);
 }

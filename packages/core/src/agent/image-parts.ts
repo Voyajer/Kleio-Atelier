@@ -1,3 +1,4 @@
+import type { ChatMessage } from '@kleio/protocol';
 import type { WireMessage } from '../model/client.js';
 
 /**
@@ -63,13 +64,63 @@ export interface ToWireMessagesOptions {
  * base64 data URL, only when the model has the vision flag. When vision is off,
  * image attachments are NOT sent (the text rides alone).
  */
-export function toWireMessage(
-  message: WireMessage,
-  options: ToWireMessagesOptions,
-): WireMessage {
-  // If the message has no attachments field (or it's empty), pass through.
-  // This is the common case: text-only messages.
-  return message;
+export function toWireMessage(message: ChatMessage, options: ToWireMessagesOptions): WireMessage {
+  const { vision, readAttachmentBytes, chatId } = options;
+
+  // If no attachments or vision is off, pass through as string content
+  if (!message.attachments || message.attachments.length === 0 || !vision) {
+    return {
+      role: message.role,
+      content: message.content,
+      ...(message.tool_calls !== undefined ? { tool_calls: message.tool_calls } : {}),
+      ...(message.tool_call_id !== undefined ? { tool_call_id: message.tool_call_id } : {}),
+      ...(message.name !== undefined ? { name: message.name } : {}),
+    };
+  }
+
+  // Build multimodal content with text and image parts
+  const contentParts: Array<
+    { type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } }
+  > = [];
+
+  // Add text part if content exists
+  if (message.content) {
+    contentParts.push({ type: 'text', text: message.content });
+  }
+
+  // Add image parts for each attachment
+  for (const attachment of message.attachments) {
+    if (readAttachmentBytes && chatId) {
+      const bytes = readAttachmentBytes(chatId, attachment.name);
+      if (bytes) {
+        const dataUrl = attachmentDataUrl(attachment.mime, bytes);
+        contentParts.push({
+          type: 'image_url',
+          image_url: { url: dataUrl },
+        });
+      }
+    }
+  }
+
+  // If we have image parts, use multimodal content; otherwise fall back to string
+  if (contentParts.length > 0 && contentParts.some((p) => p.type === 'image_url')) {
+    return {
+      role: message.role,
+      content: contentParts,
+      ...(message.tool_calls !== undefined ? { tool_calls: message.tool_calls } : {}),
+      ...(message.tool_call_id !== undefined ? { tool_call_id: message.tool_call_id } : {}),
+      ...(message.name !== undefined ? { name: message.name } : {}),
+    };
+  }
+
+  // Fallback: text-only message
+  return {
+    role: message.role,
+    content: message.content,
+    ...(message.tool_calls !== undefined ? { tool_calls: message.tool_calls } : {}),
+    ...(message.tool_call_id !== undefined ? { tool_call_id: message.tool_call_id } : {}),
+    ...(message.name !== undefined ? { name: message.name } : {}),
+  };
 }
 
 /**
@@ -78,7 +129,7 @@ export function toWireMessage(
  * Messages are never merged or reordered.
  */
 export function toWireMessages(
-  messages: WireMessage[],
+  messages: ChatMessage[],
   options: ToWireMessagesOptions,
 ): WireMessage[] {
   return messages.map((message) => toWireMessage(message, options));
