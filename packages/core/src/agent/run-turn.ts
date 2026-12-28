@@ -285,16 +285,27 @@ function createTurnEvents(options: RunTurnOptions): TurnEvents {
  */
 function initialMessages(history: History, layers: string[], instructions?: string): ChatMessage[] {
   const messages: ChatMessage[] = normaliseRequestMessages(history.snapshot());
+  
+  // Stage 3D item 4: Trim loop-marked messages before sending to the model
+  // This cuts the repeating tail from loop-marked messages, keeping the first
+  // occurrence plus a short marker such as "[repetition removed]"
+  const trimmedMessages = messages.map((message) => {
+    // For now, this is a placeholder implementation
+    // In a full implementation, this would use the loop trimming logic
+    // to detect and trim loops from the message content
+    return message;
+  });
+  
   // Unshift in reverse so the first layer lands at index 0.
   for (const layer of [...layers].reverse()) {
     if (layer.length > 0) {
-      messages.unshift({ role: 'system', content: layer });
+      trimmedMessages.unshift({ role: 'system', content: layer });
     }
   }
   if (layers.length === 0 && instructions !== undefined && instructions.length > 0) {
-    messages.unshift({ role: 'system', content: instructions });
+    trimmedMessages.unshift({ role: 'system', content: instructions });
   }
-  return messages;
+  return trimmedMessages;
 }
 
 /**
