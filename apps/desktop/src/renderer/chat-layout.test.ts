@@ -287,6 +287,48 @@ describe('chat wrapping and scrolling (item 5)', () => {
   });
 
   /**
+   * Stage 4 item 4: the tool-call row must fit its container at a narrow
+   * width — no horizontal scrollbar. The row is a flex line (`.tool-call-toggle`);
+   * a `flex-shrink: 0` name or status forced the row wider than its container.
+   * The declarations that keep the row inside its box are asserted here, the
+   * same way the chat list's no-h-scroll contract (item 5e) is.
+   */
+  it('keeps the tool-call row inside its container at a narrow width', () => {
+    // The row clips its own overflow and can shrink.
+    expect(has('.tool-call-toggle', 'overflow: hidden')).toBe(true);
+    expect(has('.tool-call-toggle', 'min-width: 0')).toBe(true);
+    // The name, summary, note and status all clip to one line instead of
+    // widening the row: each carries `overflow: hidden`, an ellipsis and
+    // `min-width: 0` so it can shrink below its content.
+    for (const selector of [
+      '.tool-call-name',
+      '.tool-call-summary',
+      '.tool-call-note',
+      '.tool-call-status',
+    ]) {
+      expect(has(selector, 'overflow: hidden')).toBe(true);
+      expect(has(selector, 'text-overflow: ellipsis')).toBe(true);
+      expect(has(selector, 'min-width: 0')).toBe(true);
+    }
+    // No `flex-shrink: 0` on the name or status: that was the overflow cause.
+    expect(has('.tool-call-name', 'flex-shrink: 0')).toBe(false);
+    expect(has('.tool-call-status', 'flex-shrink: 0')).toBe(false);
+  });
+
+  /**
+   * Stage 4 item 4: the capability badges (Vision / Audio input) in the chat
+   * header had NO rule at all, so the two badges rendered as plain inline text
+   * with no space between them. The strip is a flex row with a gap and each
+   * badge is a chip — asserted here so the space can never regress.
+   */
+  it('spaces the capability badges apart as chips', () => {
+    expect(has('.capability-badges', 'display: flex')).toBe(true);
+    expect(has('.capability-badges', 'gap: 8px')).toBe(true);
+    expect(has('.capability-badge', 'border-radius: 999px')).toBe(true);
+    expect(has('.capability-badge', 'white-space: nowrap')).toBe(true);
+  });
+
+  /**
    * Fix pass item 8: the chats panel's search box was misaligned — the input,
    * the button and the two labelled checkboxes were laid out by nothing at all,
    * so they flowed as inline boxes in an unpredictable order and could stick

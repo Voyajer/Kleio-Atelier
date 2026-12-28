@@ -541,6 +541,44 @@ button.chat-menu-button:hover {
 }
 
 /*
+ * Stage 4 item 4: the capability badges in the chat header (Vision / Audio
+ * input). They had NO rule at all, so the two badges rendered as plain inline
+ * text with no space between them — "Vision: onAudio input: off". The strip is
+ * a flex row with a gap, and each badge is a small chip.
+ */
+.capability-badges {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.capability-badge {
+  font-size: 11px;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--panel-2);
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.capability-badge-on {
+  color: var(--ok);
+  border-color: var(--ok);
+}
+
+.capability-badge-off {
+  color: var(--muted);
+}
+
+.capability-badge-unknown {
+  color: var(--muted);
+  border-style: dashed;
+}
+
+/*
  * The scroll container for the message list (stage 1.6 item 5).
  *
  * `flex: 1` + `min-height: 0` is what lets this box take the space the header
@@ -1375,11 +1413,21 @@ button.danger {
   padding: 6px 10px;
   text-align: left;
   min-width: 0;
+  /* Stage 4 item 4: the row must never force a horizontal scrollbar at a
+     narrow width. The name and status may now shrink (with the summary and
+     note clipping), so the whole row fits its container instead of pushing
+     past it. */
+  overflow: hidden;
 }
 
 .tool-call-name {
   font-weight: 600;
-  flex-shrink: 0;
+  /* Stage 4 item 4: the name may shrink (and clip) at a narrow width — a
+     `flex-shrink: 0` name forced the row wider than its container. */
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .tool-call-summary {
@@ -1394,7 +1442,12 @@ button.danger {
 
 .tool-call-status {
   margin-left: auto;
-  flex-shrink: 0;
+  /* Stage 4 item 4: the status may shrink (and clip) at a narrow width — a
+     `flex-shrink: 0` status forced the row wider than its container. */
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   color: var(--muted);
   text-transform: lowercase;
 }
