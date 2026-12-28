@@ -3771,16 +3771,45 @@ describe('slash commands handled by the core (stage 3b item 9)', () => {
       model: 'vision-model',
     };
 
-    /** A service whose chat model has NO vision and no vision model set. */
+    /**
+     * A service whose chat model has NO vision and no vision model set. The
+     * fake reports the detection explicitly (`vision: false`): the no-vision
+     * refusal is for a model the server SAID cannot see images. A server that
+     * says nothing is the UNKNOWN case, covered below — the core must not
+     * claim it cannot see images when neither layer answered.
+     */
     function noVisionSetup() {
       const events: CoreEvent[] = [];
-      const client = createFakeModel({ textChunks: ['ok'] });
+      const client = createFakeModel({ textChunks: ['ok'], capabilities: { vision: false } });
       const service = createAgentService({
         emit: (event) => events.push(event),
         createClient: () => client,
       });
       return { service, client, events };
     }
+
+    it('a server that says NOTHING about vision is UNKNOWN, not OFF: the unknown marker', async () => {
+      // Item 1 semantics: the core must not claim the model cannot see images
+      // when NEITHER the manual profile nor the server said anything. The
+      // refusal is the UNKNOWN marker ("cannot tell"), not the OFF marker.
+      const events: CoreEvent[] = [];
+      const client = createFakeModel({ textChunks: ['ok'] }); // reports no capabilities
+      const service = createAgentService({
+        emit: (event) => events.push(event),
+        createClient: () => client,
+      });
+      const result = await service.handle({
+        ...base,
+        type: 'send-message',
+        text: 'look at this',
+        attachments: [ref],
+      });
+      expect(result.ok).toBe(false);
+      expect(result.ok === false ? result.message : null).toBe('__NO_VISION_UNKNOWN__');
+      // Nothing was stored: the refusal happens before the history write.
+      const state = asState(await service.handle({ ...base, type: 'get-state' }));
+      expect(state.history.some((message) => message.role === 'user')).toBe(false);
+    });
 
     it('refuses an image send to a model without vision with the marker', async () => {
       const { service } = noVisionSetup();
@@ -3800,9 +3829,9 @@ describe('slash commands handled by the core (stage 3b item 9)', () => {
     it('describes the image through the vision model when one is configured', async () => {
       const events: CoreEvent[] = [];
       // The vision model answers with a description; the chat model never
-      // sees the image (it has no vision).
+      // sees the image (it has no vision — the server's detection says so).
       const visionClient = createFakeModel({ textChunks: ['A red circle'] });
-      const chatClient = createFakeModel({ textChunks: ['ok'] });
+      const chatClient = createFakeModel({ textChunks: ['ok'], capabilities: { vision: false } });
       const service = createAgentService({
         emit: (event) => events.push(event),
         createClient: (config) => {
@@ -3849,7 +3878,7 @@ describe('slash commands handled by the core (stage 3b item 9)', () => {
 
     it('caches the description by (hash, prompt): a second send does not re-describe', async () => {
       const visionClient = createFakeModel({ textChunks: ['A red circle'] });
-      const chatClient = createFakeModel({ textChunks: ['ok'] });
+      const chatClient = createFakeModel({ textChunks: ['ok'], capabilities: { vision: false } });
       const service = createAgentService({
         emit: () => undefined,
         createClient: (config) =>

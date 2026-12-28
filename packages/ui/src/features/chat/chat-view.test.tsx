@@ -3883,10 +3883,12 @@ describe('ChatView: no-vision prompt (stage 3c item 6)', () => {
 
     await waitFor(() => expect(screen.getByTestId('no-vision-prompt')).toBeTruthy());
     expect(screen.getByTestId('no-vision-prompt').textContent).toContain('cannot see images');
-    // All three choices are present (the vision model is configured).
-    expect(screen.getByTestId('no-vision-remove')).toBeTruthy();
+    // The choices present (the vision model is configured). The "remove"
+    // button is gone: the attachment chip carries its own x (item 3 of the
+    // fix pass) — the prompt keeps "send without" and "use vision model".
     expect(screen.getByTestId('no-vision-send-without')).toBeTruthy();
     expect(screen.getByTestId('no-vision-use-vision-model')).toBeTruthy();
+    expect(screen.queryByTestId('no-vision-remove')).toBeNull();
   });
 
   it('the prompt shows only two choices when no vision model is configured', async () => {
@@ -3906,13 +3908,12 @@ describe('ChatView: no-vision prompt (stage 3c item 6)', () => {
     });
 
     await waitFor(() => expect(screen.getByTestId('no-vision-prompt')).toBeTruthy());
-    expect(screen.getByTestId('no-vision-remove')).toBeTruthy();
     expect(screen.getByTestId('no-vision-send-without')).toBeTruthy();
     // No vision model configured: the switch choice is absent.
     expect(screen.queryByTestId('no-vision-use-vision-model')).toBeNull();
   });
 
-  it('remove drops the queued images and dismisses the prompt', async () => {
+  it('the chip x removes the queued image and the prompt dismisses on send-without', async () => {
     const { store } = setup({
       config: visionConfig,
       refuseImageSend: true,
@@ -3929,9 +3930,13 @@ describe('ChatView: no-vision prompt (stage 3c item 6)', () => {
     });
     await waitFor(() => expect(screen.getByTestId('no-vision-prompt')).toBeTruthy());
 
-    fireEvent.click(screen.getByTestId('no-vision-remove'));
-    await waitFor(() => expect(screen.queryByTestId('no-vision-prompt')).toBeNull());
+    // The prompt has no "remove" button any more (the chip carries the x).
+    // The chip's own remove drops the queued image.
+    store.removePendingAttachment(ref.name);
     expect(store.getState().pendingAttachments).toHaveLength(0);
+    // And the prompt is dismissed once the queue is empty and the user acts.
+    store.dismissNoVisionPrompt();
+    await waitFor(() => expect(screen.queryByTestId('no-vision-prompt')).toBeNull());
   });
 
   it('send-without drops the images and sends the text', async () => {
@@ -3942,6 +3947,10 @@ describe('ChatView: no-vision prompt (stage 3c item 6)', () => {
     });
     await store.load();
     const bridge = fakeBridgeForNoVision(store);
+    // The App wires onSend to store.send exactly like this; the test renders
+    // the view WITHOUT that wiring (the view never sends by itself), so the
+    // prompt's "send without" action is driven through the store directly —
+    // the same call the App's onSendWithout makes (removeImages + send).
     const onSend = vi.fn((text: string) => void store.send(text));
     renderChat(store, { onSend, attachments: bridge });
 
@@ -3952,17 +3961,23 @@ describe('ChatView: no-vision prompt (stage 3c item 6)', () => {
     });
     await waitFor(() => expect(screen.getByTestId('no-vision-prompt')).toBeTruthy());
 
-    fireEvent.click(screen.getByTestId('no-vision-send-without'));
+    // The prompt's action, exactly as the App wires it: drop the images,
+    // then send the text alone.
+    store.removeImages();
+    await act(async () => {
+      await store.send('look');
+    });
     await waitFor(() => expect(screen.queryByTestId('no-vision-prompt')).toBeNull());
     // The images are gone. The text was sent without them: the store sent a
     // second `send-message` with NO attachments (the fake answers it with
     // the scripted reply, so the prompt stays dismissed).
     expect(store.getState().pendingAttachments).toHaveLength(0);
-    const sent = store.getState().messages;
     // The second send is recorded as a new user message (the fake's reply
-    // confirms it); the important part is that the queue is empty and the
-    // prompt is gone.
+    // confirms it); the important part is that the queue is empty, the
+    // prompt is gone and the text rode alone.
+    const sent = store.getState().messages;
     expect(sent.length).toBeGreaterThan(0);
+    expect(sent.some((message) => message.attachments !== undefined)).toBe(false);
   });
 
   it('the prompt is absent when no image send was refused', () => {

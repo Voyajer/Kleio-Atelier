@@ -91,6 +91,12 @@ export interface RecordedRequest {
   readonly model: string;
   readonly temperature?: number;
   readonly tools?: StreamRequest['tools'];
+  /**
+   * Fix (swipe regenerate drift): the preserve-reasoning setting the turn
+   * carried. The fake spreads the whole request, so the field is visible here
+   * too — a test that asserts a flag rode a request can read it off the record.
+   */
+  readonly preserveThinking?: boolean;
 }
 
 export interface FakeModel extends ModelClient {

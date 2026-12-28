@@ -932,76 +932,9 @@ export class ChatStore {
         });
         break;
 
-      case 'approval-requested': {
-        // Stage 2a gap fix: a tool is asking for approval. The CORE owns the
-        // deadline and the pause state; the UI is a display. `expiresAt` and
-        // `timerPaused` are taken verbatim from the event — the UI computes no
-        // countdown arithmetic and never defers on expiry.
-        //
-        // The core RE-EMITS this event on pause/resume (and on expiry it emits
-        // `approval-expired`), so an existing entry is updated in place rather
-        // than duplicated, and the note draft the user typed is preserved.
-        const existing = this.state.pendingApprovals.find(
-          (approval) => approval.requestId === event.requestId,
-        );
-        if (existing) {
-          // A re-emit from the core (pause, resume, or a deferral): update the
-          // deadline, the pause state and the deferral flag the core reports,
-          // preserving the user's note draft.
-          const updated = this.state.pendingApprovals.map((approval) =>
-            approval.requestId === event.requestId
-              ? {
-                  ...approval,
-                  expiresAt: event.expiresAt,
-                  timerPaused: event.timerPaused ?? false,
-                  deferred: event.deferred ?? false,
-                }
-              : approval,
-          );
-          this.set({ pendingApprovals: updated });
-          break;
-        }
-        // Stage 2g item 3: anchor the approval to its tool call's line. The
-        // loop emits `tool-call-started` (same callId) BEFORE the call runs,
-        // so the matching line already exists when the approval arrives; the
-        // key is the line's transcript position, the same identity the
-        // transcript render uses. No match (a server that sent no call id, or
-        // the dev scenario) stays unanchored and falls back to the banner
-        // area above the composer. Pure display linkage: it never decides
-        // anything and never resolves the request.
-        const anchoredCall =
-          event.callId !== undefined
-            ? this.state.toolCalls.find(
-                (call) => call.callId === event.callId && call.tool === event.tool,
-              )
-            : undefined;
-        const approval: PendingApprovalUi = {
-          requestId: event.requestId,
-          agentId: event.agentId,
-          chatId: event.chatId,
-          tool: event.tool,
-          summary: event.summary,
-          exactAction: event.exactAction,
-          ...(event.justification !== undefined ? { justification: event.justification } : {}),
-          ...(anchoredCall !== undefined ? { toolCallKey: String(anchoredCall.key) } : {}),
-          expiresAt: event.expiresAt,
-          timerPaused: event.timerPaused ?? false,
-          deferred: event.deferred ?? false,
-          note: '',
-          // Stage 2d item 2: the tool's rule suggestion rides the event; the
-          // banner shows an "Always" button only when it is present.
-          ...(event.ruleSuggestion !== undefined ? { ruleSuggestion: event.ruleSuggestion } : {}),
-          // Stage 2g item 1: the per-segment split rides the event too, so the
-          // banner's "Always" button opens the per-segment dialog. Taken
-          // verbatim from the core — the UI never re-parses the command, so it
-          // can never disagree with the parser that checks the rules.
-          ...(event.segments !== undefined ? { segments: event.segments } : {}),
-        };
-        this.set({
-          pendingApprovals: [...this.state.pendingApprovals, approval],
-        });
+      case 'approval-requested':
+        this.applyApprovalRequested(event);
         break;
-      }
 
       case 'approval-expired': {
         // Stage 2b fix 3 (decision 009): the CORE deferred this request because
@@ -1216,6 +1149,78 @@ export class ChatStore {
   private applyTerminalSudoPromptEvent(event: TerminalSudoPromptEvent): void {
     const terminals = applyTerminalSudoPrompt(this.state.terminals, event);
     this.set({ terminals });
+  }
+
+  /**
+   * Stage 2a gap fix: a tool is asking for approval. The CORE owns the
+   * deadline and the pause state; the UI is a display. `expiresAt` and
+   * `timerPaused` are taken verbatim from the event — the UI computes no
+   * countdown arithmetic and never defers on expiry.
+   *
+   * The core RE-EMITS this event on pause/resume (and on expiry it emits
+   * `approval-expired`), so an existing entry is updated in place rather
+   * than duplicated, and the note draft the user typed is preserved.
+   */
+  private applyApprovalRequested(event: Extract<CoreEvent, { type: 'approval-requested' }>): void {
+    const existing = this.state.pendingApprovals.find(
+      (approval) => approval.requestId === event.requestId,
+    );
+    if (existing) {
+      // A re-emit from the core (pause, resume, or a deferral): update the
+      // deadline, the pause state and the deferral flag the core reports,
+      // preserving the user's note draft.
+      const updated = this.state.pendingApprovals.map((approval) =>
+        approval.requestId === event.requestId
+          ? {
+              ...approval,
+              expiresAt: event.expiresAt,
+              timerPaused: event.timerPaused ?? false,
+              deferred: event.deferred ?? false,
+            }
+          : approval,
+      );
+      this.set({ pendingApprovals: updated });
+      return;
+    }
+    // Stage 2g item 3: anchor the approval to its tool call's line. The
+    // loop emits `tool-call-started` (same callId) BEFORE the call runs,
+    // so the matching line already exists when the approval arrives; the
+    // key is the line's transcript position, the same identity the
+    // transcript render uses. No match (a server that sent no call id, or
+    // the dev scenario) stays unanchored and falls back to the banner
+    // area above the composer. Pure display linkage: it never decides
+    // anything and never resolves the request.
+    const anchoredCall =
+      event.callId !== undefined
+        ? this.state.toolCalls.find(
+            (call) => call.callId === event.callId && call.tool === event.tool,
+          )
+        : undefined;
+    const approval: PendingApprovalUi = {
+      requestId: event.requestId,
+      agentId: event.agentId,
+      chatId: event.chatId,
+      tool: event.tool,
+      summary: event.summary,
+      exactAction: event.exactAction,
+      ...(event.justification !== undefined ? { justification: event.justification } : {}),
+      ...(anchoredCall !== undefined ? { toolCallKey: String(anchoredCall.key) } : {}),
+      expiresAt: event.expiresAt,
+      timerPaused: event.timerPaused ?? false,
+      deferred: event.deferred ?? false,
+      note: '',
+      // Stage 2d item 2: the tool's rule suggestion rides the event; the
+      // banner shows an "Always" button only when it is present.
+      ...(event.ruleSuggestion !== undefined ? { ruleSuggestion: event.ruleSuggestion } : {}),
+      // Stage 2g item 1: the per-segment split rides the event too, so the
+      // banner's "Always" button opens the per-segment dialog. Taken
+      // verbatim from the core — the UI never re-parses the command, so it
+      // can never disagree with the parser that checks the rules.
+      ...(event.segments !== undefined ? { segments: event.segments } : {}),
+    };
+    this.set({
+      pendingApprovals: [...this.state.pendingApprovals, approval],
+    });
   }
 
   /**
@@ -1719,10 +1724,12 @@ export class ChatStore {
         (result.message === '__NO_VISION__' || result.message === '__NO_VISION_UNKNOWN__')
       ) {
         const isUnknown = result.message === '__NO_VISION_UNKNOWN__';
-        
+
         // Item 2: Remove the optimistic message that was added before the send
-        const messagesWithoutOptimistic = this.state.messages.filter((msg) => msg.id !== userMessage.id);
-        
+        const messagesWithoutOptimistic = this.state.messages.filter(
+          (msg) => msg.id !== userMessage.id,
+        );
+
         this.set({
           messages: messagesWithoutOptimistic,
           transcript: this.rebuildTranscriptFrom(this.state.toolCalls, messagesWithoutOptimistic),

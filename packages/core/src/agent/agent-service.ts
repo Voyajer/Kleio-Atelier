@@ -120,7 +120,7 @@ import {
   DEFAULT_LOOP_DETECTION_CONFIG,
   type LoopDetectionConfig,
 } from './loop-detection-integration.js';
-import { runTurn } from './run-turn.js';
+import { runTurn, type RunTurnOptions } from './run-turn.js';
 import {
   createToolRegistry,
   defineTool,
@@ -1533,6 +1533,74 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     return text.trim().length > 0 ? `${text.trim()}\n\n${body}` : body;
   };
 
+  /**
+   * The ONE place the shared runTurn options are built (fix: the swipe
+   * regenerate call had drifted from `runTurnForChat` and did not carry
+   * `preserveThinking` or the wire options). Both callers — the normal send
+   * path and the swipe regenerate — spread this, so a new option can never
+   * land on one path only. Per-turn values the caller owns (`messageId`,
+   * `sink`, `signal`, `partial`) are the caller's to add.
+   */
+  const sharedRunTurnOptions = (
+    chatId: string,
+    chat: ChatState,
+    turnId: string,
+  ): Pick<
+    RunTurnOptions,
+    | 'client'
+    | 'history'
+    | 'turnId'
+    | 'model'
+    | 'temperature'
+    | 'systemLayers'
+    | 'tools'
+    | 'takeGuidance'
+    | 'loopConfig'
+    | 'wire'
+    | 'preserveThinking'
+  > => ({
+    client: clientFor(config),
+    history: chat.history,
+    turnId,
+    model: config.model,
+    ...(config.temperature !== undefined ? { temperature: config.temperature } : {}),
+    // Fix pass item 3: the two-layer system prompt (see
+    // `systemPromptLayersFor`) — the global layer (Settings, when present)
+    // FIRST, then the built-in agent layer. Sent as the first messages of
+    // every request, before the conversation, so prefix caching works.
+    // Character cards (stage 5) add on top; subagents inherit this.
+    systemLayers: systemPromptLayersFor(config),
+    // Stage 2b item 2: the tools are part of the turn — advertised in every
+    // model request and run through the real registry in the tool phase.
+    tools: toolsFor(chatId),
+    // Stage 2b item 2: the guidance/queue hook, per chat.
+    takeGuidance: chat.guidance.takeGuidance,
+    // Stage 3D item 5: the loop detection settings from the LIVE config.
+    loopConfig: loopDetectionConfigFor(config),
+    // Stage 3c item 4 (decision 045): the wire-format options for image
+    // parts. The vision flag is the RESOLVED capability (manual profile
+    // wins over the server's detection; absent means "the user has not
+    // said" — fail-closed, images are NOT sent). The attachment bytes are
+    // read through the injected reader; a chat with no reader sends text
+    // only.
+    wire: {
+      vision:
+        resolveCapabilities(profilesForCapabilities(), config.model, state.detectedCapabilities)
+          .vision === 'on',
+      ...(options.readAttachmentBytes !== undefined
+        ? { readAttachmentBytes: options.readAttachmentBytes }
+        : {}),
+      chatId,
+    },
+    // Stage 4 item 1: the resolved preserve-reasoning setting rides every
+    // model request. The same getter the DB history uses reads it, so a saved
+    // settings change takes effect on the next request without restarting.
+    preserveThinking: preserveReasoningFor(
+      config.modelProfiles ?? options.modelProfiles,
+      config.model,
+    ),
+  });
+
   const runTurnForChat = async (
     chatId: string,
     chat: ChatState,
@@ -1555,56 +1623,13 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       options.database !== undefined ? createPartialWriter({ history: chat.history }) : undefined;
 
     const result = await runTurn({
-      client: clientFor(config),
-      history: chat.history,
-      turnId,
-      model: config.model,
-      ...(config.temperature !== undefined ? { temperature: config.temperature } : {}),
-      // Fix pass item 3: the two-layer system prompt (see
-      // `systemPromptLayersFor`) — the global layer (Settings, when present)
-      // FIRST, then the built-in agent layer. Sent as the first messages of
-      // every request, before the conversation, so prefix caching works.
-      // Character cards (stage 5) add on top; subagents inherit this.
-      systemLayers: systemPromptLayersFor(config),
+      ...sharedRunTurnOptions(chatId, chat, turnId),
       messageId,
       // The chat's ONE sink, not a fresh emitter: the turn's events and the
       // service's events share a single per-chat counter (item 7).
       sink: chat.sink,
       signal: controller.signal,
-      // Stage 2b item 2: the tools are part of the turn — advertised in every
-      // model request and run through the real registry in the tool phase
-      // (carry-over 2: the REAL approvals registry is the production path).
-      tools: toolsFor(chatId),
-      // Stage 2b item 2: the guidance/queue hook, per chat. The UI has no
-      // enqueue path yet (item 5 is deliberately not built here), so the
-      // queue stays empty and the hook returns none — the loop's step-boundary
-      // behaviour is wired and proven at the loop level.
-      takeGuidance: chat.guidance.takeGuidance,
-      // Stage 3D item 5: the loop detection settings from the LIVE config.
-      loopConfig: loopDetectionConfigFor(config),
       ...(partial !== undefined ? { partial } : {}),
-      // Stage 3c item 4 (decision 045): the wire-format options for image
-      // parts. The vision flag is the RESOLVED capability (manual profile
-      // wins over the server's detection; absent means "the user has not
-      // said" — fail-closed, images are NOT sent). The attachment bytes are
-      // read through the injected reader; a chat with no reader sends text
-      // only.
-      wire: {
-        vision:
-          resolveCapabilities(profilesForCapabilities(), config.model, state.detectedCapabilities)
-            .vision === 'on',
-        ...(options.readAttachmentBytes !== undefined
-          ? { readAttachmentBytes: options.readAttachmentBytes }
-          : {}),
-        chatId,
-      },
-      // Stage 4 item 1: the resolved preserve-reasoning setting rides every
-      // model request. The same getter the DB history uses reads it, so a saved
-      // settings change takes effect on the next request without restarting.
-      preserveThinking: preserveReasoningFor(
-        config.modelProfiles ?? options.modelProfiles,
-        config.model,
-      ),
     });
 
     chat.controller = null;
@@ -1652,30 +1677,46 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
    * the turn had even started. Only the image path (which awaits the vision
    * model) returns a promise.
    */
-  const checkVisionForSend = async (
+  const checkVisionForSendSync = (
     chatId: string,
     isRetry: boolean,
     replayedAttachments: AttachmentRef[],
     text: string,
-  ): Promise<CommandResult | undefined> => {
+  ): CommandResult | undefined | Promise<CommandResult | undefined> => {
     // Stage 3c item 6: the no-vision gate. A send that carries images to a
     // model WITHOUT vision is refused with the marker BEFORE anything is
     // stored (a retry is exempt — the user already decided). When a vision
     // model is configured, the images are described through it instead and
     // the description rides as a labelled text part.
     if (!isRetry && replayedAttachments.length > 0) {
-      // Item 1: Re-probe capabilities before refusing (the model may have loaded since last probe)
-      const reprobeResult = await runProbe(chatId, config, false);
-      
-      // Get the resolved vision capability from the re-probed capabilities
-      const resolvedVision = resolveCapabilities(profilesForCapabilities(), config.model, reprobeResult.detectedCapabilities)
-        .vision;
-      
-      if (resolvedVision === 'on') {
-        // Vision is confirmed on - proceed normally, no need to return anything
+      // Item 1: re-probe BEFORE refusing — the model may have loaded since the
+      // last probe. The re-probe does NOT publish its state (a failed re-probe
+      // must not wipe the state the chat is using) and a re-probe that FAILED
+      // proves nothing, so its detection is ignored and the last published
+      // detection stands.
+      //
+      // The SYNC path is taken when the last detection already knows the
+      // answer: `on` proceeds, `off` refuses with the marker (the vision
+      // fallback still runs async, but the refusal shape is decided now).
+      // Only `unknown` (or no detection at all) needs the async re-probe —
+      // the case where a fresh look at the server can change the answer. A
+      // sync return here keeps `runChat`'s controller assignment in the same
+      // step as `handle` (the running badge reads it; deferring by a
+      // microtask made `list-chats` report a just-started turn as not
+      // running).
+      const lastResolved = resolveCapabilities(
+        profilesForCapabilities(),
+        config.model,
+        state.detectedCapabilities,
+      ).vision;
+      if (lastResolved === 'on') {
+        // Vision is confirmed on — proceed normally, nothing to refuse.
         return undefined;
-      } else if (resolvedVision === 'off') {
-        // Vision is explicitly off - refuse with original marker
+      }
+      if (lastResolved === 'off') {
+        // The last detection said the model cannot see images: refuse with
+        // the OFF marker now. The vision-model fallback still runs first
+        // (async), and the caller awaits the promise.
         return describeImagesForSend(chatId, text, replayedAttachments).then((described) => {
           if (described !== undefined) {
             // The described text replaces the message; the images are NOT sent.
@@ -1683,14 +1724,47 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
           }
           return { ok: false, code: 'bad-request', message: NO_VISION_MARKER };
         });
-      } else {
-        // Vision is unknown (undefined) - use the unknown marker
+      }
+      // UNKNOWN (or no detection): the async re-probe may answer it. The
+      // controller assignment waits for this promise — the honest cost of
+      // asking the server, paid only in the case where the answer is
+      // genuinely not known yet.
+      return (async () => {
+        const reprobeResult = await runProbe(chatId, config, false);
+        const detected = reprobeResult.reachable
+          ? (reprobeResult.detectedCapabilities ?? state.detectedCapabilities)
+          : state.detectedCapabilities;
+        const resolvedVision = resolveCapabilities(
+          profilesForCapabilities(),
+          config.model,
+          detected,
+        ).vision;
+
+        if (resolvedVision === 'on') {
+          // Vision is confirmed on — proceed normally, nothing to refuse.
+          return undefined;
+        }
+        // Two refusals, and the wording is the whole point:
+        //  - VISION OFF (a manual setting, or the server said so): the core may
+        //    SAY the model cannot see images. The vision-model fallback runs
+        //    first; when nothing could be described the marker refuses.
+        //  - VISION UNKNOWN: the core must NOT claim the model cannot see
+        //    images — it says it cannot TELL, and offers "Send anyway".
+        if (resolvedVision === 'off') {
+          return describeImagesForSend(chatId, text, replayedAttachments).then((described) => {
+            if (described !== undefined) {
+              // The described text replaces the message; the images are NOT sent.
+              return runChat(chatId, described, []);
+            }
+            return { ok: false, code: 'bad-request', message: NO_VISION_MARKER };
+          });
+        }
         return {
           ok: false,
           code: 'bad-request',
           message: NO_VISION_MARKER_UNKNOWN,
         };
-      }
+      })();
     }
     return undefined;
   };
@@ -1736,10 +1810,16 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     const replayedAttachments = isRetry ? (failed.attachments ?? []) : attachments;
     if (isRetry && failed) failed.queued = true;
 
-    // Item 1: The vision check now always returns a Promise (because we re-probe capabilities),
-    // so we await it. The controller is set after the check completes.
-    const visionCheckResult = await checkVisionForSend(chatId, isRetry, replayedAttachments, text);
-    if (visionCheckResult !== undefined) {
+    // Item 1: the vision check is sync when the last detection already knows
+    // the answer (no attachments, or a known on/off) — the controller is
+    // assigned in the same step as `handle`, so the running badge is correct.
+    // It returns a promise only when the answer is genuinely unknown and the
+    // server must be re-probed; then the assignment waits for that probe.
+    const visionCheckResult = checkVisionForSendSync(chatId, isRetry, replayedAttachments, text);
+    if (visionCheckResult instanceof Promise) {
+      const awaited = await visionCheckResult;
+      if (awaited !== undefined) return awaited;
+    } else if (visionCheckResult !== undefined) {
       return visionCheckResult;
     }
 
@@ -3184,19 +3264,10 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     emitFor(command.chatId, { type: 'status', status: 'connecting' });
     const partial = createPartialWriter({ history: chat.history });
     const result = await runTurn({
-      client: clientFor(config),
-      history: chat.history,
-      turnId,
-      model: config.model,
-      ...(config.temperature !== undefined ? { temperature: config.temperature } : {}),
-      systemLayers: systemPromptLayersFor(config),
+      ...sharedRunTurnOptions(command.chatId, chat, turnId),
       messageId,
       sink: chat.sink,
       signal: controller.signal,
-      tools: toolsFor(command.chatId),
-      takeGuidance: chat.guidance.takeGuidance,
-      // Stage 3D item 5: the loop detection settings from the LIVE config.
-      loopConfig: loopDetectionConfigFor(config),
       partial,
     });
     chat.controller = null;

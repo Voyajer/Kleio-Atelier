@@ -676,3 +676,67 @@ describe('swipe candidates end-to-end (decision 042, stage 3b fix pass)', () => 
     expect(groups.map((group) => group.activeId)).toContain(firstTurnActive);
   });
 });
+
+describe('the shared runTurn options ride both runTurn calls (fix: preserveThinking)', () => {
+  /**
+   * The fix this proves: the swipe-regenerate `runTurn` call had drifted from
+   * the normal send path and did not carry `preserveThinking`. Both calls now
+   * spread ONE shared options builder, so a regenerate request carries the
+   * same flag a normal send would. Asserted through the fake's recorded
+   * request — the exact shape the client was asked with.
+   */
+  it('a regenerate request carries the flag, matching a normal send', async () => {
+    const client = createFakeModel({
+      steps: [{ textChunks: ['first reply'] }, { textChunks: ['second reply'] }],
+      utilitySteps: [{ textChunks: ['NONE'] }],
+    });
+    const { service, db } = harness({ client });
+    // A saved profile that turns preserve-reasoning OFF for this model: the
+    // flag must be false on BOTH requests, or the regenerate would drift.
+    await service.handle({
+      ...base,
+      type: 'set-connection',
+      config: { ...CONFIG, modelProfiles: { 'fake-model': { preserveReasoning: false } } },
+    });
+
+    await send({ service, client, events: [], db }, 'hello');
+    const normalRequest = lastTurnRequest(client);
+    expect(normalRequest).toBeDefined();
+    expect(normalRequest?.preserveThinking).toBe(false);
+
+    const swiped = await service.handle({
+      ...base,
+      type: 'swipe-regenerate',
+      messageId: lastAssistantRowId(db),
+    });
+    expect(swiped.ok).toBe(true);
+
+    const regenerateRequest = lastTurnRequest(client);
+    expect(regenerateRequest).toBeDefined();
+    // The drift is gone: the regenerate request carries the flag too.
+    expect(regenerateRequest?.preserveThinking).toBe(false);
+    // And it is the SAME value the normal send carried, not a default.
+    expect(regenerateRequest?.preserveThinking).toBe(normalRequest?.preserveThinking);
+  });
+
+  it('the default ON rides the regenerate request too (the profile says nothing)', async () => {
+    const client = createFakeModel({
+      steps: [{ textChunks: ['first reply'] }, { textChunks: ['second reply'] }],
+      utilitySteps: [{ textChunks: ['NONE'] }],
+    });
+    const { service, db } = harness({ client });
+    // No profiles: the toggle defaults ON (decision 046).
+    await connect({ service, client, events: [], db });
+
+    await send({ service, client, events: [], db }, 'hello');
+    const swiped = await service.handle({
+      ...base,
+      type: 'swipe-regenerate',
+      messageId: lastAssistantRowId(db),
+    });
+    expect(swiped.ok).toBe(true);
+
+    const regenerateRequest = lastTurnRequest(client);
+    expect(regenerateRequest?.preserveThinking).toBe(true);
+  });
+});
