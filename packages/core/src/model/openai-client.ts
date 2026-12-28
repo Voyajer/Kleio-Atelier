@@ -462,6 +462,23 @@ function isUsageRejection(status: number, detail: string): boolean {
 }
 
 /**
+ * True when a chat response says, in as many words, that one of the optional
+ * preserve-reasoning fields is the part it will not accept (stage 4 item 1).
+ * The fields are additive, so dropping them and resending is safe before any
+ * body byte arrives — the same reasoning as `isUsageRejection`.
+ *
+ * `404` is excluded for the same reason as the usage retry: decision 003
+ * forbids re-sending a chat on a 404.
+ */
+function isPreserveFieldRejection(status: number, detail: string): boolean {
+  if (status !== 400) return false;
+  const named =
+    /preserve[-_ ]?thinking/i.test(detail) || /chat[-_ ]?template[-_ ]?kwargs/i.test(detail);
+  const refused = /unknown|unrecognized|unsupported|not supported|invalid|unexpected/i.test(detail);
+  return named && refused;
+}
+
+/**
  * Read the context window a server reports, if it reports one at all.
  *
  * Order of preference:
@@ -936,6 +953,40 @@ function tryJson(payload: string): unknown {
   }
 }
 
+/**
+ * The request body with the optional reasoning fields removed — the retry shape
+ * when a server refuses them (stage 4 item 1). `stream_options` is kept so a
+ * preserve-reasoning retry does not lose the usage report.
+ */
+function withoutPreserveFields(body: Record<string, unknown>): Record<string, unknown> {
+  const {
+    preserve_thinking: _preserveThinking,
+    chat_template_kwargs: _chatTemplateKwargs,
+    ...rest
+  } = body;
+  return rest;
+}
+
+/**
+ * The chat-template kwargs a request should carry, merging the resolved
+ * preserve-reasoning setting (when the caller has one) over any extra kwargs
+ * the caller supplied. Returns undefined when there is nothing to send, so the
+ * field stays absent rather than becoming an empty object.
+ */
+function chatTemplateKwargsFor(req: ChatRequest): Record<string, unknown> | undefined {
+  const extra = req.chatTemplateKwargs;
+  const preserve = req.preserveThinking;
+  if (preserve === undefined && extra === undefined) return undefined;
+  return { ...(extra ?? {}), ...(preserve !== undefined ? { preserve_thinking: preserve } : {}) };
+}
+
+/** Apply the preserve-reasoning wire fields to a request body (stage 4 item 1). */
+function applyPreserveFields(body: Record<string, unknown>, req: ChatRequest): void {
+  if (req.preserveThinking !== undefined) body.preserve_thinking = req.preserveThinking;
+  const kwargs = chatTemplateKwargsFor(req);
+  if (kwargs !== undefined) body.chat_template_kwargs = kwargs;
+}
+
 /** The request body with `stream_options` removed — the retry shape. */
 function withoutStreamOptions(body: Record<string, unknown>): Record<string, unknown> {
   const { stream_options: _streamOptions, ...rest } = body;
@@ -1238,6 +1289,13 @@ export function createOpenAiClient(options: OpenAiClientOptions): ModelClient {
       // Absent stays absent — a request without tools is sent exactly as before.
       if (req.tools !== undefined && req.tools.length > 0) body.tools = toWireTools(req.tools);
 
+      // Stage 4 item 1: tell the server the resolved preserve-reasoning setting.
+      // Both spellings are sent so Unsloth Studio (top-level) and plain
+      // llama.cpp (chat_template_kwargs) both receive the answer. Any extra
+      // kwargs the caller supplied are merged in. Absent means the caller has
+      // no answer, so the field is omitted rather than guessed.
+      applyPreserveFields(body, req);
+
       // The response-START wait for a chat request is the IDLE timeout, not the
       // short probe timeout: with a very long prompt llama.cpp withholds the
       // response headers until the first token, which can legitimately take
@@ -1260,6 +1318,13 @@ export function createOpenAiClient(options: OpenAiClientOptions): ModelClient {
         // (DESIGN.md §4: unknown is shown as unknown, not zero).
       } else if (isUsageRejection(attempt.status, attempt.detail ?? '')) {
         const retry = await postChat(withoutStreamOptions(body), signal);
+        if (!retry.response.ok) throw await transport.toError(retry.response);
+        response = retry.response;
+      } else if (isPreserveFieldRejection(attempt.status, attempt.detail ?? '')) {
+        // Stage 4 item 1: a server that refuses the preserve-reasoning fields
+        // also answers 400 before generating anything. Retry once without them,
+        // keeping `stream_options` so the usage report is not lost.
+        const retry = await postChat(withoutPreserveFields(body), signal);
         if (!retry.response.ok) throw await transport.toError(retry.response);
         response = retry.response;
       } else {

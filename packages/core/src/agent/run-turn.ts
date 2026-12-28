@@ -156,6 +156,15 @@ export interface RunTurnOptions {
    * plain string content, the exact pre-3c shape.
    */
   wire?: ToWireMessagesOptions;
+  /**
+   * Stage 4 item 1: the resolved preserve-reasoning setting for this turn.
+   * Passed straight to the model client as `preserveThinking` /
+   * `chatTemplateKwargs`. Absent means the caller has no answer — the client
+   * then omits the field rather than guessing.
+   */
+  preserveThinking?: boolean;
+  /** Extra chat-template kwargs for this turn (stage 4 item 1). */
+  chatTemplateKwargs?: Record<string, unknown>;
 }
 
 /** The assistant message reported by `message-completed`. */
@@ -660,6 +669,12 @@ async function runModelStep(
         model: options.model,
         ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
         ...(options.tools !== undefined ? { tools: advertisedTools(options.tools) } : {}),
+        ...(options.preserveThinking !== undefined
+          ? { preserveThinking: options.preserveThinking }
+          : {}),
+        ...(options.chatTemplateKwargs !== undefined
+          ? { chatTemplateKwargs: options.chatTemplateKwargs }
+          : {}),
       },
       signal,
     );

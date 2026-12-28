@@ -1597,6 +1597,13 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
           : {}),
         chatId,
       },
+      // Stage 4 item 1: the resolved preserve-reasoning setting rides every
+      // model request. The same getter the DB history uses reads it, so a saved
+      // settings change takes effect on the next request without restarting.
+      preserveThinking: preserveReasoningFor(
+        config.modelProfiles ?? options.modelProfiles,
+        config.model,
+      ),
     });
 
     chat.controller = null;

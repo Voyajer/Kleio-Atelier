@@ -1614,3 +1614,191 @@ describe('base URL tolerance (item 3)', () => {
     });
   });
 });
+
+/**
+ * Stage 4 item 1: the resolved preserve-reasoning setting rides every chat
+ * request, in BOTH spellings (Unsloth Studio top-level, plain llama.cpp
+ * chat_template_kwargs), and a server that refuses either field is retried once
+ * without them. These tests pin the request body with the setting on and off.
+ */
+describe('preserve reasoning wire fields (stage 4 item 1)', () => {
+  /** Body of the nth recorded request, or undefined when there were fewer. */
+  function bodyAt(calls: Array<{ init: RequestInit }>, index: number): Record<string, unknown> {
+    const raw = calls[index]?.init.body;
+    return raw === undefined ? {} : (JSON.parse(String(raw)) as Record<string, unknown>);
+  }
+
+  it('sends preserve_thinking and chat_template_kwargs when the setting is on', async () => {
+    const { impl, calls } = stubFetch({ '/v1/chat/completions': { sse: 'data: [DONE]\n\n' } });
+    const client = createOpenAiClient({ baseUrl: 'http://x/v1', fetchImpl: impl });
+    await client
+      .stream(
+        {
+          messages: [{ role: 'user', content: 'hi' }],
+          model: 'm',
+          preserveThinking: true,
+        },
+        new AbortController().signal,
+      )
+      .next();
+
+    expect(calls).toHaveLength(1);
+    const body = bodyAt(calls, 0);
+    expect(body.preserve_thinking).toBe(true);
+    expect(body.chat_template_kwargs).toEqual({ preserve_thinking: true });
+  });
+
+  it('sends preserve_thinking false when the setting is off', async () => {
+    const { impl, calls } = stubFetch({ '/v1/chat/completions': { sse: 'data: [DONE]\n\n' } });
+    const client = createOpenAiClient({ baseUrl: 'http://x/v1', fetchImpl: impl });
+    await client
+      .stream(
+        {
+          messages: [{ role: 'user', content: 'hi' }],
+          model: 'm',
+          preserveThinking: false,
+        },
+        new AbortController().signal,
+      )
+      .next();
+
+    expect(calls).toHaveLength(1);
+    const body = bodyAt(calls, 0);
+    expect(body.preserve_thinking).toBe(false);
+    expect(body.chat_template_kwargs).toEqual({ preserve_thinking: false });
+  });
+
+  it('omits the fields when the caller has no answer', async () => {
+    const { impl, calls } = stubFetch({ '/v1/chat/completions': { sse: 'data: [DONE]\n\n' } });
+    const client = createOpenAiClient({ baseUrl: 'http://x/v1', fetchImpl: impl });
+    await collect(client, new AbortController().signal);
+
+    expect(calls).toHaveLength(1);
+    const body = bodyAt(calls, 0);
+    expect(body).not.toHaveProperty('preserve_thinking');
+    expect(body).not.toHaveProperty('chat_template_kwargs');
+  });
+
+  it('merges extra chat-template kwargs with the setting', async () => {
+    const { impl, calls } = stubFetch({ '/v1/chat/completions': { sse: 'data: [DONE]\n\n' } });
+    const client = createOpenAiClient({ baseUrl: 'http://x/v1', fetchImpl: impl });
+    await client
+      .stream(
+        {
+          messages: [{ role: 'user', content: 'hi' }],
+          model: 'm',
+          preserveThinking: true,
+          chatTemplateKwargs: { enable_thinking: true, extra: 'kept' },
+        },
+        new AbortController().signal,
+      )
+      .next();
+
+    expect(calls).toHaveLength(1);
+    const body = bodyAt(calls, 0);
+    expect(body.preserve_thinking).toBe(true);
+    expect(body.chat_template_kwargs).toEqual({
+      preserve_thinking: true,
+      enable_thinking: true,
+      extra: 'kept',
+    });
+  });
+
+  it('retries exactly once without the preserve fields when the server 400s on them', async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    const server = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk: Buffer) => chunks.push(chunk));
+      req.on('end', () => {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<
+          string,
+          unknown
+        >;
+        bodies.push(parsed);
+        if (parsed.preserve_thinking !== undefined) {
+          res.writeHead(400, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              error: { message: 'Unknown parameter: preserve_thinking' },
+            }),
+          );
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write('data: {"choices":[{"delta":{"content":"retried"}}]}\n\n');
+        res.end('data: [DONE]\n\n');
+      });
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (address === null || typeof address === 'string') throw new Error('no port');
+    const url = `http://127.0.0.1:${String((address as AddressInfo).port)}/v1`;
+
+    try {
+      const client = createOpenAiClient({ baseUrl: url });
+      await expect(
+        (async () => {
+          const stream = client.stream(
+            {
+              messages: [{ role: 'user', content: 'hi' }],
+              model: 'm',
+              preserveThinking: true,
+            },
+            new AbortController().signal,
+          );
+          const chunks: string[] = [];
+          for (;;) {
+            const step = await stream.next();
+            if (step.done) break;
+            const value = step.value;
+            chunks.push(
+              value.kind === 'tool-call'
+                ? `tool-call:${value.name}`
+                : `${value.kind}:${value.text}`,
+            );
+          }
+          return chunks;
+        })(),
+      ).resolves.toEqual(['text:retried']);
+
+      expect(bodies).toHaveLength(2);
+      expect(bodies[0]).toHaveProperty('preserve_thinking');
+      expect(bodies[0]).toHaveProperty('chat_template_kwargs');
+      expect(bodies[1]).not.toHaveProperty('preserve_thinking');
+      expect(bodies[1]).not.toHaveProperty('chat_template_kwargs');
+      // The retry keeps stream_options so the usage report is not lost.
+      expect(bodies[1]).toHaveProperty('stream_options');
+      expect(bodies[1]?.model).toBe('m');
+    } finally {
+      server.close();
+      await once(server, 'close');
+    }
+  });
+
+  it('does not retry a 400 that does not name the preserve fields', async () => {
+    const { impl, calls } = stubFetch({
+      '/v1/chat/completions': {
+        status: 400,
+        body: { error: { message: 'upstream generation failed', type: 'server_error' } },
+      },
+    });
+    const client = createOpenAiClient({ baseUrl: 'http://x/v1', fetchImpl: impl });
+    const error = await client
+      .stream(
+        {
+          messages: [{ role: 'user', content: 'hi' }],
+          model: 'm',
+          preserveThinking: true,
+        },
+        new AbortController().signal,
+      )
+      .next()
+      .catch((cause: unknown) => cause);
+
+    expect(error).toBeInstanceOf(ModelError);
+    expect((error as ModelError).kind).toBe('bad-request');
+    expect(calls).toHaveLength(1);
+    expect(bodyAt(calls, 0)).toHaveProperty('preserve_thinking');
+  });
+});

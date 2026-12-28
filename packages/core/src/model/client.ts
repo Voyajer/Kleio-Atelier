@@ -116,6 +116,16 @@ export interface StreamRequest {
    * empty means no tools are advertised — the stage-1 shape, unchanged.
    */
   tools?: ToolSpec[];
+  /**
+   * The resolved preserve-reasoning setting for this request (stage 4 item 1).
+   * Always sent when present: top-level `preserve_thinking` (Unsloth Studio)
+   * and inside `chat_template_kwargs` (plain llama.cpp), keeping any other
+   * kwargs. Absent means the caller has no answer — the client then omits the
+   * field rather than guessing.
+   */
+  preserveThinking?: boolean;
+  /** Extra chat-template kwargs to merge into `chat_template_kwargs`. */
+  chatTemplateKwargs?: Record<string, unknown>;
 }
 
 /**
