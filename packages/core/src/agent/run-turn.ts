@@ -31,7 +31,13 @@ import {
 
 /** How a turn ended. Mirrors `turn-finished` in the protocol. */
 export type TurnResult =
-  'done' | 'stopped' | 'error' | 'step-limit' | 'invalid-arguments-brake' | 'tool-loop';
+  | 'done'
+  | 'stopped'
+  | 'error'
+  | 'step-limit'
+  | 'invalid-arguments-brake'
+  | 'tool-loop'
+  | 'loop-detected';
 
 /**
  * Stage 2e item 3: the repeated-invalid-arguments brake. A model that keeps
@@ -626,9 +632,9 @@ async function runModelStep(
 
     // Stage 3D item 2: If a loop was detected, abort and return a loop result
     if (loopResult !== undefined && !loopResult.ok) {
-      // TODO: Implement proper loop handling - abort stream, store partial as incomplete, show notice
-      // For now, just return undefined to continue
-      return undefined;
+      // Abort the stream and return the loop detection result
+      // The caller (runTurn) will handle storing the partial as incomplete
+      return 'loop-detected';
     }
   } catch (error) {
     return classifyFailure(error, signal, events);

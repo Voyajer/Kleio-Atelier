@@ -45,6 +45,7 @@ export const turnFinishedEventSchema = eventBaseSchema.extend({
     'step-limit',
     'invalid-arguments-brake',
     'tool-loop',
+    'loop-detected',
   ]),
   /**
    * Stage 2e item 3: a short visible explanation when the turn ended for a

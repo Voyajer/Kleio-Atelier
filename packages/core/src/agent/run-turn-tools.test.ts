@@ -177,7 +177,13 @@ describe('tool calls are part of the conversation (stage 2b fix 1)', () => {
     history?: History;
     signal?: AbortSignal;
   }): Promise<
-    'done' | 'stopped' | 'error' | 'step-limit' | 'invalid-arguments-brake' | 'tool-loop'
+    | 'done'
+    | 'stopped'
+    | 'error'
+    | 'step-limit'
+    | 'invalid-arguments-brake'
+    | 'tool-loop'
+    | 'loop-detected'
   > {
     return runTurn({
       client: options.client,
@@ -1806,7 +1812,14 @@ describe('tool-call events (stage 2b item 5)', () => {
    */
   async function turnWithApproval(decision: 'approve' | 'deny'): Promise<{
     events: CoreEvent[];
-    result: 'done' | 'stopped' | 'error' | 'step-limit' | 'invalid-arguments-brake' | 'tool-loop';
+    result:
+      | 'done'
+      | 'stopped'
+      | 'error'
+      | 'step-limit'
+      | 'invalid-arguments-brake'
+      | 'tool-loop'
+      | 'loop-detected';
   }> {
     const { events, sink } = collector();
     const approvals = createApprovals({
