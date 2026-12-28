@@ -1709,6 +1709,93 @@ describe('ChatView transcript order and banner position (stage 2e items 4-5)', (
     unsubscribe();
   });
 
+  /**
+   * Fix pass item 4: the DENIED call renders in the same place live and after
+   * a reload — the reply text bubble FIRST, then the tool line. The live path
+   * (raw events) and the reload path (stored history through `load()`) are
+   * asserted against the SAME rendered order.
+   */
+  it('a denied call renders after the reply text, live and after reload alike', async () => {
+    const order = (root: ParentNode): Array<'message' | 'tool'> =>
+      Array.from(root.querySelectorAll('.messages > *')).map((child) =>
+        child.getAttribute('data-testid') === 'tool-call-line' ? 'tool' : 'message',
+      );
+
+    // LIVE: the events a denied tool turn emits — the text, then the call,
+    // then the denied result.
+    const { store, emit } = storeWithEvents();
+    const live = renderChat(store);
+    emit(textDelta('m1', 'Let me run that.'));
+    emit(started({ callId: 'c1' }));
+    emit(finished({ callId: 'c1', status: 'denied', output: 'The user denied this action.' }));
+
+    expect(order(document)).toEqual(['message', 'tool']);
+    const liveLine = screen.getByTestId('tool-call-line');
+    expect(liveLine.getAttribute('data-status')).toBe('denied');
+    live.unsubscribe();
+    live.view.unmount();
+
+    // AFTER RELOAD: the stored history (the same conversation the core would
+    // have stored) hydrates through `load()` and renders the SAME order.
+    const connection = {
+      ready: true,
+      sent: [] as Command[],
+      send: async (command: Command): Promise<CommandResult> => {
+        if (command.type === 'get-state') {
+          return {
+            ok: true,
+            history: [
+              { role: 'user', content: 'run echo' },
+              {
+                role: 'assistant',
+                content: 'Let me run that.',
+                tool_calls: [
+                  {
+                    id: 'call-1',
+                    type: 'function',
+                    function: { name: 'echo', arguments: '{"text":"hi"}' },
+                  },
+                ],
+              },
+              {
+                role: 'tool',
+                content: 'The user denied this action.',
+                tool_call_id: 'call-1',
+                name: 'echo',
+              },
+            ] satisfies ChatMessage[],
+            running: false,
+            config: {
+              provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://x/v1' },
+              model: 'fake-model',
+            },
+            state: { reachable: true, models: ['fake-model'] },
+          };
+        }
+        return { ok: true };
+      },
+      onEvent: (): (() => void) => () => undefined,
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const reloaded = new ChatStore(connection, { agentId: 'main', chatId: 'chat-1' });
+    reloaded.attach();
+    // Hydrate FIRST, then render: the store re-renders the view through its
+    // own subscription, so the hydrated history lands on screen as-is. The
+    // stored history carries the user row too, so the order is
+    // [user, assistant, tool] — the assistant text BEFORE the tool line, the
+    // same relative order the live path rendered.
+    await reloaded.load();
+    renderChat(reloaded);
+    await waitFor(() => {
+      const root = document.querySelector('.messages');
+      expect(root).toBeTruthy();
+      expect(order(root as ParentNode)).toEqual(['message', 'message', 'tool']);
+      const reloadedLine = screen.getByTestId('tool-call-line');
+      expect(reloadedLine.getAttribute('data-status')).toBe('error');
+    });
+  });
+
   it('each assistant step keeps its own reasoning, collapsed separately', () => {
     const { store, emit } = storeWithEvents();
     const { unsubscribe } = renderChat(store);

@@ -389,6 +389,61 @@ describe('db-backed history: the five stored-history scenarios (stage 3a item 2)
     h.db.close();
   });
 
+  /**
+   * Fix pass item 4: the DENIED call's ordering — the reply text FIRST, then
+   * the tool call that followed it — identical live (the events the core
+   * emitted) and after reload (the stored rows). The turn that gets the call
+   * denied also STREAMS its reply text in the same step: the text is stored on
+   * the assistant tool_calls row, the denial rides the tool row, and both read
+   * back in the same order.
+   */
+  it('a denied call: the reply text precedes the tool call, live and after reload', async () => {
+    const client = createFakeModel({
+      steps: [
+        {
+          textChunks: ['Let me run that.'],
+          toolCalls: [{ name: 'echo', arguments: '{"text":"hi"}' }],
+        },
+        { textChunks: ['Denied, understood.'] },
+      ],
+    });
+    const h = harness({ client, tools: [echoTool()] });
+    await connect(h);
+    const running = h.service.handle({ ...base, type: 'send-message', text: 'run echo' });
+    await answerPending(h, 'deny', 'never mind');
+    await running;
+
+    // LIVE: the event order the core emitted — the FIRST step's text delta
+    // BEFORE the started event, the finished (denied) event after it, then the
+    // SECOND step's text (the turn's answer). The call never precedes the
+    // text that asked for it.
+    const kinds = h.events
+      .filter(
+        (event) =>
+          event.type === 'text-delta' ||
+          event.type === 'tool-call-started' ||
+          event.type === 'tool-call-finished',
+      )
+      .map((event) => (event.type === 'text-delta' ? 'text' : event.type));
+    expect(kinds).toEqual(['text', 'tool-call-started', 'tool-call-finished', 'text']);
+    const denied = h.events.find(
+      (event) => event.type === 'tool-call-finished' && event.status === 'denied',
+    );
+    expect(denied).toBeDefined();
+    if (denied?.type !== 'tool-call-finished') throw new Error('unreachable');
+    expect(denied.note).toBe('never mind');
+
+    // AFTER RELOAD: the stored rows keep the same order — the assistant row
+    // (its text part BEFORE the tool_call part), then the tool result row.
+    const rows = storedRows(h.db);
+    expect(rows.map((row) => row.role)).toEqual(['user', 'assistant', 'tool', 'assistant']);
+    expect(kindOf(rows[1]!)).toEqual(['text', 'tool_call']);
+    expect(String(partsOf(rows[1]!)[0]?.['text'])).toBe('Let me run that.');
+    expect(kindOf(rows[2]!)).toEqual(['tool_result']);
+    expect(String(partsOf(rows[2]!)[0]?.['status'])).toBe('error');
+    h.db.close();
+  });
+
   it('a stopped turn mid-stream: the partial is stored incomplete with a turn id', async () => {
     const client = createFakeModel({ textChunks: ['partial'], hangAfterChunks: 1 });
     const h = harness({ client });
