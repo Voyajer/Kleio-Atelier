@@ -502,6 +502,97 @@ describe('row-id addressed message operations (decision 043)', () => {
     expect(branch).toHaveLength(4);
   });
 
+  // Fix pass item 4: the branch must be able to READ its images, so the
+  // attachment FILES the copied rows reference are copied into the new chat's
+  // folder through the injected `copyAttachmentFile` callback. A missing file
+  // is skipped, never fatal.
+  describe('fix item 4: branch copies attachment files through the callback', () => {
+    it('copies every referenced file (user attachment_ref AND tool_image_ref)', () => {
+      const db = new FakeStoreDatabase([
+        { chat_id: CHAT, seq: 0, role: 'user', parts_json: withAttachment('look', 'photo.png') },
+        { chat_id: CHAT, seq: 1, role: 'assistant', parts_json: toolCall('call-a') },
+        {
+          chat_id: CHAT,
+          seq: 2,
+          role: 'tool',
+          parts_json: toolImageResult('call-a', 'tool-shot.png'),
+        },
+      ]);
+      const copied: string[] = [];
+      const copyAttachmentFile = (
+        fromChatId: string,
+        toChatId: string,
+        fileName: string,
+      ): boolean => {
+        copied.push(`${fromChatId}->${toChatId}:${fileName}`);
+        return true;
+      };
+      const result = branchChatFromMessageId(
+        db,
+        CHAT,
+        'chat-2',
+        'row-3',
+        () => 1_000,
+        {},
+        copyAttachmentFile,
+      );
+      // 3 copied rows + the "branched from" note.
+      expect(result).toBe(4);
+      // Both referenced files were copied, with the right folder pair.
+      expect(copied.sort()).toEqual([`${CHAT}->chat-2:photo.png`, `${CHAT}->chat-2:tool-shot.png`]);
+    });
+
+    it('a file that cannot be read is skipped, never fatal', () => {
+      const db = new FakeStoreDatabase([
+        { chat_id: CHAT, seq: 0, role: 'user', parts_json: withAttachment('look', 'ghost.png') },
+        { chat_id: CHAT, seq: 1, role: 'assistant', parts_json: TEXT('answer') },
+      ]);
+      // The callback reports the source missing (false) — the branch continues.
+      const result = branchChatFromMessageId(
+        db,
+        CHAT,
+        'chat-2',
+        'row-2',
+        () => 1_000,
+        {},
+        () => false,
+      );
+      // 2 copied rows + the note.
+      expect(result).toBe(3);
+      // The rows were copied as usual.
+      expect(db.rows.filter((row) => row.chat_id === 'chat-2')).toHaveLength(3);
+    });
+
+    it('a callback that THROWS is treated as a missing file, never fatal', () => {
+      const db = new FakeStoreDatabase([
+        { chat_id: CHAT, seq: 0, role: 'user', parts_json: withAttachment('look', 'boom.png') },
+      ]);
+      const result = branchChatFromMessageId(
+        db,
+        CHAT,
+        'chat-2',
+        'row-1',
+        () => 1_000,
+        {},
+        () => {
+          throw new Error('disk on fire');
+        },
+      );
+      // 1 copied row + the note.
+      expect(result).toBe(2);
+      expect(db.rows.filter((row) => row.chat_id === 'chat-2')).toHaveLength(2);
+    });
+
+    it('no callback injected: nothing is copied, the branch still works', () => {
+      const db = new FakeStoreDatabase([
+        { chat_id: CHAT, seq: 0, role: 'user', parts_json: withAttachment('look', 'photo.png') },
+      ]);
+      const result = branchChatFromMessageId(db, CHAT, 'chat-2', 'row-1', () => 1_000);
+      // 1 copied row + the note.
+      expect(result).toBe(2);
+    });
+  });
+
   describe('an unknown id is an error and changes nothing', () => {
     it('edit: writes nothing and opens no transaction', () => {
       const db = new FakeStoreDatabase([

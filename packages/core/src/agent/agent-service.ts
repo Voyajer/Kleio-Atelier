@@ -318,6 +318,17 @@ export interface AgentServiceOptions {
    */
   saveAttachment?: (chatId: string, fileName: string, bytes: Uint8Array) => string | undefined;
   /**
+   * Fix pass item 4: copy ONE attachment file from one chat's folder to
+   * another's, so a BRANCHED chat can read the images its copied messages
+   * reference. The core never touches Node fs (decision 008); the desktop
+   * host implements this with the real fs. Returns `true` when the copy
+   * happened, `false` when the source file is missing — a missing file is
+   * never fatal: the branch succeeds and the wire builder drops the
+   * unreadable image fail-closed. Absent means no copy (the branch then has
+   * no files to read — the in-memory/test path).
+   */
+  copyAttachmentFile?: (fromChatId: string, toChatId: string, fileName: string) => boolean;
+  /**
    * Stage 3c item 7 (security): audit hook for security-relevant events from
    * the file tools (path traversal, spoofed MIME, over-cap image). The host
    * persists these for the audit record. OPTIONAL — a service with no hook
@@ -3007,6 +3018,12 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       command.newChatId,
       command.messageId,
       options.now ?? Date.now,
+      {},
+      // Fix pass item 4: the branch must be able to READ its images, so the
+      // attachment files the copied rows reference are copied into the new
+      // chat's folder through the injected callback (decision 008). A missing
+      // file is skipped by the store layer (it returns false), never fatal.
+      options.copyAttachmentFile,
     );
     if (copied < 0) return unknownMessageIdResult();
     emitChatsChanged(command.chatId, 'created');

@@ -5,7 +5,7 @@
  * This file runs in a separate process with no Electron renderer APIs, which is
  * the point: the core never learns about the UI (DESIGN.md section 1).
  */
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
@@ -301,6 +301,41 @@ const service = createAgentService({
     } catch (error) {
       console.error('[core] attachment write failed:', error);
       return undefined;
+    }
+  },
+  // Fix pass item 4: copy ONE attachment file from one chat's folder to
+  // another's, so a branched chat can read the images its copied messages
+  // reference. The real fs lives HERE (decision 008); the name is sanitized
+  // with the same rule as the reader above, so a stored name can never
+  // escape either folder. `false` when the source file is missing — the
+  // branch then simply has no file for that reference (fail-closed, never
+  // fatal): the wire builder drops the unreadable image and the text rides.
+  copyAttachmentFile: (fromChatId: string, toChatId: string, fileName: string): boolean => {
+    const source = join(
+      dataDir,
+      'attachments',
+      fromChatId.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 128),
+      fileName.replace(/[^a-zA-Z0-9._-]/g, '-'),
+    );
+    const target = join(
+      dataDir,
+      'attachments',
+      toChatId.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 128),
+      fileName.replace(/[^a-zA-Z0-9._-]/g, '-'),
+    );
+    try {
+      mkdirSync(
+        join(dataDir, 'attachments', toChatId.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 128)),
+        {
+          recursive: true,
+        },
+      );
+      copyFileSync(source, target);
+      return true;
+    } catch {
+      // Missing source (or an unwritable target): the branch continues
+      // without this file — fail-closed, never fatal.
+      return false;
     }
   },
   backupsDir: join(dataDir, 'backups'),

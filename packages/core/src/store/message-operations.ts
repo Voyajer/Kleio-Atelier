@@ -449,6 +449,18 @@ export function truncateAfterMessageId(db: Database, chatId: string, messageId: 
  *    amended / fix pass item 3 of the 3B pass); branching copies the message,
  *    so it copies the preference with it.
  *
+ * Fix pass item 4 — the branch must be able to READ its images:
+ *
+ * 3. The attachment FILES referenced by the copied rows (user `attachment_ref`
+ *    and tool `tool_image_ref` parts) are copied into the new chat's folder
+ *    through the injected `copyAttachmentFile` callback (decision 008: the
+ *    core never touches Node fs — the desktop host implements the copy with
+ *    the real fs). A file that cannot be read is skipped, never fatal: the
+ *    branch still succeeds and the wire builder drops the unreadable image
+ *    fail-closed (the text still rides). `copyAttachmentFile` returns
+ *    `true` when the copy happened, `false` when the source file is missing —
+ *    either way the branch continues.
+ *
  * Decision 043: addressed by the stored row ID. Returns the number of messages
  * copied (including the note), or -1 when the id resolves to no row in this
  * chat — in which case the new chat row is NOT created and nothing is copied.
@@ -460,6 +472,7 @@ export function branchChatFromMessageId(
   messageId: string,
   now: () => number,
   idOptions: Uuidv7Options = {},
+  copyAttachmentFile?: (fromChatId: string, toChatId: string, fileName: string) => boolean,
 ): number {
   const target = resolveRow(db, chatId, messageId);
   if (target === undefined) return -1;
@@ -467,6 +480,21 @@ export function branchChatFromMessageId(
   // Copy only the VISIBLE rows: skip inactive swipe candidates (item 4).
   const toCopy = rows.filter((row) => row.seq <= target.seq && row.is_active !== 0);
   const makeId = (): string => newUuidv7({ ...idOptions, now });
+  // Fix pass item 4: the attachment FILES the copied rows reference must be
+  // readable from the NEW chat's folder, so they are copied through the
+  // injected callback BEFORE the rows are written. A missing file is skipped
+  // (the callback returns false), never fatal — the branch succeeds and the
+  // wire builder drops the unreadable image fail-closed.
+  const attachmentNames = attachmentNamesOfRows(toCopy);
+  if (copyAttachmentFile !== undefined) {
+    for (const fileName of attachmentNames) {
+      try {
+        copyAttachmentFile(chatId, newChatId, fileName);
+      } catch {
+        // A copy that throws is the same as a missing file: skip it.
+      }
+    }
+  }
 
   db.transaction(() => {
     db.prepare(

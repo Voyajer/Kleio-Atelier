@@ -155,6 +155,20 @@ function echoTool() {
   });
 }
 
+/** The fake attachment store a harness owns: chat id -> file name -> bytes. */
+interface FakeAttachmentStore {
+  /** Every file stored under a chat id (the fake `<data>/attachments/<chat>/`). */
+  files: Map<string, Map<string, Uint8Array>>;
+  /** The folder for one chat id, created on first access. */
+  folderFor(chatId: string): Map<string, Uint8Array>;
+  /** Store one file under a chat id (the test's "paste" or tool image). */
+  put(chatId: string, fileName: string, bytes: Uint8Array): void;
+  /** Read one file back, or undefined when missing. */
+  get(chatId: string, fileName: string): Uint8Array | undefined;
+  /** The copy callback injected into the service (fix pass item 4). */
+  copyAttachmentFile: (fromChatId: string, toChatId: string, fileName: string) => boolean;
+}
+
 interface Harness {
   service: ReturnType<typeof createAgentService>;
   client: ReturnType<typeof createFakeModel>;
@@ -163,11 +177,15 @@ interface Harness {
   chatId: string;
   connection: Connection;
   store: ChatStore;
+  /** The fake attachment store the branch test reads and writes. */
+  attachments: FakeAttachmentStore;
 }
 
 /**
  * Build the harness: a real service over a temp database, an in-process
- * connection, and a UI store attached to it.
+ * connection, a UI store attached to it, and the fake attachment store the
+ * branch test injects through `copyAttachmentFile` (decision 008: the core
+ * never touches Node fs — the host owns the files, the test owns the fake).
  */
 function harness(options: {
   client?: ReturnType<typeof createFakeModel>;
@@ -176,6 +194,30 @@ function harness(options: {
   const { db, path } = openDb();
   const client = options.client ?? createFakeModel({ textChunks: ['reply'] });
   const listeners = new Set<(event: CoreEvent) => void>();
+  // Fix pass item 4: the fake attachment store + the injected copy callback.
+  const files = new Map<string, Map<string, Uint8Array>>();
+  const folderFor = (chatId: string): Map<string, Uint8Array> => {
+    let folder = files.get(chatId);
+    if (folder === undefined) {
+      folder = new Map();
+      files.set(chatId, folder);
+    }
+    return folder;
+  };
+  const attachments: FakeAttachmentStore = {
+    files,
+    folderFor,
+    put: (chatId, fileName, bytes) => {
+      folderFor(chatId).set(fileName, bytes);
+    },
+    get: (chatId, fileName) => files.get(chatId)?.get(fileName),
+    copyAttachmentFile: (fromChatId, toChatId, fileName) => {
+      const source = folderFor(fromChatId).get(fileName);
+      if (source === undefined) return false;
+      folderFor(toChatId).set(fileName, source);
+      return true;
+    },
+  };
   const service = createAgentService({
     emit: (event) => {
       for (const listener of listeners) listener(event);
@@ -183,6 +225,7 @@ function harness(options: {
     createClient: () => client,
     agentId: AGENT_ID,
     database: db,
+    copyAttachmentFile: attachments.copyAttachmentFile,
     ...(options.tools !== undefined ? { tools: options.tools } : {}),
   });
   const connection: Connection = {
@@ -199,7 +242,7 @@ function harness(options: {
   };
   const store = new ChatStore(connection, { agentId: AGENT_ID, chatId: CHAT_ID });
   store.attach();
-  return { service, client, db, dbPath: path, chatId: CHAT_ID, connection, store };
+  return { service, client, db, dbPath: path, chatId: CHAT_ID, connection, store, attachments };
 }
 
 async function connect(h: Harness): Promise<void> {
@@ -267,6 +310,154 @@ async function waitForIdle(h: Harness): Promise<void> {
 }
 
 describe('item 4: branch copies only what is visible', () => {
+  it('fix item 4: branch COPIES the attachment files so the new chat can read them', async () => {
+    // The bug the fix pass recorded: a branch copied the attachment_ref PARTS
+    // but never the FILES, so the branched chat's wire rebuild read nothing and
+    // every image silently vanished from the new chat's context.
+    // The fake reports vision so the image send passes the no-vision gate.
+    const h = harness({
+      client: createFakeModel({ textChunks: ['ok'], capabilities: { vision: true } }),
+    });
+    await connect(h);
+
+    // A user message carrying an attachment (the stored ref + the file).
+    const bytes = new Uint8Array([1, 2, 3, 4]);
+    h.attachments.put(CHAT_ID, 'photo.png', bytes);
+    const sent = await h.service.handle({
+      type: 'send-message',
+      agentId: AGENT_ID,
+      chatId: CHAT_ID,
+      text: 'look at this',
+      attachments: [
+        { name: 'photo.png', mime: 'image/png' as const, size: 4, hash: 'a'.repeat(64) },
+      ],
+    });
+    expect(sent.ok).toBe(true);
+
+    // An assistant reply so the branch target is a real row.
+    await sendAndSettle(h, 'and now a plain message');
+
+    // Branch from the last row.
+    const target = storedRows(h.db, CHAT_ID).at(-1)!;
+    const branch = await h.service.handle({
+      type: 'branch-from',
+      agentId: AGENT_ID,
+      chatId: CHAT_ID,
+      messageId: target.id,
+      newChatId: 'chat-branch',
+    });
+    expect(branch.ok).toBe(true);
+
+    // ASSERTION 1: the new chat's folder holds the copied file, byte-for-byte.
+    expect(h.attachments.get('chat-branch', 'photo.png')).toEqual(bytes);
+
+    // ASSERTION 2: the ORIGINAL folder is untouched (the copy is not a move).
+    expect(h.attachments.get(CHAT_ID, 'photo.png')).toEqual(bytes);
+
+    // ASSERTION 3: the branched chat's stored row still carries the reference,
+    // so a wire rebuild of the new chat reads the file it now owns.
+    const branchRows = storedRows(h.db, 'chat-branch');
+    expect(branchRows.some((row) => row.partsJson.includes('photo.png'))).toBe(true);
+
+    // ASSERTION 4: with the source chat's files gone, the branch STILL reads —
+    // the copy is independent, not a symlink to the source folder.
+    h.attachments.folderFor(CHAT_ID).clear();
+    expect(h.attachments.get('chat-branch', 'photo.png')).toEqual(bytes);
+  });
+
+  it('fix item 4: a MISSING source file never fails the branch', async () => {
+    // The rule: a file the callback cannot copy (missing source) is skipped,
+    // never fatal — the branch succeeds and the wire builder drops the
+    // unreadable image fail-closed.
+    const h = harness({
+      client: createFakeModel({ textChunks: ['ok'], capabilities: { vision: true } }),
+    });
+    await connect(h);
+
+    // A stored ref whose FILE was never written (the missing-source case).
+    const sent = await h.service.handle({
+      type: 'send-message',
+      agentId: AGENT_ID,
+      chatId: CHAT_ID,
+      text: 'look at this',
+      attachments: [
+        { name: 'ghost.png', mime: 'image/png' as const, size: 4, hash: 'b'.repeat(64) },
+      ],
+    });
+    expect(sent.ok).toBe(true);
+    expect(h.attachments.get(CHAT_ID, 'ghost.png')).toBeUndefined();
+
+    await sendAndSettle(h, 'and now a plain message');
+    const target = storedRows(h.db, CHAT_ID).at(-1)!;
+    const branch = await h.service.handle({
+      type: 'branch-from',
+      agentId: AGENT_ID,
+      chatId: CHAT_ID,
+      messageId: target.id,
+      newChatId: 'chat-branch',
+    });
+    // The branch SUCCEEDED despite the missing file.
+    expect(branch.ok).toBe(true);
+    // The rows were copied as usual.
+    expect(storedRows(h.db, 'chat-branch').length).toBeGreaterThan(0);
+  });
+
+  it('fix item 4: deleting a tool step in a BRANCHED chat removes the whole step', async () => {
+    // The branch sets turn_id and step to NULL on every copied row, so a
+    // deletion that relied on those columns would find nothing. `delete-message`
+    // works off the call ids in the parts, so the whole step must still go.
+    const h = harness({
+      client: createFakeModel({
+        steps: [
+          { toolCalls: [{ id: 'call-a', name: 'echo', arguments: '{"text":"a"}' }] },
+          { textChunks: ['after the tool'] },
+        ],
+      }),
+      tools: [echoTool()],
+    });
+    await connect(h);
+    await sendAndSettle(h, 'run a tool');
+
+    // Branch from the last row (the assistant reply after the tool).
+    const target = storedRows(h.db, CHAT_ID).at(-1)!;
+    const branch = await h.service.handle({
+      type: 'branch-from',
+      agentId: AGENT_ID,
+      chatId: CHAT_ID,
+      messageId: target.id,
+      newChatId: 'chat-branch',
+    });
+    expect(branch.ok).toBe(true);
+
+    // The branched chat has the tool step (both rows). The tool row's parts
+    // carry the RESULT (its `callId` lives in the `tool_result` part); the
+    // CALL id lives on the assistant row's `tool_call` part.
+    const branchRows = storedRows(h.db, 'chat-branch');
+    expect(branchRows.some((row) => row.role === 'tool')).toBe(true);
+    const toolRow = branchRows.find((row) => row.role === 'tool')!;
+    expect(toolResultIdsOf(toolRow)).toContain('call-a');
+    expect(
+      branchRows.some((row) => row.role === 'assistant' && toolCallIdsOf(row).includes('call-a')),
+    ).toBe(true);
+
+    // Delete the TOOL row: the whole step (assistant tool_calls + tool result)
+    // must go, with no orphans left in the branched chat.
+    const removed = await h.service.handle({
+      type: 'delete-message',
+      agentId: AGENT_ID,
+      chatId: 'chat-branch',
+      messageId: toolRow.id,
+    });
+    expect(removed.ok).toBe(true);
+    if (removed.ok && 'removedToolCalls' in removed) {
+      expect(removed.removedToolCalls).toBe(true);
+    }
+    const after = storedRows(h.db, 'chat-branch');
+    expect(after.some((row) => row.role === 'tool')).toBe(false);
+    expect(after.some((row) => toolCallIdsOf(row).includes('call-a'))).toBe(false);
+    assertNoOrphans(h.db, 'chat-branch');
+  });
+
   it('branch does NOT copy inactive swipe candidates, preserves markdown toggle and notes', async () => {
     // Build a chat with: a tool turn, a local_note, a swipe group (ACTIVE +
     // INACTIVE), and a row with markdown_toggle set.
