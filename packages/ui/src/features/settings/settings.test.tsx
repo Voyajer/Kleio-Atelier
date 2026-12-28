@@ -38,6 +38,8 @@ function draft(overrides: Partial<Draft> = {}): Draft {
     attachmentMaxMb: '',
     // Fix pass item 3: the preserve-reasoning toggle defaults ON.
     preserveReasoning: true,
+    // Stage 3c item 6: the vision setting defaults to Auto.
+    vision: 'auto',
     ...overrides,
   };
 }
@@ -1918,7 +1920,9 @@ describe('preserve-reasoning toggle (fix pass item 3)', () => {
     const config = draftToConfig(draft({ model: 'qwen3', preserveReasoning: false }), saved);
     expect(config.modelProfiles).toEqual({
       'other-model': { preserveReasoning: false },
-      qwen3: { preserveReasoning: false },
+      // Stage 3c item 6: the vision setting rides the same profile, written
+      // explicitly so the saved choice always round-trips.
+      qwen3: { preserveReasoning: false, vision: 'auto' },
     });
   });
 
@@ -1995,7 +1999,7 @@ describe('preserve-reasoning toggle (fix pass item 3)', () => {
     const saved = onSave.mock.calls[0]?.[0];
     expect(saved?.modelProfiles).toEqual({
       'other-model': { preserveReasoning: false },
-      qwen3: { preserveReasoning: true },
+      qwen3: { preserveReasoning: true, vision: 'auto' },
     });
   });
 });
@@ -2078,5 +2082,144 @@ describe('vision model setting (stage 3c item 6)', () => {
     openModels();
     expect((screen.getByTestId('vision-base-url') as HTMLInputElement).value).toBe('http://v/v1');
     expect((screen.getByTestId('vision-model') as HTMLInputElement).value).toBe('vision-model');
+  });
+});
+
+/**
+ * Stage 3c item 6: the per-model VISION setting beside "Preserve reasoning".
+ * Three states (Auto / On / Off) because "the server said nothing" and "the
+ * user turned vision off for this model" are different answers, and only the
+ * manual layer may contradict a detection.
+ */
+describe('vision setting (stage 3c item 6)', () => {
+  afterEach(cleanup);
+
+  const baseProps = {
+    config: undefined,
+    models: ['qwen3', 'llama'],
+    detectedContextSize: undefined,
+    connectionState: undefined,
+    contextSizeDetectionFailed: undefined,
+    probeStatus: 'unchecked' as const,
+    hasApiKey: false,
+    warning: undefined,
+    onSave: vi.fn(),
+    onTest: vi.fn(),
+    onRefreshModels: vi.fn(),
+    onSetApiKey: vi.fn(),
+    onClearApiKey: vi.fn(),
+    rules: [] as RuleUi[],
+    onClose: vi.fn(),
+  };
+
+  /** A saved config carrying the given model profiles. */
+  function configWithProfiles(modelProfiles: ConnectionConfig['modelProfiles']): ConnectionConfig {
+    return {
+      provider: {
+        id: 'unsloth',
+        name: 'Unsloth Studio',
+        type: 'openai-compatible',
+        baseUrl: 'http://localhost:8888/v1',
+      },
+      model: 'qwen3',
+      ...(modelProfiles !== undefined ? { modelProfiles } : {}),
+    };
+  }
+
+  function openModels(): void {
+    fireEvent.click(screen.getByTestId('settings-nav-button-models'));
+  }
+
+  function visionSelect(): HTMLSelectElement {
+    // Re-queried every time: the content pane is a different node per section,
+    // so a reference taken before a section switch is detached and a change on
+    // it would silently do nothing.
+    return screen.getByTestId('vision-setting') as HTMLSelectElement;
+  }
+
+  it('the setting sits beside the toggle and defaults to Auto', () => {
+    render(<SettingsForm {...baseProps} />);
+    openModels();
+    expect(screen.getByTestId('vision-setting-section')).toBeTruthy();
+    // Beside "Preserve reasoning": both in the Models section, the setting's
+    // section right after the toggle's.
+    const section = screen.getByTestId('settings-section-models');
+    const toggle = screen.getByTestId('preserve-reasoning-section');
+    const setting = screen.getByTestId('vision-setting-section');
+    expect(section.contains(toggle)).toBe(true);
+    expect(section.contains(setting)).toBe(true);
+    expect(toggle.compareDocumentPosition(setting) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    // Auto is the default: the server's detection decides.
+    expect(visionSelect().value).toBe('auto');
+  });
+
+  it('choosing On writes the setting for the draft model', () => {
+    const onSave = vi.fn();
+    render(<SettingsForm {...baseProps} config={configWithProfiles(undefined)} onSave={onSave} />);
+    openModels();
+    fireEvent.change(visionSelect(), { target: { value: 'on' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement);
+    expect(onSave.mock.calls[0]?.[0]?.modelProfiles?.['qwen3']?.vision).toBe('on');
+  });
+
+  it('choosing Off writes the setting for the draft model', () => {
+    const onSave = vi.fn();
+    render(<SettingsForm {...baseProps} config={configWithProfiles(undefined)} onSave={onSave} />);
+    openModels();
+    fireEvent.change(visionSelect(), { target: { value: 'off' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement);
+    expect(onSave.mock.calls[0]?.[0]?.modelProfiles?.['qwen3']?.vision).toBe('off');
+  });
+
+  it('a saved setting comes back, and another model keeps its own', () => {
+    const config = configWithProfiles({ qwen3: { vision: 'on' }, llama: { vision: 'off' } });
+    render(<SettingsForm {...baseProps} config={config} />);
+    openModels();
+    expect(visionSelect().value).toBe('on');
+    // Changing the model shows THAT model's saved setting (the select lives in
+    // the Connection section, so it is re-queried after the switch).
+    fireEvent.click(screen.getByTestId('settings-nav-button-connection'));
+    fireEvent.change(screen.getByTestId('model-select') as HTMLSelectElement, {
+      target: { value: 'llama' },
+    });
+    openModels();
+    expect(visionSelect().value).toBe('off');
+  });
+
+  it("a saved 'on' shows on the badge even when the server reported no vision", () => {
+    render(
+      <SettingsForm
+        {...baseProps}
+        config={configWithProfiles({ qwen3: { vision: 'on' } })}
+        connectionState={{ reachable: true, models: ['qwen3'], detectedCapabilities: {} }}
+      />,
+    );
+    openModels();
+    expect(screen.getByTestId('capability-badge-vision').textContent).toBe('Vision: on');
+  });
+
+  it('Auto with no detection shows unknown on the badge', () => {
+    // Auto defers to the detection, and nothing at all is honestly unknown —
+    // never a claim that the model lacks vision.
+    render(
+      <SettingsForm
+        {...baseProps}
+        config={configWithProfiles({ qwen3: { vision: 'auto' } })}
+        connectionState={{ reachable: true, models: ['qwen3'], detectedCapabilities: {} }}
+      />,
+    );
+    openModels();
+    expect(screen.getByTestId('capability-badge-vision').textContent).toBe('Vision: unknown');
+  });
+
+  it('the merge keeps the setting alongside the other flags', () => {
+    const merged = mergeModelProfiles({ llama: { preserveReasoning: false } }, 'qwen3', {
+      preserveReasoning: true,
+      vision: 'on',
+    });
+    expect(merged).toEqual({
+      llama: { preserveReasoning: false },
+      qwen3: { preserveReasoning: true, vision: 'on' },
+    });
   });
 });

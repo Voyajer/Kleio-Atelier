@@ -19,7 +19,7 @@ import {
   systemPromptLayersFor,
 } from './agent-service.js';
 import { createFakeModel, type FakeModelOptions } from './fake-model.js';
-import { getTextContent, ModelError, type WireMessage } from '../model/client.js';
+import { getTextContent, hasImageParts, ModelError, type WireMessage } from '../model/client.js';
 import { createApprovals } from '../approvals/approvals.js';
 import { NOTE_MARKER_LINE } from '../tools/note-marker.js';
 import { toConnectionConfig, toPersistedConfig } from '../settings/settings-store.js';
@@ -3886,6 +3886,127 @@ describe('slash commands handled by the core (stage 3b item 9)', () => {
         attachments: [ref],
       });
       expect(visionClient.requests.length).toBe(1);
+    });
+
+    /**
+     * Stage 3c item 6: the per-model VISION setting. The saved config's
+     * `modelProfiles` is the manual layer the send path reads — the injected
+     * `options.modelProfiles` is only a test fallback — so a setting saved on
+     * the config decides whether the image is sent even when the server
+     * reported no vision modality.
+     */
+    describe('the per-model vision setting (stage 3c item 6)', () => {
+      /** A service with an attachment reader, so an image send can be made. */
+      function withAttachmentReader() {
+        const client = createFakeModel({ textChunks: ['ok'] });
+        const service = createAgentService({
+          emit: () => undefined,
+          createClient: () => client,
+          readAttachmentBytes: () => PNG_BYTES,
+        });
+        return { service, client };
+      }
+
+      /** The saved config the setting is written to, profiles included. */
+      function configWithVision(setting: 'auto' | 'on' | 'off'): ConnectionConfig {
+        return {
+          provider: {
+            id: 'p',
+            name: 'p',
+            type: 'openai-compatible',
+            baseUrl: 'http://x/v1',
+          },
+          model: 'm',
+          modelProfiles: { m: { vision: setting } },
+        };
+      }
+
+      async function sendImage(service: ReturnType<typeof withAttachmentReader>['service']) {
+        return service.handle({
+          ...base,
+          type: 'send-message',
+          text: 'look at this',
+          attachments: [ref],
+        });
+      }
+      /** Did the last request carry an image part on the wire? */
+      function sentAnImage(client: ReturnType<typeof withAttachmentReader>['client']): boolean {
+        const last = client.requests.at(-1);
+        return last?.messages.some((message) => hasImageParts(message)) ?? false;
+      }
+
+      it('sends the image when the setting is On and the server reported no modalities', async () => {
+        const { service, client } = withAttachmentReader();
+        // The server's own report says nothing about vision — the honest case
+        // the setting exists for. Nothing is injected as a fallback either:
+        // the saved config is the only manual layer.
+        await service.handle({
+          ...base,
+          type: 'set-connection',
+          config: connectionConfigSchema.parse(configWithVision('on')),
+        });
+        const result = await sendImage(service);
+        expect(result.ok).toBe(true);
+        expect(sentAnImage(client)).toBe(true);
+      });
+
+      it('still refuses with the marker when the setting is Off', async () => {
+        const { service } = withAttachmentReader();
+        await service.handle({
+          ...base,
+          type: 'set-connection',
+          config: connectionConfigSchema.parse(configWithVision('off')),
+        });
+        const result = await sendImage(service);
+        expect(result.ok).toBe(false);
+        expect(result.ok === false ? result.message : null).toBe('__NO_VISION__');
+      });
+
+      it('a setting saved on the config survives a restart and still sends', async () => {
+        const first = withAttachmentReader();
+        await first.service.handle({
+          ...base,
+          type: 'set-connection',
+          config: connectionConfigSchema.parse(configWithVision('on')),
+        });
+        await sendImage(first.service);
+        expect(first.client.requests.length).toBe(1);
+
+        // A FRESH service — the "restart" — reading the same saved config. The
+        // profiles come off the config, never from an injected map, so this is
+        // the path the desktop host actually takes.
+        const second = withAttachmentReader();
+        await second.service.handle({
+          ...base,
+          type: 'set-connection',
+          config: connectionConfigSchema.parse(configWithVision('on')),
+        });
+        const result = await sendImage(second.service);
+        expect(result.ok).toBe(true);
+        expect(sentAnImage(second.client)).toBe(true);
+      });
+
+      it('the injected fallback map is never consulted when the config has profiles', async () => {
+        // The bug this fixes: the send path read `options.modelProfiles` only,
+        // which the desktop host never passes, so a saved setting was invisible
+        // and every image send was refused.
+        const { client } = withAttachmentReader();
+        const withFallback = createAgentService({
+          emit: () => undefined,
+          createClient: () => client,
+          readAttachmentBytes: () => PNG_BYTES,
+          // A fallback that says NO vision for this model.
+          modelProfiles: { m: { vision: 'off' } },
+        });
+        await withFallback.handle({
+          ...base,
+          type: 'set-connection',
+          config: connectionConfigSchema.parse(configWithVision('on')),
+        });
+        const result = await sendImage(withFallback);
+        expect(result.ok).toBe(true);
+        expect(sentAnImage(client)).toBe(true);
+      });
     });
   });
 });

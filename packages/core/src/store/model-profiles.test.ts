@@ -25,7 +25,10 @@ describe('preserveReasoningFor (stage 3a item 2, default ON since fix pass item 
 describe('resolveCapabilities (stage 3c item 1)', () => {
   it('reads unknown for an absent map, an unknown model and no detection', () => {
     const resolved = resolveCapabilities(undefined, 'm', undefined);
-    expect(resolved.vision).toBeUndefined();
+    // Vision is three-state since stage 3c item 6: with no setting AND no
+    // detection the honest answer is 'unknown', never 'off' (a claim that the
+    // model lacks vision).
+    expect(resolved.vision).toBe('unknown');
     expect(resolved.audioInput).toBeUndefined();
     expect(resolved.thinking).toBeUndefined();
     expect(resolved.thinkingMode).toBeUndefined();
@@ -39,27 +42,49 @@ describe('resolveCapabilities (stage 3c item 1)', () => {
     expect(resolved.preserveReasoning).toBe(true);
   });
 
-  it('the manual flag wins over detection (manual always wins)', () => {
-    const profiles: ModelProfiles = { m: { vision: false } };
+  it("the manual 'off' beats a detection that says yes", () => {
+    const profiles: ModelProfiles = { m: { vision: 'off' } };
     const resolved = resolveCapabilities(profiles, 'm', { vision: true, audioInput: true });
     // The user turned vision OFF for this model; the server said true.
-    expect(resolved.vision).toBe(false);
+    expect(resolved.vision).toBe('off');
     // Audio: the user said nothing, so the detection fills the gap.
     expect(resolved.audioInput).toBe(true);
+  });
+
+  it("the manual 'on' beats a detection that says no", () => {
+    const profiles: ModelProfiles = { m: { vision: 'on' } };
+    const resolved = resolveCapabilities(profiles, 'm', { vision: false });
+    // The point of stage 3c item 6: the user's answer survives a server that
+    // reports no vision modality, so the image IS sent.
+    expect(resolved.vision).toBe('on');
+  });
+
+  it("an explicit 'auto' defers to the detection, like an absent setting", () => {
+    const auto: ModelProfiles = { m: { vision: 'auto' } };
+    expect(resolveCapabilities(auto, 'm', { vision: true }).vision).toBe('on');
+    expect(resolveCapabilities(auto, 'm', undefined).vision).toBe('unknown');
+  });
+
+  it('a boolean profile from an older settings file reads as the same states', () => {
+    // Written before stage 3c item 6; still readable, never silently flipped.
+    const legacy = { m: { vision: true } } as unknown as ModelProfiles;
+    expect(resolveCapabilities(legacy, 'm', undefined).vision).toBe('on');
+    const legacyOff = { m: { vision: false } } as unknown as ModelProfiles;
+    expect(resolveCapabilities(legacyOff, 'm', { vision: true }).vision).toBe('off');
   });
 
   it('detection fills a gap the manual layer has not answered', () => {
     const profiles: ModelProfiles = { m: { thinking: true } };
     const resolved = resolveCapabilities(profiles, 'm', { vision: true });
-    expect(resolved.vision).toBe(true);
+    expect(resolved.vision).toBe('on');
     expect(resolved.audioInput).toBeUndefined();
     expect(resolved.thinking).toBe(true);
   });
 
   it('an unknown model reads the detection only, never a false claim', () => {
-    const profiles: ModelProfiles = { other: { vision: true } };
+    const profiles: ModelProfiles = { other: { vision: 'on' } };
     const resolved = resolveCapabilities(profiles, 'm', { vision: false });
-    expect(resolved.vision).toBe(false);
+    expect(resolved.vision).toBe('off');
     // The other model's flags are not this model's.
     expect(resolved.audioInput).toBeUndefined();
   });

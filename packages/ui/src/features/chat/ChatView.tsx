@@ -1552,10 +1552,16 @@ export function ChatView({
         <UsageLine usage={state.lastUsage} />
         {/* Stage 3c item 1: the capability badges — the same honest display the
             Settings Models section shows (detected / manual / unknown). No
-            badge is claimed when the server said nothing; the manual switches
-            arrive with the model-profile editor. */}
+            badge is claimed when the server said nothing.
+            Stage 3c item 6: the badges report the RESOLVED value, so a saved
+            per-model vision setting (Auto / On / Off) is what the header shows
+            — the setting when the user answered, the detection when they left
+            it on Auto, and "unknown" when neither said anything. */}
         <span className="capability-badges" data-testid="chat-capability-badges">
-          {capabilityBadges(state.connectionState?.detectedCapabilities, undefined).map((badge) => (
+          {capabilityBadges(
+            state.connectionState?.detectedCapabilities,
+            state.config?.modelProfiles?.[state.config?.model ?? ''],
+          ).map((badge) => (
             <span
               key={badge.label}
               className={`capability-badge capability-badge-${badge.value}`}

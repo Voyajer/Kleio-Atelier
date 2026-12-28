@@ -162,10 +162,31 @@ export const persistedProviderSchema = z.object({
 });
 
 /**
+ * Stage 3c item 6 (fix pass): the per-model VISION answer, three states.
+ *
+ * - `'auto'` — the user has not said; the server's detection decides (and an
+ *   absent detection is the honest "unknown", which the core reads as no
+ *   vision: fail-closed, images are not sent).
+ * - `'on'` — the user says this model CAN see images, whatever the server
+ *   reported. The images are sent.
+ * - `'off'` — the user says this model CANNOT see images, even when the server
+ *   claims a vision modality. The images are not sent.
+ *
+ * A boolean would lose the third state: "the server said nothing" and "the
+ * user turned vision off for this model" are different answers, and only the
+ * manual layer may contradict a detection.
+ */
+export const visionSettingSchema = z.enum(['auto', 'on', 'off']);
+
+/** The three-state per-model vision answer the schema above accepts. */
+export type VisionSetting = z.infer<typeof visionSettingSchema>;
+
+/**
  * Fix pass item 3: the per-model MANUAL profile flags, persisted WITH the
- * model. `preserveReasoning` is the only flag the settings form edits today
- * (the rest arrive with the model-profile editor); absent means "the user has
- * not said", which the core reads as the toggle's default — ON.
+ * model. `preserveReasoning` and `vision` are the flags the settings form
+ * edits; absent means "the user has not said", which the core reads as the
+ * flag's default — ON for preserve reasoning, AUTO (the detection decides) for
+ * vision.
  *
  * Lives in the protocol because the settings file carries it and both the
  * core and the settings form read it (DESIGN.md §3: the UI may not import
@@ -174,6 +195,8 @@ export const persistedProviderSchema = z.object({
 export const modelProfileSchema = z.object({
   /** Preserve this model's reasoning in the history sent back to it. Default ON. */
   preserveReasoning: z.boolean().optional(),
+  /** Whether this model sees images, whatever the server reported. Default AUTO. */
+  vision: visionSettingSchema.optional(),
 });
 
 /**

@@ -1,4 +1,4 @@
-import type { DetectedCapabilities } from '@kleio/protocol';
+import type { DetectedCapabilities, VisionSetting } from '@kleio/protocol';
 
 /**
  * Per-model profiles (stage 3a item 2, extended by stage 3c item 1).
@@ -23,6 +23,13 @@ import type { DetectedCapabilities } from '@kleio/protocol';
  *
  * Reasoning is ALWAYS stored (DESIGN.md storage addendum); this setting
  * decides only whether the stored copy rides back onto the wire.
+ *
+ * Stage 3c item 6: vision is the one flag with a MANUAL SETTING of its own,
+ * and it is three-state (Auto / On / Off) because "the server said nothing"
+ * and "the user turned vision off for this model" are different answers. The
+ * setting is saved in the same profile map; `resolveCapabilities` merges it
+ * over the detection and reports `'unknown'` when neither layer said
+ * anything — never `'off'`, which would be a claim the model lacks vision.
  */
 
 /** How a model's thinking / reasoning is switched on, when it can be at all. */
@@ -39,15 +46,21 @@ export type ThinkingMode =
  * not said", which `resolveCapabilities` reads as unknown (never as false —
  * the manual layer only ever ADDS an answer, it never contradicts one).
  *
- * Fix pass item 3: the one flag the settings form edits (`preserveReasoning`)
- * is persisted WITH the model on the connection config, so the protocol owns
- * that shape (`modelProfileSchema`) and both readers share it. The rest of
- * the flags stay core-internal: their manual layer arrives with the
- * model-profile editor.
+ * Fix pass item 3: the flags the settings form edits (`preserveReasoning`,
+ * and stage 3c item 6's `vision`) are persisted WITH the model on the
+ * connection config, so the protocol owns that shape (`modelProfileSchema`)
+ * and both readers share it. The rest of the flags stay core-internal: their
+ * manual layer arrives with the model-profile editor.
  */
 export interface ModelProfile {
-  /** Image input supported (stage 3c item 1). */
-  vision?: boolean;
+  /**
+   * Whether this model sees images, whatever the server reported
+   * (stage 3c item 6). Absent (or `'auto'`) means the detection decides —
+   * the honest "unknown" when the server said nothing, which consumers read
+   * as no vision (fail-closed). `'on'` overrides a detection that says no;
+   * `'off'` overrides one that says yes.
+   */
+  vision?: VisionSetting;
   /** Audio input supported (stage 3c item 1). */
   audioInput?: boolean;
   /** The model reasons / thinks (stage 3c item 1). */
@@ -86,17 +99,34 @@ export function preserveReasoningFor(profiles: ModelProfiles | undefined, model:
 }
 
 /**
+ * The vision answer for one model, after the manual setting and the server's
+ * detection are merged.
+ *
+ * - `'on'` / `'off'` — the user said so; the detection is not consulted.
+ * - `'unknown'` — NEITHER said anything (the setting is `auto`/absent AND the
+ *   server reported no vision modality). A consumer that needs the flag warns
+ *   instead of claiming the model lacks it; the send path reads this as
+ *   fail-closed (images are not sent).
+ */
+export type VisionResolution = 'on' | 'off' | 'unknown';
+
+/**
  * The capabilities for ONE model, after merging the manual profile over the
- * server's detection. Every field is `boolean | undefined`: `undefined` means
- * NEITHER layer said anything, which is the honest "unknown" — a consumer
- * that needs a flag warns instead of failing (stage 3c item 1's rule).
+ * server's detection. Every flag is `boolean | undefined`: `undefined` means
+ * NEITHER layer said anything, which is the honest "unknown" — a consumer that
+ * needs a flag warns instead of failing (stage 3c item 1's rule).
  *
  * Merge rule: the MANUAL flag wins whenever it is set (`manual ?? detected`);
  * detection only fills a gap the user has not answered. This is the item's
  * "manual always wins" in one pure function.
  */
 export interface ResolvedCapabilities {
-  vision: boolean | undefined;
+  /**
+   * Vision (stage 3c item 6): a THREE-state answer, because the manual setting
+   * is one. `'unknown'` is the honest "neither layer said anything"; it is NOT
+   * the same as `'off'`, and consumers of a boolean flag read it fail-closed.
+   */
+  vision: VisionResolution;
   audioInput: boolean | undefined;
   thinking: boolean | undefined;
   thinkingMode: ThinkingMode | undefined;
@@ -110,6 +140,10 @@ export interface ResolvedCapabilities {
 /**
  * Resolve one model's capabilities from the profile map and the probe's
  * detection. Pure: no I/O, no state — the tests read the merge directly.
+ *
+ * A profile map written before stage 3c item 6 carries `vision` as a boolean;
+ * those are read as the same three states (`true` = on, `false` = off) so an
+ * old settings file keeps working and never silently gains or loses vision.
  */
 export function resolveCapabilities(
   profiles: ModelProfiles | undefined,
@@ -118,7 +152,7 @@ export function resolveCapabilities(
 ): ResolvedCapabilities {
   const profile = profiles?.[model];
   return {
-    vision: profile?.vision ?? detected?.vision,
+    vision: resolveVision(profile?.vision, detected?.vision),
     audioInput: profile?.audioInput ?? detected?.audioInput,
     thinking: profile?.thinking,
     thinkingMode: profile?.thinkingMode,
@@ -129,4 +163,20 @@ export function resolveCapabilities(
     // Fix pass item 3: default ON, like `preserveReasoningFor`.
     preserveReasoning: profile?.preserveReasoning !== false,
   };
+}
+
+/**
+ * The manual vision setting merged over the detection: the manual answer wins
+ * when it is one, `auto` (or an absent setting) defers to the detection, and
+ * nothing at all is the honest `'unknown'`.
+ */
+function resolveVision(
+  manual: VisionSetting | boolean | undefined,
+  detected: boolean | undefined,
+): VisionResolution {
+  if (manual === true || manual === 'on') return 'on';
+  if (manual === false || manual === 'off') return 'off';
+  if (detected === true) return 'on';
+  if (detected === false) return 'off';
+  return 'unknown';
 }

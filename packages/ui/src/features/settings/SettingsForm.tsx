@@ -14,6 +14,7 @@ import {
   type ConnectionConfig,
   type ConnectionState,
   type DetectedCapabilities,
+  type VisionSetting,
 } from '@kleio/protocol';
 
 import type { RuleUi } from '../../state/chat-store.js';
@@ -214,6 +215,13 @@ export interface Draft {
    * model is the absence of one, like every other field).
    */
   preserveReasoning: boolean;
+  /**
+   * Stage 3c item 6: whether this model sees images, saved WITH the model in
+   * the same profile map. `'auto'` (the default) defers to the server's
+   * detection; `'on'` sends images whatever the server reported; `'off'`
+   * refuses them even when the server claims a vision modality.
+   */
+  vision: VisionSetting;
 }
 
 const EMPTY_DRAFT: Draft = {
@@ -230,6 +238,8 @@ const EMPTY_DRAFT: Draft = {
   attachmentMaxMb: '',
   // Fix pass item 3: the toggle defaults ON (checked).
   preserveReasoning: true,
+  // Stage 3c item 6: the default defers to the server's detection.
+  vision: 'auto',
 };
 
 /**
@@ -289,6 +299,9 @@ function toDraft(config: ConnectionConfig | undefined): Draft {
     // Fix pass item 3: the per-model preserve-reasoning toggle. Absent means
     // "the user has not said", which reads as the default: ON (checked).
     preserveReasoning: config.modelProfiles?.[config.model]?.preserveReasoning !== false,
+    // Stage 3c item 6: the per-model vision setting. Absent means "the user
+    // has not said", which reads as AUTO — the detection decides.
+    vision: config.modelProfiles?.[config.model]?.vision ?? 'auto',
   };
 }
 
@@ -605,6 +618,11 @@ export function draftToConfig(
   const modelId = draft.model.trim();
   const merged = mergeModelProfiles(profiles, modelId, {
     preserveReasoning: draft.preserveReasoning,
+    // Stage 3c item 6: the vision setting rides the same profile, written
+    // EXPLICITLY so the choice always round-trips. 'auto' is the default and
+    // the absence of a setting, but writing it keeps the saved file honest
+    // about what the user picked.
+    vision: draft.vision,
   });
   if (merged !== undefined) {
     config.modelProfiles = merged as ConnectionConfig['modelProfiles'];
@@ -655,16 +673,18 @@ const SETTINGS_SECTIONS: ReadonlyArray<{ id: SettingsSectionId; label: string }>
  */
 
 /**
- * Stage 3c item 1: the capability badges the Settings Models section shows
- * for the selected model. Every flag is one of three honest states:
+ * Stage 3c item 1: the capability badges the Settings Models section and the
+ * chat header show for the selected model. Every flag is one of three honest
+ * states:
  *
  * - `'on'`  — the server reports it (detection) or the user turned it on;
  * - `'off'` — the server reports it absent, or the user turned it off;
  * - `'unknown'` — NEITHER said anything (the honest default).
  *
- * The manual switches are not built yet (they arrive with the model-profile
- * editor); this is the display half the item asks for, plus the detection it
- * can already show.
+ * Stage 3c item 6: vision is the one flag with a manual SETTING of its own
+ * (Auto / On / Off), so its manual layer is three-state and the badge shows
+ * the RESOLVED value — the setting when the user answered, the detection when
+ * they left it on Auto, and `'unknown'` when neither said anything.
  */
 export interface CapabilityBadge {
   label: string;
@@ -674,12 +694,38 @@ export interface CapabilityBadge {
 }
 
 /**
- * Build the badge list from the probe's detection and the (currently empty)
- * manual profile. Exported for the tests; the component renders it.
+ * The manual vision setting merged over the detection: the setting wins when
+ * it is `'on'` or `'off'`, `'auto'` (or an absent setting) defers to the
+ * detection, and nothing at all is the honest `'unknown'`.
+ *
+ * This is the display half of the core's `resolveCapabilities` merge; the two
+ * are pinned against each other by the tests so the badge can never drift
+ * from what the send path does.
+ */
+export function resolveVisionBadge(
+  setting: VisionSetting | boolean | undefined,
+  detected: boolean | undefined,
+): CapabilityBadge {
+  // A profile written before stage 3c item 6 carries a boolean; read it as the
+  // same three states the setting uses.
+  const answer: VisionSetting | undefined =
+    setting === true ? 'on' : setting === false ? 'off' : setting;
+  if (answer === 'on') return { label: 'Vision', value: 'on', source: 'manual' };
+  if (answer === 'off') return { label: 'Vision', value: 'off', source: 'manual' };
+  if (detected === true) return { label: 'Vision', value: 'on', source: 'detected' };
+  if (detected === false) return { label: 'Vision', value: 'off', source: 'detected' };
+  return { label: 'Vision', value: 'unknown', source: 'unknown' };
+}
+
+/**
+ * Build the badge list from the probe's detection and the selected model's
+ * saved profile. Exported for the tests; the component and the chat header
+ * render it. `profile` is the SAVED profile for the model in use — the manual
+ * layer — so a saved vision setting is what the badge reports.
  */
 export function capabilityBadges(
   detected: DetectedCapabilities | undefined,
-  profile: { vision?: boolean; audioInput?: boolean } | undefined,
+  profile: { vision?: VisionSetting | boolean; audioInput?: boolean } | undefined,
 ): CapabilityBadge[] {
   const one = (
     label: string,
@@ -695,7 +741,7 @@ export function capabilityBadges(
     return { label, value: 'unknown', source: 'unknown' };
   };
   return [
-    one('Vision', profile?.vision, detected?.vision),
+    resolveVisionBadge(profile?.vision, detected?.vision),
     one('Audio input', profile?.audioInput, detected?.audioInput),
   ];
 }
@@ -709,7 +755,11 @@ function ModelsSection({
   setDraft: React.Dispatch<React.SetStateAction<Draft>>;
   connectionState: ConnectionState | undefined;
 }): React.ReactNode {
-  const badges = capabilityBadges(connectionState?.detectedCapabilities, undefined);
+  // Stage 3c item 6: the badges report the RESOLVED value for the draft's
+  // model — the saved manual setting merged over the server's detection.
+  const badges = capabilityBadges(connectionState?.detectedCapabilities, {
+    vision: draft.vision,
+  });
   return (
     <div className="settings-form-fields" data-testid="settings-section-models">
       {/* Fix pass item 3: the per-model preserve-reasoning toggle, saved WITH
@@ -734,6 +784,33 @@ function ModelsSection({
             />
             Preserve reasoning in history for this model
           </label>
+        </div>
+      </div>
+      {/* Stage 3c item 6: the per-model VISION setting, beside the toggle. Three
+        states because "the server said nothing" and "the user turned vision off
+        for this model" are different answers; the badges below show the value
+        this resolves to. */}
+      <div className="settings-section" data-testid="vision-setting-section">
+        <h3>Vision</h3>
+        <p className="settings-hint">
+          Whether this model sees images. Auto follows what the server reports; On sends images even
+          when the server reported no vision; Off refuses them even when the server says the model
+          can see. Saved with the model.
+        </p>
+        <div className="settings-field">
+          <label htmlFor="vision-setting">Vision for this model</label>
+          <select
+            id="vision-setting"
+            data-testid="vision-setting"
+            value={draft.vision}
+            onChange={(event) => {
+              setDraft({ ...draft, vision: event.target.value as VisionSetting });
+            }}
+          >
+            <option value="auto">Auto (follow the server)</option>
+            <option value="on">On (always send images)</option>
+            <option value="off">Off (never send images)</option>
+          </select>
         </div>
       </div>
       {/* Stage 3a item 6: the utility model (small background calls: chat titles).
@@ -1254,15 +1331,18 @@ export function SettingsForm({
   /**
    * Item 2: change the selected model. The draft is rebuilt from the SAVED
    * profiles so the newly selected model's saved values are what the form shows
-   * — the preserve-reasoning toggle included — instead of carrying over the
-   * previous model's toggle. Other models' profiles are untouched: they ride in
-   * the saved map and are merged on Save.
+   * — the preserve-reasoning toggle and the vision setting included — instead
+   * of carrying over the previous model's answers. Other models' profiles are
+   * untouched: they ride in the saved map and are merged on Save.
    */
   const selectModel = (model: string): void => {
     setDraft((previous) => ({
       ...previous,
       model,
       preserveReasoning: profilesToMerge?.[model]?.preserveReasoning !== false,
+      // Stage 3c item 6: the same rule for the vision setting — absent reads
+      // as AUTO, the setting the form shows for a model that has not answered.
+      vision: profilesToMerge?.[model]?.vision ?? 'auto',
     }));
   };
   /**

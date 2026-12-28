@@ -865,6 +865,18 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     options.onConfigChange?.(next);
   };
 
+  /**
+   * The per-model profiles the capability resolution reads (stage 3c item 6).
+   * The SAVED config wins: the desktop host hands the core a config whose
+   * `modelProfiles` came from the settings file and never passes
+   * `options.modelProfiles`, so reading only the injected map made every
+   * manual flag — the vision setting included — invisible in production. The
+   * injected map stays the fallback for a service built without a config (the
+   * tests), which is the same order the preserve-reasoning getter uses.
+   */
+  const profilesForCapabilities = (): ModelProfiles | undefined =>
+    config.modelProfiles ?? options.modelProfiles;
+
   const chatState = (chatId: string): ChatState => {
     const existing = chats.get(chatId);
     if (existing) return existing;
@@ -1201,8 +1213,8 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         imageMaxBytes:
           config.attachmentMaxMb === undefined ? undefined : config.attachmentMaxMb * 1024 * 1024,
         hasVision: () =>
-          resolveCapabilities(options.modelProfiles, config.model, state.detectedCapabilities)
-            .vision === true,
+          resolveCapabilities(profilesForCapabilities(), config.model, state.detectedCapabilities)
+            .vision === 'on',
         // Stage 3c item 5 (decision 045): the injected attachment writer.
         ...(options.saveAttachment !== undefined ? { saveAttachment: options.saveAttachment } : {}),
         // Stage 3c item 7 (security): the audit hook for security-relevant
@@ -1553,8 +1565,8 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       // only.
       wire: {
         vision:
-          resolveCapabilities(options.modelProfiles, config.model, state.detectedCapabilities)
-            .vision === true,
+          resolveCapabilities(profilesForCapabilities(), config.model, state.detectedCapabilities)
+            .vision === 'on',
         ...(options.readAttachmentBytes !== undefined
           ? { readAttachmentBytes: options.readAttachmentBytes }
           : {}),
@@ -1620,8 +1632,8 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     // the description rides as a labelled text part.
     if (!isRetry && replayedAttachments.length > 0) {
       const hasVision =
-        resolveCapabilities(options.modelProfiles, config.model, state.detectedCapabilities)
-          .vision === true;
+        resolveCapabilities(profilesForCapabilities(), config.model, state.detectedCapabilities)
+          .vision === 'on';
       if (!hasVision) {
         return describeImagesForSend(chatId, text, replayedAttachments).then((described) => {
           if (described !== undefined) {
