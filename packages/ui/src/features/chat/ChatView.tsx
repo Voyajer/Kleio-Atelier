@@ -1178,10 +1178,7 @@ function ComposerFooter({
   noVisionPrompt,
   attachmentError,
   setAttachmentError,
-  dragOver,
-  setDragOver,
   handlePaste,
-  handleDrop,
   handleAttachFiles,
   submit,
   onStop,
@@ -1198,10 +1195,7 @@ function ComposerFooter({
   noVisionPrompt: ChatViewProps['noVisionPrompt'];
   attachmentError: string | undefined;
   setAttachmentError: (error: string | undefined) => void;
-  dragOver: boolean;
-  setDragOver: (over: boolean) => void;
   handlePaste: (event: React.ClipboardEvent) => void;
-  handleDrop: (event: React.DragEvent) => void;
   handleAttachFiles: (files: FileList | null) => void;
   submit: () => void;
   onStop: () => void;
@@ -1209,22 +1203,10 @@ function ComposerFooter({
   fileInputRef: React.RefObject<HTMLInputElement | null>;
 }): React.ReactNode {
   return (
-    // The drag-and-drop handlers: the composer is a drop target for
-    // image files (stage 3c item 2). These are native drop events, not
-    // click affordances — the a11y rule about static elements does not
-    // apply to a drop zone, which has no keyboard equivalent by design.
-    // biome-ignore lint/a11y/noStaticElementInteractions: a drop zone is not a static element; drag events are its only interaction.
-    <footer
-      className={`composer${dragOver ? ' composer-dragover' : ''}`}
-      onPaste={handlePaste}
-      onDragOver={(event) => {
-        if (attachments === undefined) return;
-        event.preventDefault();
-        setDragOver(true);
-      }}
-      onDragLeave={() => setDragOver(false)}
-      onDrop={handleDrop}
-    >
+    // Stage 4 item 3: the drop handlers moved to the whole chat view (the
+    // `.chat-view` section), so the composer is no longer its own drop zone —
+    // it only keeps the paste handler.
+    <footer className="composer" onPaste={handlePaste}>
       {/* Stage 3c item 2: the queued attachments — one chip per reference,
           each with a remove button. Shown above the composer so the user
           sees exactly what will be sent. */}
@@ -1571,19 +1553,63 @@ export function ChatView({
     },
     [attachments, saveImage],
   );
+  /**
+   * Stage 4 item 3: the window-level guard. A file dropped ANYWHERE in the
+   * window — including outside the chat view — must never make the window
+   * navigate away to the file (the browser's default drop behaviour opens the
+   * file in the window). The chat view's own drop handlers prevent the default
+   * on their events, but a drop that lands outside them (the header, the
+   * sidebar, the terminal) would still navigate. This guard swallows every
+   * file drop on the window; the chat view's handlers run first (they are
+   * inside the window) and consume their own drops before this sees them.
+   */
+  useEffect(() => {
+    const guard = (event: DragEvent): void => {
+      if (event.dataTransfer?.files && event.dataTransfer.files.length > 0) {
+        event.preventDefault();
+      }
+    };
+    window.addEventListener('dragover', guard);
+    window.addEventListener('drop', guard);
+    return () => {
+      window.removeEventListener('dragover', guard);
+      window.removeEventListener('drop', guard);
+    };
+  }, []);
+
+  /**
+   * Stage 4 item 3: the drag-over handler for the whole chat window. The
+   * highlight is shown whenever a file is dragged over the chat view (the
+   * composer is inside it, so the highlight covers the whole window).
+   */
+  const handleDragOver = useCallback(
+    (event: React.DragEvent): void => {
+      if (attachments === undefined) return;
+      event.preventDefault();
+      setDragOver(true);
+    },
+    [attachments],
+  );
+
+  const handleDragLeave = useCallback((): void => {
+    setDragOver(false);
+  }, []);
 
   /**
    * Stage 3c item 2: the drag-and-drop handler. A dropped image file goes
    * through the same main-process save path as a paste; a dropped non-image
-   * is refused with the same clear error the attach button shows.
+   * is refused with the same clear error the attach button shows. Stage 4
+   * item 3: the handler lives on the whole chat view, so a drop anywhere in
+   * the window is accepted, and `preventDefault` (plus the window guard above)
+   * keeps a dropped file from navigating the window away.
    */
   const handleDrop = useCallback(
     (event: React.DragEvent): void => {
+      event.preventDefault();
+      setDragOver(false);
       if (attachments === undefined) return;
       const files = event.dataTransfer?.files;
       if (files === undefined || files.length === 0) return;
-      event.preventDefault();
-      setDragOver(false);
       for (let i = 0; i < files.length; i += 1) {
         const file = files[i];
         if (file === undefined) continue;
@@ -1607,7 +1633,19 @@ export function ChatView({
   );
 
   return (
-    <section className="chat-view">
+    // Stage 4 item 3: the WHOLE chat view is the drop target. A file dropped
+    // anywhere in the window is accepted (the highlight shows the chat is a
+    // drop zone), and preventDefault keeps the window from navigating away to
+    // the file. The composer is inside this section, so its own drop handlers
+    // are no longer needed — the section's cover every pixel of the chat.
+    // biome-ignore lint/a11y/noStaticElementInteractions: a drop zone is not a static element; drag events are its only interaction.
+    <section
+      className={`chat-view${dragOver ? ' chat-view-dragover' : ''}`}
+      data-testid="chat-view"
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
       <header className="chat-header">
         <span className={`status status-${state.status}`}>
           {state.status === 'streaming'
@@ -1952,10 +1990,7 @@ export function ChatView({
         noVisionPrompt={noVisionPrompt}
         attachmentError={attachmentError}
         setAttachmentError={setAttachmentError}
-        dragOver={dragOver}
-        setDragOver={setDragOver}
         handlePaste={handlePaste}
-        handleDrop={handleDrop}
         handleAttachFiles={handleAttachFiles}
         submit={submit}
         onStop={onStop}

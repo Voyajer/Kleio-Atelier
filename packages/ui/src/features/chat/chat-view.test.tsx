@@ -3571,13 +3571,67 @@ describe('ChatView: image attachments (stage 3c item 2)', () => {
       files: [file],
       items: [],
     };
-    const composer = screen.getByTestId('composer').closest('footer');
-    expect(composer).toBeTruthy();
-    fireEvent.drop(composer as Element, { dataTransfer });
+    // Stage 4 item 3: the drop lands on the WHOLE chat view, not just the
+    // composer — a drop anywhere in the window is accepted.
+    const chatView = screen.getByTestId('chat-view');
+    fireEvent.drop(chatView, { dataTransfer });
 
     await waitFor(() => expect(screen.getByTestId('attachment-chips')).toBeTruthy());
     expect(bridge.saved).toHaveLength(1);
     expect(bridge.saved[0]?.fileName).toBe('photo.gif');
+  });
+
+  // Stage 4 item 3: the whole chat window is the drop target, with a visible
+  // highlight, and a dropped file never navigates the window away.
+  it('dragover on the chat view shows the drop highlight', () => {
+    const { store } = setup();
+    const bridge = fakeBridge(store);
+    renderChat(store, { attachments: bridge });
+
+    const chatView = screen.getByTestId('chat-view');
+    expect(chatView.className).not.toContain('chat-view-dragover');
+    fireEvent.dragOver(chatView, { dataTransfer: { files: [new File([], 'a.png')] } });
+    expect(chatView.className).toContain('chat-view-dragover');
+  });
+
+  it('dragleave clears the drop highlight', () => {
+    const { store } = setup();
+    const bridge = fakeBridge(store);
+    renderChat(store, { attachments: bridge });
+
+    const chatView = screen.getByTestId('chat-view');
+    fireEvent.dragOver(chatView, { dataTransfer: { files: [new File([], 'a.png')] } });
+    expect(chatView.className).toContain('chat-view-dragover');
+    fireEvent.dragLeave(chatView);
+    expect(chatView.className).not.toContain('chat-view-dragover');
+  });
+
+  it('a dropped file never navigates the window: the drop is prevented', () => {
+    const { store } = setup();
+    const bridge = fakeBridge(store);
+    renderChat(store, { attachments: bridge });
+
+    const chatView = screen.getByTestId('chat-view');
+    const file = new File([new Uint8Array([1, 2, 3])], 'photo.png', { type: 'image/png' });
+    const dataTransfer = { files: [file], items: [] };
+    // fireEvent.drop returns false when the handler called preventDefault —
+    // the browser's default "open the file in the window" is cancelled.
+    const notCancelled = fireEvent.drop(chatView, { dataTransfer });
+    expect(notCancelled).toBe(false);
+  });
+
+  it('a file dropped outside the chat view is still prevented from navigating', () => {
+    const { store } = setup();
+    const bridge = fakeBridge(store);
+    renderChat(store, { attachments: bridge });
+
+    // The window-level guard swallows a file drop that lands outside the chat
+    // view (the header, the sidebar) so the window never navigates to the file.
+    const file = new File([new Uint8Array([1, 2, 3])], 'photo.png', { type: 'image/png' });
+    const event = new Event('drop', { bubbles: true, cancelable: true });
+    Object.defineProperty(event, 'dataTransfer', { value: { files: [file] } });
+    const notCancelled = window.dispatchEvent(event);
+    expect(notCancelled).toBe(false);
   });
 
   it('the attach button picker queues the chip', async () => {

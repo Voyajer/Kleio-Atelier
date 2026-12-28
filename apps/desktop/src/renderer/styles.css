@@ -516,6 +516,15 @@ button.chat-menu-button:hover {
   flex-direction: column;
   flex: 1;
   min-height: 0;
+  position: relative;
+}
+
+/* Stage 4 item 3: the whole chat window is a drop target. While a file is
+   dragged over it, the chat shows a visible highlight (an inset dashed
+   outline) so the user sees the window accepts the drop. */
+.chat-view-dragover {
+  outline: 2px dashed var(--accent);
+  outline-offset: -4px;
 }
 
 .chat-header {
@@ -1972,12 +1981,6 @@ button.danger {
   flex-shrink: 0;
   font-size: 15px;
   line-height: 1;
-}
-
-/* The drag-over state: the composer shows it is a drop target. */
-.composer-dragover {
-  outline: 2px dashed var(--accent);
-  outline-offset: -4px;
 }
 
 /* The inline thumbnails in a message bubble. */
