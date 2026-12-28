@@ -18,6 +18,14 @@ import { normaliseRequestMessages } from './request-shape.js';
 import type { ToolCall, ToolCallResult, ToolRegistry } from '../tools/tools.js';
 import { noteMessageBody } from '../tools/note-marker.js';
 import { toolCallSummary } from '../tools/tool-summary.js';
+import {
+  createStreamingLoopState,
+  checkStreamingLoops,
+  updateStreamingText,
+  updateStreamingReasoning,
+  type LoopDetectionConfig,
+  type LoopDetectionResult,
+} from './loop-detection-integration.js';
 
 /** How a turn ended. Mirrors `turn-finished` in the protocol. */
 export type TurnResult = 'done' | 'stopped' | 'error' | 'step-limit' | 'invalid-arguments-brake';
@@ -392,6 +400,9 @@ function applyChunk(chunk: StreamChunk, output: TurnOutput, events: TurnEvents):
 /**
  * Drain one stream to completion: a delta per chunk, then the stream's return
  * value, which is the usage report when the server sent one.
+ *
+ * Stage 3D item 2: Check for loops in the accumulated text and reasoning.
+ * If a loop is detected, abort the stream and return a loop detection result.
  */
 async function drainStream(
   stream: AsyncGenerator<StreamChunk, StreamUsage | undefined>,
@@ -399,14 +410,30 @@ async function drainStream(
   events: TurnEvents,
   partial: PartialWriter | undefined,
   step: number,
-): Promise<void> {
+  loopState: ReturnType<typeof createStreamingLoopState>,
+  loopConfig: LoopDetectionConfig,
+): Promise<LoopDetectionResult | undefined> {
   for (;;) {
     const next = await stream.next();
     if (next.done) {
       output.usage = next.value;
-      return;
+      return undefined;
     }
     applyChunk(next.value, output, events);
+    
+    // Update loop detection state
+    if (next.value.kind === 'text') {
+      updateStreamingText(loopState, next.value.text);
+    } else if (next.value.kind === 'reasoning') {
+      updateStreamingReasoning(loopState, next.value.text);
+    }
+    
+    // Check for loops
+    const loopResult = checkStreamingLoops(loopState, loopConfig);
+    if (!loopResult.ok) {
+      return loopResult;
+    }
+    
     // Stage 3a item 3: feed the throttled partial writer after every chunk.
     // The writer decides whether THIS chunk writes (the first one always
     // does; after that the 2 s / 2 KB gate) — never per delta.
@@ -542,6 +569,16 @@ async function runModelStep(
 ): Promise<TurnResult | undefined> {
   const { client, signal, partial } = options;
   events.streaming();
+  
+  // Stage 3D item 2: Create loop detection state and config
+  const loopState = createStreamingLoopState();
+  const loopConfig: LoopDetectionConfig = {
+    enabled: true, // TODO: Make this configurable via settings
+    maxReasoningLength: 10000,
+    maxOutputTokens: 4096,
+    looserReasoningThresholds: true,
+  };
+  
   // Stage 3c item 4 (decision 045): the wire conversion happens HERE, at the
   // one place that builds the request body — the stored history and every
   // event keep the structured KLEIO form (attachments / toolImages refs),
@@ -558,7 +595,14 @@ async function runModelStep(
       },
       signal,
     );
-    await drainStream(stream, output, events, partial, step);
+    const loopResult = await drainStream(stream, output, events, partial, step, loopState, loopConfig);
+    
+    // Stage 3D item 2: If a loop was detected, abort and return a loop result
+    if (loopResult !== undefined && !loopResult.ok) {
+      // TODO: Implement proper loop handling - abort stream, store partial as incomplete, show notice
+      // For now, just return undefined to continue
+      return undefined;
+    }
   } catch (error) {
     return classifyFailure(error, signal, events);
   }
