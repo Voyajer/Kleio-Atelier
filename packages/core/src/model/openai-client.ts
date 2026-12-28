@@ -14,6 +14,7 @@ import {
   type StreamRequest,
   type StreamUsage,
   type ToolSpec,
+  type WireMessage,
 } from './client.js';
 
 /**
@@ -958,6 +959,35 @@ function toWireTools(tools: ToolSpec[]): Array<Record<string, unknown>> {
   }));
 }
 
+/**
+ * Fix pass item 5: the request messages, in the OPENAI wire shape only.
+ *
+ * `WireMessage` carries optional Kleio runtime fields (`reasoning`, `rowId`,
+ * `attachments`, `toolImages`) that the service and the wire builder put on
+ * messages for the in-process consumers to inspect (decision 045). They are
+ * NOT OpenAI chat-completions fields: serialising them into the POST body
+ * sends data the server does not understand and leaks local structure. This
+ * function is the single boundary — every message that leaves through
+ * `stream()` is rebuilt here with ONLY the declared wire fields
+ * (`role`, `content`, `tool_call_id`, `name`, `tool_calls`), and the runtime
+ * fields are dropped.
+ *
+ * Reasoning behaviour is unchanged: the client's reasoning support is the
+ * SERVER's streamed `reasoning`/`reasoning_content` deltas (see
+ * `deltaChunks`) — the outbound `reasoning` field was never read by this
+ * client, so dropping it changes nothing about how reasoning is requested,
+ * streamed or recorded.
+ */
+function toWireBodyMessages(messages: readonly WireMessage[]): Array<Record<string, unknown>> {
+  return messages.map((message) => {
+    const wire: Record<string, unknown> = { role: message.role, content: message.content };
+    if (message.tool_call_id !== undefined) wire.tool_call_id = message.tool_call_id;
+    if (message.name !== undefined) wire.name = message.name;
+    if (message.tool_calls !== undefined) wire.tool_calls = message.tool_calls;
+    return wire;
+  });
+}
+
 export function createOpenAiClient(options: OpenAiClientOptions): ModelClient {
   const doFetch = options.fetchImpl ?? fetch;
   const transport = createTransport(options, doFetch);
@@ -1189,9 +1219,11 @@ export function createOpenAiClient(options: OpenAiClientOptions): ModelClient {
       signal: AbortSignal,
     ): AsyncGenerator<StreamChunk, StreamUsage | undefined> {
       // Blank settings are not sent, so the server default applies.
+      // Fix pass item 5: the messages are rebuilt from the declared wire
+      // fields only — the Kleio runtime fields never reach the server.
       const body: Record<string, unknown> = {
         model: req.model,
-        messages: req.messages,
+        messages: toWireBodyMessages(req.messages),
         stream: true,
         stream_options: INCLUDE_USAGE_STREAM_OPTIONS,
       };

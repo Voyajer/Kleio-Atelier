@@ -1463,4 +1463,123 @@ describe('base URL tolerance (item 3)', () => {
     const decoded = Buffer.from(String(sentUrl).split('base64,')[1] ?? '', 'base64');
     expect(Buffer.from(decoded).equals(Buffer.from(raw))).toBe(true);
   });
+
+  // Fix pass item 5: the request body carries ONLY the OpenAI wire fields.
+  // The Kleio runtime fields (`reasoning`, `rowId`, `attachments`,
+  // `toolImages`) that ride `WireMessage` for the in-process consumers are
+  // stripped at the one place the body is built — they must never reach the
+  // server. Reasoning behaviour is unchanged: the client's reasoning support
+  // is the SERVER's streamed deltas (asserted above), never an outbound field.
+  describe('fix item 5: the request body carries wire fields only', () => {
+    it('strips the Kleio runtime fields from every message', async () => {
+      const { impl, calls } = stubFetch({ '/v1/chat/completions': { sse: 'data: [DONE]\n\n' } });
+      const client = createOpenAiClient({ baseUrl: 'http://x/v1', fetchImpl: impl });
+
+      const stream = client.stream(
+        {
+          messages: [
+            {
+              role: 'system',
+              content: 'be kind',
+              reasoning: 'runtime-only',
+              rowId: 'row-42',
+            },
+            {
+              role: 'user',
+              content: 'look at this',
+              reasoning: 'also runtime-only',
+              rowId: 'row-43',
+              attachments: [{ name: 'photo.png', mime: 'image/png', size: 68, hash: 'abc' }],
+            },
+            {
+              role: 'assistant',
+              content: '',
+              tool_calls: [
+                { id: 'call-1', type: 'function', function: { name: 'echo', arguments: '{}' } },
+              ],
+            },
+            {
+              role: 'tool',
+              content: 'done',
+              tool_call_id: 'call-1',
+              name: 'echo',
+              toolImages: [
+                { name: 'shot.png', mime: 'image/png', size: 4, hash: 'd', callId: 'call-1' },
+              ],
+            },
+          ],
+          model: 'm',
+        },
+        new AbortController().signal,
+      );
+      for (;;) {
+        const step = await stream.next();
+        if (step.done) break;
+      }
+
+      expect(calls).toHaveLength(1);
+      const body = JSON.parse(String(calls[0]?.init.body)) as {
+        messages: Array<Record<string, unknown>>;
+      };
+
+      // ASSERTION 1: no runtime field survives on ANY message.
+      for (const message of body.messages) {
+        expect(message).not.toHaveProperty('reasoning');
+        expect(message).not.toHaveProperty('rowId');
+        expect(message).not.toHaveProperty('attachments');
+        expect(message).not.toHaveProperty('toolImages');
+      }
+
+      // ASSERTION 2: the declared wire fields still ride, unchanged.
+      expect(body.messages[0]).toEqual({ role: 'system', content: 'be kind' });
+      expect(body.messages[1]).toEqual({ role: 'user', content: 'look at this' });
+      expect(body.messages[2]).toEqual({
+        role: 'assistant',
+        content: '',
+        tool_calls: [
+          { id: 'call-1', type: 'function', function: { name: 'echo', arguments: '{}' } },
+        ],
+      });
+      expect(body.messages[3]).toEqual({
+        role: 'tool',
+        content: 'done',
+        tool_call_id: 'call-1',
+        name: 'echo',
+      });
+    });
+
+    it('reasoning behaviour is unchanged: streamed reasoning still arrives', async () => {
+      // The outbound `reasoning` field was never read by this client; the
+      // reasoning support is the SERVER's streamed deltas. Stripping the
+      // outbound field must not change that — the stream still carries it.
+      const sse = [
+        'data: {"choices":[{"delta":{"reasoning":"thinking hard"}}]}',
+        '',
+        'data: [DONE]',
+        '',
+      ].join('\n');
+      const { impl } = stubFetch({ '/v1/chat/completions': { sse } });
+      const client = createOpenAiClient({ baseUrl: 'http://x/v1', fetchImpl: impl });
+
+      const stream = client.stream(
+        {
+          messages: [{ role: 'user', content: 'hi', reasoning: 'dropped at the boundary' }],
+          model: 'm',
+        },
+        new AbortController().signal,
+      );
+      const chunks: string[] = [];
+      for (;;) {
+        const step = await stream.next();
+        if (step.done) break;
+        const value = step.value;
+        // A tool-call chunk has no `text` field (decision 010), so it is
+        // rendered by kind — the same shape `collect` uses above.
+        chunks.push(
+          value.kind === 'tool-call' ? `tool-call:${value.name}` : `${value.kind}:${value.text}`,
+        );
+      }
+      expect(chunks).toEqual(['reasoning:thinking hard']);
+    });
+  });
 });
