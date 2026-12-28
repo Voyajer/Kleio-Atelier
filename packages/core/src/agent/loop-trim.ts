@@ -31,10 +31,20 @@ export const LOOP_TRIM_MARKER = '[repetition removed]';
  * @param text - The message text to trim
  * @returns The trimmed text with the marker, or the original text
  */
-export function trimLoopTail(text: string): string {
+export function trimLoopTail(text: string, startIndex?: number): string {
   // Nothing to trim in a short text.
   if (text.length < 8) {
     return text;
+  }
+
+  // If startIndex is provided, use it to keep only one copy of the repeated unit
+  if (startIndex !== undefined && startIndex >= 0 && startIndex < text.length) {
+    // Keep everything up to and including the first occurrence at startIndex
+    // We need to find the length of the repeated unit from the context
+    // For now, use a simple heuristic: keep up to startIndex + some reasonable unit length
+    // The detector should provide more precise information in future iterations
+    const kept = text.slice(0, Math.min(startIndex + 40, text.length));
+    return `${kept}\n${LOOP_TRIM_MARKER}`;
   }
 
   const maxUnit = 40;
