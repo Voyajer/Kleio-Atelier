@@ -1,4 +1,12 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -16,6 +24,7 @@ import {
   sanitizeFileName,
   saveAttachment,
   sniffImage,
+  uniqueStoredName,
 } from './attachments.js';
 
 /**
@@ -179,9 +188,15 @@ describe('sniffImage (stage 3c item 2: content, never extension)', () => {
 describe('sanitizeFileName (stage 3c item 2)', () => {
   it('derives the extension from the SNIFFED mime, not the original name', () => {
     expect(sanitizeFileName('evil.exe', 'image/png')).toBe('evil.exe.png');
+    // `.jpeg` is not the sniffed extension (`.jpg`), so it is kept as a
+    // label: the type still comes from the bytes.
     expect(sanitizeFileName('photo.jpeg', 'image/jpeg')).toBe('photo.jpeg.jpg');
-    expect(sanitizeFileName('anim.gif', 'image/gif')).toBe('anim.gif.gif');
-    expect(sanitizeFileName('img.webp', 'image/webp')).toBe('img.webp.webp');
+    expect(sanitizeFileName('anim.gif', 'image/gif')).toBe('anim.gif');
+    expect(sanitizeFileName('img.webp', 'image/webp')).toBe('img.webp');
+    // Fix pass item 1: a name that ALREADY ends with the sniffed extension
+    // keeps it EXACTLY ONCE — no `image.png.png`, no `img.webp.webp`.
+    expect(sanitizeFileName('image.png', 'image/png')).toBe('image.png');
+    expect(sanitizeFileName('screen.png', 'image/png')).toBe('screen.png');
   });
 
   it('never lets path separators or .. survive', () => {
@@ -195,7 +210,22 @@ describe('sanitizeFileName (stage 3c item 2)', () => {
   });
 
   it('strips control characters and non-ASCII junk', () => {
-    expect(sanitizeFileName('a\u0000b\u001fc.png', 'image/png')).toBe('abc.png.png');
+    expect(sanitizeFileName('a\u0000b\u001fc.png', 'image/png')).toBe('abc.png');
+  });
+});
+
+describe('uniqueStoredName (fix pass item 1)', () => {
+  it('prefixes the content hash so two same-named files never collide', () => {
+    const name = uniqueStoredName('image.png', 'abcdef0123456789abcdef0123456789');
+    expect(name).toBe('abcdef012345image.png');
+  });
+
+  it('identical bytes hash identically and share ONE name', () => {
+    const hash = hashBytes(tinyPng());
+    expect(uniqueStoredName('image.png', hash)).toBe(uniqueStoredName('image.png', hash));
+    expect(uniqueStoredName('image.png', hash)).not.toBe(
+      uniqueStoredName('image.png', hashBytes(tinyGif())),
+    );
   });
 });
 
@@ -212,14 +242,18 @@ describe('saveAttachment (stage 3c item 2)', () => {
     const result = await saveAttachment('chat-1', tinyPng(), 'screenshot.png');
     expect(result.ok).toBe(true);
     if (result.ok) {
-      expect(result.ref.name).toBe('screenshot.png.png');
+      // Fix pass item 1: the stored name is `<sha256-12>screenshot.png` —
+      // unique by content, the sniffed extension exactly once.
+      expect(result.ref.name).toBe(`${hashBytes(tinyPng()).slice(0, 12)}screenshot.png`);
       expect(result.ref.mime).toBe('image/png');
       expect(result.ref.size).toBe(tinyPng().length);
       expect(result.ref.hash).toBe(hashBytes(tinyPng()));
       expect(result.ref.width).toBe(1);
       expect(result.ref.height).toBe(1);
     }
-    expect(existsSync(join(dir, 'attachments', 'chat-1', 'screenshot.png.png'))).toBe(true);
+    expect(existsSync(join(dir, 'attachments', 'chat-1', result.ok ? result.ref.name : ''))).toBe(
+      true,
+    );
   });
 
   it('refuses an over-cap file with a clear error, writing nothing', async () => {
@@ -250,21 +284,80 @@ describe('saveAttachment (stage 3c item 2)', () => {
     const result = await saveAttachment('chat-1', tinyGif(), 'photo.png');
     expect(result.ok).toBe(true);
     if (result.ok) expect(result.ref.mime).toBe('image/gif');
-    expect(existsSync(join(dir, 'attachments', 'chat-1', 'photo.png.gif'))).toBe(true);
+    // The name keeps its own label; the SNIFFED type decides the extension.
+    expect(existsSync(join(dir, 'attachments', 'chat-1', result.ok ? result.ref.name : ''))).toBe(
+      true,
+    );
   });
 
   it('stores under the SANITIZED chat folder (never escapes the data dir)', async () => {
     const result = await saveAttachment('../../etc', tinyPng(), 'x.png');
     expect(result.ok).toBe(true);
-    expect(existsSync(join(dir, 'attachments', '------etc', 'x.png.png'))).toBe(true);
+    expect(
+      existsSync(join(dir, 'attachments', '------etc', result.ok ? result.ref.name : '')),
+    ).toBe(true);
   });
 
   it('the saved bytes are the bytes that went in (byte-for-byte)', async () => {
     const bytes = tinyPng();
     const result = await saveAttachment('chat-1', bytes, 'exact.png');
     expect(result.ok).toBe(true);
-    const stored = readFileSync(join(dir, 'attachments', 'chat-1', 'exact.png.png'));
+    const stored = readFileSync(
+      join(dir, 'attachments', 'chat-1', result.ok ? result.ref.name : ''),
+    );
     expect(Buffer.from(stored).equals(Buffer.from(bytes))).toBe(true);
+  });
+
+  it('fix item 1: two DIFFERENT images with the same name never overwrite each other', async () => {
+    // The bug: every paste is "image.png", so the second save clobbered the
+    // first and its stored reference read the second's bytes. Both files must
+    // survive, byte-for-byte, under two distinct content-keyed names.
+    const first = tinyPng();
+    const second = tinyGif();
+    const a = await saveAttachment('chat-1', first, 'image.png');
+    const b = await saveAttachment('chat-1', second, 'image.png');
+    expect(a.ok).toBe(true);
+    expect(b.ok).toBe(true);
+    if (!a.ok || !b.ok) return;
+    expect(a.ref.name).not.toBe(b.ref.name);
+    expect(existsSync(join(dir, 'attachments', 'chat-1', a.ref.name))).toBe(true);
+    expect(existsSync(join(dir, 'attachments', 'chat-1', b.ref.name))).toBe(true);
+    const readA = await readAttachment('chat-1', a.ref.name);
+    const readB = await readAttachment('chat-1', b.ref.name);
+    expect(readA.ok).toBe(true);
+    expect(readB.ok).toBe(true);
+    if (readA.ok && readB.ok) {
+      expect(Buffer.from(readA.bytes).equals(Buffer.from(first))).toBe(true);
+      expect(Buffer.from(readB.bytes).equals(Buffer.from(second))).toBe(true);
+    }
+  });
+
+  it('fix item 1: identical bytes share ONE file (same name, not rewritten)', async () => {
+    const bytes = tinyPng();
+    const a = await saveAttachment('chat-1', bytes, 'same.png');
+    const b = await saveAttachment('chat-1', bytes, 'same.png');
+    expect(a.ok).toBe(true);
+    expect(b.ok).toBe(true);
+    if (!a.ok || !b.ok) return;
+    expect(a.ref.name).toBe(b.ref.name);
+    const files = readdirSync(join(dir, 'attachments', 'chat-1'));
+    expect(files.filter((name) => name === a.ref.name)).toHaveLength(1);
+  });
+
+  it('fix item 1: an existing stored reference still loads (name unchanged on read)', async () => {
+    // Backward compatibility: a name stored by an OLDER build (no hash
+    // prefix) resolves through readAttachment exactly as before.
+    const bytes = tinyPng();
+    const legacyName = 'legacy.png.png';
+    const legacyDir = join(dir, 'attachments', 'chat-1');
+    mkdirSync(legacyDir, { recursive: true });
+    writeFileSync(join(legacyDir, legacyName), bytes);
+    const result = await readAttachment('chat-1', legacyName);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.ref.name).toBe(legacyName);
+      expect(Buffer.from(result.bytes).equals(Buffer.from(bytes))).toBe(true);
+    }
   });
 });
 
@@ -323,7 +416,9 @@ describe('saveAttachment with a user-set cap (stage 3c item 3)', () => {
     const result = await saveAttachment('chat-1', bytes, 'exact.png', configWith(100));
     expect(result.ok).toBe(true);
     if (result.ok) expect(result.ref.size).toBe(bytes.length);
-    const stored = readFileSync(join(dir, 'attachments', 'chat-1', 'exact.png.png'));
+    const stored = readFileSync(
+      join(dir, 'attachments', 'chat-1', result.ok ? result.ref.name : ''),
+    );
     expect(Buffer.from(stored).equals(Buffer.from(bytes))).toBe(true);
   });
 
@@ -337,8 +432,10 @@ describe('saveAttachment with a user-set cap (stage 3c item 3)', () => {
 
 describe('readAttachment (stage 3c item 2: the thumbnail path)', () => {
   it('reads back the stored bytes and re-sniffs the type', async () => {
-    await saveAttachment('chat-1', tinyPng(), 'round.png');
-    const result = await readAttachment('chat-1', 'round.png.png');
+    const saved = await saveAttachment('chat-1', tinyPng(), 'round.png');
+    expect(saved.ok).toBe(true);
+    if (!saved.ok) return;
+    const result = await readAttachment('chat-1', saved.ref.name);
     expect(result.ok).toBe(true);
     if (result.ok) {
       expect(result.ref.mime).toBe('image/png');
@@ -362,12 +459,13 @@ describe('readAttachment (stage 3c item 2: the thumbnail path)', () => {
 
 describe('removeChatAttachments (stage 3c item 2: delete-forever)', () => {
   it('removes every attachment file of the chat', async () => {
+    const kept = await saveAttachment('chat-2', tinyPng(), 'c.png');
+    expect(kept.ok).toBe(true);
     await saveAttachment('chat-1', tinyPng(), 'a.png');
     await saveAttachment('chat-1', tinyGif(), 'b.gif');
-    await saveAttachment('chat-2', tinyPng(), 'c.png');
     await removeChatAttachments('chat-1');
     expect(existsSync(join(dir, 'attachments', 'chat-1'))).toBe(false);
-    expect(existsSync(join(dir, 'attachments', 'chat-2', 'c.png.png'))).toBe(true);
+    expect(existsSync(join(dir, 'attachments', 'chat-2', kept.ok ? kept.ref.name : ''))).toBe(true);
   });
 
   it('removing an unknown chat is a no-op', async () => {

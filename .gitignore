@@ -1,5 +1,10 @@
 node_modules/
 dist/
+# A duplicate copy of this repo that a previous session dropped in the
+# workspace; it is not part of the project and its nested biome.json root
+# breaks `biome check .` (pnpm check). Kept OUT of git and out of the
+# linter's view — never delete it without asking.
+/kleio-app/
 out/
 build/
 release/

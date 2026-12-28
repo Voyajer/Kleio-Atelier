@@ -239,7 +239,9 @@ export function sniffImage(bytes: Uint8Array): SniffedImage | undefined {
  * Sanitize a file name (stage 3c item 2: "sanitize file names"). The stored
  * name is always `<sanitized-stem><ext>`:
  *  - control characters, path separators and `..` never survive;
- *  - the extension comes from the SNIFFED type, never the original name;
+ *  - the extension comes from the SNIFFED type, never the original name, and
+ *    an extension the original name already carries is NOT repeated (no more
+ *    `image.png.png` — a pasted screenshot's name and the sniffed type agree);
  *  - an empty or junk stem falls back to `image`.
  * The result is safe to join under the chat's attachments folder.
  */
@@ -252,7 +254,7 @@ export function sanitizeFileName(raw: string | undefined, mime: AttachmentMime):
         : mime === 'image/webp'
           ? '.webp'
           : '.gif';
-  const stem = (raw ?? '')
+  const cleaned = (raw ?? '')
     .replace(/[/\\]/g, '-')
     .replace(/\.\./g, '-')
     // biome-ignore lint/suspicious/noControlCharactersInRegex: this pattern IS the C0 control range.
@@ -260,7 +262,24 @@ export function sanitizeFileName(raw: string | undefined, mime: AttachmentMime):
     .replace(/[^a-zA-Z0-9._-]/g, '-')
     .replace(/^[.-]+/, '')
     .slice(0, 64);
+  // A name that already ends with the sniffed extension keeps it ONCE
+  // (`screenshot.png` + PNG stays `screenshot.png`, not `screenshot.png.png`).
+  // A name ending with a DIFFERENT extension keeps its own stem untouched —
+  // the type is still sniffed from the bytes, the name is only a label.
+  const stem = cleaned.toLowerCase().endsWith(ext) ? cleaned.slice(0, -ext.length) : cleaned;
   return `${stem.length > 0 ? stem : 'image'}${ext}`;
+}
+
+/**
+ * Make the stored name unique BY CONTENT (fix pass item 1): two pasted
+ * screenshots are both "image.png", so a content-keyed name is required —
+ * `<sha256-12><sanitized-name>`. Identical bytes hash identically and share
+ * ONE file (the same name); different bytes can never collide, because the
+ * name carries the sha256 of the bytes. 12 hex characters (48 bits) is far
+ * past any realistic per-chat attachment count.
+ */
+export function uniqueStoredName(name: string, hash: string): string {
+  return `${hash.slice(0, 12)}${name}`;
 }
 
 /** Sanitize a chat id for use as a folder name (never escapes the data dir). */
@@ -314,22 +333,38 @@ export async function saveAttachment(
     };
   }
 
-  // 3. The stored name and reference.
-  const name = sanitizeFileName(fileName, sniffed.mime);
+  // 3. The stored name and reference. The name is UNIQUE BY CONTENT: every
+  //    paste is "image.png", so the stored name carries the sha256 of the
+  //    bytes — two different images can never overwrite each other, and
+  //    identical bytes share ONE file (same name, same bytes, written once).
+  const hash = hashBytes(bytes);
+  const name = uniqueStoredName(sanitizeFileName(fileName, sniffed.mime), hash);
   const ref: SaveAttachmentRef = {
     name,
     mime: sniffed.mime,
     size: bytes.length,
-    hash: hashBytes(bytes),
+    hash,
     ...(sniffed.width !== undefined ? { width: sniffed.width } : {}),
     ...(sniffed.height !== undefined ? { height: sniffed.height } : {}),
   };
 
-  // 4. Write under `<data>/attachments/<chat id>/`.
+  // 4. Write under `<data>/attachments/<chat id>/`. Identical bytes already
+  //    stored under the same name are not rewritten (the name IS the content
+  //    identity), so re-saving the same image is a no-op read.
   try {
     const dir = join(attachmentDataDir(), 'attachments', sanitizeChatFolder(chatId));
     await mkdir(dir, { recursive: true });
-    await writeFile(join(dir, name), bytes);
+    const path = join(dir, name);
+    let alreadyStored = false;
+    try {
+      const existing = new Uint8Array(await readFile(path));
+      alreadyStored = existing.length === bytes.length && existing.every((b, i) => b === bytes[i]);
+    } catch {
+      alreadyStored = false;
+    }
+    if (!alreadyStored) {
+      await writeFile(path, bytes);
+    }
     return { ok: true, ref };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);

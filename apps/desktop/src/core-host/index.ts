@@ -16,6 +16,7 @@ import type { CommandResult, ConnectionConfig, CoreEvent } from '@kleio/protocol
 
 import { createNodeFsHost } from './node-fs-host.js';
 import { createNodePtyHost } from './node-pty-host.js';
+import { storedNameFor } from './attachment-name.js';
 import {
   backupDatabase,
   checkpointForBackup,
@@ -280,7 +281,18 @@ const service = createAgentService({
       'attachments',
       chatId.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 128),
     );
-    const safeName = fileName.replace(/[^a-zA-Z0-9._-]/g, '-');
+    // Fix pass item 1: the stored name is UNIQUE BY CONTENT — two different
+    // images can both be called "image.png" without overwriting each other,
+    // and identical bytes share ONE file. The name carries the sha256 of the
+    // bytes (12 hex chars), and a name that already ends with the sniffed
+    // type's extension keeps it exactly once (no `image.png.png`). The same
+    // rule the main process applies in `attachments.ts` — both writers must
+    // agree, or a stored reference would not resolve.
+    const safeName = storedNameFor(bytes, fileName);
+    if (safeName === undefined) {
+      console.error('[core] attachment write refused: not an accepted image');
+      return undefined;
+    }
     const path = join(folder, safeName);
     try {
       mkdirSync(folder, { recursive: true });
