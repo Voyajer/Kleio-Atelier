@@ -21,47 +21,44 @@ the turn loop (`run-turn.ts`) and the service config
 
 ### 1. Detector thresholds (with reasons)
 
-**Short repeats** (`short-repeat.ts`):
+**UPDATE (loop-detection fixes):** The short-repeat and block-repeat
+detectors are REPLACED by ONE suffix check (`suffix-repeat.ts`), used for
+both the text and the reasoning stream. The old detectors and their
+settings are deleted.
 
-- Unit length: 1–40 characters. Below 1 is noise (a single character is not
-  a loop); above 40 the block detector's job.
-- Base repeat count: 20 for tiny units, scaled down by unit length
-  (`max(floor(20 * 5 / unitLength), 3)`). A 1-character unit needs ~100
-  repeats to be honest; a 40-character unit needs 3. The floor of 3 keeps
-  the detector honest for long units without tripping on legitimate
-  repetition (a poem refrain, a list with similar items).
-- Window coverage: 70% of the recent window (last 1000 characters). A loop
-  must dominate the recent text, not just appear once in it. This keeps
-  "ha ha ha" in a short string below threshold and lets a model that
-  repeats a phrase once mid-reply continue normally.
-- Checked on every delta chunk (cheap: one slice-and-compare per unit
-  length).
+**Suffix repeat** (`suffix-repeat.ts`), over the last 16000 characters:
 
-**Block repeats** (`block-repeat.ts`):
+- For each period p from 1 to 4000: count backwards from the end while
+  text[i] === text[i - p]. The match count plus p is the REPEATED LENGTH
+  (the trailing run that is one unit of p, repeated).
+- It is a loop when the repeated length is >= 4 * p AND >= 200 characters;
+  > = 500 when the repeated unit has no letters or digits (a separator run
+  like "-----").
+- The verdict returns the START position of the repeat so the trim keeps
+  exactly one copy of the unit.
+- The integration runs it every 200 new characters per stream (the
+  `SUFFIX_CHECK_INTERVAL` gate), not per chunk.
 
-- Same block 3+ times in a window (500 characters), or a cycle of 2–5
-  blocks repeating. Three is the minimum that is not a coincidence; two
-  could be a deliberate echo. Cycles of 2–5 catch A-B-A-B and longer
-  alternations without false-positiving on a normal Q&A exchange.
-- Blocks normalized: trim, lowercase, collapse whitespace, then hashed.
-  Tiny formatting differences do not hide a loop.
-- Fenced code and tables use a higher threshold (5 occurrences) because
-  code and tables legitimately repeat lines and rows.
-- Checked every 300 characters, not per token (the `BLOCK_CHECK_INTERVAL`
-  gate in the integration), because hashing and block splitting are more
-  expensive than the short-repeat check.
+One check replaces both old detectors because it catches every case they
+covered with one rule: a repeated unit of any length (1–4000 characters),
+back-to-back at the end of the text, often enough to be a loop. A 190-character
+paragraph repeated 6 times, a 75-character sentence repeated 10 times and a
+3-line block after an introduction are all the same phenomenon — one unit
+repeated — and the suffix rule flags all three.
 
 **Tool-call repeats** (`tool-repeat.ts`):
 
-- Same tool with same normalized arguments 3 times in a row, or an A-B-A-B
-  cycle (cycle length 2–5). Three in a row is the same rule as the brake
-  (decision 027); the cycle catches alternation across steps.
+- A new call is a loop only when the two calls immediately before it have
+  the SAME name and DEEP-EQUAL arguments AND IDENTICAL results. A cycle is
+  a loop only when it sits at the END of the history, the new call
+  continues it, and every repeated position had identical results.
+- Different results anywhere in the run mean progress, not a loop: a
+  terminal read returning 10%, 50%, then a third read is never a loop.
 - Arguments normalized: JSON with sorted keys, whitespace collapsed. Key
   order and formatting differences do not hide a loop.
-- Results participate: identical results strengthen the verdict (the
-  detector records a result hash). A call that was skipped with the
-  "not run" text still carries a result, so a repeat of a skipped call is
-  still caught.
+- The detector judges the END of the history only. The pre-phase candidate
+  check in `run-turn.ts` pairs the new (unrun) calls with no result, so
+  the earlier positions' real results decide the verdict.
 - Malformed-arguments calls are EXCLUDED from the detector history
   (`run-turn.ts` filters `call.malformedArguments !== true` at both push
   sites and in the candidate history). A malformed call has no arguments
@@ -71,12 +68,9 @@ the turn loop (`run-turn.ts`) and the service config
 
 **Reasoning stream**:
 
-- Looser thresholds: the short-repeat detector runs on reasoning, but a
-  verdict only fires when the evidence unit is ≥ 12 characters
-  (`REASONING_MIN_UNIT`). Reasoning legitimately re-reads and re-states
-  short phrases ("wait, let me reconsider", "the user said", etc.), so the
-  tiny-unit detector would false-positive on it.
-- Hard cap: `maxReasoningLength` (default 10 000 characters). A reasoning
+- The suffix check runs on reasoning with the SAME rule as text (one
+  detector, both streams).
+- Hard cap: `maxReasoningLength` (default 100 000 characters). A reasoning
   stream over the cap aborts the step with the same stop-with-notice path
   as a text loop. The cap is a length bound, not a repeat check.
 
@@ -180,10 +174,10 @@ tail before building the wire messages.
 - A looping reply is stopped, the partial is visible, and the next request
   does not carry the loop. The user sees the notice and can send a new
   message.
-- The detectors are pure and cheap (short-repeat on every chunk, block
-  every 300 characters, tool-repeat before each tool phase). Legitimate
-  repetition (poem refrains, lists, code with repeated lines) does not
-  trip them.
+- The detectors are pure and cheap (the suffix check every 200 characters
+  per stream, tool-repeat before each tool phase). Legitimate repetition
+  (poem refrains, lists, code with repeated lines, a read that grows) does
+  not trip them.
 - The settings ride the live config and survive a restart. A saved change
   takes effect on the next turn without a restart.
 - **Three fields are persisted but not enforced** (`maxOutputTokens`,
@@ -194,14 +188,16 @@ tail before building the wire messages.
 
 ## Tests
 
-- `packages/core/src/agent/loop-detect/short-repeat.test.ts` — table-driven
-  detector tests: true loops (1-char unit ×100, 15-char unit ×40), legitimate
-  repetition below threshold (poem refrain, "ha ha ha" in a short string).
-- `packages/core/src/agent/loop-detect/block-repeat.test.ts` — same block
-  3+ times, cycle of 2–5 blocks, fenced code and tables use higher limits.
+- `packages/core/src/agent/loop-detect/suffix-repeat.test.ts` — the suffix
+  check: a 190-character paragraph ×6, a 75-character sentence ×10, a
+  3-line block after an introduction, a long separator run (500 floor);
+  and the must-NOT-stop cases (a 120-character separator alone, similar
+  sections that differ, short repeats below the floors).
 - `packages/core/src/agent/loop-detect/tool-repeat.test.ts` — same tool 3×
-  in a row, A-B-A-B cycle, normalized arguments (sorted keys, collapsed
-  whitespace), identical results strengthen the verdict.
+  in a row with identical results, A-B-A-B cycle with identical results,
+  normalized arguments (sorted keys, collapsed whitespace, deep nesting),
+  and the must-NOT-stop cases (a read with growing results, 14 similar
+  functions, a cycle with differing results).
 - `packages/core/src/agent/loop-detection.test.ts` — streaming integration:
   text loop aborts with the notice and marker, reasoning cap ends the turn,
   legitimate repetition does not trip, detection OFF lets the loop through,
