@@ -47,10 +47,32 @@ export const DEFAULT_TOOL_REPEAT_CONFIG: ToolRepeatConfig = {
 };
 
 /**
- * Normalize tool arguments: sort keys, collapse whitespace in string values.
+ * Deep normalize tool arguments: recursively sort keys, collapse whitespace in string values.
+ * This ensures nested keys are compared deeply (nested keys count).
  */
 function normalizeArguments(args: Record<string, unknown>): string {
-  const normalized = JSON.stringify(args, Object.keys(args).sort());
+  function deepNormalize(obj: unknown): unknown {
+    if (obj === null || obj === undefined) {
+      return obj;
+    }
+    if (Array.isArray(obj)) {
+      return obj.map(deepNormalize);
+    }
+    if (typeof obj === 'object') {
+      const sorted: Record<string, unknown> = {};
+      const keys = Object.keys(obj as Record<string, unknown>).sort();
+      for (const key of keys) {
+        sorted[key] = deepNormalize((obj as Record<string, unknown>)[key]);
+      }
+      return sorted;
+    }
+    if (typeof obj === 'string') {
+      return obj.replace(/\s+/g, ' ').trim();
+    }
+    return obj;
+  }
+
+  const normalized = JSON.stringify(deepNormalize(args));
   return normalized.replace(/\s+/g, ' ').trim();
 }
 
@@ -143,6 +165,7 @@ function detectConsecutiveRepeats(
 
 /**
  * Detect A-B-A-B cycle patterns.
+ * Cycles must extend to the END of the history.
  */
 function detectCyclePattern(
   calls: ToolCallEntry[],
@@ -203,15 +226,19 @@ function detectCyclePattern(
     }
 
     if (cycleCount >= 2) {
-      // Found a repeating cycle
-      const evidence = firstCycle.map((c) => `${c.name}(${c.normalizedArgs})`).join(' → ');
-      return {
-        ok: false,
-        kind: 'tool-repeat',
-        evidence,
-        callCount: cycleCount * cycleLength,
-        pattern: 'cycle',
-      };
+      // Check if the cycle extends to the end of the history
+      const lastCycleEnd = currentIndex;
+      if (lastCycleEnd === calls.length) {
+        // Found a repeating cycle that extends to the end
+        const evidence = firstCycle.map((c) => `${c.name}(${c.normalizedArgs})`).join(' → ');
+        return {
+          ok: false,
+          kind: 'tool-repeat',
+          evidence,
+          callCount: cycleCount * cycleLength,
+          pattern: 'cycle',
+        };
+      }
     }
   }
 
