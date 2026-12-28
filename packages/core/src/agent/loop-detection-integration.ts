@@ -54,7 +54,7 @@ export interface LoopDetectionConfig {
  */
 export const DEFAULT_LOOP_DETECTION_CONFIG: LoopDetectionConfig = {
   enabled: true,
-  maxReasoningLength: 10_000,
+  maxReasoningLength: 100_000, // 100000 characters, 0 means no cap
   looserReasoningThresholds: true,
 };
 
@@ -122,7 +122,8 @@ export function checkStreamingLoops(
   }
 
   // 3. The reasoning cap — a hard length bound, not a repeat check.
-  if (state.reasoning.length > config.maxReasoningLength) {
+  // 0 means no cap.
+  if (config.maxReasoningLength > 0 && state.reasoning.length > config.maxReasoningLength) {
     return {
       ok: false,
       kind: 'reasoning-cap',

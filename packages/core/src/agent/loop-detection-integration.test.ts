@@ -53,7 +53,7 @@ describe('loop-detection-integration', () => {
 
     it('detects the reasoning cap', () => {
       const state = createStreamingLoopState();
-      state.reasoning = 'a'.repeat(10_001);
+      state.reasoning = 'a'.repeat(100_001);
       const result = checkStreamingLoops(state, DEFAULT_LOOP_DETECTION_CONFIG);
       expect(result.ok).toBe(false);
       if (!result.ok) {
