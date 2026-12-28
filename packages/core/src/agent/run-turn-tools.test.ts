@@ -176,7 +176,7 @@ describe('tool calls are part of the conversation (stage 2b fix 1)', () => {
     registry: ReturnType<typeof createToolRegistry>;
     history?: History;
     signal?: AbortSignal;
-  }): Promise<'done' | 'stopped' | 'error' | 'step-limit' | 'invalid-arguments-brake'> {
+  }): Promise<'done' | 'stopped' | 'error' | 'step-limit' | 'invalid-arguments-brake' | 'tool-loop'> {
     return runTurn({
       client: options.client,
       history: options.history ?? createInMemoryHistory([{ role: 'user', content: 'go' }]),
@@ -1804,7 +1804,7 @@ describe('tool-call events (stage 2b item 5)', () => {
    */
   async function turnWithApproval(decision: 'approve' | 'deny'): Promise<{
     events: CoreEvent[];
-    result: 'done' | 'stopped' | 'error' | 'step-limit' | 'invalid-arguments-brake';
+    result: 'done' | 'stopped' | 'error' | 'step-limit' | 'invalid-arguments-brake' | 'tool-loop';
   }> {
     const { events, sink } = collector();
     const approvals = createApprovals({

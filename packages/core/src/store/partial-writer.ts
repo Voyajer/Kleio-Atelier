@@ -63,7 +63,7 @@ export interface PartialWriter {
    * promote. Safe to call when nothing was written.
    */
   finalise(
-    result: 'done' | 'stopped' | 'error' | 'step-limit' | 'invalid-arguments-brake',
+    result: 'done' | 'stopped' | 'error' | 'step-limit' | 'invalid-arguments-brake' | 'tool-loop',
     turnId: string | undefined,
     step: number,
   ): void;

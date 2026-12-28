@@ -21,6 +21,7 @@ import { toolCallSummary } from '../tools/tool-summary.js';
 import {
   createStreamingLoopState,
   checkStreamingLoops,
+  checkToolCallLoops,
   updateStreamingText,
   updateStreamingReasoning,
   type LoopDetectionConfig,
@@ -28,7 +29,7 @@ import {
 } from './loop-detection-integration.js';
 
 /** How a turn ended. Mirrors `turn-finished` in the protocol. */
-export type TurnResult = 'done' | 'stopped' | 'error' | 'step-limit' | 'invalid-arguments-brake';
+export type TurnResult = 'done' | 'stopped' | 'error' | 'step-limit' | 'invalid-arguments-brake' | 'tool-loop';
 
 /**
  * Stage 2e item 3: the repeated-invalid-arguments brake. A model that keeps
@@ -811,6 +812,36 @@ async function runToolPhase(
     step,
     status,
   });
+  
+  // Stage 3D item 3: Check for tool call loops before running any tools
+  // We need to check the tool calls from this step and previous steps
+  // For now, we'll check the current step's tool calls
+  const toolLoopConfig = {
+    enabled: true, // TODO: Make this configurable via settings
+    maxReasoningLength: 10000,
+    maxOutputTokens: 4096,
+    looserReasoningThresholds: true,
+  };
+  
+  const toolLoopResult = checkToolCallLoops(output.toolCalls, toolLoopConfig);
+  if (!toolLoopResult.ok) {
+    // Tool loop detected - don't run any tools, return "not run" results for all
+    const assistantMessage = buildAssistantToolCallsMessage(output, step);
+    messages.push(assistantMessage);
+    
+    // Add "not run" results for all tool calls
+    for (let i = 0; i < output.toolCalls.length; i++) {
+      const call = output.toolCalls[i];
+      if (call === undefined) continue;
+      messages.push(buildSkippedToolMessage(i, call, step, 'Not run: Kleio stopped a repeating tool call'));
+    }
+    
+    // Record the phase messages
+    recordPhaseMessages(history, messages, phaseMeta('complete'));
+    
+    return { messages, result: 'tool-loop', ran: false };
+  }
+  
   // The call index the loop is on: either the call that is about to run, or
   // — after a stop — the first call that was NEVER reached. The stop path
   // uses it to append a "not run" result for every skipped call, so no id in
