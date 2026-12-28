@@ -343,9 +343,10 @@ describe('chat wrapping and scrolling (item 5)', () => {
   /**
    * Fix pass item 5e: the chat LIST must never show a horizontal scrollbar.
    * The rows clip their own titles (ellipsis + `min-width: 0`), so nothing
-   * overflows in the first place; the list itself states `overflow-x: hidden`
-   * as the belt-and-braces half — the same pattern `.messages` uses for the
-   * conversation (the item-4 backstop above).
+   * overflows in the first place; the rows themselves fit the list (`width:
+   * calc(100% - 8px)` absorbs their 4px inset instead of adding to it), and
+   * the list states `overflow-x: hidden` as the belt-and-braces half — the
+   * same pattern `.messages` uses for the conversation (the item-4 backstop).
    */
   it('keeps the chat list free of a horizontal scrollbar', () => {
     expect(has('.chats-list', 'overflow-y: auto')).toBe(true);
@@ -354,5 +355,10 @@ describe('chat wrapping and scrolling (item 5)', () => {
     expect(has('button.chat-title', 'overflow: hidden')).toBe(true);
     expect(has('button.chat-title', 'text-overflow: ellipsis')).toBe(true);
     expect(has('button.chat-title', 'white-space: nowrap')).toBe(true);
+    // The rows fit the list: their 4px inset is subtracted from the width,
+    // not added on top of it (a `width: 100%` row with `margin: 0 4px` sits
+    // 4px past the list's right edge and forces a horizontal scrollWidth).
+    expect(has('button.chat-row', 'width: calc(100% - 8px)')).toBe(true);
+    expect(has('.chat-row.chat-row-draft', 'width: calc(100% - 8px)')).toBe(true);
   });
 });

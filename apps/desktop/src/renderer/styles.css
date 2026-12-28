@@ -359,13 +359,15 @@ button:disabled {
   gap: 6px;
   padding: 6px 8px;
   border-radius: 6px;
+  /* Fix pass item 5e: same as `button.chat-row` — the 4px inset must not add
+     to the width, so the row fits the list instead of overflowing it. */
   margin: 0 4px;
   border: 1px dashed var(--accent);
   background: color-mix(in srgb, var(--accent) 12%, transparent);
   color: var(--text);
   font: inherit;
   text-align: left;
-  width: 100%;
+  width: calc(100% - 8px);
 }
 
 .chat-draft-title {
@@ -390,13 +392,20 @@ button.chat-row {
   padding: 6px 8px;
   cursor: pointer;
   border-radius: 6px;
+  /* Fix pass item 5e: the row keeps its 4px horizontal inset, but the inset
+     must not ADD to its width. `width: 100%` resolves to the LIST's full
+     width, and the 4px left margin then pushes the row 4px past the list's
+     right edge — a horizontal scrollWidth the list has to clip. Subtracting
+     the two 4px margins makes the row fit the list exactly (the 4px inset on
+     each side), so nothing overflows; the list's `overflow-x: hidden` stays
+     as the belt-and-braces half. */
   margin: 0 4px;
   border: none;
   background: transparent;
   color: var(--text);
   font: inherit;
   text-align: left;
-  width: 100%;
+  width: calc(100% - 8px);
 }
 
 button.chat-row:hover {
