@@ -104,6 +104,73 @@ describe('normaliseRequestMessages (decision 044, Part A item A3)', () => {
     expect(input).toEqual(snapshot);
   });
 
+  it('fix item 3: merging two USER messages keeps BOTH attachments in order', () => {
+    // The bug: the merge spread `...previous` and overwrote nothing about
+    // attachments — the second message's images were silently dropped, so a
+    // deletion that left two user messages in a row lost the second's files.
+    const withA: ChatMessage = {
+      role: 'user',
+      content: 'first',
+      attachments: [{ name: 'a.png', mime: 'image/png', size: 8, hash: 'h1' }],
+    };
+    const withB: ChatMessage = {
+      role: 'user',
+      content: 'second',
+      attachments: [{ name: 'b.png', mime: 'image/png', size: 8, hash: 'h2' }],
+    };
+    const input = [system('sys'), withA, withB, assistant('c')];
+    const result = normaliseRequestMessages(input);
+    expect(result).toHaveLength(3);
+    const merged = result[1];
+    expect(merged?.role).toBe('user');
+    expect(merged?.content).toBe('first\nsecond');
+    expect(merged?.attachments).toEqual([
+      { name: 'a.png', mime: 'image/png', size: 8, hash: 'h1' },
+      { name: 'b.png', mime: 'image/png', size: 8, hash: 'h2' },
+    ]);
+  });
+
+  it('fix item 3: a merge where only the SECOND message has attachments keeps them', () => {
+    const input: ChatMessage[] = [
+      system('sys'),
+      { role: 'user', content: 'first' },
+      {
+        role: 'user',
+        content: 'second',
+        attachments: [{ name: 'b.png', mime: 'image/png', size: 8, hash: 'h2' }],
+      },
+      assistant('c'),
+    ];
+    const result = normaliseRequestMessages(input);
+    expect(result[1]?.attachments).toEqual([
+      { name: 'b.png', mime: 'image/png', size: 8, hash: 'h2' },
+    ]);
+  });
+
+  it('fix item 3: merging two ASSISTANT messages keeps both attachments in order', () => {
+    const input: ChatMessage[] = [
+      system('sys'),
+      user('a'),
+      {
+        role: 'assistant',
+        content: 'b',
+        attachments: [{ name: 'x.png', mime: 'image/png', size: 8, hash: 'hx' }],
+      },
+      {
+        role: 'assistant',
+        content: 'c',
+        attachments: [{ name: 'y.png', mime: 'image/png', size: 8, hash: 'hy' }],
+      },
+    ];
+    const result = normaliseRequestMessages(input);
+    expect(result).toHaveLength(3);
+    expect(result[2]?.content).toBe('b\nc');
+    expect(result[2]?.attachments).toEqual([
+      { name: 'x.png', mime: 'image/png', size: 8, hash: 'hx' },
+      { name: 'y.png', mime: 'image/png', size: 8, hash: 'hy' },
+    ]);
+  });
+
   it('handles the full deletion-artefact soup in one pass', () => {
     // A chat after deleting several messages: leading assistant, orphan tool
     // result, two users in a row, two assistants in a row.

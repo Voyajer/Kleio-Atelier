@@ -98,6 +98,12 @@ function dropLeadingAssistant(messages: readonly ChatMessage[]): ChatMessage[] {
  * assistant+assistant merge (two user messages in a row, two assistant
  * messages in a row are the deletion artefacts). `tool` results never merge
  * (each answers one call); system messages never merge.
+ *
+ * Fix pass item 3: the merge keeps the ATTACHMENTS OF BOTH messages, in
+ * order — a deletion that left two user messages in a row must not silently
+ * drop the second message's images. `toolImages` and `tool_call_id`/`name`
+ * ride from the first message like the other identity fields (a tool result
+ * never merges, so those only matter on the first message of a run).
  */
 function mergeAdjacentSameRole(messages: readonly ChatMessage[]): ChatMessage[] {
   const merged: ChatMessage[] = [];
@@ -110,11 +116,13 @@ function mergeAdjacentSameRole(messages: readonly ChatMessage[]): ChatMessage[] 
       !hasToolCalls(previous) &&
       !hasToolCalls(message);
     if (mergeable && previous !== undefined) {
+      const attachments = [...(previous.attachments ?? []), ...(message.attachments ?? [])];
       merged[merged.length - 1] = {
         ...previous,
         content:
           previous.content.length > 0 ? `${previous.content}\n${message.content}` : message.content,
         ...(message.reasoning !== undefined ? { reasoning: message.reasoning } : {}),
+        ...(attachments.length > 0 ? { attachments } : {}),
       };
       continue;
     }
