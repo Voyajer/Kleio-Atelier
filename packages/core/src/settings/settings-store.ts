@@ -87,56 +87,34 @@ export function toConnectionConfig(raw: unknown): SettingsLoadResult {
   }
 
   const persisted = result.data;
-  return {
-    settings: {
-      provider: { ...persisted.provider },
-      model: persisted.model,
-      ...(persisted.temperature !== undefined ? { temperature: persisted.temperature } : {}),
-      ...(persisted.contextSizeOverride !== undefined
-        ? { contextSizeOverride: persisted.contextSizeOverride }
-        : {}),
-      ...(persisted.idleTimeoutSeconds !== undefined
-        ? { idleTimeoutSeconds: persisted.idleTimeoutSeconds }
-        : {}),
-      // Stage 2a gap 4: the approval deadline is a user preference, so it is
-      // carried through like every other one. Omitted means the core's own
-      // one-hour default (stage 2g item 10); the field never turns expiry into
-      // approval.
-      ...(persisted.approvalTimeoutSeconds !== undefined
-        ? { approvalTimeoutSeconds: persisted.approvalTimeoutSeconds }
-        : {}),
-      // Fix pass item 2: the global system prompt. Carried through the round
-      // trip so a saved prompt survives startup. The undefined-vs-'' distinction
-      // is what the core reads: never-saved (undefined) sends the DEFAULT,
-      // saved-empty ('') sends no layer, saved non-empty is sent verbatim.
-      ...(persisted.systemPrompt !== undefined ? { systemPrompt: persisted.systemPrompt } : {}),
-      // Stage 2g item 2: the terminal theme. Carried through so a saved theme
-      // (possibly imported from Konsole) survives startup.
-      ...(persisted.terminalTheme !== undefined ? { terminalTheme: persisted.terminalTheme } : {}),
-      // Stage 3a item 6: the utility model. Carried through so a saved utility
-      // model survives startup. Omitted means background calls use the chat's
-      // own model (with the UI's notice).
-      ...(persisted.utilityModel !== undefined
-        ? { utilityModel: { ...persisted.utilityModel } }
-        : {}),
-      // Stage 3c item 6: the vision model. Carried through so a saved vision
-      // model survives startup. Omitted means no vision model is configured;
-      // the no-vision prompt then offers only remove / send-without.
-      ...(persisted.visionModel !== undefined ? { visionModel: { ...persisted.visionModel } } : {}),
-      // Stage 3c item 3: the user-set attachment cap. Carried through so a
-      // saved cap survives startup. Absent means full resolution, no
-      // downscaling — the default state, never written as a zero.
-      ...(persisted.attachmentMaxMb !== undefined
-        ? { attachmentMaxMb: persisted.attachmentMaxMb }
-        : {}),
-      // Fix pass item 3: the per-model profiles. Carried through so a saved
-      // "preserve reasoning" choice survives startup. Absent means no model
-      // has said anything — the toggle's default (ON) then applies.
-      ...(persisted.modelProfiles !== undefined
-        ? { modelProfiles: { ...persisted.modelProfiles } }
-        : {}),
-    },
+  return { settings: persistedSettingsCopy(persisted) };
+}
+
+/**
+ * Stage 3D item 5 (and the standing rule of item 1): the persisted payload is
+ * carried through field by field so a saved choice survives startup, and the
+ * copy is derived from `persistedConfigSchema`'s own key list rather than a
+ * hand-written one — a field added to that schema is carried automatically and
+ * can never be forgotten here. Every field is `undefined`-checked, so an
+ * absent setting stays absent (the core's default applies) instead of being
+ * written as an explicit undefined. Nested objects are copied so a caller
+ * mutating the payload it handed in cannot mutate the copy.
+ */
+function persistedSettingsCopy(persisted: PersistedConnectionConfig): PersistedConnectionConfig {
+  const copy: Record<string, unknown> = {
+    provider: { ...persisted.provider },
+    model: persisted.model,
   };
+  for (const key of Object.keys(persistedConfigSchema.shape)) {
+    if (key === 'provider' || key === 'model') continue;
+    const value = (persisted as Record<string, unknown>)[key];
+    if (value === undefined) continue;
+    copy[key] =
+      value !== null && typeof value === 'object' && !Array.isArray(value)
+        ? structuredClone(value)
+        : value;
+  }
+  return copy as unknown as PersistedConnectionConfig;
 }
 
 /**
@@ -251,6 +229,27 @@ export function toPersistedConfig(config: ConnectionConfig): PersistedConnection
   // default then applies), never written as `{}`.
   if (config.modelProfiles !== undefined && Object.keys(config.modelProfiles).length > 0) {
     persisted.modelProfiles = { ...config.modelProfiles };
+  }
+  // Stage 3D item 5: the loop detection settings. Written only when the user
+  // set them; absent stays absent so the core's defaults apply and a settings
+  // file never carries values Kleio wrote itself.
+  if (config.loopDetectionEnabled !== undefined) {
+    persisted.loopDetectionEnabled = config.loopDetectionEnabled;
+  }
+  if (config.maxReasoningLength !== undefined) {
+    persisted.maxReasoningLength = config.maxReasoningLength;
+  }
+  if (config.maxOutputTokens !== undefined) {
+    persisted.maxOutputTokens = config.maxOutputTokens;
+  }
+  if (config.looserReasoningThresholds !== undefined) {
+    persisted.looserReasoningThresholds = config.looserReasoningThresholds;
+  }
+  if (config.samplerSettings !== undefined) {
+    persisted.samplerSettings = { ...config.samplerSettings };
+  }
+  if (config.retryAfterTextLoop !== undefined) {
+    persisted.retryAfterTextLoop = config.retryAfterTextLoop;
   }
   return persisted;
 }

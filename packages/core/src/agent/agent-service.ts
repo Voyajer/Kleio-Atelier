@@ -116,6 +116,10 @@ import { createFileTools } from '../tools/file-tools.js';
 import type { FsHost } from '../tools/fs-host.js';
 import { createTerminalTool } from '../tools/terminal-tool.js';
 import { createChatEventSinkRegistry, type EventSeqSink } from './event-seq.js';
+import {
+  DEFAULT_LOOP_DETECTION_CONFIG,
+  type LoopDetectionConfig,
+} from './loop-detection-integration.js';
 import { runTurn } from './run-turn.js';
 import {
   createToolRegistry,
@@ -866,6 +870,25 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
   };
 
   /**
+   * Stage 3D item 5: the loop detection config the LIVE connection config
+   * carries, with the core's defaults for every field the user has not set.
+   *
+   * Read from `config` at every call so a saved settings change takes effect
+   * on the NEXT turn without a restart; the persisted fields ride the settings
+   * file through `connectionConfigFromPersisted`, so they also survive a
+   * restart (the main process hands the loaded file over as `apply-settings`
+   * at startup). `undefined` means "the user has not said": the core's own
+   * default applies, and the settings file never carries a value Kleio wrote
+   * itself.
+   */
+  const loopDetectionConfigFor = (cfg: ConnectionConfig): LoopDetectionConfig => ({
+    enabled: cfg.loopDetectionEnabled ?? DEFAULT_LOOP_DETECTION_CONFIG.enabled,
+    maxReasoningLength: cfg.maxReasoningLength ?? DEFAULT_LOOP_DETECTION_CONFIG.maxReasoningLength,
+    looserReasoningThresholds:
+      cfg.looserReasoningThresholds ?? DEFAULT_LOOP_DETECTION_CONFIG.looserReasoningThresholds,
+  });
+
+  /**
    * The per-model profiles the capability resolution reads (stage 3c item 6).
    * The SAVED config wins: the desktop host hands the core a config whose
    * `modelProfiles` came from the settings file and never passes
@@ -1556,6 +1579,8 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       // queue stays empty and the hook returns none — the loop's step-boundary
       // behaviour is wired and proven at the loop level.
       takeGuidance: chat.guidance.takeGuidance,
+      // Stage 3D item 5: the loop detection settings from the LIVE config.
+      loopConfig: loopDetectionConfigFor(config),
       ...(partial !== undefined ? { partial } : {}),
       // Stage 3c item 4 (decision 045): the wire-format options for image
       // parts. The vision flag is the RESOLVED capability (manual profile
@@ -3148,6 +3173,8 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       signal: controller.signal,
       tools: toolsFor(command.chatId),
       takeGuidance: chat.guidance.takeGuidance,
+      // Stage 3D item 5: the loop detection settings from the LIVE config.
+      loopConfig: loopDetectionConfigFor(config),
       partial,
     });
     chat.controller = null;

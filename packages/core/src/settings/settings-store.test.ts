@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 
-import { serialiseSettings, toConnectionConfig, toPersistedConfig } from './settings-store.js';
+import {
+  connectionConfigFromPersisted,
+  serialiseSettings,
+  toConnectionConfig,
+  toPersistedConfig,
+} from './settings-store.js';
 import type { ConnectionConfig } from '@kleio/protocol';
 
 /**
@@ -831,6 +836,117 @@ describe('modelProfiles round trip (fix pass item 3)', () => {
     expect('settings' in reloadedPlain).toBe(true);
     if ('settings' in reloadedPlain) {
       expect(reloadedPlain.settings.modelProfiles).toBeUndefined();
+    }
+  });
+});
+
+/**
+ * Stage 3D item 5: the loop detection settings round-trip. The persisted
+ * fields ride the settings file, and `connectionConfigFromPersisted` carries
+ * EVERY schema field automatically — a field added to the protocol schema must
+ * never be forgotten here again.
+ */
+describe('loop detection settings round-trip (stage 3d item 5)', () => {
+  const LOOP_SETTINGS = {
+    loopDetectionEnabled: false,
+    maxReasoningLength: 20_000,
+    maxOutputTokens: 8192,
+    looserReasoningThresholds: false,
+    samplerSettings: { repeatPenalty: 1.1, dryMultiplier: 0.5 },
+    retryAfterTextLoop: true,
+  };
+
+  it('carries the saved loop detection fields into the live config', () => {
+    const result = toConnectionConfig({
+      provider: {
+        id: 'unsloth',
+        name: 'Unsloth Studio',
+        type: 'openai-compatible',
+        baseUrl: 'http://localhost:8888/v1',
+      },
+      model: 'qwen3',
+      ...LOOP_SETTINGS,
+    });
+    expect('settings' in result).toBe(true);
+    if ('settings' in result) {
+      expect(result.settings.loopDetectionEnabled).toBe(false);
+      expect(result.settings.maxReasoningLength).toBe(20_000);
+      expect(result.settings.maxOutputTokens).toBe(8192);
+      expect(result.settings.looserReasoningThresholds).toBe(false);
+      expect(result.settings.samplerSettings).toEqual({ repeatPenalty: 1.1, dryMultiplier: 0.5 });
+      expect(result.settings.retryAfterTextLoop).toBe(true);
+    }
+  });
+
+  it('connectionConfigFromPersisted carries them into the live config too', () => {
+    const config = connectionConfigFromPersisted({
+      provider: {
+        id: 'unsloth',
+        name: 'Unsloth Studio',
+        type: 'openai-compatible',
+        baseUrl: 'http://localhost:8888/v1',
+      },
+      model: 'qwen3',
+      ...LOOP_SETTINGS,
+    });
+    expect(config.loopDetectionEnabled).toBe(false);
+    expect(config.maxReasoningLength).toBe(20_000);
+    expect(config.maxOutputTokens).toBe(8192);
+    expect(config.looserReasoningThresholds).toBe(false);
+    expect(config.samplerSettings).toEqual({ repeatPenalty: 1.1, dryMultiplier: 0.5 });
+    expect(config.retryAfterTextLoop).toBe(true);
+  });
+
+  it('absent loop detection fields stay absent (the core defaults apply)', () => {
+    const config = connectionConfigFromPersisted({
+      provider: {
+        id: 'unsloth',
+        name: 'Unsloth Studio',
+        type: 'openai-compatible',
+        baseUrl: 'http://localhost:8888/v1',
+      },
+      model: 'qwen3',
+    });
+    expect(config.loopDetectionEnabled).toBeUndefined();
+    expect(config.maxReasoningLength).toBeUndefined();
+    expect(config.maxOutputTokens).toBeUndefined();
+    expect(config.looserReasoningThresholds).toBeUndefined();
+    expect(config.samplerSettings).toBeUndefined();
+    expect(config.retryAfterTextLoop).toBeUndefined();
+  });
+
+  it('round-trips through the persisted file: a saved choice survives startup', () => {
+    const live: ConnectionConfig = {
+      provider: {
+        id: 'unsloth',
+        name: 'Unsloth Studio',
+        type: 'openai-compatible',
+        baseUrl: 'http://localhost:8888/v1',
+      },
+      model: 'qwen3',
+      ...LOOP_SETTINGS,
+    };
+    const text = serialiseSettings(toPersistedConfig(live));
+    const reloaded = toConnectionConfig(text);
+    expect('settings' in reloaded).toBe(true);
+    if ('settings' in reloaded) {
+      expect(reloaded.settings.loopDetectionEnabled).toBe(false);
+      expect(reloaded.settings.maxReasoningLength).toBe(20_000);
+      expect(reloaded.settings.maxOutputTokens).toBe(8192);
+      expect(reloaded.settings.looserReasoningThresholds).toBe(false);
+      expect(reloaded.settings.samplerSettings).toEqual({ repeatPenalty: 1.1, dryMultiplier: 0.5 });
+      expect(reloaded.settings.retryAfterTextLoop).toBe(true);
+    }
+
+    // And a config that never set any of them writes NOTHING: the file stays
+    // clean and the core's defaults apply on the next load.
+    const plain = serialiseSettings(toPersistedConfig(FULL_CONFIG));
+    const reloadedPlain = toConnectionConfig(plain);
+    expect('settings' in reloadedPlain).toBe(true);
+    if ('settings' in reloadedPlain) {
+      expect(reloadedPlain.settings.loopDetectionEnabled).toBeUndefined();
+      expect(reloadedPlain.settings.samplerSettings).toBeUndefined();
+      expect(reloadedPlain.settings.retryAfterTextLoop).toBeUndefined();
     }
   });
 });

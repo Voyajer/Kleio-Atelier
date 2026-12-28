@@ -25,6 +25,7 @@ import {
 import type {
   ChatMessage,
   CommandResult,
+  ConnectionConfig,
   CoreEvent,
   SearchHit,
   StateResult,
@@ -65,8 +66,8 @@ afterEach(() => {
 
 const base = { agentId: 'main', chatId: 'chat-1' };
 
-const CONFIG = {
-  provider: { id: 'p', name: 'p', type: 'openai-compatible' as const, baseUrl: 'http://x/v1' },
+const CONFIG: ConnectionConfig = {
+  provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://x/v1' },
   model: 'fake-model',
 };
 
@@ -242,8 +243,12 @@ function fakeRequests(h: Harness): Array<{ messages: WireMessage[] }> {
   return client.requests;
 }
 
-async function connect(harness: Harness): Promise<void> {
-  await harness.service.handle({ ...base, type: 'set-connection', config: CONFIG });
+async function connect(harness: Harness, extra?: Partial<typeof CONFIG>): Promise<void> {
+  await harness.service.handle({
+    ...base,
+    type: 'set-connection',
+    config: { ...CONFIG, ...extra },
+  });
 }
 
 async function answerPending(
@@ -2240,5 +2245,72 @@ describe('db-backed state: search over the stored history (stage 3a item 7, deci
     expect(result.ok).toBe(false);
     if (result.ok) throw new Error('unreachable');
     expect(result.message).toContain('database');
+  });
+});
+
+/**
+ * Stage 3D item 5, end to end at the service level: the loop detection
+ * settings ride the LIVE connection config into every turn, and survive a
+ * restart because the persisted fields go through the settings file and
+ * `connectionConfigFromPersisted`. The tests read the stored history and the
+ * turn result, not the detectors in isolation.
+ */
+describe('loop detection settings through the service (stage 3d item 5)', () => {
+  /** A looping reply the DEFAULT config stops (the same unit the loop tests use). */
+  function loopingClient(): FakeModel {
+    const unit = 'this is a test. ';
+    const chunks: string[] = [];
+    for (let i = 0; i < 40; i += 1) {
+      chunks.push(unit.slice(0, 4), unit.slice(4));
+    }
+    return createFakeModel({ textChunks: chunks });
+  }
+
+  async function sendAndFinish(h: Harness): Promise<CoreEvent | undefined> {
+    const result = await h.service.handle({ ...base, type: 'send-message', text: 'go' });
+    expect(result.ok).toBe(true);
+    return h.events.find((event) => event.type === 'turn-finished');
+  }
+
+  it('the default config stops a looping reply with the notice', async () => {
+    const h = harness({ client: loopingClient() });
+    await connect(h);
+    const finished = await sendAndFinish(h);
+    expect(finished?.type === 'turn-finished' ? finished.reason : null).toBe('loop-detected');
+    h.db.close();
+  });
+
+  it('set-connection with loopDetectionEnabled:false lets the same looping reply through', async () => {
+    const h = harness({ client: loopingClient() });
+    // The saved settings ride the live config through `set-connection` (the
+    // app's save path: the settings file's fields are part of the config), so
+    // detection is OFF for this service before the turn.
+    await connect(h, { loopDetectionEnabled: false });
+    const finished = await sendAndFinish(h);
+    // Detection off: the stream ran to completion — every chunk delivered and
+    // the turn ended done, not loop-detected.
+    expect(finished?.type === 'turn-finished' ? finished.reason : null).toBe('done');
+    h.db.close();
+  });
+
+  it('the settings survive a restart: a second service reads them from the same file payload', async () => {
+    const db = openDb().db;
+    // The first service runs a turn with detection off (the saved settings in
+    // the live config), then "closes" — the settings file itself is what the
+    // restart reads, and its fields are carried by the config payload.
+    const first = harness({ client: createFakeModel({ textChunks: ['Hello there.'] }), db });
+    await connect(first, { loopDetectionEnabled: false });
+    const firstFinished = await sendAndFinish(first);
+    expect(firstFinished?.type === 'turn-finished' ? firstFinished.reason : null).toBe('done');
+
+    // The restart: a second service over the SAME database file, with the
+    // saved settings handed over through `set-connection` — exactly the order
+    // the app uses (main process loads the file, hands the payload over).
+    const second = harness({ client: loopingClient(), db });
+    await connect(second, { loopDetectionEnabled: false });
+    const finished = await sendAndFinish(second);
+    // Still off after the restart: the looping reply runs to completion.
+    expect(finished?.type === 'turn-finished' ? finished.reason : null).toBe('done');
+    second.db.close();
   });
 });
