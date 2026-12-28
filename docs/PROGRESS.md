@@ -110,7 +110,31 @@ were "pre-existing" was incorrect — it was an honest note made at report time,
 was later identified as a regression introduced by 3575cdf. `pnpm check` is now green: 2060 tests /
 86 files pass. The suite is fully passing on main.
 
-Parts 3d and 3e of stage 3 are NOT started. Keep this file
+**Stage 3d** (loop detection) is COMPLETE as of 2026-12-28 (commits `047397b` → `9a2153e` plus this
+docs commit; report `docs/STAGE-3D-REPORT.md`): the pure detector module in
+`packages/core/src/agent/loop-detect/` — short repeats (1–40-char unit, repeat count scaled by unit
+length, 70% window coverage, per-chunk check), block repeats (normalized/hashed lines and paragraphs,
+3+ occurrences or a 2–5-block cycle, higher limits for fenced code and tables, every 300 chars), and
+tool-call repeats (same tool + same normalized arguments 3× in a row or an A-B-A-B cycle, identical
+results strengthen) (item 1); streaming integration — text and reasoning streams through the first two
+detectors, `maxReasoningLength` hard cap, abort + partial stored `incomplete` with the `[repetition
+removed]` marker + "Stopped a repeating reply" notice via the decision-027 stop-with-notice path
+(item 2, completed in `6b2a178`); tool loops — verdict before each tool phase, repeated calls never
+run, every call gets a matching "Not run" result, no orphaned ids, never retried (item 3); real
+trimming — `initialMessages` cuts the repeating tail for the wire only, stored history and screen keep
+what was shown (item 4); settings — `loopDetectionEnabled`, `maxReasoningLength`,
+`looserReasoningThresholds`, `maxOutputTokens`, `samplerSettings`, `retryAfterTextLoop` on the live
+and persisted configs, wired through `loopDetectionConfigFor` at every turn, with Models-section UI
+(item 5, `4679fba` → `7a132d2`); table-driven detector tests with true loops and legitimate repetition
+that must not trigger, plus streaming and turn-loop tests (item 6, `5c8e7fe`, `ddd9faa`, `fc12cb3`);
+fake-server `loop-text`/`loop-tool` scenarios (item 7, `4b61190`) and the real-window driver
+`apps/desktop/scripts/verify-3d-window.mjs` at 4/4 PASS with 6 PNGs + 4 server logs in
+`docs/screenshots/stage-3d/` (item 7, `9a2153e`). Decision 047 records the thresholds and honestly
+declares the three deferred-enforcement settings (`maxOutputTokens`, `samplerSettings`,
+`retryAfterTextLoop` — persisted, not consumed); the loop stop notice is proven in tests but not
+rendered by the chat UI yet (follow-up). `pnpm check` green: 2221 tests / 93 files at `9a2153e`.
+
+Part 3e of stage 3 is NOT started. Keep this file
 updated after every working step so work can resume after a context condense. Rule reminder: read
 `AGENTS.md`, `docs/DESIGN.md`, the current `docs/STAGE-3.md` part and this file before continuing.
 
@@ -3424,3 +3448,36 @@ None. Stage 2e fix pass is complete.
 **Post-pass merge:** after the fix-pass commits, the branch was merged with `origin/main` (`dcaa648ca3b7c3cc083e93cae3eebe582de9baa9`, bringing in `756708b267cf368b298a9d514da05ec522f3b8c5` and `c6670380128cb51fb2ee85893aa33d0d5e44b2c4` — chat state / character docs); `c667038`'s biome table-format violation in `docs/DESIGN.md` was fixed by formatting-only follow-up `a06817c9b367400fa18741282a76cd5d3f6bbd7b`. Everything was pushed (`origin/main` == local `main`).
 
 **Full report:** `docs/STAGE-2I-REPORT.md`
+
+## Stage 3d: loop detection (2026-12-28)
+
+**Status:** COMPLETE. All 8 items implemented, tested and committed. Items 1–6 proven by unit/wire/turn-loop tests; item 7 verified in the real window — all 4 checks PASS against the built app with the fake tools server and temp data dirs (screenshots + server logs in `docs/screenshots/stage-3d/`). `pnpm check`: typecheck clean, lint clean, **2221 tests in 93 files pass** at `9a2153e`.
+
+**Commits:** `047397b` → this entry's docs commit (16 commits: the 8 item commits + decision 047 + the scenario tests + the report)
+
+### The 8 items
+
+1. **Detector module** (`047397b`): `packages/core/src/agent/loop-detect/` — three pure detectors, no I/O, verdicts with kind/evidence/loop-start. Short repeats: 1–40-char unit, repeat count `max(floor(20 * 5 / unitLength), 3)`, 70% coverage of the last 1000 chars, per-chunk check. Block repeats: normalized (trim/lowercase/collapse) hashed blocks, same block 3+ times in a 500-char window or a 2–5-block cycle, 5-occurrence limit for fenced code and tables, every 300 chars. Tool repeats: same tool + same normalized arguments (sorted keys, collapsed whitespace) 3× in a row or an A-B-A-B cycle of 2–5; identical results strengthen (result hash). Thresholds + reasons: decision 047 §1.
+2. **Streaming integration** (`81cbc79`, `c337e1b`, completed `6b2a178`): text stream and (looser-threshold) reasoning stream through the short-repeat and block detectors; `maxReasoningLength` (default 10 000) hard cap. On a verdict: stream aborted, partial stored `incomplete` with the `LOOP_TRIM_MARKER` (`[repetition removed]`), turn ends through the decision-027 stop-with-notice path with `TEXT_LOOP_NOTICE` on `turn-finished` (`reason: 'loop-detected'`); no error event. Malformed-arguments calls excluded from the detector history — the stage-2e brake owns them (fix `454cd71`, decision 027). Proof: `loop-detection.test.ts` "a text loop through the real turn loop (stage 3d item 2)" (4 tests) + `loop-detection-integration.test.ts`.
+3. **Tool loops** (`a454bd9`, completed `6b2a178`): verdict before each tool phase — repeated calls are NOT run, every call gets a matching `TOOL_LOOP_SKIPPED_TEXT` result ("Not run: Kleio stopped a repeating tool call"), no orphaned ids, turn ends with the tool-loop notice (`reason: 'tool-loop'`), never retried. Proof: `loop-detection.test.ts` "a tool loop through the real turn loop (stage 3d item 3)" (3 tests: 3×, A-B-A-B, detection off).
+4. **Trimming** (`0314b69` placeholder, completed `6b2a178`): `loop-trim.ts` `trimLoopTail` cuts the repeating tail from a loop-marked message back to the first occurrence + `[repetition removed]`, in `initialMessages` — wire only; stored history and screen keep what was shown. Proof: `loop-detection.test.ts` "loop trimming through the real turn loop (stage 3d item 4)" + `db-history.test.ts` service-level test (both the stored history and the exact request the fake model receives are asserted).
+5. **Settings** (`4679fba`, `2347bda`, `c886ca5`, `7a132d2`): `loopDetectionEnabled` (default true), `maxReasoningLength` (default 10 000), `looserReasoningThresholds` (default true), `maxOutputTokens` (default 4096), `samplerSettings` (optional repeatPenalty/dry*, all unset by default, never changed by Kleio), `retryAfterTextLoop` (default false) on live + persisted configs; `loopDetectionConfigFor` reads them at every turn (no restart needed); Models-section UI (testids `loop-detection-enabled`, `max-reasoning-length`, `looser-reasoning-thresholds`, `max-output-tokens`, `retry-after-text-loop`). Proof: `settings-store.test.ts` round-trip describe (stage 3d item 5), `settings.test.tsx` 5 UI tests, `db-history.test.ts` service tests (default stops, off passes through, survives restart).
+6. **Tests** (`5c8e7fe`, `ddd9faa`, `fc12cb3`): table-driven detector tests (38 total) with true loops AND legitimate repetition that must not trigger (poem refrains, lists, code with repeated lines, tables, "ha ha ha" below threshold, JSON arrays); streaming integration tests; turn-loop tests for items 2–4 (8 tests) incl. the malformed-arguments exclusion and the db-history brake-scenario fix.
+7. **Real-window verification** (`4b61190`, `9a2153e`): fake-server `loop-text` (40 repeats of "this is a test. " as 84 SSE frames) and `loop-tool` (same echo ask every step) scenarios with 3 scenario tests; driver `apps/desktop/scripts/verify-3d-window.mjs` (verify-3c harness + verify-3a `appEnv`/`preLaunch` hooks, decision-019 discipline). ALL 4 CHECKS PASS: `text-loop` (partial visible, turn Ready, `sent=13` of `FULL_LOOP_FRAMES=84` — the frame count is the proof; the server's `disconnected` flag is set on normal completion too), `trim-next-request` (request log carries the `[repetition removed]` assistant line, never the full loop), `tool-loop` (2 banners answered, no third, exactly 3 requests with toolResults 0/1/2, `call-e2e-loop-3` asked, no 4th request), `settings-off` (`preLaunch` writes a settings file with `loopDetectionEnabled: false` pointing at the run's own server; full 40 repeats visible, `sent >= 84`). 6 PNGs + 4 server logs in `docs/screenshots/stage-3d/`.
+8. **Documentation**: `docs/STAGE-3D-REPORT.md` and this entry (this commit; decision 047 already recorded in `c886ca5`).
+
+### What was verified
+
+- **Test counts progressed across the item commits to 2221 tests / 93 files** (`pnpm check` green at `9a2153e`, the last code commit); the docs commit re-runs the full check before committing.
+- **Real window:** all 4 checks PASS end to end (exit 0), observed in the built app with the fake tools server; screenshots + per-scenario server logs in `docs/screenshots/stage-3d/`.
+- **Safety rules:** temp data folders everywhere (`mkdtemp` per scenario); fake server only — no real model server contacted; no real user settings/database touched; nothing pushed.
+
+### What could NOT be verified / what still does not match part 3d
+
+1. **`maxOutputTokens`, `samplerSettings`, `retryAfterTextLoop` are persisted but NOT enforced** (decision 047 §3): `StreamChunk` carries no token counts (the output cap needs a counting pass), `StreamRequest` carries no sampler fields (the pass-through needs a wire change), and the turn loop cannot retry a loop stop with a modified temperature. The fields survive saves so a user's choice is not lost.
+2. **`samplerSettings` has no UI** (spec: per-model profile fields) — the Models section shows the five enforced/saved loop settings only.
+3. **The loop stop notice is not rendered in the live chat UI** — the notice rides `turn-finished` (`reason: 'loop-detected'` / `'tool-loop'` + notice text) and is proven in tests, but `chat-store`/ChatView ignore the notice field today; the real-window run shows the partial reply and the Ready state, not a visible banner. Rendering it is a UI follow-up.
+4. **The skipped tool call leaves no tool-call line in the UI** — the tool-loop check proves via the request log that the third call was never run and got its "not run" result; the transcript shows only the two approved calls. Matches the spec ("the repeated calls are not run"), recorded for honesty.
+5. The original proof used the fake server's `disconnected` flag, which is set for BOTH cut and drained streams (the client cancels the SSE reader in a `finally` even on normal completion) — replaced with frame-count assertions; no assertion was weakened, the proof became honest.
+
+**Full report:** `docs/STAGE-3D-REPORT.md`
