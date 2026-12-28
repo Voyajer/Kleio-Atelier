@@ -240,4 +240,98 @@ describe('toWireMessages: the array conversion (stage 3c item 4)', () => {
     expect(messages[0]?.content).toBe('hi');
     expect(messages[1]?.content).toBe('hello');
   });
+
+  it('fix item 2: TWO tool calls that both return images keep the step together', () => {
+    // The bug: expanding each tool message in place produced
+    // tool,user,tool,user — the second tool result was wedged between the
+    // first step's result and its image. The rule: every tool result of one
+    // step stays consecutive; the images go AFTER the last tool result of
+    // that step, in order.
+    const history: ChatMessage[] = [
+      { role: 'system', content: 'you are Kleio' },
+      { role: 'user', content: 'read both' },
+      {
+        role: 'assistant',
+        content: '',
+        tool_calls: [
+          {
+            id: 'call-1',
+            type: 'function',
+            function: { name: 'file_read', arguments: '{"path":"a.png"}' },
+          },
+          {
+            id: 'call-2',
+            type: 'function',
+            function: { name: 'file_read', arguments: '{"path":"b.png"}' },
+          },
+        ],
+      },
+      {
+        role: 'tool',
+        content: 'Image attached (image/png, 8 bytes)',
+        tool_call_id: 'call-1',
+        name: 'file_read',
+        toolImages: [{ name: 'a.png', mime: 'image/png', size: 8, hash: 'h1', callId: 'call-1' }],
+      },
+      {
+        role: 'tool',
+        content: 'Image attached (image/png, 8 bytes)',
+        tool_call_id: 'call-2',
+        name: 'file_read',
+        toolImages: [{ name: 'b.png', mime: 'image/png', size: 8, hash: 'h2', callId: 'call-2' }],
+      },
+    ];
+    const messages = toWireMessages(
+      history,
+      visionOptions({ 'a.png': PNG_BYTES, 'b.png': PNG_BYTES }),
+    );
+    // system, user, assistant, tool, tool, user(image a), user(image b).
+    expect(messages).toHaveLength(7);
+    expect(messages[0]?.role).toBe('system');
+    expect(messages[1]?.role).toBe('user');
+    expect(messages[2]?.role).toBe('assistant');
+    expect(messages[3]?.role).toBe('tool');
+    expect(messages[4]?.role).toBe('tool');
+    expect(messages[5]?.role).toBe('user');
+    expect(messages[6]?.role).toBe('user');
+    // The images follow the LAST tool result, in call order.
+    expect(getFirstImageUrl(messages[5] as WireMessage)).toBeDefined();
+    expect(getFirstImageUrl(messages[6] as WireMessage)).toBeDefined();
+  });
+
+  it('fix item 2: an approval note between tool results does not split the step', () => {
+    const history: ChatMessage[] = [
+      { role: 'user', content: 'go' },
+      {
+        role: 'assistant',
+        content: '',
+        tool_calls: [
+          { id: 'call-1', type: 'function', function: { name: 'file_read', arguments: '{}' } },
+          { id: 'call-2', type: 'function', function: { name: 'echo', arguments: '{}' } },
+        ],
+      },
+      {
+        role: 'tool',
+        content: 'Image attached (image/png, 8 bytes)',
+        tool_call_id: 'call-1',
+        name: 'file_read',
+        toolImages: [{ name: 'a.png', mime: 'image/png', size: 8, hash: 'h1', callId: 'call-1' }],
+      },
+      { role: 'user', content: 'approved: go ahead' },
+      { role: 'tool', content: 'done', tool_call_id: 'call-2', name: 'echo' },
+    ];
+    const messages = toWireMessages(history, visionOptions({ 'a.png': PNG_BYTES }));
+    // The note rides with the step's image messages, AFTER the last tool
+    // result (the note is a user message, not a tool result — it never
+    // splits the step). Both tool results stay consecutive.
+    expect(messages.map((m) => m.role)).toEqual([
+      'user',
+      'assistant',
+      'tool',
+      'tool',
+      'user',
+      'user',
+    ]);
+    expect(getFirstImageUrl(messages[4] as WireMessage)).toBeDefined();
+  });
 });

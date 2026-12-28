@@ -183,14 +183,67 @@ export function toWireMessagesWithToolImages(
  * images expands to the text-only tool message PLUS one marked user-role
  * message per image; every other message maps 1:1. Messages are never
  * merged or reordered.
+ *
+ * Fix pass item 2: ALL tool results of ONE step stay together — the image
+ * messages of a tool step go AFTER the LAST tool result of that step, in
+ * order, never interleaved. An OpenAI conversation requires every `tool`
+ * result of one assistant `tool_calls` message to be consecutive; a
+ * user-role image message wedged between them breaks that pairing and the
+ * server rejects (or mis-pairs) the step. So each step's tool results are
+ * emitted first, then the step's image messages, in order.
+ *
+ * A "step" here is the run of consecutive `tool` messages that follow one
+ * assistant message carrying `tool_calls` (the loop appends exactly that:
+ * one assistant tool_calls message, then one tool result per call, with an
+ * optional note between results — the note is a user message, and it does
+ * NOT split the step; only the next assistant message or a non-tool,
+ * non-note message does).
  */
 export function toWireMessages(
   messages: ChatMessage[],
   options: ToWireMessagesOptions,
 ): WireMessage[] {
   const out: WireMessage[] = [];
+  /** The image messages of the step being built, flushed after its last result. */
+  let pendingImages: WireMessage[] = [];
+  /** Whether the current run is a tool step (started by an assistant tool_calls). */
+  let inToolStep = false;
+
+  const flushStepImages = (): void => {
+    out.push(...pendingImages);
+    pendingImages = [];
+  };
+
   for (const message of messages) {
+    // A new step starts when an assistant message with tool_calls arrives.
+    if (message.role === 'assistant' && message.tool_calls !== undefined) {
+      flushStepImages();
+      inToolStep = true;
+      out.push(...toWireMessagesWithToolImages(message, options));
+      continue;
+    }
+    // A tool result: keep the step's results together, queue its images.
+    if (message.role === 'tool' && inToolStep) {
+      const wire = toWireMessagesWithToolImages(message, options);
+      const textOnly = wire.filter((entry) => entry.role !== 'user');
+      const images = wire.filter((entry) => entry.role === 'user');
+      out.push(...textOnly);
+      pendingImages.push(...images);
+      continue;
+    }
+    // A user message INSIDE the step (the approval note): it is not a tool
+    // result, so it rides with the step's queued user messages — the step's
+    // tool results stay consecutive and the note lands after the last one,
+    // exactly where the wire rule allows a user message to sit.
+    if (message.role === 'user' && inToolStep) {
+      pendingImages.push(...toWireMessagesWithToolImages(message, options));
+      continue;
+    }
+    // Anything else ends the step (or was never inside one): flush first.
+    flushStepImages();
+    inToolStep = false;
     out.push(...toWireMessagesWithToolImages(message, options));
   }
+  flushStepImages();
   return out;
 }
