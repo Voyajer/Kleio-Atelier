@@ -51,6 +51,10 @@ class FakeStoreDatabase implements Database {
   readonly statements: string[] = [];
   /** How many transactions were opened — asserted on by the unknown-id tests. */
   transactions = 0;
+  /** Fix pass item 5d: the chats the branch INSERT created, with their titles. */
+  readonly chatInserts: Array<{ id: string; title: string }> = [];
+  /** Fix pass item 5d: the origin chats a branch title was derived from. */
+  readonly chats: Array<{ id: string; title: string }> = [];
 
   constructor(rows: Array<Omit<StoredRow, 'id'>> = []) {
     rows.forEach((row, index) => {
@@ -212,8 +216,29 @@ class FakeStoreDatabase implements Database {
 
     if (normalised.startsWith('INSERT INTO chats')) {
       return {
-        run: () => ({ changes: 1, lastInsertRowid: 0 }),
+        run: (...params: SqlValue[]) => {
+          // Fix pass item 5d: the branch INSERT now carries the title —
+          // (id, title, created_at, updated_at). Record it so a test can read
+          // the title the branch chat was created with.
+          this.chatInserts.push({
+            id: typeof params[0] === 'string' ? params[0] : '',
+            title: typeof params[1] === 'string' ? params[1] : '',
+          });
+          return { changes: 1, lastInsertRowid: 0 };
+        },
         get: () => undefined,
+        all: () => [],
+      };
+    }
+
+    if (normalised.startsWith('SELECT title FROM chats WHERE id = ?')) {
+      return {
+        run: () => ({ changes: 0, lastInsertRowid: 0 }),
+        get: (...params: SqlValue[]) => {
+          const [id] = params;
+          const row = this.chats.find((chat) => chat.id === id);
+          return row === undefined ? undefined : { title: row.title };
+        },
         all: () => [],
       };
     }
@@ -500,6 +525,37 @@ describe('row-id addressed message operations (decision 043)', () => {
     expect(copied).toBe(4);
     const branch = db.rows.filter((row) => row.chat_id === 'chat-2');
     expect(branch).toHaveLength(4);
+  });
+
+  // Fix pass item 5d: the branch chat is titled "<origin title> (branch)".
+  describe('fix item 5d: the branch chat carries the origin title', () => {
+    it('a titled origin becomes "<title> (branch)"', () => {
+      const db = new FakeStoreDatabase([
+        { chat_id: CHAT, seq: 0, role: 'user', parts_json: TEXT('first') },
+      ]);
+      db.chats.push({ id: CHAT, title: 'Research notes' });
+      const copied = branchChatFromMessageId(db, CHAT, 'chat-2', 'row-1', () => 1_000);
+      expect(copied).toBe(2);
+      expect(db.chatInserts).toEqual([{ id: 'chat-2', title: 'Research notes (branch)' }]);
+    });
+
+    it('an origin with no title gets the bare "(branch)"', () => {
+      const db = new FakeStoreDatabase([
+        { chat_id: CHAT, seq: 0, role: 'user', parts_json: TEXT('first') },
+      ]);
+      db.chats.push({ id: CHAT, title: '' });
+      branchChatFromMessageId(db, CHAT, 'chat-2', 'row-1', () => 1_000);
+      expect(db.chatInserts).toEqual([{ id: 'chat-2', title: '(branch)' }]);
+    });
+
+    it('a branch from a chat row that does not exist yet still titles "(branch)"', () => {
+      const db = new FakeStoreDatabase([
+        { chat_id: CHAT, seq: 0, role: 'user', parts_json: TEXT('first') },
+      ]);
+      // No chats row for the origin at all (the SELECT finds nothing).
+      branchChatFromMessageId(db, CHAT, 'chat-2', 'row-1', () => 1_000);
+      expect(db.chatInserts).toEqual([{ id: 'chat-2', title: '(branch)' }]);
+    });
   });
 
   // Fix pass item 4: the branch must be able to READ its images, so the

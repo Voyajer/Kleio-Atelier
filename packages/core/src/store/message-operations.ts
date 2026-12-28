@@ -497,10 +497,17 @@ export function branchChatFromMessageId(
   }
 
   db.transaction(() => {
+    // Fix pass item 5d: the branch chat is titled after its origin —
+    // "<origin title> (branch)" — so the chats list shows where it came from.
+    // An origin with no title yet gets the bare "(branch)"; a title the user
+    // typed keeps it verbatim inside the suffix.
+    const origin = db.prepare(`SELECT title FROM chats WHERE id = ?`).get(chatId);
+    const originTitle = typeof origin?.['title'] === 'string' ? origin['title'] : '';
+    const branchTitle = originTitle.length > 0 ? `${originTitle} (branch)` : '(branch)';
     db.prepare(
-      `INSERT INTO chats (id, created_at, updated_at) VALUES (?, ?, ?)
+      `INSERT INTO chats (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)
        ON CONFLICT(id) DO NOTHING`,
-    ).run(newChatId, now(), now());
+    ).run(newChatId, branchTitle, now(), now());
 
     // The "branched from" note: a user-role marker row the transcript renders
     // as a note, recording the origin chat. Stored as a text part prefixed with

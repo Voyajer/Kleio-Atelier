@@ -339,4 +339,20 @@ describe('chat wrapping and scrolling (item 5)', () => {
     expect(has('.chats-search-hit-title', 'text-overflow: ellipsis')).toBe(true);
     expect(has('.chats-search-hit-snippet', 'overflow-wrap: anywhere')).toBe(true);
   });
+
+  /**
+   * Fix pass item 5e: the chat LIST must never show a horizontal scrollbar.
+   * The rows clip their own titles (ellipsis + `min-width: 0`), so nothing
+   * overflows in the first place; the list itself states `overflow-x: hidden`
+   * as the belt-and-braces half — the same pattern `.messages` uses for the
+   * conversation (the item-4 backstop above).
+   */
+  it('keeps the chat list free of a horizontal scrollbar', () => {
+    expect(has('.chats-list', 'overflow-y: auto')).toBe(true);
+    expect(has('.chats-list', 'overflow-x: hidden')).toBe(true);
+    // The rows shrink and clip instead of widening the panel.
+    expect(has('button.chat-title', 'overflow: hidden')).toBe(true);
+    expect(has('button.chat-title', 'text-overflow: ellipsis')).toBe(true);
+    expect(has('button.chat-title', 'white-space: nowrap')).toBe(true);
+  });
 });

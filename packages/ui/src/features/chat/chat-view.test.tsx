@@ -459,6 +459,61 @@ describe('ChatView message actions (stage 3b items 6, 7)', () => {
     expect(onRegenerateFrom).toHaveBeenCalledExactlyOnceWith('row-assistant-1');
   });
 
+  /**
+   * Fix pass item 5a: ONE Regenerate button on the latest reply. The swipe
+   * control renders its own Regenerate entry point for a no-tool turn; when
+   * that handler is wired the action bar's button stays out of the way, so
+   * the latest reply never carries two. The tool-turn path (no swipe handler)
+   * keeps the action-bar button with its rewind warning.
+   */
+  it('the latest reply carries exactly ONE Regenerate button when the swipe control is wired', async () => {
+    const { store } = setup({ replyChunks: ['Sure.'], rowIds: ['row-assistant-1'] });
+    renderChat(store, {
+      onRegenerateFrom: vi.fn(),
+      onSwipeRegenerate: vi.fn(),
+    });
+    await store.send('hello');
+    await waitFor(() => expect(screen.getByText('Sure.')).toBeTruthy());
+
+    // The swipe control's entry point is the ONE Regenerate button.
+    expect(screen.getAllByRole('button', { name: 'Regenerate' })).toHaveLength(1);
+    expect(screen.getByTestId('swipe-regenerate-row-assistant-1')).toBeTruthy();
+    // The action bar's own button is NOT rendered alongside it.
+    expect(screen.queryByTestId('regenerate-message-row-assistant-1')).toBeNull();
+  });
+
+  it('the latest reply keeps the action-bar Regenerate when no swipe handler is wired', async () => {
+    const { store } = setup({ replyChunks: ['Sure.'], rowIds: ['row-assistant-1'] });
+    renderChat(store, { onRegenerateFrom: vi.fn() });
+    await store.send('hello');
+    await waitFor(() => expect(screen.getByText('Sure.')).toBeTruthy());
+
+    expect(screen.getAllByRole('button', { name: 'Regenerate' })).toHaveLength(1);
+    expect(screen.getByTestId('regenerate-message-row-assistant-1')).toBeTruthy();
+  });
+
+  /**
+   * Fix pass item 5b: the Raw/Rendered button lives in the Delete/Branch
+   * ACTION ROW — inside `.message-actions`, next to Delete and Branch — not
+   * inside the bubble.
+   */
+  it('the Raw button sits in the Delete/Branch action row, not in the bubble', async () => {
+    const { store } = setup({ replyChunks: ['**bold text**'], rowIds: ['row-assistant-1'] });
+    renderChat(store, { onSetMarkdownToggle: vi.fn(), onDeleteMessage: vi.fn() });
+    await store.send('hi');
+    await waitFor(() => {
+      expect(document.querySelector('.message-content strong')).toBeTruthy();
+    });
+
+    const toggle = screen.getByTestId('markdown-toggle-row-assistant-1');
+    // The toggle is inside the action row (the Delete/Branch controls' row).
+    const actions = toggle.closest('.message-actions');
+    expect(actions).toBeTruthy();
+    expect(actions?.querySelector('[data-testid="delete-message-row-assistant-1"]')).toBeTruthy();
+    // And NOT inside the message bubble.
+    expect(toggle.closest('.message')).toBeNull();
+  });
+
   it('Branch asks the store to branch from the message row id', async () => {
     const { store } = setup({ replyChunks: ['Sure.'], rowIds: ['row-user-3'] });
     const onBranchFrom = vi.fn();
@@ -2762,9 +2817,14 @@ describe('ChatView markdown rendering and toggle (stage 3b items 1, 2, 5)', () =
   it('the raw/markdown toggle flips rendering and sends the command (stage 3b fix pass item 3)', async () => {
     const toggleSpy = vi.fn();
     // Decision 043: the toggle is addressed by the reply's STORED row id, which
-    // the fake reports on `message-completed`.
+    // the fake reports on `message-completed`. Fix pass item 5b: the toggle
+    // button lives in the Delete/Branch ACTION ROW, so the row handler is
+    // wired for it to render at all.
     const { store } = setup({ replyChunks: ['**bold text**'], rowIds: ['row-assistant-1'] });
-    const { unsubscribe } = renderChat(store, { onSetMarkdownToggle: toggleSpy });
+    const { unsubscribe } = renderChat(store, {
+      onSetMarkdownToggle: toggleSpy,
+      onDeleteMessage: vi.fn(),
+    });
 
     await store.send('hi');
     await waitFor(() => {
@@ -2781,7 +2841,8 @@ describe('ChatView markdown rendering and toggle (stage 3b items 1, 2, 5)', () =
   it('a stored toggle from the core is applied on hydration by ROW ID (stage 3b fix pass item 3)', async () => {
     // Decision 043: the core answers get-state with a stored toggle keyed by the
     // message's STORED row id — the same id the hydrated bubble carries. The
-    // positional key is gone from the wire.
+    // positional key is gone from the wire. Fix pass item 5b: the toggle
+    // button lives in the action row, so the row handler is wired for it.
     const { store } = setup({
       history: [
         { role: 'user', content: 'hi', rowId: 'row-user-1' },
@@ -2789,9 +2850,14 @@ describe('ChatView markdown rendering and toggle (stage 3b items 1, 2, 5)', () =
       ],
       markdownToggles: { 'row-assistant-1': true },
     });
-    // Load the state (which carries the stored toggle) BEFORE rendering.
+    // Load the state (which carries the stored toggle) BEFORE rendering. The
+    // toggle button renders only when a message-operation handler is wired
+    // (fix pass item 5b: it lives in the action row), so one is.
     await store.load();
-    const { unsubscribe } = renderChat(store);
+    const { unsubscribe } = renderChat(store, {
+      onSetMarkdownToggle: vi.fn(),
+      onDeleteMessage: vi.fn(),
+    });
 
     await waitFor(() => {
       // The toggle was applied from the core: the raw text shows as literal.
@@ -2848,13 +2914,18 @@ describe('ChatView markdown rendering and toggle (stage 3b items 1, 2, 5)', () =
 
   it('hostile markdown never produces script, event handlers or javascript: links', async () => {
     // Decision 043: the test scripts a row id so the toggle button appears (the
-    // toggle is only offered on a message the core has stored). The security
-    // properties below are what this test is about, not the toggle.
+    // toggle is only offered on a message the core has stored). Fix pass item
+    // 5b: the toggle lives in the action row, so the row handler is wired for
+    // it to render. The security properties below are what this test is about,
+    // not the toggle.
     const { store } = setup({
       replyChunks: ['<script>alert(1)</script> [x](javascript:alert(2))'],
       rowIds: ['row-assistant-1'],
     });
-    const { unsubscribe } = renderChat(store);
+    const { unsubscribe } = renderChat(store, {
+      onSetMarkdownToggle: vi.fn(),
+      onDeleteMessage: vi.fn(),
+    });
 
     await store.send('hi');
     // Wait for the assistant message to finish (the toggle button appears once

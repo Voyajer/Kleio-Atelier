@@ -218,6 +218,32 @@ describe('message operations (stage 3b items 6, 7, decision 043) against real sq
     expect(contents(db, 'chat-1')).toHaveLength(4);
   });
 
+  /**
+   * Fix pass item 5d: the branch chat is titled "<origin title> (branch)" —
+   * the origin's title when it has one, the bare "(branch)" when it has none.
+   * Asserted against the REAL database (the stored truth), not a fake.
+   */
+  it('branch titles the new chat "<origin title> (branch)"', () => {
+    const db = openDb();
+    seed(db, 'chat-1');
+    db.prepare(`UPDATE chats SET title = ? WHERE id = ?`).run('Research notes', 'chat-1');
+    const secondRowId = rowIds(db, 'chat-1')[1] as string;
+    const copied = branchChatFromMessageId(db, 'chat-1', 'chat-2', secondRowId, () => 1_000_000);
+    expect(copied).toBe(3);
+    const title = db.prepare(`SELECT title FROM chats WHERE id = ?`).get('chat-2');
+    expect(String(title?.['title'])).toBe('Research notes (branch)');
+  });
+
+  it('a branch from an untitled origin chat gets the bare "(branch)" title', () => {
+    const db = openDb();
+    seed(db, 'chat-1');
+    // The origin chat row carries the default empty title.
+    const secondRowId = rowIds(db, 'chat-1')[1] as string;
+    branchChatFromMessageId(db, 'chat-1', 'chat-2', secondRowId, () => 1_000_000);
+    const title = db.prepare(`SELECT title FROM chats WHERE id = ?`).get('chat-2');
+    expect(String(title?.['title'])).toBe('(branch)');
+  });
+
   it('branch on an UNKNOWN id copies nothing and creates no chat', () => {
     const db = openDb();
     seed(db, 'chat-1');

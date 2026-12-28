@@ -294,7 +294,6 @@ function MessageBubble({
   message,
   showRaw,
   onRetry,
-  onSetMarkdownToggle,
   chatId,
   readAttachment,
 }: {
@@ -302,7 +301,6 @@ function MessageBubble({
   /** The stored markdown/raw preference (stage 3b fix pass item 3). */
   showRaw: boolean;
   onRetry: () => void;
-  onSetMarkdownToggle: (rowId: string, showRaw: boolean) => void;
   /** Stage 3c item 2: the chat the bubble belongs to (the thumbnail reads). */
   chatId: string | undefined;
   /** Stage 3c item 2: the shell's attachment read path, when there is one. */
@@ -361,23 +359,9 @@ function MessageBubble({
             )}
           </>
         )}
-        {/* Stage 3b item 1: Per-message "render as markdown / show raw" toggle for assistant messages */}
-        {isAssistant &&
-          !message.streaming &&
-          onSetMarkdownToggle !== undefined &&
-          message.rowId !== undefined && (
-            <button
-              type="button"
-              className="markdown-toggle"
-              data-testid={`markdown-toggle-${message.rowId}`}
-              onClick={() => onSetMarkdownToggle(message.rowId ?? '', !showRaw)}
-              aria-label={showRaw ? 'Show rendered markdown' : 'Show raw markdown'}
-              title={showRaw ? 'Show rendered markdown' : 'Show raw markdown'}
-              aria-pressed={showRaw}
-            >
-              {showRaw ? 'Rendered' : 'Raw'}
-            </button>
-          )}
+        {/* Fix pass item 5b: the Raw/Rendered button lives in the Delete/Branch
+            ACTION ROW, not inside the bubble — the bubble carries only the
+            text, the actions row carries the controls. */}
       </div>
       {/* Stage 3c item 2: the inline thumbnails — one per attachment
           reference, click for a larger view. Absent on a text-only message
@@ -452,6 +436,7 @@ function MessageBubble({
  */
 function MessageActions({
   message,
+  showRaw,
   isLastAssistant,
   ranTools,
   onEditMessage,
@@ -459,8 +444,12 @@ function MessageActions({
   onDeleteFromHere,
   onRegenerateFrom,
   onBranchFrom,
+  onSwipeRegenerate,
+  onSetMarkdownToggle,
 }: {
   message: UiMessage;
+  /** The stored markdown/raw preference (stage 3b fix pass item 3). */
+  showRaw: boolean;
   isLastAssistant: boolean;
   /**
    * Decision 044 (Part A item A1): true when the message's turn ran tool
@@ -474,6 +463,14 @@ function MessageActions({
   onDeleteFromHere?: (rowId: string) => void;
   onRegenerateFrom?: (rowId: string) => void;
   onBranchFrom?: (rowId: string) => void;
+  /**
+   * Fix pass item 5a: present when the swipe control renders a Regenerate
+   * entry point for this message — the action bar then hides its own, so the
+   * latest reply carries exactly ONE Regenerate button.
+   */
+  onSwipeRegenerate?: (rowId: string) => void;
+  /** Fix pass item 5b: the Raw/Rendered toggle, now part of this action row. */
+  onSetMarkdownToggle?: (rowId: string, showRaw: boolean) => void;
 }): React.ReactNode {
   const [editing, setEditing] = useState(false);
   const [editDraft, setEditDraft] = useState(message.content);
@@ -542,10 +539,17 @@ function MessageActions({
           Delete from here
         </button>
       )}
+      {/* Fix pass item 5a: ONE Regenerate button on the latest reply. The
+          swipe control (SwipeControl) renders its own Regenerate entry point
+          for a no-tool turn; this action-bar button is the tool-turn path
+          (the core refuses a swipe on a tool turn). When the swipe control
+          will render for this message the action bar stays out of the way, so
+          the latest reply never carries two. */}
       {message.role === 'assistant' &&
         isLastAssistant &&
         !message.streaming &&
-        onRegenerateFrom !== undefined && (
+        onRegenerateFrom !== undefined &&
+        onSwipeRegenerate === undefined && (
           <button
             type="button"
             data-testid={`regenerate-message-${rowId}`}
@@ -561,6 +565,21 @@ function MessageActions({
           onClick={() => onBranchFrom(rowId)}
         >
           Branch
+        </button>
+      )}
+      {/* Fix pass item 5b: the Raw/Rendered toggle (stage 3b fix pass item 3)
+          moved here, into the Delete/Branch action row. */}
+      {message.role === 'assistant' && !message.streaming && onSetMarkdownToggle !== undefined && (
+        <button
+          type="button"
+          className="markdown-toggle"
+          data-testid={`markdown-toggle-${rowId}`}
+          onClick={() => onSetMarkdownToggle(rowId, !showRaw)}
+          aria-label={showRaw ? 'Show rendered markdown' : 'Show raw markdown'}
+          title={showRaw ? 'Show rendered markdown' : 'Show raw markdown'}
+          aria-pressed={showRaw}
+        >
+          {showRaw ? 'Rendered' : 'Raw'}
         </button>
       )}
       {editing && (
@@ -1629,8 +1648,10 @@ export function ChatView({
           and an empty transcript with no marker is exactly why the user
           reported "+ New appears to do nothing". This affordance says what
           happened: a new, unsaved chat, with the composer focused and ready.
-          It renders NOTHING for a stored chat. */}
-      {draftChatId !== undefined && (
+          It renders NOTHING for a stored chat — and fix pass item 5c: NOT
+          for a draft that already has messages (the notice lies once the
+          first message has been stored). */}
+      {draftChatId !== undefined && state.transcript.length === 0 && (
         <div className="draft-chat-notice" data-testid={`draft-chat-${draftChatId}`} role="status">
           New chat — nothing is stored until you send the first message.
         </div>
@@ -1661,7 +1682,6 @@ export function ChatView({
                     : (state.markdownToggles[entry.message.rowId] ?? false)
                 }
                 onRetry={onRetry}
-                onSetMarkdownToggle={onSetMarkdownToggle ?? (() => undefined)}
                 // Stage 3c item 2: the thumbnail reads through the shell; the
                 // chat id comes from the attachments surface (the view renders
                 // one chat, and the surface knows its id).
@@ -1673,6 +1693,11 @@ export function ChatView({
                   message with no row id renders no action bar at all. */}
               <MessageActions
                 message={entry.message}
+                showRaw={
+                  entry.message.rowId === undefined
+                    ? false
+                    : (state.markdownToggles[entry.message.rowId] ?? false)
+                }
                 isLastAssistant={isLastAssistantMessage(state.transcript, index)}
                 ranTools={messageRanToolCalls(state.transcript, index)}
                 onEditMessage={onEditMessage}
@@ -1680,6 +1705,8 @@ export function ChatView({
                 onDeleteFromHere={onDeleteFromHere}
                 onRegenerateFrom={onRegenerateFrom}
                 onBranchFrom={onBranchFrom}
+                onSwipeRegenerate={onSwipeRegenerate}
+                onSetMarkdownToggle={onSetMarkdownToggle}
               />
               {/* Stage 3b fix pass (decision 042): the swipe control. Rendered
                   ONLY for the latest assistant reply of a turn that ran no

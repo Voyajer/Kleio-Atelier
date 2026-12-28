@@ -220,4 +220,30 @@ describe('item 5 clauses 2 + 3: composer focus and highlighted draft row', () =>
     const empty = screen.getByText(/No messages yet|Start the conversation/i);
     expect(empty).toBeDefined();
   });
+
+  /**
+   * Fix pass item 5c: the "New chat — nothing is stored until you send the
+   * first message" notice is a DRAFT-chat affordance. A chat that already has
+   * messages must NOT carry it — the notice would lie once the first message
+   * has been stored.
+   */
+  it('fix item 5c: a draft chat WITH messages shows no "nothing is stored" notice', async () => {
+    const { store } = setup({ replyChunks: ['Sure.'] });
+    store.setDraftChat(DRAFT_ID);
+    renderChat(store, { draftChatId: DRAFT_ID });
+
+    // The notice is there while the transcript is empty.
+    expect(screen.getByTestId(`draft-chat-${DRAFT_ID}`)).toBeDefined();
+
+    // The first message lands: the transcript is no longer empty.
+    await store.send('hello');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    // The notice is GONE (the chat has messages now), and the draft empty
+    // placeholder is gone with it.
+    expect(screen.queryByTestId(`draft-chat-${DRAFT_ID}`)).toBeNull();
+    expect(screen.queryByTestId('draft-empty-transcript')).toBeNull();
+    // And the message itself rendered.
+    expect(screen.getByText('Sure.')).toBeDefined();
+  });
 });

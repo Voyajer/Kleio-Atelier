@@ -315,6 +315,11 @@ button:disabled {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  /* Fix pass item 5e: no horizontal scrollbar in the chat list. The rows clip
+     their own titles (ellipsis, `min-width: 0`), so nothing overflows in the
+     first place; this is the belt-and-braces half — if anything ever does, it
+     is clipped HERE instead of widening the panel. */
+  overflow-x: hidden;
   padding: 6px 0;
 }
 
