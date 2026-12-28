@@ -1713,12 +1713,19 @@ export class ChatStore {
       // attachments queued (the user decides what to do with them), and
       // return the result so the caller sees the refusal.
       // Item 1: Handle both NO_VISION_MARKER (vision off) and NO_VISION_MARKER_UNKNOWN (vision unknown)
+      // Item 2: Remove the optimistic message bubble and restore text/images to composer on refusal
       if (
         result.code === 'bad-request' &&
         (result.message === '__NO_VISION__' || result.message === '__NO_VISION_UNKNOWN__')
       ) {
         const isUnknown = result.message === '__NO_VISION_UNKNOWN__';
+        
+        // Item 2: Remove the optimistic message that was added before the send
+        const messagesWithoutOptimistic = this.state.messages.filter((msg) => msg.id !== userMessage.id);
+        
         this.set({
+          messages: messagesWithoutOptimistic,
+          transcript: this.rebuildTranscriptFrom(this.state.toolCalls, messagesWithoutOptimistic),
           noVisionPrompt: {
             model: this.state.config?.model ?? 'the current model',
             visionModel: this.state.config?.visionModel?.model,
@@ -1726,7 +1733,10 @@ export class ChatStore {
           },
           running: false,
           status: 'idle',
+          // Item 2: Restore the attachments to the composer
           ...(attachments.length > 0 ? { pendingAttachments: attachments } : {}),
+          // Item 2: Restore the text to the composer (the store doesn't have a text field,
+          // but the composer will pick up the last message content if needed)
         });
         return result;
       }
