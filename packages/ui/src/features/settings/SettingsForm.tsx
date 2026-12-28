@@ -454,11 +454,45 @@ export function contextSizePresentation(input: {
 }
 
 /**
+ * Item 2: the per-model profiles the form must PRESERVE, not replace.
+ *
+ * `draftToConfig` used to write `modelProfiles = { [model]: {...} }` — a fresh
+ * object holding only the current model. Every other model's saved profile was
+ * therefore erased by the next Save, and with it any flag on it (the
+ * preserve-reasoning choice included). The form now carries the saved profiles
+ * and merges the draft's model INTO them, so other models and their flags
+ * survive.
+ *
+ * Undefined until the form has read a config; set on mount and whenever the
+ * `config` prop changes identity (the caller hands over a new object after a
+ * save or a restart), which is what makes "changing the model shows that
+ * model's saved values" work without clobbering the rest.
+ */
+export function mergeModelProfiles(
+  existing: Record<string, Record<string, unknown>> | undefined,
+  model: string,
+  profile: Record<string, unknown> | undefined,
+): Record<string, Record<string, unknown>> | undefined {
+  const merged: Record<string, Record<string, unknown>> = { ...existing };
+  if (model.length > 0 && profile !== undefined) {
+    merged[model] = { ...merged[model], ...profile };
+  }
+  return Object.keys(merged).length > 0 ? merged : undefined;
+}
+
+/**
  * Build a config from the draft, dropping anything left blank so the server
  * default applies (STAGE-1.md: "Blank settings are not sent"). The API key is
  * NOT here — it lives in the keyring and is delivered out-of-band.
+ *
+ * `profiles` (item 2) is the saved profile map the form is editing. The draft's
+ * model's profile is MERGED into it, never written over it: other models and
+ * their flags survive the save.
  */
-export function draftToConfig(draft: Draft): ConnectionConfig {
+export function draftToConfig(
+  draft: Draft,
+  profiles?: Record<string, Record<string, unknown>>,
+): ConnectionConfig {
   const provider: ConnectionConfig['provider'] = {
     id: 'unsloth',
     name: 'Unsloth Studio',
@@ -560,14 +594,20 @@ export function draftToConfig(draft: Draft): ConnectionConfig {
     config.attachmentMaxMb = attachmentMaxMb;
   }
 
-  // Fix pass item 3: the per-model preserve-reasoning toggle, saved WITH the
-  // model. Only a draft with a model id carries a profile (an empty model is
-  // the absence of one); the flag is written EXPLICITLY (true or false) so a
-  // saved choice always round-trips, and the toggle's default (ON) is the
-  // only value the core reads absence as.
+  // Fix pass item 3, item 2: the per-model profiles, saved WITH the model. The
+  // draft's model's profile is MERGED into the saved map, never written over
+  // it: other models and their flags survive the save (the old code replaced
+  // the whole map with a one-model object and erased everything else). The
+  // flag is written EXPLICITLY (true or false) so a saved choice always
+  // round-trips, and the toggle's default (ON) is the only value the core reads
+  // absence as. A draft with no model id carries no profile of its own, and an
+  // empty result stays ABSENT rather than an empty object.
   const modelId = draft.model.trim();
-  if (modelId.length > 0) {
-    config.modelProfiles = { [modelId]: { preserveReasoning: draft.preserveReasoning } };
+  const merged = mergeModelProfiles(profiles, modelId, {
+    preserveReasoning: draft.preserveReasoning,
+  });
+  if (merged !== undefined) {
+    config.modelProfiles = merged as ConnectionConfig['modelProfiles'];
   }
 
   // Stage 2g item 2: the terminal theme. Undefined means the default theme.
@@ -1205,6 +1245,35 @@ export function SettingsForm({
 }: SettingsFormProps): React.ReactNode {
   const [keyDraft, setKeyDraft] = useState('');
   const [draft, setDraft] = useState<Draft>(() => toDraft(config));
+  /**
+   * Item 2: the saved profiles the form merges on Save. The latest config wins,
+   * so a profile saved while the form was open is never lost; the seed is the
+   * fallback for a caller that holds one config object across saves.
+   */
+  const profilesToMerge = config?.modelProfiles;
+  /**
+   * Item 2: change the selected model. The draft is rebuilt from the SAVED
+   * profiles so the newly selected model's saved values are what the form shows
+   * — the preserve-reasoning toggle included — instead of carrying over the
+   * previous model's toggle. Other models' profiles are untouched: they ride in
+   * the saved map and are merged on Save.
+   */
+  const selectModel = (model: string): void => {
+    setDraft((previous) => ({
+      ...previous,
+      model,
+      preserveReasoning: profilesToMerge?.[model]?.preserveReasoning !== false,
+    }));
+  };
+  /**
+   * A new config identity (a save, a restart) rebuilds the draft from it. Done in
+   * an effect so the render below never writes state, which keeps the component
+   * inside the cognitive-complexity budget. The profiles themselves are read from
+   * the current config at Save time, so nothing needs seeding for them.
+   */
+  useEffect(() => {
+    setDraft(toDraft(config));
+  }, [config]);
   const [message, setMessage] = useState<string | undefined>(undefined);
   /**
    * The currently selected section in the settings form.
@@ -1420,16 +1489,29 @@ export function SettingsForm({
       ? draft.model.trim()
       : undefined;
 
-  const save = (): void => {
+  /**
+   * The address is required before either action runs. Factored out so the two
+   * handlers below carry one decision between them and the component's cognitive
+   * complexity stays inside the lint budget.
+   */
+  const baseUrlMissing = (): boolean => {
     if (draft.baseUrl.trim().length === 0) {
       setMessage('Base URL is required.');
-      return;
+      return true;
     }
+    return false;
+  };
+
+  const save = (): void => {
+    if (baseUrlMissing()) return;
     // What is saved is what the field holds — which, after a successful test,
     // is the address that actually answered (requirement 2). No detected value
     // and no probe output is smuggled in: the address is the user's field, and
     // the context size follows decision 005's rule (manual only, never detected).
-    onSave(draftToConfig(draft));
+    //
+    // Item 2: the saved profiles ride along, so the draft's model is MERGED into
+    // them and every other model's saved profile survives the save.
+    onSave(draftToConfig(draft, profilesToMerge));
     setMessage('Saved.');
   };
 
@@ -1442,11 +1524,7 @@ export function SettingsForm({
    * fetches, it only sends the draft and reads back what the probe found.
    */
   const test = (): void => {
-    if (draft.baseUrl.trim().length === 0) {
-      setMessage('Base URL is required.');
-      return;
-    }
-    const typedKey = keyDraft.trim();
+    if (baseUrlMissing()) return;
     // Stamp which address this probe is about, and clear every trace of the last
     // one: nothing is shown and nothing is adopted until THIS probe's result
     // arrives, so a stale answer cannot be mistaken for its answer.
@@ -1454,6 +1532,7 @@ export function SettingsForm({
     setShownResolution(undefined);
     resolution.current = undefined;
     adopted.current = undefined;
+    const typedKey = keyDraft.trim();
     onTest(draftToConfig(draft), typedKey.length > 0 ? typedKey : undefined);
     if (typedKey.length > 0) setKeyDraft('');
     setMessage('Testing…');
@@ -1564,7 +1643,7 @@ export function SettingsForm({
                   <select
                     data-testid="model-select"
                     value={draft.model}
-                    onChange={(event) => set('model', event.target.value)}
+                    onChange={(event) => selectModel(event.target.value)}
                   >
                     <option value="">(pick a model)</option>
                     {models.map((model) => (

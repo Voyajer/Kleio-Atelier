@@ -15,6 +15,7 @@ import {
   capabilityBadges,
   contextSizePresentation,
   draftToConfig,
+  mergeModelProfiles,
   parseAttachmentMaxMb,
   parseContextSizeOverride,
   SettingsForm,
@@ -1886,6 +1887,116 @@ describe('preserve-reasoning toggle (fix pass item 3)', () => {
     expect(on.modelProfiles?.['qwen3']?.preserveReasoning).toBe(true);
     const off = draftToConfig(draft({ model: 'qwen3', preserveReasoning: false }));
     expect(off.modelProfiles?.['qwen3']?.preserveReasoning).toBe(false);
+  });
+
+  /**
+   * Item 2: the form MERGES the draft's model into the saved profiles instead
+   * of replacing the map. The old code wrote `{ [model]: {...} }` — a fresh
+   * one-model object — so every other model's saved profile was erased by the
+   * next Save, flags included.
+   */
+  it('merging keeps other models and their flags', () => {
+    const saved = {
+      'other-model': { preserveReasoning: false },
+      'third-model': { preserveReasoning: true },
+    };
+    const merged = mergeModelProfiles(saved, 'qwen3', { preserveReasoning: false });
+    expect(merged).toEqual({
+      'other-model': { preserveReasoning: false },
+      'third-model': { preserveReasoning: true },
+      qwen3: { preserveReasoning: false },
+    });
+    // The saved map itself is never mutated — the merge returns a new object.
+    expect(saved).toEqual({
+      'other-model': { preserveReasoning: false },
+      'third-model': { preserveReasoning: true },
+    });
+  });
+
+  it('draftToConfig merges the draft model into the saved profiles', () => {
+    const saved = { 'other-model': { preserveReasoning: false } };
+    const config = draftToConfig(draft({ model: 'qwen3', preserveReasoning: false }), saved);
+    expect(config.modelProfiles).toEqual({
+      'other-model': { preserveReasoning: false },
+      qwen3: { preserveReasoning: false },
+    });
+  });
+
+  it('an empty merge result stays absent rather than an empty object', () => {
+    expect(mergeModelProfiles(undefined, '', undefined)).toBeUndefined();
+    expect(mergeModelProfiles({}, '', { preserveReasoning: true })).toBeUndefined();
+  });
+
+  /**
+   * Item 2, the user-visible half: changing the model in the form shows THAT
+   * model's saved values. The toggle used to carry over the previous model's
+   * state; it now reads the newly selected model's saved profile.
+   */
+  it('changing the model shows that model s saved values', () => {
+    const config = {
+      provider: {
+        id: 'unsloth' as const,
+        name: 'Unsloth Studio',
+        type: 'openai-compatible' as const,
+        baseUrl: 'http://localhost:8888/v1',
+      },
+      model: 'qwen3',
+      modelProfiles: {
+        qwen3: { preserveReasoning: true },
+        llama: { preserveReasoning: false },
+      },
+    };
+    render(<SettingsForm {...baseProps} config={config} />);
+    // The model select lives in the Connection section, the toggle in Models.
+    // The saved model's toggle comes back as saved.
+    openModels();
+    expect((screen.getByTestId('preserve-reasoning') as HTMLInputElement).checked).toBe(true);
+    // Switch the model: the toggle now shows the OTHER model's saved value.
+    // The select element is re-queried after every section switch: the content
+    // pane is a different node per section, so a stale reference would write
+    // into a detached element.
+    const changeModel = (value: string): void => {
+      fireEvent.click(screen.getByTestId('settings-nav-button-connection'));
+      const select = screen.getByTestId('model-select') as HTMLSelectElement;
+      fireEvent.change(select, { target: { value } });
+    };
+    changeModel('llama');
+    openModels();
+    expect((screen.getByTestId('preserve-reasoning') as HTMLInputElement).checked).toBe(false);
+    // And back again: the first model's value is still what was saved.
+    changeModel('qwen3');
+    openModels();
+    expect((screen.getByTestId('preserve-reasoning') as HTMLInputElement).checked).toBe(true);
+    // A third model with no saved profile reads the default: ON.
+    changeModel('mistral');
+    openModels();
+    expect((screen.getByTestId('preserve-reasoning') as HTMLInputElement).checked).toBe(true);
+  });
+
+  /** Item 2: a Save keeps every other model's profile on disk. */
+  it('a save keeps the other models profiles', () => {
+    const onSave = vi.fn();
+    const config = {
+      provider: {
+        id: 'unsloth' as const,
+        name: 'Unsloth Studio',
+        type: 'openai-compatible' as const,
+        baseUrl: 'http://localhost:8888/v1',
+      },
+      model: 'qwen3',
+      modelProfiles: {
+        'other-model': { preserveReasoning: false },
+        qwen3: { preserveReasoning: true },
+      },
+    };
+    render(<SettingsForm {...baseProps} config={config} onSave={onSave} />);
+    const save = screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement;
+    fireEvent.click(save);
+    const saved = onSave.mock.calls[0]?.[0];
+    expect(saved?.modelProfiles).toEqual({
+      'other-model': { preserveReasoning: false },
+      qwen3: { preserveReasoning: true },
+    });
   });
 });
 
