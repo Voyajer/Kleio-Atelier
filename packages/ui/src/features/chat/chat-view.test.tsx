@@ -3631,6 +3631,76 @@ describe('ChatView: image attachments (stage 3c item 2)', () => {
     expect(screen.getByTestId('attachment-chip-other.gif')).toBeTruthy();
   });
 
+  // Stage 4 item 2: the composer chip shows a THUMBNAIL, not the stored file
+  // name (which carries the 12-hex content-hash prefix). The original name is
+  // the tooltip; the remove button still works.
+  it('the queued chip shows a thumbnail image, not the stored name', async () => {
+    const { store } = setup();
+    const bridge = fakeBridge(store);
+    const stored = { ...ref, name: 'abcdef012345shot.png' };
+    store.addPendingAttachment(stored);
+    renderChat(store, { attachments: bridge });
+
+    await waitFor(() => {
+      const chip = screen.getByTestId('attachment-chip-abcdef012345shot.png');
+      expect(chip.querySelector('img')).toBeTruthy();
+    });
+    // The stored name (with its hash prefix) is NEVER shown as text.
+    expect(screen.queryByText('abcdef012345shot.png')).toBeNull();
+  });
+
+  it('the chip tooltip carries the original name, minus the hash prefix', async () => {
+    const { store } = setup();
+    const bridge = fakeBridge(store);
+    const stored = { ...ref, name: 'abcdef012345shot.png' };
+    store.addPendingAttachment(stored);
+    renderChat(store, { attachments: bridge });
+
+    await waitFor(() => {
+      const chip = screen.getByTestId('attachment-chip-abcdef012345shot.png');
+      expect(chip.getAttribute('title')).toBe('shot.png');
+    });
+  });
+
+  it('the thumbnail chip remove button still drops the reference', async () => {
+    const { store } = setup();
+    const bridge = fakeBridge(store);
+    const stored = { ...ref, name: 'abcdef012345shot.png' };
+    store.addPendingAttachment(stored);
+    renderChat(store, { attachments: bridge });
+
+    await waitFor(() =>
+      expect(screen.getByTestId('attachment-chip-abcdef012345shot.png')).toBeTruthy(),
+    );
+    fireEvent.click(screen.getByTestId('attachment-remove-abcdef012345shot.png'));
+
+    await waitFor(() =>
+      expect(screen.queryByTestId('attachment-chip-abcdef012345shot.png')).toBeNull(),
+    );
+    expect(store.getState().pendingAttachments).toHaveLength(0);
+  });
+
+  it('a chip whose bytes have not arrived falls back to the inert name chip', async () => {
+    const { store } = setup();
+    // A surface whose read never resolves: the chip stays in its honest
+    // "bytes not arrived" state and shows the ORIGINAL name, never the
+    // stored name with its hash prefix.
+    const bridge = {
+      ...fakeBridge(store),
+      read: () => new Promise<{ ok: true; dataUrl: string }>(() => undefined),
+    };
+    const stored = { ...ref, name: 'abcdef012345shot.png' };
+    store.addPendingAttachment(stored);
+    renderChat(store, { attachments: bridge });
+
+    await waitFor(() => {
+      const chip = screen.getByTestId('attachment-chip-abcdef012345shot.png');
+      expect(chip.getAttribute('title')).toBe('shot.png');
+      const name = chip.querySelector('.attachment-chip-name');
+      expect(name?.textContent).toBe('shot.png');
+    });
+  });
+
   it('Send is disabled with an empty composer and no attachments, enabled with attachments only', () => {
     const { store } = setup();
     const bridge = fakeBridge(store);

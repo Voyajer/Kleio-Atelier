@@ -1899,7 +1899,8 @@ button.danger {
    stage 1.6 item 5 rule: the DOM and the tests own the names). */
 
 /* The chips strip: one row above the composer, wrapping when several images
-   are queued. Each chip is the stored file name plus a remove button. */
+   are queued. Each chip is a thumbnail of the queued image plus a remove
+   button (stage 4 item 2); the original file name is the chip's tooltip. */
 .attachment-chips {
   display: flex;
   flex-wrap: wrap;
@@ -1917,6 +1918,21 @@ button.danger {
   border-radius: 999px;
   background: var(--panel-2);
   font-size: 12px;
+}
+
+/* Stage 4 item 2: the thumbnail chip — a small image instead of the stored
+   file name. The name is the tooltip (title), so the hash prefix never shows. */
+.attachment-chip-thumb {
+  padding: 3px 6px 3px 3px;
+}
+
+.attachment-chip-thumb-img {
+  display: block;
+  width: 32px;
+  height: 32px;
+  object-fit: cover;
+  border-radius: 50%;
+  background: var(--panel-2);
 }
 
 .attachment-chip-name {

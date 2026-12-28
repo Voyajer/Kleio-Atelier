@@ -1044,6 +1044,18 @@ function isScrollerAtBottom(node: HTMLDivElement): boolean {
 }
 
 /** The total message content length of a transcript (the auto-scroll's signal). */
+/**
+ * Stage 4 item 2: strip the 12-hex content-hash prefix the main process adds
+ * to a stored name (`<sha256-12><sanitized-name>`, attachments.ts
+ * `uniqueStoredName`), so the composer shows the ORIGINAL file name as a
+ * tooltip instead of the stored one. Only a leading run of 12 hex characters
+ * is stripped; a name without that prefix (an older build, or a plain name)
+ * is returned unchanged.
+ */
+export function stripStoredNamePrefix(name: string): string {
+  return name.replace(/^[0-9a-f]{12}/, '');
+}
+
 function transcriptLength(transcript: ChatStoreState['transcript']): number {
   return transcript.reduce(
     (sum, entry) => sum + (entry.kind === 'message' ? entry.message.content.length : 0),
@@ -1078,6 +1090,83 @@ function firstApprovalTranscriptIndex(
  * button. Extracted from `ChatView` so the component's cognitive complexity
  * stays under the cap; every piece of behaviour is unchanged.
  */
+/**
+ * Stage 4 item 2: one queued attachment as a THUMBNAIL chip. The composer used
+ * to show the stored file name, which carries the 12-hex content-hash prefix
+ * (`abcdef012345shot.png`) — noise to the user. The chip now reads the image
+ * back through the shell surface (the same `read` the inline bubble thumbnail
+ * uses) and shows it as a small image, with the ORIGINAL name (the stored name
+ * minus the hash prefix) as a tooltip. The remove button keeps working.
+ *
+ * Honest absence: without a shell surface (or before the bytes arrive) the chip
+ * falls back to the inert name chip — a real chip, never a broken image.
+ */
+function PendingAttachmentChip({
+  ref: attachment,
+  chatId,
+  read,
+  onRemove,
+}: {
+  ref: AttachmentRefUi;
+  chatId: string | undefined;
+  read:
+    | ((
+        name: string,
+      ) => Promise<{ ok: true; dataUrl: string } | { ok: false; code: string; message: string }>)
+    | undefined;
+  onRemove: (name: string) => void;
+}): React.ReactNode {
+  const [dataUrl, setDataUrl] = useState<string | undefined>(undefined);
+  useEffect(() => {
+    if (read === undefined || chatId === undefined) return;
+    let cancelled = false;
+    void read(attachment.name).then((result) => {
+      if (!cancelled && result.ok) setDataUrl(result.dataUrl);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [attachment.name, chatId, read]);
+
+  const originalName = stripStoredNamePrefix(attachment.name);
+  const removeButton = (
+    <button
+      type="button"
+      className="attachment-chip-remove"
+      data-testid={`attachment-remove-${attachment.name}`}
+      aria-label={`Remove ${originalName}`}
+      onClick={() => onRemove(attachment.name)}
+    >
+      ×
+    </button>
+  );
+
+  if (read === undefined || chatId === undefined || dataUrl === undefined) {
+    // No shell surface, or the bytes have not arrived yet: the honest inert
+    // chip with the original name (never the hash-prefixed stored name).
+    return (
+      <span
+        className="attachment-chip attachment-chip-inert"
+        data-testid={`attachment-chip-${attachment.name}`}
+        title={originalName}
+      >
+        <span className="attachment-chip-name">{originalName}</span>
+        {removeButton}
+      </span>
+    );
+  }
+  return (
+    <span
+      className="attachment-chip attachment-chip-thumb"
+      data-testid={`attachment-chip-${attachment.name}`}
+      title={originalName}
+    >
+      <img src={dataUrl} alt={originalName} className="attachment-chip-thumb-img" />
+      {removeButton}
+    </span>
+  );
+}
+
 function ComposerFooter({
   state,
   draft,
@@ -1142,22 +1231,13 @@ function ComposerFooter({
       {attachments !== undefined && attachments.pending.length > 0 && (
         <div className="attachment-chips" data-testid="attachment-chips">
           {attachments.pending.map((ref) => (
-            <span
+            <PendingAttachmentChip
               key={ref.name}
-              className="attachment-chip"
-              data-testid={`attachment-chip-${ref.name}`}
-            >
-              <span className="attachment-chip-name">{ref.name}</span>
-              <button
-                type="button"
-                className="attachment-chip-remove"
-                data-testid={`attachment-remove-${ref.name}`}
-                aria-label={`Remove ${ref.name}`}
-                onClick={() => attachments.remove(ref.name)}
-              >
-                ×
-              </button>
-            </span>
+              ref={ref}
+              chatId={attachments.chatId}
+              read={attachments.read}
+              onRemove={attachments.remove}
+            />
           ))}
         </div>
       )}
