@@ -1,6 +1,6 @@
 /**
  * Loop detection integration for Kleio's agent loop (STAGE-3.md item 2).
- * 
+ *
  * This module integrates the loop detection detectors into the streaming
  * pipeline. It runs the detectors on text and reasoning streams, and on
  * tool calls, aborting the stream when a loop is detected.
@@ -10,6 +10,7 @@ import { detectShortRepeat } from './loop-detect/short-repeat.js';
 import { detectBlockRepeat } from './loop-detect/block-repeat.js';
 import { detectToolRepeat, normalizeToolCall } from './loop-detect/tool-repeat.js';
 import type { ToolCall } from '../tools/tools.js';
+import type { PersistedConnectionConfig } from '@kleio/protocol';
 
 /** Result of running loop detection on a stream. */
 export type LoopDetectionResult =
@@ -26,6 +27,21 @@ export interface LoopDetectionConfig {
   maxOutputTokens: number;
   /** Whether to use looser thresholds for reasoning (default true). */
   looserReasoningThresholds: boolean;
+}
+
+/**
+ * Create a LoopDetectionConfig from the persisted connection config.
+ *
+ * @param config - The persisted connection config
+ * @returns LoopDetectionConfig with values from the config or defaults
+ */
+export function createLoopDetectionConfig(config: PersistedConnectionConfig): LoopDetectionConfig {
+  return {
+    enabled: config.loopDetectionEnabled ?? true,
+    maxReasoningLength: config.maxReasoningLength ?? 10000,
+    maxOutputTokens: config.maxOutputTokens ?? 4096,
+    looserReasoningThresholds: config.looserReasoningThresholds ?? true,
+  };
 }
 
 /** Default configuration with sensible defaults from STAGE-3.md. */

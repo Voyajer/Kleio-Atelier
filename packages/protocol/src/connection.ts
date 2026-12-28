@@ -303,6 +303,44 @@ export const connectionConfigSchema = z.object({
    * reads as the toggle's default (ON for preserve reasoning).
    */
   modelProfiles: z.record(z.string(), modelProfileSchema).optional(),
+  /**
+   * Stage 3D item 5: Loop detection settings.
+   *
+   * Master on/off switch for loop detection. When false, no loop detection
+   * is performed. Default is true (enabled).
+   */
+  loopDetectionEnabled: z.boolean().optional(),
+  /**
+   * Stage 3D item 5: Maximum reasoning length before aborting (in characters).
+   * Default is 10000.
+   */
+  maxReasoningLength: z.number().int().positive().optional(),
+  /**
+   * Stage 3D item 5: Maximum output tokens per step.
+   * Default is 4096.
+   */
+  maxOutputTokens: z.number().int().positive().optional(),
+  /**
+   * Stage 3D item 5: Whether to use looser thresholds for reasoning streams.
+   * Default is true.
+   */
+  looserReasoningThresholds: z.boolean().optional(),
+  /**
+   * Stage 3D item 5: Optional per-model sampler fields (repeat_penalty, DRY parameters).
+   * All unset by default and never changed by Kleio, since penalties hurt reasoning
+   * and tool use. They are passed through only when the user sets them.
+   */
+  samplerSettings: z.object({
+    repeatPenalty: z.number().min(0).max(2).optional(),
+    dryMultiplier: z.number().min(0).max(10).optional(),
+    dryBase: z.number().min(0).max(10).optional(),
+    dryAllowedLength: z.number().int().min(0).optional(),
+  }).optional(),
+  /**
+   * Stage 3D item 5: Optional "retry once after a text loop with a small temperature increase".
+   * Off by default; never for tool loops.
+   */
+  retryAfterTextLoop: z.boolean().optional(),
 });
 
 export const persistedConfigSchema = z.object({
@@ -336,6 +374,23 @@ export const persistedConfigSchema = z.object({
   attachmentMaxMb: attachmentMaxMbSchema.optional(),
   /** See `modelProfiles` on the live config. Persisted as typed. */
   modelProfiles: z.record(z.string(), modelProfileSchema).optional(),
+  /** See `loopDetectionEnabled` on the live config. Persisted as typed. */
+  loopDetectionEnabled: z.boolean().optional(),
+  /** See `maxReasoningLength` on the live config. Persisted as typed. */
+  maxReasoningLength: z.number().int().positive().optional(),
+  /** See `maxOutputTokens` on the live config. Persisted as typed. */
+  maxOutputTokens: z.number().int().positive().optional(),
+  /** See `looserReasoningThresholds` on the live config. Persisted as typed. */
+  looserReasoningThresholds: z.boolean().optional(),
+  /** See `samplerSettings` on the live config. Persisted as typed. */
+  samplerSettings: z.object({
+    repeatPenalty: z.number().min(0).max(2).optional(),
+    dryMultiplier: z.number().min(0).max(10).optional(),
+    dryBase: z.number().min(0).max(10).optional(),
+    dryAllowedLength: z.number().int().min(0).optional(),
+  }).optional(),
+  /** See `retryAfterTextLoop` on the live config. Persisted as typed. */
+  retryAfterTextLoop: z.boolean().optional(),
 });
 
 /**

@@ -24,6 +24,7 @@ import {
   checkToolCallLoops,
   updateStreamingText,
   updateStreamingReasoning,
+  createLoopDetectionConfig,
   type LoopDetectionConfig,
   type LoopDetectionResult,
 } from './loop-detection-integration.js';
@@ -584,12 +585,12 @@ async function runModelStep(
   
   // Stage 3D item 2: Create loop detection state and config
   const loopState = createStreamingLoopState();
-  const loopConfig: LoopDetectionConfig = {
-    enabled: true, // TODO: Make this configurable via settings
-    maxReasoningLength: 10000,
-    maxOutputTokens: 4096,
-    looserReasoningThresholds: true,
-  };
+  // TODO: Get the persisted config from options or context
+  // For now, use default config
+  const loopConfig: LoopDetectionConfig = createLoopDetectionConfig({
+    provider: { id: 'default', name: 'Default', type: 'openai-compatible', baseUrl: 'http://localhost' },
+    model: 'default',
+  });
   
   // Stage 3c item 4 (decision 045): the wire conversion happens HERE, at the
   // one place that builds the request body — the stored history and every
