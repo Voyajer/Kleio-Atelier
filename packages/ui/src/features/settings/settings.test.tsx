@@ -18,6 +18,7 @@ import {
   mergeModelProfiles,
   parseAttachmentMaxMb,
   parseContextSizeOverride,
+  parsePositiveInteger,
   SettingsForm,
   type Draft,
 } from './SettingsForm.js';
@@ -36,6 +37,14 @@ function draft(overrides: Partial<Draft> = {}): Draft {
     visionBaseUrl: '',
     visionModel: '',
     attachmentMaxMb: '',
+    // Stage 3d item 5: loop detection defaults ON, the reasoning cap blank
+    // (the core's 10 000 default), looser reasoning thresholds ON, the output
+    // cap blank (not enforced yet), retry-after-text-loop OFF.
+    loopDetectionEnabled: true,
+    maxReasoningLength: '',
+    looserReasoningThresholds: true,
+    maxOutputTokens: '',
+    retryAfterTextLoop: false,
     // Fix pass item 3: the preserve-reasoning toggle defaults ON.
     preserveReasoning: true,
     // Stage 3c item 6: the vision setting defaults to Auto.
@@ -1800,6 +1809,116 @@ describe('attachment cap field (stage 3c item 3)', () => {
     render(<SettingsForm {...baseProps} config={config} />);
     openModels();
     expect((screen.getByTestId('attachment-max-mb') as HTMLInputElement).value).toBe('7');
+  });
+});
+
+describe('loop detection settings (stage 3d item 5)', () => {
+  afterEach(cleanup);
+
+  const baseProps = {
+    config: undefined,
+    models: ['qwen3', 'llama'],
+    detectedContextSize: undefined,
+    connectionState: undefined,
+    contextSizeDetectionFailed: undefined,
+    probeStatus: 'unchecked' as const,
+    hasApiKey: false,
+    warning: undefined,
+    onSave: vi.fn(),
+    onTest: vi.fn(),
+    onRefreshModels: vi.fn(),
+    onSetApiKey: vi.fn(),
+    onClearApiKey: vi.fn(),
+    rules: [] as RuleUi[],
+    onClose: vi.fn(),
+  };
+
+  function openModels(): void {
+    fireEvent.click(screen.getByTestId('settings-nav-button-models'));
+  }
+
+  it('the section lives in the Models section, ON by default', () => {
+    render(<SettingsForm {...baseProps} />);
+    openModels();
+    expect(screen.getByTestId('loop-detection-section')).toBeTruthy();
+    const master = screen.getByTestId('loop-detection-enabled') as HTMLInputElement;
+    // ON by default: the master switch starts checked.
+    expect(master.checked).toBe(true);
+    // The reasoning cap starts blank (the core's 10 000 default applies).
+    const cap = screen.getByTestId('max-reasoning-length') as HTMLInputElement;
+    expect(cap.value).toBe('');
+    // The looser-reasoning toggle starts ON.
+    const looser = screen.getByTestId('looser-reasoning-thresholds') as HTMLInputElement;
+    expect(looser.checked).toBe(true);
+    // The output cap starts blank (not enforced yet).
+    const output = screen.getByTestId('max-output-tokens') as HTMLInputElement;
+    expect(output.value).toBe('');
+    // Retry-after-text-loop starts OFF.
+    const retry = screen.getByTestId('retry-after-text-loop') as HTMLInputElement;
+    expect(retry.checked).toBe(false);
+    // The help text says the output cap and retry are not enforced yet.
+    expect(screen.getByTestId('loop-detection-section').textContent).toContain('not enforced yet');
+  });
+
+  it('a saved config comes back in the fields', () => {
+    const config = {
+      provider: {
+        id: 'unsloth' as const,
+        name: 'Unsloth Studio',
+        type: 'openai-compatible' as const,
+        baseUrl: 'http://localhost:8888/v1',
+      },
+      model: 'qwen3',
+      loopDetectionEnabled: false,
+      maxReasoningLength: 5000,
+      looserReasoningThresholds: false,
+      maxOutputTokens: 2048,
+      retryAfterTextLoop: true,
+    };
+    render(<SettingsForm {...baseProps} config={config} />);
+    openModels();
+    expect((screen.getByTestId('loop-detection-enabled') as HTMLInputElement).checked).toBe(false);
+    expect((screen.getByTestId('max-reasoning-length') as HTMLInputElement).value).toBe('5000');
+    expect((screen.getByTestId('looser-reasoning-thresholds') as HTMLInputElement).checked).toBe(
+      false,
+    );
+    expect((screen.getByTestId('max-output-tokens') as HTMLInputElement).value).toBe('2048');
+    expect((screen.getByTestId('retry-after-text-loop') as HTMLInputElement).checked).toBe(true);
+  });
+
+  it('draftToConfig carries the loop detection fields', () => {
+    const config = draftToConfig(
+      draft({
+        model: 'qwen3',
+        loopDetectionEnabled: false,
+        maxReasoningLength: '5000',
+        looserReasoningThresholds: false,
+        maxOutputTokens: '2048',
+        retryAfterTextLoop: true,
+      }),
+    );
+    expect(config.loopDetectionEnabled).toBe(false);
+    expect(config.maxReasoningLength).toBe(5000);
+    expect(config.looserReasoningThresholds).toBe(false);
+    expect(config.maxOutputTokens).toBe(2048);
+    expect(config.retryAfterTextLoop).toBe(true);
+  });
+
+  it('draftToConfig drops a blank or junk cap so the core default applies', () => {
+    for (const blank of ['', '   ', 'abc', '0', '-5', '1.5']) {
+      const config = draftToConfig(draft({ model: 'qwen3', maxReasoningLength: blank }));
+      expect(config.maxReasoningLength).toBeUndefined();
+      const output = draftToConfig(draft({ model: 'qwen3', maxOutputTokens: blank }));
+      expect(output.maxOutputTokens).toBeUndefined();
+    }
+  });
+
+  it('parsePositiveInteger treats a blank or unusable field as no value', () => {
+    for (const blank of ['', '   ', 'abc', '0', '-5', '1.5']) {
+      expect(parsePositiveInteger(blank)).toBeUndefined();
+    }
+    expect(parsePositiveInteger('5000')).toBe(5000);
+    expect(parsePositiveInteger(' 1024 ')).toBe(1024);
   });
 });
 

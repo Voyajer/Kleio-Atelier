@@ -208,6 +208,43 @@ export interface Draft {
    */
   attachmentMaxMb: string;
   /**
+   * Stage 3d item 5: the master on/off for loop detection. Default ON —
+   * the checkbox starts checked; unchecking it writes
+   * `loopDetectionEnabled: false`. Blank/untouched means "the user has not
+   * said", which reads as the default (ON).
+   */
+  loopDetectionEnabled: boolean;
+  /**
+   * Stage 3d item 5: the hard cap on accumulated reasoning characters per
+   * step. Blank (the default) means the core's own default (10 000). A value
+   * bounds the reasoning stream; the detectors abort a step over the cap.
+   */
+  maxReasoningLength: string;
+  /**
+   * Stage 3d item 5: whether the reasoning stream uses looser thresholds
+   * (the ≥ 12-character minimum unit). Default ON — reasoning legitimately
+   * re-reads short phrases, so the tiny-unit detector would false-positive
+   * on it without the looser rule.
+   */
+  looserReasoningThresholds: boolean;
+  /**
+   * Stage 3d item 5: the maximum output tokens per step. Blank (the default)
+   * means the core's own default (4096). **PERSISTED BUT NOT YET ENFORCED**
+   * (decision 047): the stream carries text deltas, not token counts, so a
+   * character-based approximation would be dishonest. The field is saved so a
+   * user's choice survives, but enforcement is deferred.
+   */
+  maxOutputTokens: string;
+  /**
+   * Stage 3d item 5: optional "retry once after a text loop with a small
+   * temperature increase". Default OFF — a loop stop ends the turn; the user
+   * must send a new message. **PERSISTED BUT NOT YET ENFORCED** (decision
+   * 047): the turn loop does not support a second attempt with a modified
+   * temperature yet. The field is saved so a user's choice survives, but the
+   * retry is deferred.
+   */
+  retryAfterTextLoop: boolean;
+  /**
    * Fix pass item 3: whether the model's reasoning is preserved in the
    * history sent back to it, saved WITH the model. Default ON — the toggle
    * starts checked; unchecking it writes `preserveReasoning: false` for the
@@ -236,6 +273,15 @@ const EMPTY_DRAFT: Draft = {
   visionBaseUrl: '',
   visionModel: '',
   attachmentMaxMb: '',
+  // Stage 3d item 5: loop detection defaults ON (the master switch starts
+  // checked), the reasoning cap blank (the core's 10 000 default applies),
+  // looser reasoning thresholds ON, the output cap blank (not enforced yet),
+  // retry-after-text-loop OFF.
+  loopDetectionEnabled: true,
+  maxReasoningLength: '',
+  looserReasoningThresholds: true,
+  maxOutputTokens: '',
+  retryAfterTextLoop: false,
   // Fix pass item 3: the toggle defaults ON (checked).
   preserveReasoning: true,
   // Stage 3c item 6: the default defers to the server's detection.
@@ -296,6 +342,17 @@ function toDraft(config: ConnectionConfig | undefined): Draft {
     // Stage 3c item 3: the attachment cap. Blank means off (full resolution,
     // no downscaling) — the absence of a setting, never a value of its own.
     attachmentMaxMb: config.attachmentMaxMb === undefined ? '' : String(config.attachmentMaxMb),
+    // Stage 3d item 5: the loop detection settings. Absent means "the user
+    // has not said", which reads as the default: loop detection ON, the
+    // reasoning cap blank (the core's 10 000 default), looser reasoning
+    // thresholds ON, the output cap blank (not enforced yet), retry-after-
+    // text-loop OFF.
+    loopDetectionEnabled: config.loopDetectionEnabled !== false,
+    maxReasoningLength:
+      config.maxReasoningLength === undefined ? '' : String(config.maxReasoningLength),
+    looserReasoningThresholds: config.looserReasoningThresholds !== false,
+    maxOutputTokens: config.maxOutputTokens === undefined ? '' : String(config.maxOutputTokens),
+    retryAfterTextLoop: config.retryAfterTextLoop === true,
     // Fix pass item 3: the per-model preserve-reasoning toggle. Absent means
     // "the user has not said", which reads as the default: ON (checked).
     preserveReasoning: config.modelProfiles?.[config.model]?.preserveReasoning !== false,
@@ -329,6 +386,20 @@ export function parseAttachmentMaxMb(field: string): number | undefined {
   return Number.isInteger(value) && value >= ATTACHMENT_MAX_MB_MIN && value <= ATTACHMENT_MAX_MB_MAX
     ? value
     : undefined;
+}
+
+/**
+ * Stage 3d item 5: a whole positive integer a typed field stands for (the
+ * reasoning and output caps). Blank, non-numeric, non-integer or non-positive
+ * values all mean the same thing: "the user has not said" — the field is
+ * dropped so the core's default applies. The caps are the ABSENCE of a
+ * setting by default, so a junk field never installs one the schema would
+ * refuse.
+ */
+export function parsePositiveInteger(field: string): number | undefined {
+  if (field.trim().length === 0) return undefined;
+  const value = Number(field);
+  return Number.isInteger(value) && value > 0 ? value : undefined;
 }
 
 /**
@@ -606,6 +677,27 @@ export function draftToConfig(
   if (attachmentMaxMb !== undefined) {
     config.attachmentMaxMb = attachmentMaxMb;
   }
+
+  // Stage 3d item 5: the loop detection settings. The master switch is
+  // written EXPLICITLY (true or false) so a saved choice always round-trips;
+  // the default (ON) is the only value the core reads absence as. The two
+  // caps are whole positive integers inside the schema's bounds; blank or
+  // junk means "the user has not said" and the field is dropped so the core's
+  // default applies. The looser-reasoning toggle is written EXPLICITLY like
+  // the master switch. The output cap and retry-after-text-loop are PERSISTED
+  // BUT NOT YET ENFORCED (decision 047): the fields are saved so a user's
+  // choice survives, but the detectors do not read them yet.
+  config.loopDetectionEnabled = draft.loopDetectionEnabled;
+  const maxReasoningLength = parsePositiveInteger(draft.maxReasoningLength);
+  if (maxReasoningLength !== undefined) {
+    config.maxReasoningLength = maxReasoningLength;
+  }
+  config.looserReasoningThresholds = draft.looserReasoningThresholds;
+  const maxOutputTokens = parsePositiveInteger(draft.maxOutputTokens);
+  if (maxOutputTokens !== undefined) {
+    config.maxOutputTokens = maxOutputTokens;
+  }
+  config.retryAfterTextLoop = draft.retryAfterTextLoop;
 
   // Fix pass item 3, item 2: the per-model profiles, saved WITH the model. The
   // draft's model's profile is MERGED into the saved map, never written over
@@ -923,6 +1015,100 @@ function ModelsSection({
             }}
             placeholder="blank = full resolution, no downscaling"
           />
+        </div>
+      </div>
+      {/* Stage 3d item 5: the loop detection settings. The master switch is
+        ON by default (checked); unchecking it writes `loopDetectionEnabled:
+        false`. The reasoning cap is blank by default (the core's 10 000
+        default applies); a typed value bounds the reasoning stream. The
+        looser-reasoning toggle is ON by default. The output cap and
+        retry-after-text-loop are PERSISTED BUT NOT YET ENFORCED (decision
+        047): the fields are saved so a user's choice survives, but the
+        detectors do not read them yet. */}
+      <div className="settings-section" data-testid="loop-detection-section">
+        <h3>Loop detection</h3>
+        <p className="settings-hint">
+          Detect and stop a repeating reply or tool call. On by default. The reasoning cap bounds
+          the reasoning stream; leave blank for the default (10 000 characters). Looser reasoning
+          thresholds avoid false positives on legitimate short phrases.
+        </p>
+        <div className="settings-field">
+          <label htmlFor="loop-detection-enabled">
+            <input
+              id="loop-detection-enabled"
+              data-testid="loop-detection-enabled"
+              type="checkbox"
+              checked={draft.loopDetectionEnabled}
+              onChange={(event) => {
+                setDraft({ ...draft, loopDetectionEnabled: event.target.checked });
+              }}
+            />
+            Detect repeating replies and tool calls
+          </label>
+        </div>
+        <div className="settings-field">
+          <label htmlFor="max-reasoning-length">Maximum reasoning length (characters)</label>
+          <input
+            id="max-reasoning-length"
+            data-testid="max-reasoning-length"
+            type="text"
+            inputMode="numeric"
+            value={draft.maxReasoningLength}
+            onChange={(event) => {
+              setDraft({ ...draft, maxReasoningLength: event.target.value });
+            }}
+            placeholder="blank = 10 000 (the default)"
+          />
+        </div>
+        <div className="settings-field">
+          <label htmlFor="looser-reasoning-thresholds">
+            <input
+              id="looser-reasoning-thresholds"
+              data-testid="looser-reasoning-thresholds"
+              type="checkbox"
+              checked={draft.looserReasoningThresholds}
+              onChange={(event) => {
+                setDraft({ ...draft, looserReasoningThresholds: event.target.checked });
+              }}
+            />
+            Use looser thresholds for reasoning (avoid false positives)
+          </label>
+        </div>
+        <div className="settings-field">
+          <label htmlFor="max-output-tokens">Maximum output tokens per step</label>
+          <input
+            id="max-output-tokens"
+            data-testid="max-output-tokens"
+            type="text"
+            inputMode="numeric"
+            value={draft.maxOutputTokens}
+            onChange={(event) => {
+              setDraft({ ...draft, maxOutputTokens: event.target.value });
+            }}
+            placeholder="blank = 4096 (not enforced yet)"
+          />
+          <p className="settings-hint">
+            Saved but not enforced yet (decision 047): the stream carries text deltas, not token
+            counts.
+          </p>
+        </div>
+        <div className="settings-field">
+          <label htmlFor="retry-after-text-loop">
+            <input
+              id="retry-after-text-loop"
+              data-testid="retry-after-text-loop"
+              type="checkbox"
+              checked={draft.retryAfterTextLoop}
+              onChange={(event) => {
+                setDraft({ ...draft, retryAfterTextLoop: event.target.checked });
+              }}
+            />
+            Retry once after a text loop with a small temperature increase
+          </label>
+          <p className="settings-hint">
+            Saved but not enforced yet (decision 047): a loop stop ends the turn; the user must send
+            a new message.
+          </p>
         </div>
       </div>
       {/* Stage 3c item 1: the capability badges. Detection is best-effort —
