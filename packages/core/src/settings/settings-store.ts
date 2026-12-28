@@ -139,6 +139,31 @@ export function toConnectionConfig(raw: unknown): SettingsLoadResult {
   };
 }
 
+/**
+ * Item 1: build a live connection config from a persisted payload, carrying
+ * EVERY field the schema declares.
+ *
+ * The config used to be rebuilt field by field in three places (this package's
+ * `toConnectionConfig`, the desktop main process's `loadSettings` and its
+ * `startupSettingsCommand`). Each hand-written list is a place a field can be
+ * forgotten, and four were: `modelProfiles`, `utilityModel`, `visionModel` and
+ * `terminalTheme` reached the core as absent on every startup even though the
+ * file held them.
+ *
+ * The list is no longer written by hand: the payload is validated and rebuilt
+ * through `connectionConfigSchema`, whose key set IS the source of truth. A
+ * field added to that schema is carried automatically, and an unknown key in
+ * the payload is dropped by Zod rather than smuggled into the live config.
+ *
+ * Zod builds a fresh object (nested objects included), so the result is a copy:
+ * a caller mutating the payload it handed in cannot mutate the live config.
+ */
+export function connectionConfigFromPersisted(
+  persisted: PersistedConnectionConfig,
+): ConnectionConfig {
+  return connectionConfigSchema.parse(persisted);
+}
+
 /** True when the parsed JSON holds an `apiKey` key anywhere (deep search). */
 function containsApiKey(value: unknown): boolean {
   if (Array.isArray(value)) {

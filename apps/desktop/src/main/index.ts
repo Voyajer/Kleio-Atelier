@@ -103,55 +103,45 @@ function settingsPath(): string {
 }
 
 /**
+ * The settings file the startup path reads and the config-change hook writes.
+ *
+ * Overridable ONLY so a test can drive the REAL startup path against a temp
+ * folder — the stage safety rule is that no test ever touches the user's real
+ * settings. Production never sets it.
+ */
+let settingsPathOverride: string | undefined;
+
+export function setSettingsPathOverride(path: string | undefined): void {
+  settingsPathOverride = path;
+}
+
+function settingsFilePath(): string {
+  return settingsPathOverride ?? settingsPath();
+}
+
+/**
  * The `apply-settings` command that carries the persisted config (or the load
  * problem) to the core at startup. The core has no file access, so the main
  * process owns the file and hands the result over before any UI command can
  * act on the config. Ids live in a namespace far from the renderer's so a
  * response can never be confused with a renderer request.
+ *
+ * Item 1: the payload is the config AS IT WAS LOADED, not a hand-built field
+ * list. The list was the bug — `modelProfiles`, `utilityModel`, `visionModel`
+ * and `terminalTheme` were left out and lost on every restart. The core's
+ * `apply-settings` handler re-validates the payload through
+ * `connectionConfigSchema`, so passing the whole config is safe and a new
+ * persisted field cannot be forgotten here.
  */
-function startupSettingsCommand(): Command {
-  const loaded = loadSettings(settingsPath());
+export function startupSettingsCommand(): Command {
+  const loaded = loadSettings(settingsFilePath());
   if (loaded.kind === 'loaded') {
     lastConfig = loaded.config;
     return {
       type: 'apply-settings',
       agentId: 'main',
       chatId: 'main',
-      result: {
-        settings: {
-          provider: { ...loaded.config.provider },
-          model: loaded.config.model,
-          ...(loaded.config.temperature !== undefined
-            ? { temperature: loaded.config.temperature }
-            : {}),
-          ...(loaded.config.contextSizeOverride !== undefined
-            ? { contextSizeOverride: loaded.config.contextSizeOverride }
-            : {}),
-          ...(loaded.config.idleTimeoutSeconds !== undefined
-            ? { idleTimeoutSeconds: loaded.config.idleTimeoutSeconds }
-            : {}),
-          // Stage 2a gap 4: the approval deadline reaches the core's approval
-          // registry through this command. Explicit spread, like the others:
-          // a field left out here never reaches the core at all.
-          ...(loaded.config.approvalTimeoutSeconds !== undefined
-            ? { approvalTimeoutSeconds: loaded.config.approvalTimeoutSeconds }
-            : {}),
-          // Fix pass item 2: the global system prompt, carried so the
-          // never-saved (undefined) vs saved-empty ('') vs saved-verbatim
-          // distinction reaches the core's live config at startup. Explicit
-          // spread, like the others.
-          ...(loaded.config.systemPrompt !== undefined
-            ? { systemPrompt: loaded.config.systemPrompt }
-            : {}),
-          // Stage 3c item 3: the attachment cap. Carried so the core's live
-          // config holds the same maximum the main process enforces at save
-          // time. Explicit spread, like the others; absent means full
-          // resolution (the default).
-          ...(loaded.config.attachmentMaxMb !== undefined
-            ? { attachmentMaxMb: loaded.config.attachmentMaxMb }
-            : {}),
-        },
-      },
+      result: { settings: { ...loaded.config } },
     };
   }
   if (loaded.kind === 'problem') {
@@ -173,12 +163,12 @@ function startupSettingsCommand(): Command {
  * host through the `onConfigChange` hook on every config change. A failure to
  * write is logged, never thrown into the core.
  */
-function onConfigChanged(config: ConnectionConfig): void {
+export function onConfigChanged(config: ConnectionConfig): void {
   // Stage 3c item 3: keep the cap in step with what the user just saved, so
   // the next attachment save enforces the NEW maximum immediately.
   lastConfig = config;
   try {
-    saveSettings(settingsPath(), config);
+    saveSettings(settingsFilePath(), config);
   } catch (error) {
     console.error('[main] failed to save settings:', error);
   }
@@ -565,7 +555,7 @@ void app.whenReady().then(async () => {
       // The persisted config (or the load problem) reaches the core before any
       // UI command can act on it. A missing file sends no command at all.
       initialCommands: [
-        ...(loadSettings(settingsPath()).kind === 'missing' ? [] : [startupSettingsCommand()]),
+        ...(loadSettings(settingsFilePath()).kind === 'missing' ? [] : [startupSettingsCommand()]),
       ],
       // Re-push the API key every time the core (re)starts, so the key
       // survives a core-host restart instead of the user seeing a 401.

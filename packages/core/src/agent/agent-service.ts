@@ -107,7 +107,7 @@ import {
   titleUserText,
   type TitleState,
 } from './titles.js';
-import { toConnectionConfig } from '../settings/settings-store.js';
+import { connectionConfigFromPersisted, toConnectionConfig } from '../settings/settings-store.js';
 import { createDescriptionCache, describeImage, type DescriptionCache } from './vision-describe.js';
 import { createTerminalManager, type TerminalManager } from '../terminal/manager.js';
 import type { PtyHost } from '../terminal/pty-host.js';
@@ -1916,50 +1916,12 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       emitFor(chatId, { type: 'settings-load-failed', problem: loaded.settingsProblem });
       return { ok: true };
     }
-    applyConfig(
-      connectionConfigSchema.parse({
-        provider: loaded.settings.provider,
-        model: loaded.settings.model,
-        ...(loaded.settings.temperature !== undefined
-          ? { temperature: loaded.settings.temperature }
-          : {}),
-        // A context size reaches the live config ONLY as a manual override
-        // (stage 1.6 item 2). A detected size lives on the connection state and
-        // is never persisted, so it can never override a real server.
-        ...(loaded.settings.contextSizeOverride !== undefined
-          ? { contextSizeOverride: loaded.settings.contextSizeOverride }
-          : {}),
-        ...(loaded.settings.idleTimeoutSeconds !== undefined
-          ? { idleTimeoutSeconds: loaded.settings.idleTimeoutSeconds }
-          : {}),
-        // Stage 2a gap 4: the approval deadline is a user preference, so it is
-        // carried into the live config like every other one. The registry reads
-        // it from here at registration time, which is what makes a saved
-        // setting take effect without a restart.
-        ...(loaded.settings.approvalTimeoutSeconds !== undefined
-          ? { approvalTimeoutSeconds: loaded.settings.approvalTimeoutSeconds }
-          : {}),
-        // Fix pass item 2: the global system prompt, carried into the live
-        // config so the never-saved/saved-empty/saved-verbatim distinction
-        // survives the startup apply. Explicit spread: a field left out here
-        // never reaches the live config at all (the same rule as the others).
-        ...(loaded.settings.systemPrompt !== undefined
-          ? { systemPrompt: loaded.settings.systemPrompt }
-          : {}),
-        // Stage 3a item 6: the utility model. Carried into the live config
-        // like every other preference, so a saved utility model takes effect
-        // on the next title call without a restart.
-        ...(loaded.settings.utilityModel !== undefined
-          ? { utilityModel: loaded.settings.utilityModel }
-          : {}),
-        // Fix pass item 3: the per-model profiles, carried into the live
-        // config so a saved "preserve reasoning" choice takes effect on the
-        // next request without a restart.
-        ...(loaded.settings.modelProfiles !== undefined
-          ? { modelProfiles: loaded.settings.modelProfiles }
-          : {}),
-      }),
-    );
+    // Item 1: EVERY persisted field is copied, and the copy is derived from
+    // `connectionConfigSchema`'s own key list rather than a hand-written one.
+    // The hand-written list was the bug: `visionModel` and `terminalTheme` were
+    // missing here, so a startup apply dropped both even though the file held
+    // them. A field added to the schema is carried automatically from now on.
+    applyConfig(connectionConfigFromPersisted(loaded.settings));
     return { ok: true };
   };
 

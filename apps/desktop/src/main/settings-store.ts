@@ -14,7 +14,12 @@ import {
   type ConnectionConfig,
   type SettingsLoadProblem,
 } from '@kleio/protocol';
-import { serialiseSettings, toConnectionConfig, toPersistedConfig } from '@kleio/core';
+import {
+  connectionConfigFromPersisted,
+  serialiseSettings,
+  toConnectionConfig,
+  toPersistedConfig,
+} from '@kleio/core';
 
 /**
  * Owns the connection-settings file in the Electron main process — the only
@@ -58,37 +63,14 @@ export function loadSettings(filePath: string): SettingsFileResult {
     return { kind: 'problem', problem: loaded.settingsProblem };
   }
 
-  // Reconstruct the live config; the persisted shape is a strict subset. The
-  // legacy `contextSize` key was already migrated to `contextSizeOverride` by
-  // `toConnectionConfig` (decision 005), so an old file keeps its value here
-  // rather than losing it to Zod's unknown-key stripping.
-  const persisted = loaded.settings;
-  const config: ConnectionConfig = {
-    provider: { ...persisted.provider },
-    model: persisted.model,
-    ...(persisted.temperature !== undefined ? { temperature: persisted.temperature } : {}),
-    ...(persisted.contextSizeOverride !== undefined
-      ? { contextSizeOverride: persisted.contextSizeOverride }
-      : {}),
-    ...(persisted.idleTimeoutSeconds !== undefined
-      ? { idleTimeoutSeconds: persisted.idleTimeoutSeconds }
-      : {}),
-    // Stage 2a gap 4: the approval deadline survives the round trip through the
-    // file. This spread is explicit, so a field missing here is silently
-    // dropped on every startup — the same reason the others are written out.
-    ...(persisted.approvalTimeoutSeconds !== undefined
-      ? { approvalTimeoutSeconds: persisted.approvalTimeoutSeconds }
-      : {}),
-    // Stage 2g item 3: the global system prompt. Survives the round trip.
-    ...(persisted.systemPrompt !== undefined ? { systemPrompt: persisted.systemPrompt } : {}),
-    // Stage 2g item 2: the terminal theme. Survives the round trip.
-    ...(persisted.terminalTheme !== undefined ? { terminalTheme: persisted.terminalTheme } : {}),
-    // Stage 3c item 3: the user-set attachment cap. Survives the round trip;
-    // absent means full resolution, no downscaling (the default).
-    ...(persisted.attachmentMaxMb !== undefined
-      ? { attachmentMaxMb: persisted.attachmentMaxMb }
-      : {}),
-  };
+  // Item 1: pass EVERY persisted field. Building this list by hand is how
+  // fields get forgotten — `modelProfiles`, `utilityModel`, `visionModel` and
+  // `terminalTheme` were omitted here and lost on every restart. The copy now
+  // goes through the core's `connectionConfigFromPersisted`, which derives its
+  // key list from the schema, so a new persisted field is carried automatically
+  // and cannot be forgotten here. The field-by-field spread style is gone on
+  // purpose: it is what let those four disappear in the first place.
+  const config = connectionConfigFromPersisted(loaded.settings);
   return { kind: 'loaded', config };
 }
 

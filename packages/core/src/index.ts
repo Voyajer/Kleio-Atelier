@@ -49,6 +49,7 @@ export {
   type TitleState,
 } from './agent/titles.js';
 export {
+  connectionConfigFromPersisted,
   serialiseSettings,
   toConnectionConfig,
   toPersistedConfig,
