@@ -215,3 +215,10 @@ tail before building the wire messages.
   `set-connection` with `loopDetectionEnabled: false` lets the same looping
   reply through; the settings survive a restart (a second service over the
   same db reads them from the config payload).
+
+**UPDATE (stage 3d fix pass):** The UI fields for `maxOutputTokens` and
+`retryAfterTextLoop` have been REMOVED from the Settings form. These
+settings are still persisted in the config file for backwards compatibility,
+but they are no longer exposed in the UI because they are not enforced.
+Users cannot set them through the interface. The `samplerSettings` field
+never had UI fields. This reduces confusion about what the settings do.

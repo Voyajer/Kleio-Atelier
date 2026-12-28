@@ -1074,42 +1074,6 @@ function ModelsSection({
             Use looser thresholds for reasoning (avoid false positives)
           </label>
         </div>
-        <div className="settings-field">
-          <label htmlFor="max-output-tokens">Maximum output tokens per step</label>
-          <input
-            id="max-output-tokens"
-            data-testid="max-output-tokens"
-            type="text"
-            inputMode="numeric"
-            value={draft.maxOutputTokens}
-            onChange={(event) => {
-              setDraft({ ...draft, maxOutputTokens: event.target.value });
-            }}
-            placeholder="blank = 4096 (not enforced yet)"
-          />
-          <p className="settings-hint">
-            Saved but not enforced yet (decision 047): the stream carries text deltas, not token
-            counts.
-          </p>
-        </div>
-        <div className="settings-field">
-          <label htmlFor="retry-after-text-loop">
-            <input
-              id="retry-after-text-loop"
-              data-testid="retry-after-text-loop"
-              type="checkbox"
-              checked={draft.retryAfterTextLoop}
-              onChange={(event) => {
-                setDraft({ ...draft, retryAfterTextLoop: event.target.checked });
-              }}
-            />
-            Retry once after a text loop with a small temperature increase
-          </label>
-          <p className="settings-hint">
-            Saved but not enforced yet (decision 047): a loop stop ends the turn; the user must send
-            a new message.
-          </p>
-        </div>
       </div>
       {/* Stage 3c item 1: the capability badges. Detection is best-effort —
         "unknown" is the honest state when neither the server nor a manual

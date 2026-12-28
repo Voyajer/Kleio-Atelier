@@ -1850,14 +1850,6 @@ describe('loop detection settings (stage 3d item 5)', () => {
     // The looser-reasoning toggle starts ON.
     const looser = screen.getByTestId('looser-reasoning-thresholds') as HTMLInputElement;
     expect(looser.checked).toBe(true);
-    // The output cap starts blank (not enforced yet).
-    const output = screen.getByTestId('max-output-tokens') as HTMLInputElement;
-    expect(output.value).toBe('');
-    // Retry-after-text-loop starts OFF.
-    const retry = screen.getByTestId('retry-after-text-loop') as HTMLInputElement;
-    expect(retry.checked).toBe(false);
-    // The help text says the output cap and retry are not enforced yet.
-    expect(screen.getByTestId('loop-detection-section').textContent).toContain('not enforced yet');
   });
 
   it('a saved config comes back in the fields', () => {
@@ -1882,8 +1874,6 @@ describe('loop detection settings (stage 3d item 5)', () => {
     expect((screen.getByTestId('looser-reasoning-thresholds') as HTMLInputElement).checked).toBe(
       false,
     );
-    expect((screen.getByTestId('max-output-tokens') as HTMLInputElement).value).toBe('2048');
-    expect((screen.getByTestId('retry-after-text-loop') as HTMLInputElement).checked).toBe(true);
   });
 
   it('draftToConfig carries the loop detection fields', () => {
