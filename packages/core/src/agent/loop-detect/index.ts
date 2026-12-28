@@ -25,4 +25,5 @@ export {
   DEFAULT_TOOL_REPEAT_CONFIG,
   type ToolRepeatVerdict,
   type ToolRepeatConfig,
+  type ToolCallEntry,
 } from './tool-repeat.js';

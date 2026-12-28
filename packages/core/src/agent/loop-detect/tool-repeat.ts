@@ -1,9 +1,15 @@
 /**
- * Tool-call repeat detector for Kleio's loop detection system (STAGE-3.md item 1).
+ * Tool-call repeat detector for Kleio's loop detection system.
  *
- * Detects the same tool with the same normalized arguments 3 times in a row,
- * and A-B-A-B alternation; stronger when results were identical. Normalize
- * whitespace and key order so tiny differences do not hide a loop.
+ * A loop is decided by the CALLS AND THEIR RESULTS together: a new call is a
+ * loop only when the two calls immediately before it have the SAME name and
+ * DEEP-EQUAL arguments AND IDENTICAL results — a call that gets a different
+ * result (a file that grew, a terminal read that returned more) is progress,
+ * never a loop. A cycle is a loop only when it sits at the END of the history,
+ * the new call continues it, and every repeated position had identical
+ * results. Arguments are normalised (sorted keys, collapsed whitespace) so
+ * tiny differences do not hide a loop; results participate in the decision,
+ * not just the evidence.
  */
 
 /** Result of running the tool-call repeat detector on tool calls. */
@@ -17,13 +23,12 @@ export type ToolRepeatVerdict =
       pattern: 'same' | 'cycle';
     };
 
-/** A normalized tool call with its arguments. */
-interface ToolCallEntry {
+/** A normalized tool call with its arguments and result. */
+export interface ToolCallEntry {
   name: string;
   normalizedArgs: string;
   arguments: Record<string, unknown>;
   result?: string;
-  resultHash?: string;
 }
 
 /** Configuration for the tool-call repeat detector. */
@@ -34,21 +39,18 @@ export interface ToolRepeatConfig {
   minCycleLength: number;
   /** Maximum cycle length for A-B-A-B patterns (default 5). */
   maxCycleLength: number;
-  /** Whether to consider results when detecting loops (default true). */
-  considerResults: boolean;
 }
 
-/** Default configuration with sensible defaults from STAGE-3.md. */
+/** The defaults: the loop rule exactly as the spec states it. */
 export const DEFAULT_TOOL_REPEAT_CONFIG: ToolRepeatConfig = {
   minConsecutiveCalls: 3,
   minCycleLength: 2,
   maxCycleLength: 5,
-  considerResults: true,
 };
 
 /**
- * Deep normalize tool arguments: recursively sort keys, collapse whitespace in string values.
- * This ensures nested keys are compared deeply (nested keys count).
+ * Deep normalize tool arguments: recursively sort keys, collapse whitespace
+ * in string values. Nested keys are compared deeply (nested keys count).
  */
 function normalizeArguments(args: Record<string, unknown>): string {
   function deepNormalize(obj: unknown): unknown {
@@ -77,180 +79,154 @@ function normalizeArguments(args: Record<string, unknown>): string {
 }
 
 /**
- * Simple string hash for comparing results.
+ * Two entries are the same call when their names and normalised (deep)
+ * arguments are equal.
  */
-function hashString(str: string): string {
-  let hash = 0;
-  for (let i = 0; i < str.length; i++) {
-    const char = str.charCodeAt(i);
-    hash = (hash << 5) - hash + char;
-    hash = hash & hash; // Convert to 32-bit integer
-  }
-  return hash.toString(36);
+function sameCall(a: ToolCallEntry, b: ToolCallEntry): boolean {
+  return a.name === b.name && a.normalizedArgs === b.normalizedArgs;
 }
 
 /**
- * Detect if the same tool call is repeated consecutively.
+ * Two entries have identical results. An entry with NO result is a call that
+ * has not run yet (the pre-phase candidate check in run-turn.ts): its result
+ * is "not yet known", which never contradicts a ran entry's result — the
+ * earlier positions' real results decide the verdict. Two entries that BOTH
+ * ran must match exactly: different results mean progress, not a loop.
  */
-function detectConsecutiveRepeats(
+function sameResult(a: ToolCallEntry, b: ToolCallEntry): boolean {
+  if (a.result === undefined || b.result === undefined) {
+    return true;
+  }
+  return a.result === b.result;
+}
+
+/**
+ * Detect a repeated consecutive call: the LAST entry repeats the entry
+ * before it, which repeats the one before that — same name, deep-equal
+ * arguments AND identical results across all three.
+ */
+function detectConsecutiveRepeat(
   calls: ToolCallEntry[],
   config: ToolRepeatConfig,
-): {
-  ok: false;
-  kind: 'tool-repeat';
-  evidence: string;
-  callCount: number;
-  pattern: 'same' | 'cycle';
-} | null {
+): ToolRepeatVerdict {
   if (calls.length < config.minConsecutiveCalls) {
-    return null;
+    return { ok: true };
+  }
+  const last = calls[calls.length - 1];
+  const prev = calls[calls.length - 2];
+  const prevPrev = calls[calls.length - 3];
+  if (last === undefined || prev === undefined || prevPrev === undefined) {
+    return { ok: true };
   }
 
-  // Check for consecutive identical calls
-  let currentRun = 1;
-  let maxRun = 1;
-  let maxRunIndex = 0;
+  const repeats = sameCall(last, prev) && sameCall(prev, prevPrev);
+  const identicalResults = sameResult(last, prev) && sameResult(prev, prevPrev);
+  if (!repeats || !identicalResults) {
+    return { ok: true };
+  }
 
-  for (let i = 1; i < calls.length; i++) {
-    const prev = calls[i - 1];
+  // Count the whole run at the end so the evidence names its size.
+  let run = 1;
+  for (let i = calls.length - 2; i >= 0; i -= 1) {
     const current = calls[i];
-
-    if (!prev || !current) continue;
-
-    const sameCall = prev.name === current.name && prev.normalizedArgs === current.normalizedArgs;
-
-    if (sameCall) {
-      currentRun++;
-      if (currentRun > maxRun) {
-        maxRun = currentRun;
-        maxRunIndex = i - currentRun + 1;
-      }
+    const before = calls[i + 1];
+    if (current === undefined || before === undefined) break;
+    if (sameCall(current, before) && sameResult(current, before)) {
+      run += 1;
     } else {
-      currentRun = 1;
+      break;
     }
   }
 
-  if (maxRun >= config.minConsecutiveCalls) {
-    const call = calls[maxRunIndex];
-    if (!call) return null;
-
-    // Check if results were identical (stronger signal)
-    let resultEvidence = '';
-    if (config.considerResults && call.result !== undefined) {
-      const results = calls
-        .slice(maxRunIndex, maxRunIndex + maxRun)
-        .map((c) => c.result)
-        .filter((r): r is string => r !== undefined);
-
-      if (results.length > 0) {
-        const uniqueResults = new Set(results.map(hashString));
-        if (uniqueResults.size === 1) {
-          resultEvidence = ' (identical results)';
-        }
-      }
-    }
-
-    const evidence = `${call.name}(${call.normalizedArgs})${resultEvidence}`;
-    return {
-      ok: false,
-      kind: 'tool-repeat',
-      evidence,
-      callCount: maxRun,
-      pattern: 'same',
-    };
-  }
-
-  return null;
+  return {
+    ok: false,
+    kind: 'tool-repeat',
+    evidence: `${last.name}(${last.normalizedArgs}) (identical results)`,
+    callCount: run,
+    pattern: 'same',
+  };
 }
 
 /**
- * Detect A-B-A-B cycle patterns.
- * Cycles must extend to the END of the history.
+ * Do two adjacent blocks of `cycleLength` entries ending at `end` (exclusive)
+ * match position by position — same name, deep-equal arguments AND identical
+ * results? A missing entry (an out-of-range index) never matches.
  */
-function detectCyclePattern(
-  calls: ToolCallEntry[],
-  config: ToolRepeatConfig,
-): {
-  ok: false;
-  kind: 'tool-repeat';
-  evidence: string;
-  callCount: number;
-  pattern: 'same' | 'cycle';
-} | null {
-  if (calls.length < config.minCycleLength * 2) {
-    return null;
+function blocksMatch(calls: ToolCallEntry[], end: number, cycleLength: number): boolean {
+  for (let offset = 0; offset < cycleLength; offset += 1) {
+    const entry = calls[end - cycleLength + offset];
+    const reference = calls[end - 2 * cycleLength + offset];
+    if (entry === undefined || reference === undefined) {
+      return false;
+    }
+    if (!sameCall(entry, reference) || !sameResult(entry, reference)) {
+      return false;
+    }
   }
+  return true;
+}
 
-  // Try different cycle lengths
+/**
+ * How many times does the `cycleLength`-entry cycle repeat at the END of the
+ * history? The first block is the reference; every later block must match it
+ * position by position (results included). At least 1 (the tail itself).
+ */
+function countCycleRepeats(calls: ToolCallEntry[], cycleLength: number): number {
+  let cycleCount = 1;
+  while (calls.length >= (cycleCount + 1) * cycleLength) {
+    if (!blocksMatch(calls, calls.length - cycleCount * cycleLength, cycleLength)) {
+      break;
+    }
+    cycleCount += 1;
+  }
+  return cycleCount;
+}
+
+/**
+ * Detect a cycle at the END of the history: the last `cycleLength` entries
+ * repeat the `cycleLength` entries before them, position by position, with
+ * identical results at every repeated position. The cycle must sit at the END
+ * of the history — a pattern that stopped repeating is not a loop.
+ */
+function detectCycleRepeat(calls: ToolCallEntry[], config: ToolRepeatConfig): ToolRepeatVerdict {
   for (
     let cycleLength = config.minCycleLength;
     cycleLength <= config.maxCycleLength;
-    cycleLength++
+    cycleLength += 1
   ) {
+    // The cycle plus its repeat must fit in the history, and the tail must
+    // match the cycle before it (name + arguments AND results).
     if (calls.length < cycleLength * 2) break;
+    if (!blocksMatch(calls, calls.length, cycleLength)) continue;
 
-    // Check if the first cycleLength calls repeat
-    const firstCycle = calls.slice(0, cycleLength);
-    let cycleCount = 1;
-    let currentIndex = cycleLength;
-
-    while (currentIndex + cycleLength <= calls.length) {
-      const nextCycle = calls.slice(currentIndex, currentIndex + cycleLength);
-
-      // Check if this cycle matches the first
-      let matches = true;
-      for (let i = 0; i < cycleLength; i++) {
-        const firstCall = firstCycle[i];
-        const nextCall = nextCycle[i];
-
-        if (!firstCall || !nextCall) {
-          matches = false;
-          break;
-        }
-
-        const sameCall =
-          firstCall.name === nextCall.name && firstCall.normalizedArgs === nextCall.normalizedArgs;
-
-        if (!sameCall) {
-          matches = false;
-          break;
-        }
-      }
-
-      if (matches) {
-        cycleCount++;
-        currentIndex += cycleLength;
-      } else {
-        break;
-      }
-    }
-
-    if (cycleCount >= 2) {
-      // Check if the cycle extends to the end of the history
-      const lastCycleEnd = currentIndex;
-      if (lastCycleEnd === calls.length) {
-        // Found a repeating cycle that extends to the end
-        const evidence = firstCycle.map((c) => `${c.name}(${c.normalizedArgs})`).join(' → ');
-        return {
-          ok: false,
-          kind: 'tool-repeat',
-          evidence,
-          callCount: cycleCount * cycleLength,
-          pattern: 'cycle',
-        };
-      }
-    }
+    const cycleCount = countCycleRepeats(calls, cycleLength);
+    const cycleStart = calls.length - cycleCount * cycleLength;
+    const evidence = calls
+      .slice(cycleStart, cycleStart + cycleLength)
+      .map((entry) => `${entry.name}(${entry.normalizedArgs})`)
+      .join(' → ');
+    return {
+      ok: false,
+      kind: 'tool-repeat',
+      evidence: `${evidence} (identical results)`,
+      callCount: cycleCount * cycleLength,
+      pattern: 'cycle',
+    };
   }
 
-  return null;
+  return { ok: true };
 }
 
 /**
- * Detect the tool-call repeat detector on a sequence of tool calls.
+ * Detect the tool-call repeat on a sequence of tool calls.
  *
- * @param calls - The tool calls to analyze
+ * The detector judges the END of the history only: the newest call is a loop
+ * when it continues a repeated pattern whose every position had identical
+ * results. Different results anywhere in the run means no loop.
+ *
+ * @param calls - The tool calls to analyze (oldest first)
  * @param config - Configuration for the detector
- * @returns 'ok' if no tool repeat detected, or verdict with kind, evidence, and callCount
+ * @returns ok when the end of the history is not a loop, or the verdict
  */
 export function detectToolRepeat(
   calls: ToolCallEntry[],
@@ -260,19 +236,12 @@ export function detectToolRepeat(
     return { ok: true };
   }
 
-  // Check for consecutive repeats first
-  const consecutiveResult = detectConsecutiveRepeats(calls, config);
-  if (consecutiveResult !== null) {
-    return consecutiveResult;
+  const consecutive = detectConsecutiveRepeat(calls, config);
+  if (!consecutive.ok) {
+    return consecutive;
   }
 
-  // Check for cycle patterns
-  const cycleResult = detectCyclePattern(calls, config);
-  if (cycleResult !== null) {
-    return cycleResult;
-  }
-
-  return { ok: true };
+  return detectCycleRepeat(calls, config);
 }
 
 /**
@@ -295,21 +264,17 @@ export function normalizeToolCall(
     arguments: args,
   };
 
-  if (result !== undefined) {
-    entry.result = result;
-    entry.resultHash = hashString(result);
-  }
+  entry.result = result;
 
   return entry;
 }
 
 /**
- * Check if a sequence of tool calls contains a repeat pattern.
- * This is a convenience function that returns just the boolean result.
+ * Check if a sequence of tool calls ends in a repeat pattern.
  *
  * @param calls - The tool calls to check
  * @param config - Configuration for the detector
- * @returns true if tool repeat detected, false otherwise
+ * @returns true when the end of the history is a loop
  */
 export function hasToolRepeat(
   calls: ToolCallEntry[],

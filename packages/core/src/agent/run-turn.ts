@@ -1223,6 +1223,15 @@ export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
     // honestly compare (and the brake's raw-text result must never be
     // mistaken for a repeat). Well-formed repeats still fire: the detector
     // only ever compares calls that DID run.
+    //
+    // The detector requires identical results across the repeated positions.
+    // This is the PRE-phase gate: the new calls have not run yet, so they
+    // carry no result of their own and the candidate entries stay
+    // result-free — the detector treats a missing result as "not yet known"
+    // and the earlier positions' REAL results decide the verdict. Three
+    // identical calls with three identical real results fire; a read that
+    // returned different content on each call never matches, because the
+    // earlier results differ and different results mean progress.
     const candidateHistory: ToolCallHistoryEntry[] = [
       ...earlierHistory,
       ...output.toolCalls

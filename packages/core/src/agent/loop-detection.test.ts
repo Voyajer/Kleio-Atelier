@@ -194,8 +194,30 @@ describe('a text loop through the real turn loop (stage 3d item 2)', () => {
   });
 });
 
+/**
+ * A tool that returns DIFFERENT content on every call, from a scripted list:
+ * the terminal-read case. The same call asked repeatedly gets 10%, then 50%,
+ * then a third read's 80% — the results differ, so the loop detector must
+ * never fire.
+ */
+function growingReadTool(): ToolDefinition {
+  const percents = [10, 50, 80];
+  let reads = 0;
+  return defineTool({
+    name: 'read',
+    description: 'Read the log, more each time',
+    approval: 'never',
+    input: z.object({ path: z.string().min(1) }),
+    async run(input: { path: string }) {
+      const percent = percents[reads] ?? 100;
+      reads += 1;
+      return `${input.path}: ${percent}%`;
+    },
+  });
+}
+
 describe('a tool loop through the real turn loop (stage 3d item 3)', () => {
-  it('the same tool call three times in a row: the third phase is not run, every call gets a matching result, the turn ends with the notice', async () => {
+  it('the same tool call three times in a row with IDENTICAL results: the third phase is not run, every call gets a matching result, the turn ends with the notice', async () => {
     const { registry, approvals } = registryFor([echoTool()]);
     // Three steps, each asking the SAME echo call. The detector runs on the
     // turn's tool-call history BEFORE the third phase, so the third call is
@@ -264,10 +286,12 @@ describe('a tool loop through the real turn loop (stage 3d item 3)', () => {
     expect(approvals.pending()).toHaveLength(0);
   });
 
-  it('an A-B-A-B cycle across steps is caught too', async () => {
+  it('an A-B-A-B cycle across steps is caught when the results are identical', async () => {
     const { registry, approvals } = registryFor([echoTool()]);
-    // Steps alternate between two DIFFERENT echo calls: the cycle detector
-    // must see A-B-A-B across steps and stop before the third round.
+    // Steps alternate between two DIFFERENT echo calls, and the echo tool
+    // returns its argument, so every position's result repeats too: the
+    // cycle detector sees A-B-A-B across steps and stops before the third
+    // round.
     const client = createFakeModel({
       steps: [
         { toolCalls: [{ id: 'a1', name: 'echo', arguments: '{"text":"a"}' }] },
@@ -304,6 +328,47 @@ describe('a tool loop through the real turn loop (stage 3d item 3)', () => {
       .filter((message) => message.role === 'tool')
       .map((message) => message.content);
     expect(toolMessages).toContain(TOOL_LOOP_SKIPPED_TEXT);
+  });
+
+  it('a terminal read 3 times returning 10%, 50%, then a third read is NOT a loop: the turn completes', async () => {
+    // The same read asked three times, but the results DIFFER (10%, 50%,
+    // 80%): the model is making progress, so the detector must stay quiet
+    // and every call runs.
+    const { registry } = registryFor([growingReadTool()]);
+    const client = createFakeModel({
+      steps: [
+        { toolCalls: [{ id: 'r1', name: 'read', arguments: '{"path":"log.txt"}' }] },
+        { toolCalls: [{ id: 'r2', name: 'read', arguments: '{"path":"log.txt"}' }] },
+        { toolCalls: [{ id: 'r3', name: 'read', arguments: '{"path":"log.txt"}' }] },
+        { textChunks: ['Done.'] },
+      ],
+    });
+    const history = createInMemoryHistory([{ role: 'user', content: 'go' }]);
+    const { sink } = collector();
+
+    const result = await runTurn({
+      client,
+      history,
+      model: 'fake-model',
+      tools: registry,
+      ...base,
+      sink,
+      signal: new AbortController().signal,
+    });
+
+    // No loop verdict: every read ran and the turn completed. The results
+    // carry the untrusted-data envelope, so assert on the envelope marker.
+    expect(result).toBe('done');
+    const toolMessages = history
+      .snapshot()
+      .filter((message) => message.role === 'tool')
+      .map((message) => message.content);
+    expect(toolMessages).not.toContain(TOOL_LOOP_SKIPPED_TEXT);
+    expect(toolMessages.filter((content) => content.includes('untrusted data'))).toHaveLength(3);
+    // The three results are DIFFERENT: 10%, 50%, 80%.
+    const percents = toolMessages.join('\n').match(/\d+%/g);
+    expect(percents).not.toBeNull();
+    expect(percents).toEqual(['10%', '50%', '80%']);
   });
 
   it('turning detection OFF runs the repeating calls and the turn completes normally', async () => {

@@ -146,8 +146,11 @@ export function checkStreamingLoops(
  *
  * The history is the whole turn so far: earlier steps' calls first, the
  * current step's calls last. Arguments are normalised (sorted keys, collapsed
- * whitespace) so tiny differences do not hide a loop; results participate so
- * identical results strengthen the verdict.
+ * whitespace) so tiny differences do not hide a loop; RESULTS DECIDE the
+ * verdict: the newest call is a loop only when the two calls before it have
+ * the same name and deep-equal arguments AND identical results, and a cycle
+ * only when every repeated position had identical results. Different results
+ * mean the model is making progress — no loop.
  */
 export function checkToolCallLoops(
   history: ToolCallHistoryEntry[] | undefined,

@@ -138,11 +138,11 @@ describe('loop-detection-integration', () => {
       expect(result.ok).toBe(true);
     });
 
-    it('detects the same tool call repeated 3 times', () => {
+    it('detects the same tool call repeated 3 times with identical results', () => {
       const history: ToolCallHistoryEntry[] = [
-        { name: 'echo', arguments: '{"text":"hello"}' },
-        { name: 'echo', arguments: '{"text":"hello"}' },
-        { name: 'echo', arguments: '{"text":"hello"}' },
+        { name: 'echo', arguments: '{"text":"hello"}', result: 'hello' },
+        { name: 'echo', arguments: '{"text":"hello"}', result: 'hello' },
+        { name: 'echo', arguments: '{"text":"hello"}', result: 'hello' },
       ];
       const result = checkToolCallLoops(history, DEFAULT_LOOP_DETECTION_CONFIG);
       expect(result.ok).toBe(false);
@@ -151,25 +151,48 @@ describe('loop-detection-integration', () => {
       }
     });
 
-    it('detects an A-B-A-B cycle across steps', () => {
+    it('does not detect a repeat when the results differ (progress, not a loop)', () => {
+      // A terminal read 3 times returning 10%, 50%, then a third read: the
+      // same call, but the results differ, so no loop.
       const history: ToolCallHistoryEntry[] = [
-        { name: 'toolA', arguments: '{"arg":"a"}' },
-        { name: 'toolB', arguments: '{"arg":"b"}' },
-        { name: 'toolA', arguments: '{"arg":"a"}' },
-        { name: 'toolB', arguments: '{"arg":"b"}' },
+        { name: 'read', arguments: '{"path":"log.txt"}', result: '10%' },
+        { name: 'read', arguments: '{"path":"log.txt"}', result: '50%' },
+        { name: 'read', arguments: '{"path":"log.txt"}' },
+      ];
+      const result = checkToolCallLoops(history, DEFAULT_LOOP_DETECTION_CONFIG);
+      expect(result.ok).toBe(true);
+    });
+
+    it('detects an A-B-A-B cycle across steps with identical results', () => {
+      const history: ToolCallHistoryEntry[] = [
+        { name: 'toolA', arguments: '{"arg":"a"}', result: 'ra' },
+        { name: 'toolB', arguments: '{"arg":"b"}', result: 'rb' },
+        { name: 'toolA', arguments: '{"arg":"a"}', result: 'ra' },
+        { name: 'toolB', arguments: '{"arg":"b"}', result: 'rb' },
       ];
       const result = checkToolCallLoops(history, DEFAULT_LOOP_DETECTION_CONFIG);
       expect(result.ok).toBe(false);
       if (!result.ok) {
         expect(result.kind).toBe('tool-repeat');
       }
+    });
+
+    it('does not detect a cycle whose repeated positions have different results', () => {
+      const history: ToolCallHistoryEntry[] = [
+        { name: 'toolA', arguments: '{"arg":"a"}', result: 'first' },
+        { name: 'toolB', arguments: '{"arg":"b"}', result: 'x' },
+        { name: 'toolA', arguments: '{"arg":"a"}', result: 'second' },
+        { name: 'toolB', arguments: '{"arg":"b"}', result: 'x' },
+      ];
+      const result = checkToolCallLoops(history, DEFAULT_LOOP_DETECTION_CONFIG);
+      expect(result.ok).toBe(true);
     });
 
     it('normalises argument key order so tiny differences do not hide a loop', () => {
       const history: ToolCallHistoryEntry[] = [
-        { name: 'echo', arguments: '{"text":"hello","n":1}' },
-        { name: 'echo', arguments: '{"n":1,"text":"hello"}' },
-        { name: 'echo', arguments: '{"text":"hello","n":1}' },
+        { name: 'echo', arguments: '{"text":"hello","n":1}', result: 'hello' },
+        { name: 'echo', arguments: '{"n":1,"text":"hello"}', result: 'hello' },
+        { name: 'echo', arguments: '{"text":"hello","n":1}', result: 'hello' },
       ];
       const result = checkToolCallLoops(history, DEFAULT_LOOP_DETECTION_CONFIG);
       expect(result.ok).toBe(false);
@@ -177,9 +200,9 @@ describe('loop-detection-integration', () => {
 
     it('handles malformed arguments without throwing', () => {
       const history: ToolCallHistoryEntry[] = [
-        { name: 'echo', arguments: '{not json' },
-        { name: 'echo', arguments: '{not json' },
-        { name: 'echo', arguments: '{not json' },
+        { name: 'echo', arguments: '{not json', result: 'ok' },
+        { name: 'echo', arguments: '{not json', result: 'ok' },
+        { name: 'echo', arguments: '{not json', result: 'ok' },
       ];
       const result = checkToolCallLoops(history, DEFAULT_LOOP_DETECTION_CONFIG);
       // Malformed args compare on the raw text, so these are identical.
@@ -188,9 +211,9 @@ describe('loop-detection-integration', () => {
 
     it('returns ok when disabled', () => {
       const history: ToolCallHistoryEntry[] = [
-        { name: 'echo', arguments: '{"text":"hello"}' },
-        { name: 'echo', arguments: '{"text":"hello"}' },
-        { name: 'echo', arguments: '{"text":"hello"}' },
+        { name: 'echo', arguments: '{"text":"hello"}', result: 'hello' },
+        { name: 'echo', arguments: '{"text":"hello"}', result: 'hello' },
+        { name: 'echo', arguments: '{"text":"hello"}', result: 'hello' },
       ];
       const result = checkToolCallLoops(history, {
         ...DEFAULT_LOOP_DETECTION_CONFIG,
