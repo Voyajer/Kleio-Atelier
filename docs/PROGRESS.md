@@ -103,11 +103,12 @@ limits, sanitisation, no remote fetching (item 7), and the real-window driver
 `apps/desktop/scripts/verify-3c-window.mjs` at 4/4 PASS with 10 screenshots + 4 server logs in
 `docs/screenshots/stage-3c/` (item 8; it found and fixed a real chat-id mismatch bug in the
 attachment surface). The real-model Studio image turn was NOT run (Studio not confirmed up) and is
-reported as such. HONEST CAVEAT: `pnpm check` at report time is NOT green — 8 test failures
-(2051/2059 passing) in core-host row-id-addressing/swipe-candidates/db-history/branch/delete tests
-plus one chat-store test; no 3c commit touched any failing file, but pre-existence was assumed from
-the mid-3c green run at `27a3675` (1978 tests) rather than re-proven at a pre-3c commit. Re-check
-on a quiet machine and triage separately if still red.
+reported as such. **CORRECTION (2026-12-28):** the 8 test failures originally reported in the
+STAGE-3C-REPORT.md (row-id-addressing/swipe-candidates/db-history/branch/delete tests) were caused
+by commit `3575cdf` (the lint-complexity refactor) and were fixed in `b8cf357`. The claim that they
+were "pre-existing" was incorrect — it was an honest note made at report time, but the root cause
+was later identified as a regression introduced by 3575cdf. `pnpm check` is now green: 2060 tests /
+86 files pass. The suite is fully passing on main.
 
 Parts 3d and 3e of stage 3 are NOT started. Keep this file
 updated after every working step so work can resume after a context condense. Rule reminder: read

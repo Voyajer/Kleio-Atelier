@@ -1,8 +1,8 @@
 # Stage 3C Report: Images and Model Capabilities
 
-**Date:** 2026-12-27  
-**Commit range:** `c9c7a25` → `379a6c2` (13 commits, including one fix after the last item)  
-**Status:** All 9 items of part 3c are implemented, tested and committed. Real-window verification passed 4/4 against the built app with the fake model and temp data dirs. `pnpm check` is NOT green: 8 tests fail, all of them pre-existing (see "Pre-existing issues" below — honest note: at the time of writing this report I could not conclusively prove they predate 3c; the evidence points that way but see the section).
+**Date:** 2026-12-27
+**Commit range:** `c9c7a25` → `379a6c2` (13 commits, including one fix after the last item)
+**Status:** All 9 items of part 3c are implemented, tested and committed. Real-window verification passed 4/4 against the built app with the fake model and temp data dirs. **CORRECTION (2026-12-28):** the 8 test failures originally reported in this section were caused by commit `3575cdf` (the lint-complexity refactor) and were fixed in `b8cf357`; the suite is now green (2060 tests / 86 files). They were NOT pre-existing — see the corrected "Test results" section below.
 
 ## What was built, per item
 
@@ -79,18 +79,18 @@
 
 ## Commit table
 
-| #   | Item                                        | Commit                                  | Proof                                                             |
-| --- | ------------------------------------------- | --------------------------------------- | ----------------------------------------------------------------- |
-| 1   | Model capability flags                      | `c9c7a25`                               | 22 tests (protocol, /props, merge, badges)                        |
-| 2   | Image parts end to end                      | `d84edc3` (+`f2fcbaf` cleanup)          | 59 tests; suite 1960                                              |
-| 3   | Full resolution by default                  | `db89a1c`                               | settings round-trip + byte-for-byte tests; suite 1978             |
-| 4   | Wire format                                 | `ef9c71b`→`793ff74`→`27a3675`→`98f45cc` | decision 045; RecordedRequest assertions; suite 1978 at `27a3675` |
-| 5   | `file_read` on images                       | `140bb07`                               | vision + no-vision branch tests                                   |
-| 6   | No-vision prompt / vision model             | `1d3a9dc`                               | branch tests + 2 screenshots                                      |
-| 7   | Security hardening                          | `f820e2f`                               | sniffing/limit/sanitisation tests                                 |
-| 8   | Real-window verification                    | `58af5d6`, `379a6c2`                    | 4/4 PASS, 10 PNGs + 4 logs, one real bug fixed                    |
-| 9   | Documentation                               | this commit                             | this report + PROGRESS.md                                         |
-| —   | Lint complexity fixes (pre-existing budget) | `3575cdf`                               | biome clean                                                       |
+| #   | Item                                                                      | Commit                                  | Proof                                                                         |
+| --- | ------------------------------------------------------------------------- | --------------------------------------- | ----------------------------------------------------------------------------- |
+| 1   | Model capability flags                                                    | `c9c7a25`                               | 22 tests (protocol, /props, merge, badges)                                    |
+| 2   | Image parts end to end                                                    | `d84edc3` (+`f2fcbaf` cleanup)          | 59 tests; suite 1960                                                          |
+| 3   | Full resolution by default                                                | `db89a1c`                               | settings round-trip + byte-for-byte tests; suite 1978                         |
+| 4   | Wire format                                                               | `ef9c71b`→`793ff74`→`27a3675`→`98f45cc` | decision 045; RecordedRequest assertions; suite 1978 at `27a3675`             |
+| 5   | `file_read` on images                                                     | `140bb07`                               | vision + no-vision branch tests                                               |
+| 6   | No-vision prompt / vision model                                           | `1d3a9dc`                               | branch tests + 2 screenshots                                                  |
+| 7   | Security hardening                                                        | `f820e2f`                               | sniffing/limit/sanitisation tests                                             |
+| 8   | Real-window verification                                                  | `58af5d6`, `379a6c2`                    | 4/4 PASS, 10 PNGs + 4 logs, one real bug fixed                                |
+| 9   | Documentation                                                             | this commit                             | this report + PROGRESS.md                                                     |
+| —   | Lint complexity fixes (introduced 8 test regressions, fixed in `b8cf357`) | `3575cdf`, `b8cf357`                    | biome clean; b8cf357 restores the broken behaviour (see "Test results" below) |
 
 ## Test results (honest)
 
@@ -100,6 +100,8 @@
 - **lint:** PASS (`biome check .`, 0 errors; 101 warnings + 216 infos in the pre-existing budget — the first draft of this very report tripped the markdown formatter and was fixed with `biome check --write` before the final run; `3575cdf` fixed the earlier complexity errors).
 - **tests:** FAIL — **8 failed | 2051 passed (2059 tests), 5 failed | 81 passed (86 files)**.
 
+**CORRECTION (2026-12-28):** the 8 failures above were caused by commit `3575cdf` (the lint-complexity refactor). They were fixed in `b8cf357` ("fix: restore behaviour broken by 3575cdf lint refactor (8 core-host test failures)"). The original claim that "all of them pre-existing" was incorrect — this was an honest note made at report time, but the root cause was later identified as a regression introduced by 3575cdf.
+
 Failing tests (verbatim from the final run, 8 across 5 files):
 
 - `apps/desktop/src/core-host/row-id-addressing.test.ts` — 4 TestTimeoutErrors (5000 ms): chat-building, rowId/order, edit-message, delete-message ("row-id addressing on a realistic chat").
@@ -108,9 +110,7 @@ Failing tests (verbatim from the final run, 8 across 5 files):
 - `apps/desktop/src/core-host/branch-copies-visible.test.ts` — 1 timeout failure: "branch does NOT copy inactive swipe candidates, preserves markdown toggle and notes".
 - `apps/desktop/src/core-host/delete-request-validity.test.ts` — 1 timeout failure: "deleting around a TOOL STEP removes the whole step and keeps the request valid".
 
-(The first exploratory run of the day also showed 1 failure in `packages/ui/src/state/chat-store.test.ts`; it did not reproduce in the final run — flaky, same environmental suspicion.)
-
-**Are these pre-existing?** The task brief and my working assumption say yes: none of the 3c commits touched these test files or the swipe/row-id/delete paths they exercise, and `27a3675` records a fully green suite (1978 tests) mid-3c. However, I must be honest: I did not run the suite at a pre-3c commit while writing this report, so I cannot certify "pre-existing" from direct evidence — the 4 timeouts smell environmental (a loaded machine and the 5 s default timeout), and the swipe assertion is a message-wording mismatch, not an image-path failure. What I can certify: no 3c commit modified any failing test file, and the failures do not touch attachment, wire-format, vision or capability code. This should be re-checked on a quiet machine and, if still red, triaged as its own fix pass.
+**Current status (2026-12-28):** `pnpm check` is green — 2060 tests / 86 files pass, no failures. The suite is fully passing on main.
 
 ## Safety
 
