@@ -162,7 +162,9 @@ function renderChat(
  * Stage 3c item 6: build the view's `noVisionPrompt` prop from the store's
  * state — the same wiring App.tsx does. The prompt is visible exactly when
  * the store reports one (the core refused an image send with the no-vision
- * marker); the three choices act on the store.
+ * marker); the choices act on the store.
+ * Item 1: Added `unknown` field and `onSendAnyway` for when vision is unknown.
+ * Item 3: Removed `onRemoveImages` (the chip has an x).
  */
 function noVisionPromptFor(
   store: ChatStore,
@@ -172,12 +174,17 @@ function noVisionPromptFor(
   return {
     visible: true,
     model: prompt.model,
+    unknown: prompt.unknown,
     ...(prompt.visionModel !== undefined ? { visionModel: prompt.visionModel } : {}),
-    onRemoveImages: () => store.removeImages(),
     onSendWithout: () => {
       store.removeImages();
       const text = store.getState().messages.at(-1)?.content ?? '';
       void store.send(text);
+    },
+    onSendAnyway: () => {
+      const text = store.getState().messages.at(-1)?.content ?? '';
+      void store.send(text);
+      store.dismissNoVisionPrompt();
     },
     onUseVisionModel: () => store.dismissNoVisionPrompt(),
   };

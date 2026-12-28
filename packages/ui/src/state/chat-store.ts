@@ -624,6 +624,9 @@ export interface ChatStoreState {
    * `__NO_VISION__` marker); the view renders the prompt with the three
    * choices (remove the image, send without it, use the vision model).
    * Undefined when no prompt is needed — the exact shape before item 6.
+   *
+   * Item 1: Added `unknown` field to distinguish between vision explicitly off
+   * and vision unknown (the model's capabilities could not be determined).
    */
   noVisionPrompt:
     | {
@@ -631,6 +634,8 @@ export interface ChatStoreState {
         model: string;
         /** The configured vision model id, when one is set (offers the switch). */
         visionModel: string | undefined;
+        /** Whether vision is unknown (can't tell) rather than explicitly off. */
+        unknown: boolean;
       }
     | undefined;
 }
@@ -1707,11 +1712,17 @@ export class ChatStore {
       // prompt. Set the prompt state instead of recording a failure, keep the
       // attachments queued (the user decides what to do with them), and
       // return the result so the caller sees the refusal.
-      if (result.code === 'bad-request' && result.message === '__NO_VISION__') {
+      // Item 1: Handle both NO_VISION_MARKER (vision off) and NO_VISION_MARKER_UNKNOWN (vision unknown)
+      if (
+        result.code === 'bad-request' &&
+        (result.message === '__NO_VISION__' || result.message === '__NO_VISION_UNKNOWN__')
+      ) {
+        const isUnknown = result.message === '__NO_VISION_UNKNOWN__';
         this.set({
           noVisionPrompt: {
             model: this.state.config?.model ?? 'the current model',
             visionModel: this.state.config?.visionModel?.model,
+            unknown: isUnknown,
           },
           running: false,
           status: 'idle',

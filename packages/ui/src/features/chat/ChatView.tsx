@@ -152,6 +152,10 @@ export interface ChatViewProps {
    * vision model). The view renders it from this flag; the store sets it when
    * the core refuses a send with the no-vision marker. Absent (undefined)
    * means "no prompt needed" — the exact shape before item 6.
+   *
+   * Item 1: Added `unknown` field to distinguish between vision explicitly off
+   * and vision unknown (the model's capabilities could not be determined).
+   * Item 3: Removed `onRemoveImages` (the chip has an x).
    */
   noVisionPrompt?: {
     /** Whether the prompt is shown (the user queued an image, model lacks vision). */
@@ -160,10 +164,12 @@ export interface ChatViewProps {
     model: string;
     /** The configured vision model id, when one is set (offers the switch). */
     visionModel?: string;
-    /** Remove all queued images and dismiss the prompt. */
-    onRemoveImages: () => void;
+    /** Whether vision is unknown (can't tell) rather than explicitly off. */
+    unknown: boolean;
     /** Send the text without the images and dismiss the prompt. */
     onSendWithout: () => void;
+    /** Send the text WITH the images anyway (when vision is unknown). */
+    onSendAnyway: () => void;
     /** Switch to the configured vision model and dismiss the prompt. */
     onUseVisionModel: () => void;
   };
@@ -1230,15 +1236,13 @@ function ComposerFooter({
           the user sees the warning before acting on the queue. */}
       {noVisionPrompt?.visible === true && (
         <div className="no-vision-prompt" role="alert" data-testid="no-vision-prompt">
-          <span>The current model ({noVisionPrompt.model}) cannot see images.</span>
+          <span>
+            {noVisionPrompt.unknown
+              ? `Can't tell whether this model sees images.`
+              : `The current model (${noVisionPrompt.model}) cannot see images.`}
+          </span>
           <div className="no-vision-actions">
-            <button
-              type="button"
-              data-testid="no-vision-remove"
-              onClick={noVisionPrompt.onRemoveImages}
-            >
-              Remove image
-            </button>
+            {/* Item 3: Removed "Remove image" button (the chip has an x) */}
             <button
               type="button"
               data-testid="no-vision-send-without"
@@ -1246,6 +1250,15 @@ function ComposerFooter({
             >
               Send without image
             </button>
+            {noVisionPrompt.unknown && (
+              <button
+                type="button"
+                data-testid="no-vision-send-anyway"
+                onClick={noVisionPrompt.onSendAnyway}
+              >
+                Send anyway
+              </button>
+            )}
             {noVisionPrompt.visionModel !== undefined && (
               <button
                 type="button"

@@ -268,19 +268,20 @@ export function App({
           onSend={(text) => void store.send(text)}
           // Stage 3c item 6: the no-vision prompt. Set when the core refuses a
           // send that carries images to a model without vision; the view
-          // renders the three choices (remove / send without / use vision
-          // model). The prompt lives in the store (`noVisionPrompt`) so the
-          // choices act on the store's state and the attachments queue.
+          // renders the choices. The prompt lives in the store (`noVisionPrompt`)
+          // so the choices act on the store's state and the attachments queue.
+          // Item 1: Added `unknown` field and `onSendAnyway` for when vision is unknown.
+          // Item 3: Removed `onRemoveImages` (the chip has an x).
           noVisionPrompt={
             state.noVisionPrompt === undefined
               ? undefined
               : {
                   visible: true,
                   model: state.noVisionPrompt.model,
+                  unknown: state.noVisionPrompt.unknown,
                   ...(state.noVisionPrompt.visionModel !== undefined
                     ? { visionModel: state.noVisionPrompt.visionModel }
                     : {}),
-                  onRemoveImages: () => store.removeImages(),
                   onSendWithout: () => {
                     store.removeImages();
                     // Send the queued text without the images. The store's
@@ -288,6 +289,13 @@ export function App({
                     // rides alone.
                     const text = state.messages.at(-1)?.content ?? '';
                     void store.send(text);
+                  },
+                  onSendAnyway: () => {
+                    // Send the text WITH the images anyway (when vision is unknown).
+                    // The store's `send` reads the pending queue, so the images ride along.
+                    const text = state.messages.at(-1)?.content ?? '';
+                    void store.send(text);
+                    store.dismissNoVisionPrompt();
                   },
                   onUseVisionModel: () => {
                     store.dismissNoVisionPrompt();

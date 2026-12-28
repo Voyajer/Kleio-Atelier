@@ -1487,6 +1487,7 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
    * message) never re-triggers the prompt — the user already decided.
    */
   const NO_VISION_MARKER = '__NO_VISION__';
+  const NO_VISION_MARKER_UNKNOWN = '__NO_VISION_UNKNOWN__';
 
   /**
    * Stage 3c item 6: describe the images through the configured vision model
@@ -1651,22 +1652,30 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
    * the turn had even started. Only the image path (which awaits the vision
    * model) returns a promise.
    */
-  const checkVisionForSend = (
+  const checkVisionForSend = async (
     chatId: string,
     isRetry: boolean,
     replayedAttachments: AttachmentRef[],
     text: string,
-  ): CommandResult | undefined | Promise<CommandResult> => {
+  ): Promise<CommandResult | undefined> => {
     // Stage 3c item 6: the no-vision gate. A send that carries images to a
     // model WITHOUT vision is refused with the marker BEFORE anything is
     // stored (a retry is exempt — the user already decided). When a vision
     // model is configured, the images are described through it instead and
     // the description rides as a labelled text part.
     if (!isRetry && replayedAttachments.length > 0) {
-      const hasVision =
-        resolveCapabilities(profilesForCapabilities(), config.model, state.detectedCapabilities)
-          .vision === 'on';
-      if (!hasVision) {
+      // Item 1: Re-probe capabilities before refusing (the model may have loaded since last probe)
+      const reprobeResult = await runProbe(chatId, config, false);
+      
+      // Get the resolved vision capability from the re-probed capabilities
+      const resolvedVision = resolveCapabilities(profilesForCapabilities(), config.model, reprobeResult.detectedCapabilities)
+        .vision;
+      
+      if (resolvedVision === 'on') {
+        // Vision is confirmed on - proceed normally, no need to return anything
+        return undefined;
+      } else if (resolvedVision === 'off') {
+        // Vision is explicitly off - refuse with original marker
         return describeImagesForSend(chatId, text, replayedAttachments).then((described) => {
           if (described !== undefined) {
             // The described text replaces the message; the images are NOT sent.
@@ -1674,6 +1683,13 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
           }
           return { ok: false, code: 'bad-request', message: NO_VISION_MARKER };
         });
+      } else {
+        // Vision is unknown (undefined) - use the unknown marker
+        return {
+          ok: false,
+          code: 'bad-request',
+          message: NO_VISION_MARKER_UNKNOWN,
+        };
       }
     }
     return undefined;
@@ -1720,12 +1736,11 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     const replayedAttachments = isRetry ? (failed.attachments ?? []) : attachments;
     if (isRetry && failed) failed.queued = true;
 
-    // A text-only send resolves the gate SYNCHRONOUSLY (undefined), so the
-    // controller below is set in the same step as `handle` — the image path
-    // (which awaits the vision model) returns a promise and is awaited here.
-    const visionCheck = checkVisionForSend(chatId, isRetry, replayedAttachments, text);
-    if (visionCheck !== undefined) {
-      return await visionCheck;
+    // Item 1: The vision check now always returns a Promise (because we re-probe capabilities),
+    // so we await it. The controller is set after the check completes.
+    const visionCheckResult = await checkVisionForSend(chatId, isRetry, replayedAttachments, text);
+    if (visionCheckResult !== undefined) {
+      return visionCheckResult;
     }
 
     const controller = new AbortController();
