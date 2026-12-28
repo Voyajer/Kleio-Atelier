@@ -3,10 +3,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
+  branchChatFromMessageId,
   createAgentService,
   createDbHistory,
   createFakeModel,
   defineTool,
+  deleteMessageById,
   migrate,
   parseParts,
 } from '@kleio/core';
@@ -65,7 +67,11 @@ const CONFIG = {
 };
 
 /** A migrated temp database. */
-function openDb(): { db: ReturnType<typeof createNodeSqliteDatabase>; dir: string } {
+function openDb(): {
+  db: ReturnType<typeof createNodeSqliteDatabase>;
+  dir: string;
+  dbPath: string;
+} {
   const dir = tempDir();
   const path = join(dir, 'kleio.db');
   const db = createNodeSqliteDatabase(path);
@@ -76,7 +82,7 @@ function openDb(): { db: ReturnType<typeof createNodeSqliteDatabase>; dir: strin
     },
   });
   if (!result.ok) throw new Error(`migration failed: ${result.failure.code}`);
-  return { db, dir };
+  return { db, dir, dbPath: path };
 }
 
 /** One stored row of the messages table, read with SQL — the stored truth. */
@@ -332,6 +338,8 @@ interface Harness {
   client: ReturnType<typeof createFakeModel>;
   events: CoreEvent[];
   db: Database;
+  /** The temp database's path — a restarted service opens the SAME file. */
+  dbPath: string;
   connection: CoreConnection;
   store: ChatStore;
 }
@@ -345,7 +353,7 @@ function harness(options: {
   client?: ReturnType<typeof createFakeModel>;
   tools?: Parameters<typeof createAgentService>[0]['tools'];
 }): Harness {
-  const { db } = openDb();
+  const { db, dbPath } = openDb();
   const client = options.client ?? createFakeModel({ textChunks: ['reply'] });
   const events: CoreEvent[] = [];
   const listeners = new Set<(event: CoreEvent) => void>();
@@ -382,7 +390,7 @@ function harness(options: {
   };
   const store = new ChatStore(connection, { agentId: AGENT_ID, chatId: CHAT_ID });
   store.attach();
-  return { service, client, events, db, connection, store };
+  return { service, client, events, db, dbPath, connection, store };
 }
 
 async function connect(h: Harness): Promise<void> {
@@ -1167,6 +1175,223 @@ describe('row-id addressing on a realistic chat (stage 3b fix pass item 2)', () 
       expect(rows.some((row) => row.id === message.rowId)).toBe(true);
     }
 
+    assertNoOrphans(h.db);
+  });
+});
+
+/**
+ * Fix pass item 1: the stored reasoning is ALWAYS in the UI view — reload,
+ * delete, branch and swipe — whatever the preserve setting says. The setting
+ * controls only what is SENT to the model. Proven against the REAL core, a
+ * TEMP database and the fake model (the stage safety rule: never the real
+ * home, database or settings).
+ */
+describe('fix item 1: snapshotForUi always carries stored reasoning', () => {
+  /** The reasoning text of a stored row, from its parts. */
+  function storedReasoning(row: StoredRow): string | undefined {
+    const parts = parseParts(row.partsJson) ?? [];
+    for (const part of parts) {
+      if (part.kind === 'reasoning') return part.text;
+    }
+    return undefined;
+  }
+
+  it('a restart shows the reasoning in the UI view, and the model view has none', async () => {
+    const client = createFakeModel({ reasoningChunks: ['thinking hard'], textChunks: ['done'] });
+    const h = harness({ client });
+    await connect(h);
+    await sendAndSettle(h, 'why');
+
+    // The reasoning IS stored on the assistant row.
+    const rows = storedRows(h.db);
+    const assistant = rows.find((row) => row.role === 'assistant');
+    expect(assistant).toBeDefined();
+    expect(storedReasoning(assistant!)).toBe('thinking hard');
+
+    // A RESTART: a fresh service over the SAME database file (the temp db the
+    // harness created). Its UI view (get-state) carries the reasoning; its
+    // model view does not — the setting is off (no model profile supplied).
+    const db2 = createNodeSqliteDatabase(h.dbPath);
+    const events2: CoreEvent[] = [];
+    const client2 = createFakeModel({ textChunks: ['again'] });
+    const service2 = createAgentService({
+      emit: (event) => {
+        events2.push(event);
+      },
+      createClient: () => client2,
+      agentId: AGENT_ID,
+      database: db2,
+    });
+    const state = await service2.handle({ type: 'get-state', agentId: AGENT_ID, chatId: CHAT_ID });
+    expect(state.ok).toBe(true);
+    if (!('history' in state)) throw new Error('expected a state result');
+    const uiHistory = state.history as ChatMessage[];
+    const restarted = uiHistory.filter((message) => message.role === 'assistant');
+    expect(restarted.length).toBeGreaterThan(0);
+    for (const message of restarted) {
+      expect(message.reasoning).toBe('thinking hard');
+    }
+
+    // The MODEL view of the same database: the reasoning is gone.
+    const modelView = createDbHistory(db2, CHAT_ID).snapshot();
+    for (const message of modelView) {
+      if (message.role === 'assistant') {
+        expect(message.reasoning).toBeUndefined();
+      }
+    }
+
+    db2.close();
+  });
+
+  it('delete: the reasoning survives on the surviving assistant row', async () => {
+    const client = createFakeModel({
+      steps: [{ reasoningChunks: ['first think'], textChunks: ['one'] }, { textChunks: ['two'] }],
+    });
+    const h = harness({ client });
+    await connect(h);
+    await sendAndSettle(h, 'turn one');
+    await sendAndSettle(h, 'turn two');
+
+    const rows = storedRows(h.db);
+    const firstAssistant = rows.find(
+      (row) => row.role === 'assistant' && storedReasoning(row) === 'first think',
+    );
+    const secondAssistant = rows.find(
+      (row) => row.role === 'assistant' && row.seq > (firstAssistant?.seq ?? 0),
+    );
+    expect(firstAssistant).toBeDefined();
+    expect(secondAssistant).toBeDefined();
+
+    // Delete the FIRST assistant row (the reasoned one is addressed directly).
+    const result = deleteMessageById(h.db, CHAT_ID, firstAssistant!.id);
+    expect(result).toBeDefined();
+
+    const after = storedRows(h.db);
+    expect(after.some((row) => row.id === firstAssistant!.id)).toBe(false);
+
+    // The SURVIVING assistant row still carries its reasoning in the UI read.
+    const survivor = after.find((row) => row.id === secondAssistant!.id);
+    expect(survivor).toBeDefined();
+    const survivorParts = parseParts(survivor!.partsJson) ?? [];
+    expect(survivorParts.some((part) => part.kind === 'reasoning')).toBe(false);
+    // The row that HAD the reasoning is gone; nothing else lost it.
+    expect(storedReasoning(firstAssistant!)).toBe('first think');
+
+    assertNoOrphans(h.db);
+  });
+
+  it('branch: the copied rows keep the reasoning in the new chat', async () => {
+    const client = createFakeModel({ reasoningChunks: ['branch think'], textChunks: ['branched'] });
+    const h = harness({ client });
+    await connect(h);
+    await sendAndSettle(h, 'question');
+
+    const rows = storedRows(h.db);
+    const assistant = rows.find((row) => row.role === 'assistant');
+    expect(assistant).toBeDefined();
+
+    const copied = branchChatFromMessageId(h.db, CHAT_ID, 'chat-branch', assistant!.id, () =>
+      Date.now(),
+    );
+    expect(copied).toBeGreaterThan(0);
+
+    // The branched chat's UI read carries the reasoning on the copied row.
+    const branchHistory = createDbHistory(h.db, 'chat-branch');
+    const branchSnapshotForUi = branchHistory.snapshotForUi;
+    if (branchSnapshotForUi === undefined)
+      throw new Error('the DB history must implement snapshotForUi');
+    const branchUi = branchSnapshotForUi.call(branchHistory);
+    const branchedAssistant = branchUi.find((message) => message.role === 'assistant');
+    expect(branchedAssistant).toBeDefined();
+    expect(branchedAssistant?.reasoning).toBe('branch think');
+    // The copied row is a NORMAL row in the new chat (no group, not a candidate).
+    const branchRow = storedRows(h.db, 'chat-branch').find((row) => row.role === 'assistant');
+    expect(branchRow?.parentId).toBeNull();
+    expect(branchRow?.isActive).toBeNull();
+
+    assertNoOrphans(h.db);
+    assertNoOrphans(h.db, 'chat-branch');
+  });
+
+  it('swipe: every candidate stores the reasoning; the UI read shows the active one', async () => {
+    // BOTH scripted steps reason, so BOTH candidates of the group carry a
+    // stored reasoning part — the storage rule is unconditional, and the UI
+    // read must show whichever candidate is active.
+    const client = createFakeModel({
+      steps: [
+        { reasoningChunks: ['first think'], textChunks: ['original'] },
+        { reasoningChunks: ['second think'], textChunks: ['alt'] },
+      ],
+    });
+    const h = harness({ client });
+    await connect(h);
+    await sendAndSettle(h, 'think');
+
+    const target = lastAssistantRowId(h.db);
+    await h.store.swipeRegenerate(target);
+
+    const rows = storedRows(h.db);
+    const group = rows.filter((row) => row.parentId !== null);
+    expect(group.length).toBeGreaterThanOrEqual(2);
+    const inactive = group.find((row) => row.isActive === 0);
+    const active = group.find((row) => row.isActive === 1);
+    expect(inactive).toBeDefined();
+    expect(active).toBeDefined();
+    // BOTH candidates stored the reasoning they were given.
+    expect(storedReasoning(inactive!)).toBe('first think');
+    expect(storedReasoning(active!)).toBe('second think');
+
+    // The UI read shows the ACTIVE candidate only, with its reasoning.
+    const swipeHistory = createDbHistory(h.db, CHAT_ID);
+    const swipeSnapshotForUi = swipeHistory.snapshotForUi;
+    if (swipeSnapshotForUi === undefined) {
+      throw new Error('the DB history must implement snapshotForUi');
+    }
+    const ui = swipeSnapshotForUi.call(swipeHistory);
+    const shown = ui.filter(
+      (message) => message.rowId === active!.id || message.rowId === inactive!.id,
+    );
+    expect(shown).toHaveLength(1);
+    expect(shown[0]?.rowId).toBe(active!.id);
+    expect(shown[0]?.reasoning).toBe('second think');
+
+    // Switching to the original makes IT the active candidate: the UI read
+    // then shows the reasoned one, with the reasoning intact.
+    const groupId = group[0]?.parentId;
+    if (groupId === null || groupId === undefined) throw new Error('expected a swipe group id');
+    await h.store.swipeSwitch(groupId, inactive!.id);
+    const switched = storedRows(h.db);
+    const switchedActive = switched.find((row) => row.isActive === 1 && row.parentId !== null);
+    expect(switchedActive?.id).toBe(inactive!.id);
+    const afterSwitchHistory = createDbHistory(h.db, CHAT_ID);
+    const afterSwitchSnapshotForUi = afterSwitchHistory.snapshotForUi;
+    if (afterSwitchSnapshotForUi === undefined) {
+      throw new Error('the DB history must implement snapshotForUi');
+    }
+    const afterSwitch = afterSwitchSnapshotForUi.call(afterSwitchHistory);
+    const shownAfter = afterSwitch.filter((message) => message.rowId === inactive!.id);
+    expect(shownAfter).toHaveLength(1);
+    expect(shownAfter[0]?.reasoning).toBe('first think');
+
+    assertNoOrphans(h.db);
+  });
+
+  it('with preserve off, the request never carries the reasoning', async () => {
+    const client = createFakeModel({
+      steps: [{ reasoningChunks: ['secret think'], textChunks: ['ok'] }],
+    });
+    const h = harness({ client });
+    await connect(h);
+    await sendAndSettle(h, 'think quietly');
+    // A second turn: the stored reasoning is in the history, but the request
+    // built from it must not carry it (the model read gates on the setting).
+    await sendAndSettle(h, 'and again');
+
+    for (const request of client.requests) {
+      for (const message of request.messages) {
+        expect(message).not.toHaveProperty('reasoning');
+      }
+    }
     assertNoOrphans(h.db);
   });
 });

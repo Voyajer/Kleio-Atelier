@@ -26,11 +26,14 @@ import {
  * from a DB history is identical to one built from an in-memory one.
  *
  * Reasoning (DESIGN.md storage addendum): a reasoning part is ALWAYS stored
- * when the append carries one; whether it is SENT back is the per-model
- * "preserve reasoning" profile setting (default off), applied at snapshot
- * time through the injected `preserveReasoning` getter. With the setting off
- * the wire message has no `reasoning` field at all — the exact shape the
- * server gets today.
+ * when the append carries one; whether it is SENT back to the model is the
+ * per-model "preserve reasoning" profile setting, applied on the MODEL read
+ * (`snapshot()`) through the injected `preserveReasoning` getter. With the
+ * setting off the model view has no `reasoning` field at all. The UI read
+ * (`snapshotForUi()`) ALWAYS carries the stored reasoning whatever the
+ * setting says — the setting controls only what is sent to the model, never
+ * what the transcript shows (fix pass: reasoning stayed visible after
+ * reload, delete, branch and swipe regardless of the setting).
  *
  * The chat row is created lazily on the first append (INSERT OR IGNORE), so
  * a chat that only ever reads still gets a chats row the moment it writes.
@@ -46,9 +49,11 @@ export interface DbHistoryOptions {
   newId?: Uuidv7Options;
   /**
    * Whether reasoning is preserved for the CURRENT model (the per-model
-   * profile setting, default off). Read at every snapshot, so a saved change
-   * takes effect on the next request without restarting. Absent means the
-   * setting is off — reasoning is stored but never sent back.
+   * profile setting, default off). Read at every MODEL snapshot, so a saved
+   * change takes effect on the next request without restarting. Absent means
+   * the setting is off — reasoning is stored but never sent back to the
+   * model. The UI snapshot (`snapshotForUi`) always carries the stored
+   * reasoning, whatever this says.
    */
   preserveReasoning?: () => boolean;
 }
@@ -310,7 +315,11 @@ export function createDbHistory(
            ORDER BY seq`,
         )
         .all(chatId);
-      const keepReasoning = preserveReasoning();
+      // Fix pass item 1: the UI read ALWAYS carries the stored reasoning —
+      // the preserve setting controls only what is SENT to the model (the
+      // model read above), never what the transcript shows. So the UI view
+      // rebuilds with keepReasoning = true whatever the setting says.
+      const keepReasoning = true;
       const messages: ChatMessage[] = [];
       for (const row of rows) {
         const id = row.id;

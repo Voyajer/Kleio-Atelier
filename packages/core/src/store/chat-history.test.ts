@@ -30,6 +30,8 @@ interface RecordedRow extends SqlRow {
   turn_id: SqlValue;
   step: SqlValue;
   status: SqlValue;
+  /** The swipe-candidate column (decision 042): NULL for a normal row. */
+  is_active: SqlValue;
 }
 
 class RecordingDatabase implements Database {
@@ -54,6 +56,7 @@ class RecordingDatabase implements Database {
             turn_id: params[5] ?? null,
             step: params[6] ?? null,
             status: params[7] ?? 'complete',
+            is_active: null,
           });
           return { changes: 1, lastInsertRowid: this.rows.length };
         },
@@ -62,6 +65,13 @@ class RecordingDatabase implements Database {
       };
     }
     if (normalised.startsWith('SELECT role, parts_json FROM messages')) {
+      return {
+        run: () => ({ changes: 0, lastInsertRowid: 0 }),
+        get: () => undefined,
+        all: () => [...this.rows],
+      };
+    }
+    if (normalised.startsWith('SELECT id, role, parts_json FROM messages')) {
       return {
         run: () => ({ changes: 0, lastInsertRowid: 0 }),
         get: () => undefined,
@@ -335,6 +345,56 @@ describe('createDbHistory round-trip (stage 3a item 2)', () => {
     expect(history.snapshot()).toEqual([
       { role: 'assistant', content: 'answer', reasoning: 'the thinking' },
     ]);
+  });
+
+  // Fix pass item 1: the preserve setting controls only what is SENT to the
+  // model. The UI read (`snapshotForUi`) ALWAYS carries the stored reasoning,
+  // whatever the setting says — so the transcript keeps showing it after a
+  // reload, a delete, a branch and a swipe with preserve OFF.
+  describe('fix item 1: snapshotForUi always carries stored reasoning', () => {
+    it('with preserve OFF the UI view still has the reasoning; the model view does not', () => {
+      const db = new RecordingDatabase();
+      const history = createDbHistory(db, 'chat-1'); // default: preserve off
+      history.append({ role: 'user', content: 'hi' });
+      history.append({ role: 'assistant', content: 'answer' }, { reasoning: 'the thinking' });
+
+      const ui = history.snapshotForUi?.() ?? [];
+      const assistantUi = ui.find((message) => message.role === 'assistant');
+      expect(assistantUi?.reasoning).toBe('the thinking');
+
+      // The MODEL view obeys the setting: no reasoning field at all.
+      expect(history.snapshot()).toEqual([
+        { role: 'user', content: 'hi' },
+        { role: 'assistant', content: 'answer' },
+      ]);
+    });
+
+    it('the UI view carries the reasoning even when the setting flips off after the fact', () => {
+      // The getter is read at snapshot time; a flip to off must not remove
+      // the reasoning from the UI read (only from the model read).
+      let preserve = true;
+      const db = new RecordingDatabase();
+      const history = createDbHistory(db, 'chat-1', { preserveReasoning: () => preserve });
+      history.append({ role: 'assistant', content: 'answer' }, { reasoning: 'the thinking' });
+      preserve = false;
+
+      const ui = history.snapshotForUi?.() ?? [];
+      expect(ui.at(-1)?.reasoning).toBe('the thinking');
+      expect(history.snapshot()).toEqual([{ role: 'assistant', content: 'answer' }]);
+    });
+
+    it('every UI message carries its rowId AND the reasoning (the reload shape)', () => {
+      const db = new RecordingDatabase();
+      const history = createDbHistory(db, 'chat-1');
+      history.append({ role: 'user', content: 'hi' });
+      history.append({ role: 'assistant', content: 'answer' }, { reasoning: 'deep thought' });
+
+      const ui = history.snapshotForUi?.() ?? [];
+      expect(ui).toHaveLength(2);
+      expect(ui[0]?.rowId).toBeDefined();
+      expect(ui[1]?.rowId).toBeDefined();
+      expect(ui[1]?.reasoning).toBe('deep thought');
+    });
   });
 
   it('the meta lands on the row: turn id, step, status, usage', () => {
