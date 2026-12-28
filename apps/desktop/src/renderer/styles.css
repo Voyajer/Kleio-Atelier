@@ -516,6 +516,7 @@ button.chat-menu-button:hover {
   flex-direction: column;
   flex: 1;
   min-height: 0;
+  min-width: 0; /* Item 5: Fix horizontal scrolling - allow flex child to shrink below content size */
   position: relative;
 }
 
@@ -1990,10 +1991,10 @@ button.danger {
 
 .attachment-chip-thumb-img {
   display: block;
-  width: 32px;
-  height: 32px;
+  width: 72px; /* Item 5: Make composer thumbnails about 72px */
+  height: 72px;
   object-fit: cover;
-  border-radius: 50%;
+  border-radius: 8px; /* Changed from 50% to match message thumbnails */
   background: var(--panel-2);
 }
 
