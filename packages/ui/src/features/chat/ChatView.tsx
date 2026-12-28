@@ -132,6 +132,12 @@ export interface ChatViewProps {
    */
   onDismissTitleNotice?: () => void;
   /**
+   * Stage 3D item 5: dismiss the turn notice from loop detection or
+   * invalid-arguments brake. The notice itself lives in `state.turnNotice`;
+   * this only clears it (the store's `dismissTurnNotice`).
+   */
+  onDismissTurnNotice?: () => void;
+  /**
    * Stage 3b fix pass (item 5): the id of the DRAFT chat the view is showing,
    * when it is one (a chat "+ New" created that has stored nothing yet). The
    * view renders a visible empty-state affordance for it and focuses the
@@ -1306,6 +1312,7 @@ export function ChatView({
   onSwipeSwitch,
   onSetMarkdownToggle,
   onDismissTitleNotice,
+  onDismissTurnNotice,
 }: ChatViewProps): React.ReactNode {
   const [draft, setDraft] = useState('');
   // Stage 3b fix pass (item 5): the composer element, so "+ New" can put the
@@ -1625,6 +1632,24 @@ export function ChatView({
             data-testid="title-failure-notice-dismiss"
             aria-label="Dismiss title notice"
             onClick={onDismissTitleNotice}
+          >
+            ×
+          </button>
+        </div>
+      )}
+
+      {/* Stage 3D item 5: the turn notice from loop detection or invalid-arguments
+          brake. Shown when a turn ended for a reason the user must understand.
+          Renders nothing when there is nothing to say. */}
+      {state.turnNotice !== undefined && (
+        <div className="turn-notice" data-testid="turn-notice" role="status">
+          <span>{state.turnNotice}</span>
+          <button
+            type="button"
+            className="turn-notice-dismiss-button"
+            data-testid="turn-notice-dismiss"
+            aria-label="Dismiss turn notice"
+            onClick={onDismissTurnNotice}
           >
             ×
           </button>

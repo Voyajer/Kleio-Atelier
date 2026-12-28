@@ -81,6 +81,7 @@ function renderPanel(
     markdownToggles: {},
     draftChatId: undefined,
     titleNotice: undefined,
+    turnNotice: undefined,
   };
   const view = render(
     <ChatsPanel

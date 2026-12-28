@@ -588,6 +588,13 @@ export interface ChatStoreState {
    */
   titleNotice: string | undefined;
   /**
+   * Stage 3D item 5: the turn notice from the last turn-finished event, when
+   * the turn ended for a reason the user must understand (loop detection,
+   * invalid-arguments brake). Undefined when there is nothing to say or when
+   * the notice has been dismissed. The view renders it as a visible notice.
+   */
+  turnNotice: string | undefined;
+  /**
    * Stage 3c item 2: the attachments the user has queued for the NEXT message
    * (paste, drop or attach), oldest first. Each entry is the reference the
    * main process stored — the renderer never holds the bytes past the save.
@@ -709,6 +716,8 @@ export class ChatStore {
     draftChatId: undefined,
     // Stage 3b fix pass (item 7): no title notice until a regeneration fails.
     titleNotice: undefined,
+    // Stage 3D item 5: no turn notice until a turn-finished event carries one.
+    turnNotice: undefined,
     // Stage 3c item 2: no attachments queued until the user adds one.
     pendingAttachments: [],
     // Placeholder: the constructor assigns the real anchor id right after the
@@ -858,11 +867,15 @@ export class ChatStore {
         // so the view renders nothing rather than an empty line: an empty
         // `usage: {}` from a server means "I have nothing to say", which is the
         // same as the field being absent.
+        //
+        // Stage 3D item 5: the notice is stored when the turn ended for a reason
+        // the user must understand (loop detection, invalid-arguments brake).
         const reported = readUsage(event.usage);
         this.set({
           running: false,
           status: event.reason === 'stopped' ? 'stopped' : 'idle',
           ...(reported ? { lastUsage: { messageId: event.messageId, ...reported } } : {}),
+          ...(event.notice ? { turnNotice: event.notice } : {}),
         });
         break;
       }
@@ -2838,6 +2851,12 @@ export class ChatStore {
   dismissTitleNotice(): void {
     if (this.state.titleNotice === undefined) return;
     this.set({ titleNotice: undefined });
+  }
+
+  /** Dismiss the turn notice from loop detection or invalid-arguments brake (stage 3D item 5). */
+  dismissTurnNotice(): void {
+    if (this.state.turnNotice === undefined) return;
+    this.set({ turnNotice: undefined });
   }
 
   /** Pin / unpin a chat. */
