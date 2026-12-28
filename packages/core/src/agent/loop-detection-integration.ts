@@ -3,255 +3,177 @@
  *
  * This module integrates the loop detection detectors into the streaming
  * pipeline. It runs the detectors on text and reasoning streams, and on
- * tool calls, aborting the stream when a loop is detected.
+ * tool calls, returning a verdict the turn loop acts on (abort the stream,
+ * keep the partial as incomplete, end the turn with a notice).
+ *
+ * Pure functions only — no I/O (decision 008).
  */
 
 import { detectShortRepeat } from './loop-detect/short-repeat.js';
 import { detectBlockRepeat } from './loop-detect/block-repeat.js';
 import { detectToolRepeat, normalizeToolCall } from './loop-detect/tool-repeat.js';
-import type { ToolCall } from '../tools/tools.js';
-import type { PersistedConnectionConfig } from '@kleio/protocol';
 
-/** Result of running loop detection on a stream. */
+/** One tool call as the tool-loop detector sees it: the call plus its result. */
+export interface ToolCallHistoryEntry {
+  /** The tool name. */
+  name: string;
+  /** The raw arguments text (possibly not valid JSON — handled gracefully). */
+  arguments: string;
+  /** The result text, when the call ran or was skipped with a result. */
+  result?: string;
+}
+
+/** The verdict kinds the detectors can return, as the integration reports them. */
+export type LoopVerdictKind = 'short-repeat' | 'block-repeat' | 'tool-repeat' | 'reasoning-cap';
+
+/** Result of running loop detection. `ok` means no loop was found. */
 export type LoopDetectionResult =
   | { ok: true }
   | {
       ok: false;
-      kind: 'short-repeat' | 'block-repeat' | 'tool-repeat';
+      kind: LoopVerdictKind;
+      /** The repeating unit, for the notice and the trim. */
       evidence: string;
+      /** Where the loop starts, when the detector knows. */
       startIndex?: number;
-      callCount?: number;
-      pattern?: 'same' | 'cycle';
     };
 
-/** Configuration for the loop detection integration. */
+/** Configuration for the loop detection integration (stage 3d item 5). */
 export interface LoopDetectionConfig {
-  /** Whether loop detection is enabled (default true). */
+  /** Master on/off. Off means every check returns ok. */
   enabled: boolean;
-  /** Maximum reasoning length before aborting (default 10000 characters). */
+  /** Hard cap on accumulated reasoning characters before the step aborts. */
   maxReasoningLength: number;
-  /** Maximum output tokens per step (default 4096). */
-  maxOutputTokens: number;
-  /** Whether to use looser thresholds for reasoning (default true). */
+  /** Whether the reasoning stream is checked with looser thresholds. */
   looserReasoningThresholds: boolean;
 }
 
 /**
- * Create a LoopDetectionConfig from the persisted connection config.
- *
- * @param config - The persisted connection config
- * @returns LoopDetectionConfig with values from the config or defaults
+ * The default configuration. These numbers are recorded (with reasons) in
+ * docs/decisions/047-loop-detection.md.
  */
-export function createLoopDetectionConfig(config: PersistedConnectionConfig): LoopDetectionConfig {
-  return {
-    enabled: config.loopDetectionEnabled ?? true,
-    maxReasoningLength: config.maxReasoningLength ?? 10000,
-    maxOutputTokens: config.maxOutputTokens ?? 4096,
-    looserReasoningThresholds: config.looserReasoningThresholds ?? true,
-  };
-}
-
-/** Default configuration with sensible defaults from STAGE-3.md. */
 export const DEFAULT_LOOP_DETECTION_CONFIG: LoopDetectionConfig = {
   enabled: true,
-  maxReasoningLength: 10000,
-  maxOutputTokens: 4096,
+  maxReasoningLength: 10_000,
   looserReasoningThresholds: true,
 };
 
-/** State for tracking streaming loop detection. */
-export interface StreamingLoopState {
-  /** Accumulated text so far. */
-  text: string;
-  /** Accumulated reasoning so far. */
-  reasoning: string;
-  /** Tool calls seen so far. */
-  toolCalls: ToolCall[];
-  /** Last check position for block repeat (to avoid checking every chunk). */
-  lastBlockCheckPosition: number;
-  /** Whether a loop has been detected. */
-  loopDetected: boolean;
-  /** The loop detection result if a loop was detected. */
-  loopResult?: LoopDetectionResult;
-}
-
 /**
- * Create a new streaming loop state.
+ * State accumulated across one step's stream, handed to {@link checkStreamingLoops}
+ * after every chunk. One instance per model step — a step that ends normally
+ * takes its state with it.
  */
-export function createStreamingLoopState(): StreamingLoopState {
-  return {
-    text: '',
-    reasoning: '',
-    toolCalls: [],
-    lastBlockCheckPosition: 0,
-    loopDetected: false,
-    loopResult: undefined,
-  };
+export interface StreamingLoopState {
+  /** The text accumulated so far this step. */
+  text: string;
+  /** The reasoning accumulated so far this step. */
+  reasoning: string;
+  /**
+   * The text length the block detector last ran at. The block detector is
+   * checked "every few hundred characters, not per token" (stage 3d item 1),
+   * so this gate keeps it off the per-chunk path.
+   */
+  lastBlockCheckLength: number;
 }
 
+/** Create a fresh per-step streaming state. */
+export function createStreamingLoopState(): StreamingLoopState {
+  return { text: '', reasoning: '', lastBlockCheckLength: 0 };
+}
+
+/** How much text must accumulate before the block detector runs again. */
+const BLOCK_CHECK_INTERVAL = 300;
+
 /**
- * Check for loops in the accumulated text and reasoning.
+ * A "looser" reasoning check only flags a repeat unit of at least this many
+ * characters: reasoning legitimately re-reads and re-states short phrases,
+ * so the tiny-unit detector would false-positive on it (stage 3d item 2).
+ */
+const REASONING_MIN_UNIT = 12;
+
+/**
+ * Run the streaming detectors over what has accumulated so far.
  *
- * @param state - The current streaming state
- * @param config - Loop detection configuration
- * @returns Loop detection result
+ * Order matters: the short-repeat detector is the cheap per-chunk check,
+ * the block detector runs on the interval gate, and the reasoning checks use
+ * looser thresholds. Returns the FIRST verdict found; `ok` when nothing fired.
  */
 export function checkStreamingLoops(
   state: StreamingLoopState,
-  config: LoopDetectionConfig = DEFAULT_LOOP_DETECTION_CONFIG,
+  config: LoopDetectionConfig,
 ): LoopDetectionResult {
   if (!config.enabled) {
     return { ok: true };
   }
 
-  // Check text stream
+  // 1. Short repeats in the text stream — cheap, every chunk.
   const textResult = detectShortRepeat(state.text);
   if (!textResult.ok) {
-    state.loopDetected = true;
-    state.loopResult = {
-      ok: false,
-      kind: 'short-repeat',
-      evidence: textResult.evidence,
-      startIndex: textResult.startIndex,
-    };
-    return state.loopResult;
+    return { ok: false, kind: 'short-repeat', evidence: textResult.evidence };
   }
 
-  // Check block repeats in text (every few hundred characters)
-  if (state.text.length - state.lastBlockCheckPosition >= 300) {
+  // 2. Block repeats in the text stream — every few hundred characters.
+  if (state.text.length - state.lastBlockCheckLength >= BLOCK_CHECK_INTERVAL) {
     const blockResult = detectBlockRepeat(state.text);
+    state.lastBlockCheckLength = state.text.length;
     if (!blockResult.ok) {
-      state.loopDetected = true;
-      state.loopResult = {
-        ok: false,
-        kind: 'block-repeat',
-        evidence: blockResult.evidence,
-        startIndex: blockResult.startIndex,
-      };
-      return state.loopResult;
-    }
-    state.lastBlockCheckPosition = state.text.length;
-  }
-
-  // Check reasoning stream with looser thresholds if enabled
-  if (config.looserReasoningThresholds && state.reasoning.length > 0) {
-    // Use a simpler check for reasoning - just look for very obvious repeats
-    const reasoningTextResult = detectShortRepeat(state.reasoning);
-    if (!reasoningTextResult.ok && reasoningTextResult.evidence.length >= 10) {
-      state.loopDetected = true;
-      state.loopResult = {
-        ok: false,
-        kind: 'short-repeat',
-        evidence: reasoningTextResult.evidence,
-        startIndex: reasoningTextResult.startIndex,
-      };
-      return state.loopResult;
+      return { ok: false, kind: 'block-repeat', evidence: blockResult.evidence };
     }
   }
 
-  // Check reasoning length cap
+  // 3. The reasoning cap — a hard length bound, not a repeat check.
   if (state.reasoning.length > config.maxReasoningLength) {
-    state.loopDetected = true;
-    state.loopResult = {
+    return {
       ok: false,
-      kind: 'short-repeat',
-      evidence: `Reasoning exceeds maximum length (${config.maxReasoningLength} characters)`,
-      startIndex: state.reasoning.length - config.maxReasoningLength,
+      kind: 'reasoning-cap',
+      evidence: `reasoning exceeds ${config.maxReasoningLength} characters`,
     };
-    return state.loopResult;
+  }
+
+  // 4. Looser repeats in the reasoning stream.
+  if (config.looserReasoningThresholds && state.reasoning.length > 0) {
+    const reasoningResult = detectShortRepeat(state.reasoning);
+    if (!reasoningResult.ok && reasoningResult.evidence.length >= REASONING_MIN_UNIT) {
+      return { ok: false, kind: 'short-repeat', evidence: reasoningResult.evidence };
+    }
   }
 
   return { ok: true };
 }
 
 /**
- * Check for tool call loops.
+ * Run the tool-call detector over a turn's tool-call history (stage 3d item 3).
  *
- * @param toolCalls - The tool calls to check
- * @param config - Loop detection configuration
- * @returns Loop detection result
+ * The history is the whole turn so far: earlier steps' calls first, the
+ * current step's calls last. Arguments are normalised (sorted keys, collapsed
+ * whitespace) so tiny differences do not hide a loop; results participate so
+ * identical results strengthen the verdict.
  */
 export function checkToolCallLoops(
-  toolCalls: ToolCall[],
-  config: LoopDetectionConfig = DEFAULT_LOOP_DETECTION_CONFIG,
+  history: ToolCallHistoryEntry[] | undefined,
+  config: LoopDetectionConfig,
 ): LoopDetectionResult {
-  if (!config.enabled || toolCalls.length === 0) {
+  if (!config.enabled || history === undefined || history.length === 0) {
     return { ok: true };
   }
 
-  // Normalize tool calls for comparison
-  // Handle malformed arguments gracefully - use empty object if parse fails
-  const normalizedCalls = toolCalls.map((call) => {
+  const entries = history.map((call) => {
+    let args: Record<string, unknown> = {};
     try {
-      const args = JSON.parse(call.arguments) as Record<string, unknown>;
-      return normalizeToolCall(call.name, args);
+      const parsed: unknown = JSON.parse(call.arguments);
+      if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        args = parsed as Record<string, unknown>;
+      }
     } catch {
-      // If arguments are malformed, use empty object
-      return normalizeToolCall(call.name, {});
+      // Malformed arguments: compare on the raw text instead of throwing.
+      args = { __raw: call.arguments };
     }
+    return normalizeToolCall(call.name, args, call.result);
   });
 
-  const result = detectToolRepeat(normalizedCalls);
-
+  const result = detectToolRepeat(entries);
   if (!result.ok) {
-    return {
-      ok: false,
-      kind: 'tool-repeat',
-      evidence: result.evidence,
-      callCount: result.callCount,
-      pattern: result.pattern,
-    };
+    return { ok: false, kind: 'tool-repeat', evidence: result.evidence };
   }
-
   return { ok: true };
-}
-
-/**
- * Update the streaming state with new text.
- *
- * @param state - The current streaming state
- * @param text - New text chunk
- */
-export function updateStreamingText(state: StreamingLoopState, text: string): void {
-  state.text += text;
-}
-
-/**
- * Update the streaming state with new reasoning.
- *
- * @param state - The current streaming state
- * @param reasoning - New reasoning chunk
- */
-export function updateStreamingReasoning(state: StreamingLoopState, reasoning: string): void {
-  state.reasoning += reasoning;
-}
-
-/**
- * Update the streaming state with a new tool call.
- *
- * @param state - The current streaming state
- * @param call - The tool call to add
- */
-export function updateStreamingToolCall(state: StreamingLoopState, call: ToolCall): void {
-  state.toolCalls.push(call);
-}
-
-/**
- * Get the loop detection result if a loop was detected.
- *
- * @param state - The current streaming state
- * @returns Loop detection result or undefined if no loop detected
- */
-export function getLoopResult(state: StreamingLoopState): LoopDetectionResult | undefined {
-  return state.loopResult;
-}
-
-/**
- * Check if a loop has been detected.
- *
- * @param state - The current streaming state
- * @returns true if a loop was detected, false otherwise
- */
-export function hasLoopDetected(state: StreamingLoopState): boolean {
-  return state.loopDetected;
 }

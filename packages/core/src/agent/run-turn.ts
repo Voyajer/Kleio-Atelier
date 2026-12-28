@@ -22,12 +22,13 @@ import {
   createStreamingLoopState,
   checkStreamingLoops,
   checkToolCallLoops,
-  updateStreamingText,
-  updateStreamingReasoning,
-  createLoopDetectionConfig,
+  DEFAULT_LOOP_DETECTION_CONFIG,
   type LoopDetectionConfig,
   type LoopDetectionResult,
+  type StreamingLoopState,
+  type ToolCallHistoryEntry,
 } from './loop-detection-integration.js';
+import { trimLoopTail, isLoopMarked, LOOP_TRIM_MARKER } from './loop-trim.js';
 
 /** How a turn ended. Mirrors `turn-finished` in the protocol. */
 export type TurnResult =
@@ -55,12 +56,43 @@ export const INVALID_ARGS_BRAKE_NOTICE =
 /** The "not run" text for a call the brake skipped (pinned by tests). */
 export const BRAKE_SKIPPED_TEXT = 'Not run: stopped after repeated invalid arguments.';
 
+/**
+ * Stage 3D item 3: the "not run" text for a call the tool-loop detector
+ * skipped. Pinned by tests so every skipped call reads the same.
+ */
+export const TOOL_LOOP_SKIPPED_TEXT = 'Not run: Kleio stopped a repeating tool call.';
+
+/**
+ * Stage 3D item 2: the visible notice a text-loop stop carries, mirroring the
+ * brake's stop-with-notice path (stage 2e item 3).
+ */
+export const TEXT_LOOP_NOTICE = 'Stopped a repeating reply.';
+
+/**
+ * Stage 3D item 3: the visible notice a tool-loop stop carries.
+ */
+export const TOOL_LOOP_NOTICE = 'Stopped a repeating tool call.';
+
 /** Default step limit (DESIGN.md §5 / STAGE-2.md item 2: `maxSteps = 50`). */
 export const DEFAULT_MAX_STEPS = 50;
 
 export interface RunTurnOptions {
   client: ModelClient;
   history: History;
+  /**
+   * Stage 3D item 3: the tool-call history of this turn so far (earlier
+   * steps first). The tool-loop detector runs on this PLUS the current
+   * step's calls, so a repeating pattern that spans steps is caught. Built
+   * by `runTurn`; absent means no history (a first step or a caller that
+   * does not track it).
+   */
+  toolCallHistory?: ToolCallHistoryEntry[];
+  /**
+   * Stage 3D item 5: the loop detection settings for this turn. Absent
+   * means the defaults (enabled, cap 10000 reasoning chars) — the exact
+   * pre-3d behaviour for callers that do not pass settings.
+   */
+  loopConfig?: LoopDetectionConfig;
   /**
    * The chat's stored identity (stage 3a item 2): the DB history stamps it
    * on every message row's `turn_id`, and the service passes it so one
@@ -294,14 +326,24 @@ function createTurnEvents(options: RunTurnOptions): TurnEvents {
 function initialMessages(history: History, layers: string[], instructions?: string): ChatMessage[] {
   const messages: ChatMessage[] = normaliseRequestMessages(history.snapshot());
 
-  // Stage 3D item 4: Trim loop-marked messages before sending to the model
-  // This cuts the repeating tail from loop-marked messages, keeping the first
-  // occurrence plus a short marker such as "[repetition removed]"
+  // Stage 3D item 4: Trim the repeating tail from loop-marked messages before
+  // sending to the model. The stored row keeps the full text; only the request
+  // is trimmed, so the screen and the history keep what was shown.
   const trimmedMessages = messages.map((message) => {
-    // For now, this is a placeholder implementation
-    // In a full implementation, this would use the loop trimming logic
-    // to detect and trim loops from the message content
-    return message;
+    if (message.role !== 'assistant' || typeof message.content !== 'string') {
+      return message;
+    }
+    if (!isLoopMarked(message.content)) {
+      return message;
+    }
+    // The marker is at the end; trim the repeating tail before it.
+    const markerIndex = message.content.lastIndexOf(LOOP_TRIM_MARKER);
+    if (markerIndex < 0) {
+      return message;
+    }
+    const beforeMarker = message.content.slice(0, markerIndex).trimEnd();
+    const trimmed = trimLoopTail(beforeMarker);
+    return { ...message, content: trimmed };
   });
 
   // Unshift in reverse so the first layer lands at index 0.
@@ -421,8 +463,11 @@ function applyChunk(chunk: StreamChunk, output: TurnOutput, events: TurnEvents):
  * Drain one stream to completion: a delta per chunk, then the stream's return
  * value, which is the usage report when the server sent one.
  *
- * Stage 3D item 2: Check for loops in the accumulated text and reasoning.
- * If a loop is detected, abort the stream and return a loop detection result.
+ * Stage 3D item 2: run the streaming loop detectors on the accumulated text
+ * and reasoning after every chunk. On a verdict the stream is ABORTED (the
+ * generator is closed, so no further chunks are delivered) and the verdict is
+ * returned for the caller to act on: keep the partial as incomplete, show the
+ * notice, end the turn.
  */
 async function drainStream(
   stream: AsyncGenerator<StreamChunk, StreamUsage | undefined>,
@@ -430,7 +475,7 @@ async function drainStream(
   events: TurnEvents,
   partial: PartialWriter | undefined,
   step: number,
-  loopState: ReturnType<typeof createStreamingLoopState>,
+  loopState: StreamingLoopState,
   loopConfig: LoopDetectionConfig,
 ): Promise<LoopDetectionResult | undefined> {
   for (;;) {
@@ -441,16 +486,17 @@ async function drainStream(
     }
     applyChunk(next.value, output, events);
 
-    // Update loop detection state
+    // Accumulate into the loop state, then run the detectors.
     if (next.value.kind === 'text') {
-      updateStreamingText(loopState, next.value.text);
+      loopState.text += next.value.text;
     } else if (next.value.kind === 'reasoning') {
-      updateStreamingReasoning(loopState, next.value.text);
+      loopState.reasoning += next.value.text;
     }
-
-    // Check for loops
     const loopResult = checkStreamingLoops(loopState, loopConfig);
     if (!loopResult.ok) {
+      // Abort the request: closing the generator stops the client's stream
+      // loop, so nothing further is delivered or stored.
+      await stream.return(undefined);
       return loopResult;
     }
 
@@ -521,12 +567,18 @@ function recordReply(
     // usage the server reported. A stopped turn's partial is real content
     // but was cut short: recorded `incomplete` so a recovery layer (item 3)
     // can tell it apart from a finished reply.
+    //
+    // Stage 3D item 2: a loop stop records the partial `incomplete` with the
+    // loop marker appended, so the trim knows which tail to cut and the
+    // history shows the reply was cut short by a loop, not by a stop.
+    const isLoopStop = result === 'loop-detected' || result === 'tool-loop';
+    const content = isLoopStop ? `${output.text}\n${LOOP_TRIM_MARKER}` : output.text;
     rowId = history.append(
-      { role: 'assistant', content: output.text },
+      { role: 'assistant', content },
       {
         ...(turnId !== undefined ? { turnId } : {}),
         step,
-        status: result === 'stopped' ? 'incomplete' : 'complete',
+        status: result === 'stopped' || isLoopStop ? 'incomplete' : 'complete',
         ...(output.reasoning.length > 0 ? { reasoning: output.reasoning } : {}),
         ...(output.usage !== undefined
           ? {
@@ -590,19 +642,10 @@ async function runModelStep(
   const { client, signal, partial } = options;
   events.streaming();
 
-  // Stage 3D item 2: Create loop detection state and config
+  // Stage 3D item 2: Create the per-step loop detection state. The config
+  // comes from the turn's settings (stage 3d item 5); absent means defaults.
   const loopState = createStreamingLoopState();
-  // TODO: Get the persisted config from options or context
-  // For now, use default config
-  const loopConfig: LoopDetectionConfig = createLoopDetectionConfig({
-    provider: {
-      id: 'default',
-      name: 'Default',
-      type: 'openai-compatible',
-      baseUrl: 'http://localhost',
-    },
-    model: 'default',
-  });
+  const loopConfig = options.loopConfig ?? DEFAULT_LOOP_DETECTION_CONFIG;
 
   // Stage 3c item 4 (decision 045): the wire conversion happens HERE, at the
   // one place that builds the request body — the stored history and every
@@ -845,34 +888,25 @@ async function runToolPhase(
     status,
   });
 
-  // Stage 3D item 3: Check for tool call loops before running any tools
-  // We need to check the tool calls from this step and previous steps
-  // For now, we'll check the current step's tool calls
-  const toolLoopConfig = {
-    enabled: true, // TODO: Make this configurable via settings
-    maxReasoningLength: 10000,
-    maxOutputTokens: 4096,
-    looserReasoningThresholds: true,
-  };
-
-  const toolLoopResult = checkToolCallLoops(output.toolCalls, toolLoopConfig);
+  // Stage 3D item 3: Check for tool call loops before running any tools.
+  // The detector runs on the whole tool-call history of this turn (earlier
+  // steps first, this step's calls last) so an A-B-A-B pattern spanning
+  // steps is caught too. On a verdict NOTHING runs: every call of this step
+  // still gets a result (the loop's "every call gets a result" rule), and the
+  // turn ends with the tool-loop notice. A tool loop is never retried.
+  const toolLoopResult = checkToolCallLoops(
+    options.toolCallHistory,
+    options.loopConfig ?? DEFAULT_LOOP_DETECTION_CONFIG,
+  );
   if (!toolLoopResult.ok) {
-    // Tool loop detected - don't run any tools, return "not run" results for all
-    const assistantMessage = buildAssistantToolCallsMessage(output, step);
-    messages.push(assistantMessage);
-
-    // Add "not run" results for all tool calls
-    for (let i = 0; i < output.toolCalls.length; i++) {
-      const call = output.toolCalls[i];
-      if (call === undefined) continue;
-      messages.push(
-        buildSkippedToolMessage(i, call, step, 'Not run: Kleio stopped a repeating tool call'),
-      );
+    // Every call in the assistant tool_calls message gets exactly one result,
+    // so no id is orphaned (the brake's rule, applied to the tool loop).
+    for (let skipped = 0; skipped < output.toolCalls.length; skipped += 1) {
+      const skippedCall = output.toolCalls[skipped];
+      if (skippedCall === undefined) continue;
+      messages.push(buildSkippedToolMessage(skipped, skippedCall, step, TOOL_LOOP_SKIPPED_TEXT));
     }
-
-    // Record the phase messages
     recordPhaseMessages(history, messages, phaseMeta('complete'));
-
     return { messages, result: 'tool-loop', ran: false };
   }
 
@@ -1099,6 +1133,17 @@ export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
   const brake = createInvalidArgsBrake();
   /** The brake's visible notice, set when the brake ends the turn. */
   let brakeNotice: string | undefined;
+  /**
+   * Stage 3D item 3: the tool-call history of this turn so far, so the
+   * tool-loop detector sees a repeating pattern that spans steps. Built here,
+   * appended after every tool phase, handed to every step's detector run.
+   */
+  const toolCallHistory: ToolCallHistoryEntry[] = [...(options.toolCallHistory ?? [])];
+  /**
+   * Stage 3D item 2: the visible notice for a loop stop, set when the loop
+   * detector ends the turn. Mirrors the brake's notice path.
+   */
+  let loopNotice: string | undefined;
 
   // Same order as before the extraction: the request is built first, so a
   // failure while snapshotting the history cannot emit a streaming status.
@@ -1155,9 +1200,21 @@ export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
     output.reasoning = '';
     output.toolCalls = [];
 
-    const stepFailure = await runModelStep(options, events, messages, output, step);
+    // Stage 3D item 2: hand the step's loop settings and the tool-call
+    // history to the model step so the detectors run with the right config.
+    const stepOptions: RunTurnOptions = {
+      ...options,
+      toolCallHistory,
+      loopConfig: options.loopConfig ?? DEFAULT_LOOP_DETECTION_CONFIG,
+    };
+    const stepFailure = await runModelStep(stepOptions, events, messages, output, step);
     if (stepFailure !== undefined) {
       result = stepFailure;
+      // Stage 3D item 2: a text loop ends the turn with the notice and the
+      // partial stored incomplete.
+      if (stepFailure === 'loop-detected') {
+        loopNotice = TEXT_LOOP_NOTICE;
+      }
       break;
     }
 
@@ -1167,13 +1224,32 @@ export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
       break;
     }
 
-    const toolPhase = await runToolPhase(options, output, events, step, brake);
+    const toolPhase = await runToolPhase(stepOptions, output, events, step, brake);
     toolPhaseRan = toolPhase.ran;
     messages = [...messages, ...toolPhase.messages];
+
+    // Stage 3D item 3: record this step's tool calls (with their results) in
+    // the turn's history so the next step's detector sees the whole pattern.
+    for (const [index, call] of output.toolCalls.entries()) {
+      const resultMessage = toolPhase.messages.find(
+        (message) =>
+          message.role === 'tool' && message.tool_call_id === turnScopedId(step, index, call.id),
+      );
+      toolCallHistory.push({
+        name: call.name,
+        arguments: call.arguments,
+        ...(resultMessage !== undefined ? { result: resultMessage.content } : {}),
+      });
+    }
+
     if (toolPhase.result !== undefined) {
       result = toolPhase.result;
       if (result === 'invalid-arguments-brake') {
         brakeNotice = INVALID_ARGS_BRAKE_NOTICE;
+      }
+      // Stage 3D item 3: a tool loop ends the turn with its notice.
+      if (result === 'tool-loop') {
+        loopNotice = TOOL_LOOP_NOTICE;
       }
       break;
     }
@@ -1202,7 +1278,10 @@ export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
   // nothing" rule); any other result leaves it for the final append below
   // to promote in place.
   options.partial?.finalise(result, options.turnId, lastStep);
+  // Stage 3D item 2: a loop stop keeps the partial as incomplete with a
+  // `loop` marker — the same persistence rule a user stop follows, plus the
+  // marker that tells the trim which tail to cut next time.
   recordReply(history, output, events, messageId, result, toolPhaseRan, lastStep, options.turnId);
-  closeTurn(result, output, events, brakeNotice);
+  closeTurn(result, output, events, brakeNotice ?? loopNotice);
   return result;
 }

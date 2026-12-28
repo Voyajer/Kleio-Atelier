@@ -1,72 +1,82 @@
 /**
  * Loop trimming for Kleio's agent loop (STAGE-3.md item 4).
  *
- * This module provides functionality to trim loop-marked messages from the
- * history before sending to the model. When a loop is detected, the repeating
- * tail is cut from the message, keeping the first occurrence plus a short marker.
+ * When a loop is detected, the repeating tail is cut from the message before
+ * it is sent back to the model: the first occurrence stays, the repeat tail is
+ * replaced by a short marker. The STORED history and the screen keep what was
+ * shown — only the request is trimmed.
+ *
+ * Pure functions only — no I/O (decision 008).
  */
 
-import type { ChatMessage } from '@kleio/protocol';
-
-/** Marker text inserted when a loop is trimmed from a message. */
+/**
+ * The marker that replaces the trimmed tail. Short and plain so it cannot be
+ * confused with model output, and stable so tests can pin it.
+ */
 export const LOOP_TRIM_MARKER = '[repetition removed]';
 
 /**
- * Trim a repeating tail from a message, keeping the first occurrence plus a marker.
+ * Trim the repeating tail from a text, keeping the first occurrence plus a
+ * marker.
+ *
+ * The algorithm finds the SHORTEST unit (1..40 characters) that repeats at
+ * the END of the text with enough repetitions to have been detected (the
+ * detector's own rule: enough repeats to cover most of the recent window),
+ * then cuts everything after the first occurrence of that unit and appends
+ * the marker.
+ *
+ * Returns the original text unchanged when no trimmable repeat tail exists —
+ * a false positive must not damage the request.
  *
  * @param text - The message text to trim
- * @returns The trimmed text with the marker if a loop was detected, or the original text
+ * @returns The trimmed text with the marker, or the original text
  */
-export function trimLoopFromText(text: string): string {
-  // For now, this is a placeholder implementation
-  // In a full implementation, this would analyze the text for loops
-  // and trim the repeating tail, keeping the first occurrence plus the marker
+export function trimLoopTail(text: string): string {
+  // Nothing to trim in a short text.
+  if (text.length < 8) {
+    return text;
+  }
 
-  // This is a simplified version that just checks for obvious patterns
-  // A full implementation would use the loop detection detectors
+  const maxUnit = 40;
+  const window = Math.min(text.length, 1000);
+  const tail = text.slice(text.length - window);
+
+  // Find the shortest unit that repeats at the end with enough repetitions.
+  for (
+    let unitLength = 1;
+    unitLength <= Math.min(maxUnit, Math.floor(tail.length / 2));
+    unitLength++
+  ) {
+    const unit = tail.slice(tail.length - unitLength);
+    // Count how many times the unit repeats at the very end.
+    let repeats = 0;
+    let cursor = tail.length;
+    while (cursor >= unitLength && tail.slice(cursor - unitLength, cursor) === unit) {
+      repeats += 1;
+      cursor -= unitLength;
+    }
+    // The detector's rule: enough repeats to be a loop (at least 3, and
+    // covering most of what follows the first occurrence).
+    if (repeats >= 3 && repeats * unitLength >= tail.length * 0.5) {
+      // Keep everything up to and including the FIRST occurrence of the unit,
+      // then the marker.
+      const firstOccurrence = text.indexOf(unit);
+      if (firstOccurrence >= 0) {
+        const kept = text.slice(0, firstOccurrence + unitLength);
+        return `${kept}\n${LOOP_TRIM_MARKER}`;
+      }
+    }
+  }
 
   return text;
 }
 
 /**
- * Check if a message is loop-marked.
+ * Check whether a message is loop-marked (carries the trim marker).
  *
- * @param message - The message to check
- * @returns true if the message is loop-marked, false otherwise
+ * @param content - The message content to check
+ * @returns true if the content carries the loop trim marker
  */
-export function isLoopMarked(message: ChatMessage): boolean {
-  // Check if the message content contains the loop trim marker
-  // This would be set when a loop is detected and the message is stored
-  return message.content.includes(LOOP_TRIM_MARKER);
-}
-
-/**
- * Prepare messages for sending to the model, trimming loop-marked messages.
- *
- * @param messages - The messages to prepare
- * @returns The prepared messages with loop-marked messages trimmed
- */
-export function prepareMessagesForRequest(messages: ChatMessage[]): ChatMessage[] {
-  // For now, this is a placeholder implementation
-  // In a full implementation, this would trim loop-marked messages
-  // before sending to the model
-
-  return messages;
-}
-
-/**
- * Mark a message as loop-detected and trim its content.
- *
- * @param message - The message to mark and trim
- * @returns The marked and trimmed message
- */
-export function markAndTrimLoopMessage(message: ChatMessage): ChatMessage {
-  // For now, this is a placeholder implementation
-  // In a full implementation, this would:
-  // 1. Detect the loop in the message content
-  // 2. Trim the repeating tail
-  // 3. Add the loop trim marker
-  // 4. Return the modified message
-
-  return message;
+export function isLoopMarked(content: string): boolean {
+  return content.includes(LOOP_TRIM_MARKER);
 }
