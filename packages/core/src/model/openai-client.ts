@@ -960,9 +960,9 @@ function toWireTools(tools: ToolSpec[]): Array<Record<string, unknown>> {
 }
 
 /**
- * Fix pass item 5: the request messages, in the OPENAI wire shape only.
+ * The request messages, in the OPENAI wire shape only.
  *
- * `WireMessage` carries optional Kleio runtime fields (`reasoning`, `rowId`,
+ * `WireMessage` carries optional Kleio runtime fields (`rowId`,
  * `attachments`, `toolImages`) that the service and the wire builder put on
  * messages for the in-process consumers to inspect (decision 045). They are
  * NOT OpenAI chat-completions fields: serialising them into the POST body
@@ -972,15 +972,21 @@ function toWireTools(tools: ToolSpec[]): Array<Record<string, unknown>> {
  * (`role`, `content`, `tool_call_id`, `name`, `tool_calls`), and the runtime
  * fields are dropped.
  *
- * Reasoning behaviour is unchanged: the client's reasoning support is the
+ * Fix pass item 2 — reasoning RIDES THE WIRE: when a message carries
+ * `reasoning` (the stored history handed it back because the model's profile
+ * preserves it — see `chat-history.ts` `snapshot()`), it is sent as
+ * `reasoning_content`, the OpenAI-compatible field llama.cpp and friends
+ * read for a prior turn's thinking. A message with no reasoning sends no
+ * `reasoning_content` field at all — absent stays absent, exactly like
+ * `temperature`. The client's own reasoning SUPPORT is unchanged: the
  * SERVER's streamed `reasoning`/`reasoning_content` deltas (see
- * `deltaChunks`) — the outbound `reasoning` field was never read by this
- * client, so dropping it changes nothing about how reasoning is requested,
- * streamed or recorded.
+ * `deltaChunks`) are still how reasoning arrives.
  */
 function toWireBodyMessages(messages: readonly WireMessage[]): Array<Record<string, unknown>> {
   return messages.map((message) => {
     const wire: Record<string, unknown> = { role: message.role, content: message.content };
+    // Fix pass item 2: the preserved reasoning rides as `reasoning_content`.
+    if (message.reasoning !== undefined) wire.reasoning_content = message.reasoning;
     if (message.tool_call_id !== undefined) wire.tool_call_id = message.tool_call_id;
     if (message.name !== undefined) wire.name = message.name;
     if (message.tool_calls !== undefined) wire.tool_calls = message.tool_calls;

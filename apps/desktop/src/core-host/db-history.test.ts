@@ -9,6 +9,7 @@ import {
   ModelError,
   createAgentService,
   createFakeModel,
+  createOpenAiClient,
   defineTool,
   getTextContent,
   migrate,
@@ -16,6 +17,7 @@ import {
   type AgentService,
   type FakeModel,
   type FsHost,
+  type ModelClient,
   type PtyHost,
   type SqlValue,
   type WireMessage,
@@ -119,7 +121,7 @@ function openDb(): { db: Database; dir: string } {
 
 interface Harness {
   service: AgentService;
-  client: FakeModel;
+  client: FakeModel | ModelClient;
   events: CoreEvent[];
   db: Database;
 }
@@ -198,7 +200,7 @@ function fakePtyHost(): { host: PtyHost; spawnedCwds: string[] } {
 }
 
 function harness(options: {
-  client?: FakeModel;
+  client?: FakeModel | ModelClient;
   modelProfiles?: Parameters<typeof createAgentService>[0]['modelProfiles'];
   tools?: Parameters<typeof createAgentService>[0]['tools'];
   /** Extra options for createAgentService (fs, pty, homeDir, dataDir, ...). */
@@ -224,6 +226,20 @@ function harness(options: {
     ...(extraService ?? {}),
   });
   return { service, client, events, db };
+}
+
+/**
+ * Fix pass item 2: the recorded requests of a FAKE client (the openai-client
+ * tests assert on the HTTP body instead — see the reasoning storage suite).
+ * Throws when the harness was given a real client, so a mistyped assertion
+ * fails loudly instead of silently reading nothing.
+ */
+function fakeRequests(h: Harness): Array<{ messages: WireMessage[] }> {
+  const client = h.client as FakeModel;
+  if (client.requests === undefined) {
+    throw new Error('expected a fake model client to read requests from');
+  }
+  return client.requests;
 }
 
 async function connect(harness: Harness): Promise<void> {
@@ -294,7 +310,7 @@ describe('db-backed history: the five stored-history scenarios (stage 3a item 2)
     expect(kindOf(rows[1]!)).toEqual(['text']);
     // The FIRST request carries only the user message (the reply has not
     // been streamed yet when it is built); the STORED rows prove the reply.
-    const wire = h.client.requests[0]?.messages;
+    const wire = fakeRequests(h)[0]?.messages;
     expect(wire?.at(-1)?.role).toBe('user');
     const lastWire = wire?.at(-1);
     expect(lastWire === undefined ? '' : getTextContent(lastWire)).toBe('hi');
@@ -337,7 +353,7 @@ describe('db-backed history: the five stored-history scenarios (stage 3a item 2)
     expect(rows[3]?.step).toBe(1);
     // The wire saw the pairing too: the assistant tool_calls message BEFORE
     // the role:"tool" result, same id.
-    const second = h.client.requests[1]?.messages ?? [];
+    const second = fakeRequests(h)[1]?.messages ?? [];
     const assistantCall = second.find(
       (message) => message.role === 'assistant' && message.tool_calls,
     );
@@ -500,7 +516,7 @@ describe('db-backed history: reasoning storage (stage 3a item 2)', () => {
     // request (the follow-up turn's snapshot) must not contain a reasoning
     // field.
     await h.service.handle({ ...base, type: 'send-message', text: 'again' });
-    const secondRequest = h.client.requests.at(-1)?.messages ?? [];
+    const secondRequest = fakeRequests(h).at(-1)?.messages ?? [];
     for (const message of secondRequest) {
       expect(message).not.toHaveProperty('reasoning');
     }
@@ -520,7 +536,7 @@ describe('db-backed history: reasoning storage (stage 3a item 2)', () => {
     await h.service.handle({ ...base, type: 'send-message', text: 'hi' });
     await h.service.handle({ ...base, type: 'send-message', text: 'again' });
 
-    const secondRequest = h.client.requests.at(-1)?.messages ?? [];
+    const secondRequest = fakeRequests(h).at(-1)?.messages ?? [];
     const assistant = secondRequest.find((message) => message.role === 'assistant');
     expect(assistant?.reasoning).toBe('thinking hard');
     h.db.close();
@@ -538,7 +554,7 @@ describe('db-backed history: reasoning storage (stage 3a item 2)', () => {
 
     // The chat runs on 'fake-model', which has NO profile: the default
     // (off) wins even though another model would preserve.
-    const secondRequest = h.client.requests.at(-1)?.messages ?? [];
+    const secondRequest = fakeRequests(h).at(-1)?.messages ?? [];
     for (const message of secondRequest) {
       expect(message).not.toHaveProperty('reasoning');
     }
@@ -546,6 +562,223 @@ describe('db-backed history: reasoning storage (stage 3a item 2)', () => {
     const rows = storedRows(h.db);
     expect(kindOf(rows.at(-1)!)).toContain('reasoning');
     h.db.close();
+  });
+
+  // Fix pass item 2: the preserved reasoning must actually reach the SERVER
+  // as `reasoning_content` — the fake model above records the WireMessage
+  // (whose field is still `reasoning`), so the HTTP body is inspected here
+  // with the REAL openai-client over a stubbed fetch. The streamed reply
+  // carries the reasoning deltas the model would reason, so the stored row
+  // has a reasoning part for the next request to preserve.
+  describe('fix item 2: the HTTP body carries reasoning_content', () => {
+    /**
+     * One SSE body: reasoning + text deltas, then [DONE]. Every event is
+     * terminated with a BLANK line (the SSE frame separator the parser
+     * requires); a bare `\n\n` join between two `data:` lines makes one
+     * invalid frame the parser skips, which silently loses the delta.
+     */
+    function sseReply(reasoning: string | undefined, text: string): string {
+      const lines: string[] = [];
+      if (reasoning !== undefined) {
+        lines.push(`data: {"choices":[{"delta":{"reasoning":${JSON.stringify(reasoning)}}}]}\n`);
+      }
+      lines.push(`data: {"choices":[{"delta":{"content":${JSON.stringify(text)}}}]}\n`);
+      lines.push('data: [DONE]\n');
+      return lines.join('\n');
+    }
+
+    /**
+     * A stubbed fetch that records every request body and streams the given
+     * reply. `replyFor` receives the body so the reply can adapt to WHICH
+     * request arrived — the title flow runs through the SAME client after a
+     * done turn, and its two-message no-tools request must get a NONE answer
+     * (the declination), never a scripted chat reply, or the index script is
+     * consumed by the utility call.
+     */
+    function stubBodies(replyFor: (index: number, body: Record<string, unknown>) => string): {
+      impl: typeof fetch;
+      bodies: Array<Record<string, unknown>>;
+    } {
+      const bodies: Array<Record<string, unknown>> = [];
+      const impl = (async (_input: string | URL | Request, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        bodies.push(body);
+        const sse = replyFor(bodies.length - 1, body);
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller): void {
+            controller.enqueue(new TextEncoder().encode(sse));
+            controller.close();
+          },
+        });
+        return new Response(stream, { status: 200 });
+      }) as typeof fetch;
+      return { impl, bodies };
+    }
+
+    /** Is this body the title flow's utility request (two messages, no tools)? */
+    function isTitleRequest(body: Record<string, unknown>): boolean {
+      const messages = body['messages'];
+      const count = Array.isArray(messages) ? messages.length : 0;
+      return count === 2 && body['tools'] === undefined;
+    }
+
+    it('the HTTP body carries reasoning_content when the profile preserves it', async () => {
+      // The title flow fires through the SAME client after a done turn: its
+      // two-message no-tools request answers NONE and is filtered out of the
+      // chat bodies, so the chat index stays deterministic (0 = turn 1,
+      // 1 = turn 2).
+      const titleReply = 'data: {"choices":[{"delta":{"content":"NONE"}}]}\ndata: [DONE]\n\n';
+      let chatIndex = 0;
+      const { impl, bodies } = stubBodies((_index, body) => {
+        if (isTitleRequest(body)) return titleReply;
+        const index = chatIndex;
+        chatIndex += 1;
+        return index === 0 ? sseReply('thinking hard', 'the answer') : sseReply(undefined, 'again');
+      });
+      const openAiClient: ModelClient = createOpenAiClient({
+        baseUrl: 'http://x/v1',
+        fetchImpl: impl,
+      });
+      const h = harness({
+        client: openAiClient,
+        modelProfiles: { 'fake-model': { preserveReasoning: true } },
+      });
+      await connect(h);
+      await h.service.handle({ ...base, type: 'send-message', text: 'hi' });
+      await h.service.handle({ ...base, type: 'send-message', text: 'again' });
+
+      // The FIRST turn's row carries the reasoning part (always stored).
+      const rows = storedRows(h.db);
+      const firstAssistant = rows.find(
+        (row) => row.role === 'assistant' && kindOf(row).includes('reasoning'),
+      );
+      expect(firstAssistant).toBeDefined();
+
+      const chat = bodies.filter((body) => !isTitleRequest(body));
+      // The second turn's request carries the preserved reasoning as
+      // `reasoning_content` on the assistant message.
+      const second = chat[1];
+      expect(second).toBeDefined();
+      const messages = second?.['messages'] as Array<Record<string, unknown>> | undefined;
+      expect(messages).toBeDefined();
+      const assistant = messages?.find((message) => message['role'] === 'assistant');
+      expect(assistant).toBeDefined();
+      expect(assistant?.['reasoning_content']).toBe('thinking hard');
+      // The Kleio field name never rides on the wire.
+      expect(assistant).not.toHaveProperty('reasoning');
+      // And the first request (no stored reasoning yet) carries none either.
+      const firstMessages = chat[0]?.['messages'] as Array<Record<string, unknown>> | undefined;
+      expect(firstMessages?.some((message) => message['reasoning_content'] !== undefined)).toBe(
+        false,
+      );
+      h.db.close();
+    });
+
+    it('with preserve OFF the HTTP body carries no reasoning_content', async () => {
+      // The title flow shares the client: its two-message no-tools request
+      // answers NONE; every other body is a chat turn carrying the reasoning.
+      const { impl, bodies } = stubBodies((_index, body) =>
+        isTitleRequest(body)
+          ? 'data: {"choices":[{"delta":{"content":"NONE"}}]}\ndata: [DONE]\n\n'
+          : sseReply('thinking hard', 'the answer'),
+      );
+      const openAiClient: ModelClient = createOpenAiClient({
+        baseUrl: 'http://x/v1',
+        fetchImpl: impl,
+      });
+      const h = harness({ client: openAiClient });
+      await connect(h);
+      await h.service.handle({ ...base, type: 'send-message', text: 'hi' });
+      await h.service.handle({ ...base, type: 'send-message', text: 'again' });
+
+      for (const body of bodies) {
+        const messages = body['messages'] as Array<Record<string, unknown>> | undefined;
+        for (const message of messages ?? []) {
+          expect(message).not.toHaveProperty('reasoning_content');
+        }
+      }
+      // The stored row still carries the reasoning (it is always stored).
+      const rows = storedRows(h.db);
+      const assistant = rows.find(
+        (row) => row.role === 'assistant' && kindOf(row).includes('reasoning'),
+      );
+      expect(assistant).toBeDefined();
+      h.db.close();
+    });
+
+    it('within a tool loop the second request carries the preserved reasoning', async () => {
+      // Turn 1: a reasoning step with NO tools (the loop stores the reply
+      // with its reasoning). Turn 2: a tool turn. The tool turn's request is
+      // built from the STORED history, so the second body's assistant
+      // message carries turn 1's reasoning as `reasoning_content` — the
+      // stored-history half of the preserve-reasoning path, inside a turn
+      // whose loop re-requests with the tool result.
+      // The title flow shares the client: after turn 1 settles it fires a
+      // two-message no-tools utility request. It answers NONE (the
+      // declination) and is NOT counted, so the chat index script stays
+      // deterministic: chat 0 = turn 1, chat 1 = tool turn's first request,
+      // chat 2 = the loop's re-request after the tool result.
+      const titleReply = 'data: {"choices":[{"delta":{"content":"NONE"}}]}\ndata: [DONE]\n\n';
+      let chatIndex = 0;
+      const { impl, bodies } = stubBodies((_index, body) => {
+        if (isTitleRequest(body)) return titleReply;
+        const index = chatIndex;
+        chatIndex += 1;
+        if (index === 0) {
+          return sseReply('loop think', 'first');
+        }
+        if (index === 1) {
+          const call = {
+            index: 0,
+            id: 'call-1',
+            type: 'function',
+            function: { name: 'echo', arguments: '{"text":"x"}' },
+          };
+          return `data: {"choices":[{"delta":{"tool_calls":[${JSON.stringify(call)}]}}]}\ndata: [DONE]\n\n`;
+        }
+        return sseReply(undefined, 'done');
+      });
+      // Only chat requests are counted for the index script; the title
+      // request is recorded in `bodies` but filtered out here.
+      const chatBodies = (): Array<Record<string, unknown>> =>
+        bodies.filter((body) => !isTitleRequest(body));
+      const openAiClient: ModelClient = createOpenAiClient({
+        baseUrl: 'http://x/v1',
+        fetchImpl: impl,
+      });
+      const h = harness({
+        client: openAiClient,
+        modelProfiles: { 'fake-model': { preserveReasoning: true } },
+        tools: [echoTool()],
+      });
+      await connect(h);
+      await h.service.handle({ ...base, type: 'send-message', text: 'think first' });
+      const sending = h.service.handle({ ...base, type: 'send-message', text: 'run it' });
+      await answerPending(h, 'approve');
+      const result = await sending;
+      expect(result.ok).toBe(true);
+
+      const chat = chatBodies();
+      expect(chat.length).toBeGreaterThanOrEqual(3);
+      // The tool turn's FIRST request (chat index 1): built from the stored
+      // history, it carries turn 1's reasoning as `reasoning_content`.
+      const messages = chat[1]?.['messages'] as Array<Record<string, unknown>> | undefined;
+      const assistants = (messages ?? []).filter((message) => message['role'] === 'assistant');
+      expect(assistants.length).toBeGreaterThanOrEqual(1);
+      const reasoned = assistants.find((message) => message['reasoning_content'] !== undefined);
+      expect(reasoned).toBeDefined();
+      expect(reasoned?.['reasoning_content']).toBe('loop think');
+      for (const assistant of assistants) {
+        expect(assistant).not.toHaveProperty('reasoning');
+      }
+      // The loop's re-request after the tool result (chat index 2) carries it too.
+      const reRequest = chat[2]?.['messages'] as Array<Record<string, unknown>> | undefined;
+      const reasonedAgain = (reRequest ?? []).find(
+        (message) => message['role'] === 'assistant' && message['reasoning_content'] !== undefined,
+      );
+      expect(reasonedAgain).toBeDefined();
+      h.db.close();
+    });
   });
 });
 

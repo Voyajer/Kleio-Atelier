@@ -81,8 +81,10 @@ export interface WireMessage {
   /**
    * Stage 3c item 4 (decision 045): the Kleio fields that ride at runtime.
    * The service hands the wire builder stored messages whose runtime shape
-   * carries these; the wire builder consumes and strips them. Declaring them
-   * optional keeps `WireMessage` structurally compatible with the stored
+   * carries these; the wire builder consumes and strips them — EXCEPT
+   * `reasoning`, which the openai-client sends as `reasoning_content` when
+   * the message carries it (fix pass item 2; absent stays absent). Declaring
+   * them optional keeps `WireMessage` structurally compatible with the stored
    * `ChatMessage` so a recorded request can be inspected without a cast.
    */
   reasoning?: string;

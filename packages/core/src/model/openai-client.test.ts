@@ -1464,14 +1464,17 @@ describe('base URL tolerance (item 3)', () => {
     expect(Buffer.from(decoded).equals(Buffer.from(raw))).toBe(true);
   });
 
-  // Fix pass item 5: the request body carries ONLY the OpenAI wire fields.
-  // The Kleio runtime fields (`reasoning`, `rowId`, `attachments`,
-  // `toolImages`) that ride `WireMessage` for the in-process consumers are
-  // stripped at the one place the body is built — they must never reach the
-  // server. Reasoning behaviour is unchanged: the client's reasoning support
-  // is the SERVER's streamed deltas (asserted above), never an outbound field.
-  describe('fix item 5: the request body carries wire fields only', () => {
-    it('strips the Kleio runtime fields from every message', async () => {
+  // Fix pass item 2: the request body carries ONLY the OpenAI wire fields.
+  // The Kleio runtime fields (`rowId`, `attachments`, `toolImages`) that ride
+  // `WireMessage` for the in-process consumers are stripped at the one place
+  // the body is built — they must never reach the server. Reasoning is the
+  // EXCEPTION: a message that carries `reasoning` (the stored history handed
+  // it back because the model's profile preserves it) sends it as
+  // `reasoning_content`, the OpenAI-compatible field the prior-turn thinking
+  // rides on. The client's own reasoning support is unchanged: the SERVER's
+  // streamed deltas (asserted above) are still how reasoning arrives.
+  describe('fix item 2: the request body carries wire fields only, reasoning as reasoning_content', () => {
+    it('sends reasoning_content when a message carries reasoning; strips the other runtime fields', async () => {
       const { impl, calls } = stubFetch({ '/v1/chat/completions': { sse: 'data: [DONE]\n\n' } });
       const client = createOpenAiClient({ baseUrl: 'http://x/v1', fetchImpl: impl });
 
@@ -1487,13 +1490,13 @@ describe('base URL tolerance (item 3)', () => {
             {
               role: 'user',
               content: 'look at this',
-              reasoning: 'also runtime-only',
               rowId: 'row-43',
               attachments: [{ name: 'photo.png', mime: 'image/png', size: 68, hash: 'abc' }],
             },
             {
               role: 'assistant',
               content: '',
+              reasoning: 'the preserved thinking',
               tool_calls: [
                 { id: 'call-1', type: 'function', function: { name: 'echo', arguments: '{}' } },
               ],
@@ -1522,20 +1525,27 @@ describe('base URL tolerance (item 3)', () => {
         messages: Array<Record<string, unknown>>;
       };
 
-      // ASSERTION 1: no runtime field survives on ANY message.
+      // ASSERTION 1: the OTHER runtime fields survive on no message.
       for (const message of body.messages) {
-        expect(message).not.toHaveProperty('reasoning');
         expect(message).not.toHaveProperty('rowId');
         expect(message).not.toHaveProperty('attachments');
         expect(message).not.toHaveProperty('toolImages');
+        // The Kleio field name never rides; only the wire name does.
+        expect(message).not.toHaveProperty('reasoning');
       }
 
-      // ASSERTION 2: the declared wire fields still ride, unchanged.
-      expect(body.messages[0]).toEqual({ role: 'system', content: 'be kind' });
+      // ASSERTION 2: the declared wire fields still ride, unchanged, and the
+      // preserved reasoning rides as `reasoning_content`.
+      expect(body.messages[0]).toEqual({
+        role: 'system',
+        content: 'be kind',
+        reasoning_content: 'runtime-only',
+      });
       expect(body.messages[1]).toEqual({ role: 'user', content: 'look at this' });
       expect(body.messages[2]).toEqual({
         role: 'assistant',
         content: '',
+        reasoning_content: 'the preserved thinking',
         tool_calls: [
           { id: 'call-1', type: 'function', function: { name: 'echo', arguments: '{}' } },
         ],
@@ -1548,10 +1558,31 @@ describe('base URL tolerance (item 3)', () => {
       });
     });
 
+    it('a message WITHOUT reasoning sends no reasoning_content field', async () => {
+      const { impl, calls } = stubFetch({ '/v1/chat/completions': { sse: 'data: [DONE]\n\n' } });
+      const client = createOpenAiClient({ baseUrl: 'http://x/v1', fetchImpl: impl });
+
+      const stream = client.stream(
+        { messages: [{ role: 'user', content: 'hi' }], model: 'm' },
+        new AbortController().signal,
+      );
+      for (;;) {
+        const step = await stream.next();
+        if (step.done) break;
+      }
+
+      const body = JSON.parse(String(calls[0]?.init.body)) as {
+        messages: Array<Record<string, unknown>>;
+      };
+      expect(body.messages[0]).toEqual({ role: 'user', content: 'hi' });
+      expect(body.messages[0]).not.toHaveProperty('reasoning_content');
+    });
+
     it('reasoning behaviour is unchanged: streamed reasoning still arrives', async () => {
-      // The outbound `reasoning` field was never read by this client; the
-      // reasoning support is the SERVER's streamed deltas. Stripping the
-      // outbound field must not change that — the stream still carries it.
+      // The outbound `reasoning` field maps to `reasoning_content`; the
+      // reasoning support is the SERVER's streamed deltas. Sending the
+      // preserved reasoning must not change that — the stream still carries
+      // it.
       const sse = [
         'data: {"choices":[{"delta":{"reasoning":"thinking hard"}}]}',
         '',
@@ -1563,7 +1594,7 @@ describe('base URL tolerance (item 3)', () => {
 
       const stream = client.stream(
         {
-          messages: [{ role: 'user', content: 'hi', reasoning: 'dropped at the boundary' }],
+          messages: [{ role: 'user', content: 'hi', reasoning: 'preserved thinking' }],
           model: 'm',
         },
         new AbortController().signal,
