@@ -1706,6 +1706,30 @@ describe('file_read on an image path (stage 3c item 5)', () => {
     const result = await runPromise;
     expect(result.status).toBe('ok');
   });
+
+  // Regression for the 3575cdf lint refactor: the old image-result path in
+  // tools.run spread BOTH approveNote and ruleNote into the result (ruleNote
+  // winning when both were present); the refactor's buildImageResult carried
+  // only the rule note and dropped the approve note. The text path (run below
+  // in the same registry) still carried it, so this is image-path-specific.
+  it('an approve NOTE rides on an image result (the note path is unchanged)', async () => {
+    const { registry, approvals } = setup(
+      { '/work/pic.png': { content: '', bytes: pngBytes } },
+      { hasVision: () => true, saveAttachment: () => 'stored.png' },
+    );
+    const runPromise = registry.run(
+      readCall({ path: '/work/pic.png' }),
+      new AbortController().signal,
+    );
+    await waitUntil(() => approvals.pending().length > 0);
+    // Approve WITH a note: the note must ride on the result (result.note),
+    // exactly as the text path does (2a item 7 / stage 2c item 7).
+    answerOldest(approvals, 'approve', 'thanks for the image');
+    const result = await runPromise;
+    expect(result.status).toBe('ok');
+    expect(result.images?.[0]?.mime).toBe('image/png');
+    expect(result.note).toBe('thanks for the image');
+  });
 });
 
 // ---------------------------------------------------------------------------

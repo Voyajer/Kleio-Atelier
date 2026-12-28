@@ -826,19 +826,21 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
     const buildImageResult = (
       raw: unknown,
       base: { callId: string; toolName: string },
-      note?: string,
-      requestId?: string,
+      note: string | undefined,
+      requestId: string | undefined,
     ): ToolCallResult => {
       const imageResult = raw as unknown as ToolImageResult;
+      const output = untrustedEnvelope(
+        trimOutput(
+          `Image attached (${imageResult.mime}, ${imageResult.bytes.length} bytes)`,
+          maxOutputChars,
+        ),
+      );
+      log(`tools.run: ${call.name} finished with image (${output.length} chars)`);
       return {
         ...base,
         status: 'ok',
-        output: untrustedEnvelope(
-          trimOutput(
-            `Image attached (${imageResult.mime}, ${imageResult.bytes.length} bytes)`,
-            maxOutputChars,
-          ),
-        ),
+        output,
         ...(note !== undefined ? { note } : {}),
         ...(requestId !== undefined ? { requestId } : {}),
         images: [imageResult],
@@ -861,9 +863,15 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
       if (raw === undefined) {
         return { ...base, status: 'stopped', output: STOPPED_TEXT };
       }
-      // Stage 3c item 4: detect image results.
+      // Stage 3c item 4: detect image results. The note follows the text
+      // path's precedence: the approve note rides when there is one, and a
+      // rule note overrides it when both are present (the pre-refactor
+      // behaviour: approveNote spread first, ruleNote over it). The 3575cdf
+      // refactor dropped the approve note here; restored with a regression
+      // test in file-tools.test.ts.
       if (typeof raw === 'object' && raw !== null && '__kleioImage' in raw) {
-        return buildImageResult(raw, base, ruleNoteFor(coveredByRule, covered), approvalRequestId);
+        const ruleNote = ruleNoteFor(coveredByRule, covered);
+        return buildImageResult(raw, base, ruleNote ?? approveNote, approvalRequestId);
       }
       // (4) Trim, keeping start and end. (5) Wrap as untrusted data.
       const output = untrustedEnvelope(trimOutput(resultToText(raw), maxOutputChars));
