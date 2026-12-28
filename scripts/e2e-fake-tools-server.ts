@@ -157,7 +157,7 @@
  *
  *   --port <n>            listen port.                       KLEIO_E2E_TOOLS_PORT (default 8792)
  *   --delay <ms>          pause between chunks.            KLEIO_E2E_TOOLS_DELAY_MS (default 150)
- *   --scenario <name>     approve | deny | stop.             KLEIO_E2E_TOOLS_SCENARIO (default approve)
+ *   --scenario <name>     see the Scenario list above.       KLEIO_E2E_TOOLS_SCENARIO (default approve)
  *   --text <text>         the text the echo tool call echoes. KLEIO_E2E_TOOLS_TEXT
  *                         (default "hello from the fake model")
  *   --routes <both|v1|root>
@@ -219,7 +219,15 @@ export type Scenario =
   // Stage 3b item 10: a rich markdown reply (headings, list, code fence,
   // table, math, link) so the real-window driver can assert the renderer
   // renders every markdown feature in a real window.
-  | 'markdown';
+  | 'markdown'
+  // Stage 3d item 7: a TEXT loop — a short unit repeated back to back,
+  // streamed in small fragments, so the core's short-repeat detector aborts
+  // the stream mid-reply.
+  | 'loop-text'
+  // Stage 3d item 7: a TOOL loop — the model asks for the same tool call
+  // with the same arguments on every step, so the core's tool-repeat
+  // detector stops the calls from running.
+  | 'loop-tool';
 
 /** The knobs, all settable from the command line or the environment. */
 interface Options {
@@ -368,6 +376,17 @@ function flag(argv: string[], name: string, env: string): string | undefined {
   return fromEnv === undefined || fromEnv.length === 0 ? undefined : fromEnv;
 }
 
+/**
+ * The repeating unit the `loop-text` scenario streams (stage 3d item 7).
+ * 15 characters — inside the short-repeat detector's 1..40 unit window — and
+ * long enough that the detector's scaled repeat count (floor(20 * 5/15) = 6
+ * full repeats, with 0.7 window coverage) trips well before the stream ends.
+ */
+export const LOOP_TEXT_UNIT = 'this is a test. ';
+
+/** How many times the `loop-text` scenario repeats the unit. */
+export const LOOP_TEXT_REPEATS = 40;
+
 const SCENARIOS: Scenario[] = [
   'approve',
   'deny',
@@ -393,6 +412,9 @@ const SCENARIOS: Scenario[] = [
   'title',
   'plain',
   'markdown',
+  // Stage 3d item 7: the loop-detection real-window scenarios.
+  'loop-text',
+  'loop-tool',
 ];
 const ROUTE_MODES: RouteMode[] = ['both', 'v1', 'root'];
 
@@ -653,6 +675,36 @@ function buildSlowFollowUpFrames(): string[] {
       model: MODELS[0],
       choices: [],
       usage: { prompt_tokens: 30, completion_tokens: 40 },
+    })}`,
+  );
+  frames.push('data: [DONE]');
+  return frames;
+}
+
+/**
+ * The frames of the TEXT loop reply (stage 3d item 7): the repeating unit
+ * streamed in two small fragments per repeat, so the repeat only becomes
+ * visible once several chunks have landed — exactly the arbitrary-boundary
+ * case the core's short-repeat detector is checked against. The stream is
+ * scripted LONG (40 repeats, 600 characters): the detector aborts it well
+ * before the end, and a run with detection OFF sees every frame.
+ */
+export function buildLoopTextFrames(unit = LOOP_TEXT_UNIT, repeats = LOOP_TEXT_REPEATS): string[] {
+  const frames: string[] = [frame({ role: 'assistant', content: null })];
+  for (let index = 0; index < repeats; index += 1) {
+    // Two fragments per repeat: the unit split on an arbitrary boundary, so
+    // no single chunk ever carries the whole unit.
+    frames.push(frame({ content: unit.slice(0, 4) }));
+    frames.push(frame({ content: unit.slice(4) }));
+  }
+  frames.push(frame({}, 'stop'));
+  frames.push(
+    `data: ${JSON.stringify({
+      id: 'chatcmpl-e2e-tools',
+      object: 'chat.completion.chunk',
+      model: MODELS[0],
+      choices: [],
+      usage: { prompt_tokens: 30, completion_tokens: repeats * 4 },
     })}`,
   );
   frames.push('data: [DONE]');
@@ -1783,6 +1835,12 @@ export function createFakeToolsServer(options: Options) {
   let chatRequests = 0;
   // Stage 3a item 10: unique echo call ids per fresh turn under `title`.
   let echoCallSequence = 1;
+  // Stage 3d item 7: the `loop-tool` scenario asks for the SAME call on
+  // every step of the turn, with a UNIQUE id per ask (call-e2e-loop-1, -2,
+  // ...). The id is not the loop's subject — the detector compares on name +
+  // normalised arguments — but a repeated id would collide with the stored
+  // history's own ids, so every ask carries a fresh one.
+  let loopToolCallSequence = 1;
 
   /**
    * Serve one /chat/completions request: inspect the history, log it, reject
@@ -1996,6 +2054,49 @@ export function createFakeToolsServer(options: Options) {
       return;
     }
 
+    // Stage 3d item 7: the `loop-text` scenario answers EVERY request with
+    // the repeating text reply — no tool call at all, so the check runs with
+    // the dev gate closed (the production shape). The core's short-repeat
+    // detector aborts the stream mid-reply; with detection OFF the stream
+    // runs to completion. Every stream ENDS after its frames (the same rule
+    // the stop scenario follows).
+    if (options.scenario === 'loop-text') {
+      const outcome = await streamFrames(response, buildLoopTextFrames(), options.delayMs);
+      log(
+        `loop-text stream finished: sent=${outcome.sent} disconnected=${String(outcome.disconnected)}`,
+      );
+      return;
+    }
+
+    // Stage 3d item 7: the `loop-tool` scenario is a TOOL loop — the model
+    // asks for the SAME echo call with the SAME arguments on EVERY step, so
+    // the core's tool-repeat detector (3 in a row) stops the calls from
+    // running on the third ask. The call id is UNIQUE per step
+    // (call-e2e-loop-1, -2, ...): a repeated id would collide with the
+    // stored history's own ids, and the detector compares on name +
+    // normalised arguments, never on the id — so unique ids are exactly the
+    // honest "the model repeated ITSELF" shape. Every stream ends after its
+    // frames: the loop only reaches the tool phase once a stream has ended.
+    if (options.scenario === 'loop-tool') {
+      const callId = `call-e2e-loop-${loopToolCallSequence}`;
+      loopToolCallSequence += 1;
+      const argsPayload = JSON.stringify({ text: options.echoText });
+      const outcome = await streamFrames(
+        response,
+        buildToolCallFrames(callId, argsPayload),
+        options.delayMs,
+      );
+      log(
+        `loop-tool step (call ${callId}) finished: sent=${outcome.sent} ` +
+          `disconnected=${String(outcome.disconnected)}`,
+      );
+      return;
+    }
+
+    // NOTE on `loop-tool`: the scenario's own branch ABOVE already answered
+    // every request (fresh or not) with the repeating echo ask, so the
+    // default branches below never see it.
+    //
     // A FRESH turn: stream the echo tool call. Under the `title`
     // scenario (stage 3a item 10) the call id is UNIQUE per fresh turn
     // (call-e2e-echo-1, -2, -3, ...): a restart-recovery check kills the

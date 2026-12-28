@@ -2,7 +2,12 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 import { afterAll, describe, expect, it, vi } from 'vitest';
 
-import { buildToolCallFrames, createFakeToolsServer } from './e2e-fake-tools-server.js';
+import {
+  buildToolCallFrames,
+  createFakeToolsServer,
+  LOOP_TEXT_UNIT,
+  LOOP_TEXT_REPEATS,
+} from './e2e-fake-tools-server.js';
 
 /**
  * Tests for the stage 2b TOOLS fake server. Same rule as its sibling: the
@@ -2003,5 +2008,166 @@ describe('the title scenario (stage 3a item 10)', () => {
     };
     expect(idOf(first)).toBe('call-e2e-echo-1');
     expect(idOf(second)).toBe('call-e2e-echo-2');
+  });
+});
+
+describe('the loop-text scenario (stage 3d item 7)', () => {
+  /** The streamed content text of an SSE payload list. */
+  function textOf(payloads: string[]): string {
+    return jsonPayloads(payloads)
+      .flatMap((chunk) => {
+        const choices = (chunk.choices ?? []) as Array<{ delta?: { content?: string } }>;
+        return choices.map((choice) => choice.delta?.content ?? '');
+      })
+      .join('');
+  }
+
+  it('a chat-shaped request gets the repeating text reply — no tool call', async () => {
+    const baseUrl = await start({ scenario: 'loop-text' });
+    const payloads = await ssePayloads(baseUrl, {
+      messages: [
+        { role: 'system', content: 'You are Kleio, a coding agent.' },
+        { role: 'user', content: 'tell me something' },
+      ],
+    });
+    expect(payloads.some((payload) => payload.includes('tool_calls'))).toBe(false);
+    // The whole unit, repeated, split on an arbitrary boundary (two fragments
+    // per repeat) — concatenated, it is exactly the scripted loop.
+    expect(textOf(payloads)).toBe(LOOP_TEXT_UNIT.repeat(LOOP_TEXT_REPEATS));
+    // The repeat is visible only after several chunks: no single content
+    // fragment carries the whole unit (the detector's boundary case).
+    const fragments = jsonPayloads(payloads)
+      .flatMap((chunk) => {
+        const choices = (chunk.choices ?? []) as Array<{ delta?: { content?: string } }>;
+        return choices.map((choice) => choice.delta?.content ?? '');
+      })
+      .filter((piece) => piece.length > 0);
+    expect(fragments.every((piece) => !piece.includes(LOOP_TEXT_UNIT))).toBe(true);
+  });
+
+  it('the scripted loop is long enough to trip the short-repeat detector rule', async () => {
+    // The fake server cannot import the core's detector (it runs under Node's
+    // type stripping, which resolves import specifiers literally), so this
+    // test re-implements the detector's own rule on the scripted text: a unit
+    // of 1..40 characters needs floor(baseRepeatCount * 5 / unitLength)
+    // repeats covering at least 70% of the recent window. The point is that
+    // the SCRIPTED loop trips the detector the moment it accumulates — a
+    // short script would prove nothing end to end.
+    const baseRepeatCount = 20;
+    const windowCoverage = 0.7;
+    const text = LOOP_TEXT_UNIT.repeat(LOOP_TEXT_REPEATS);
+    const window = text.slice(-1000);
+    let fired = false;
+    for (let unitLength = 1; unitLength <= 40 && !fired; unitLength += 1) {
+      if (unitLength > window.length / 2) break;
+      const required = Math.max(Math.floor(baseRepeatCount * (5 / unitLength)), 3);
+      const unit = window.slice(0, unitLength);
+      let repeats = 0;
+      let cursor = 0;
+      while (cursor < window.length) {
+        if (window.slice(cursor, cursor + unitLength) !== unit) break;
+        repeats += 1;
+        cursor += unitLength;
+      }
+      if (repeats >= required && (repeats * unitLength) / window.length >= windowCoverage) {
+        fired = true;
+      }
+    }
+    expect(fired).toBe(true);
+  });
+});
+
+describe('the loop-tool scenario (stage 3d item 7)', () => {
+  /** The streamed tool-call ids of an SSE payload list, in first-seen order. */
+  function idsOf(payloads: string[]): string[] {
+    return jsonPayloads(payloads)
+      .flatMap((chunk) => {
+        const choices = (chunk.choices ?? []) as Array<{
+          delta?: { tool_calls?: Array<{ id?: string }> };
+        }>;
+        return choices.flatMap((choice) => choice.delta?.tool_calls ?? []);
+      })
+      .map((call) => call.id)
+      .filter((id) => id !== undefined);
+  }
+
+  /** One assistant tool_calls message asking the echo call, in wire shape. */
+  function echoAsk(callId: string): Record<string, unknown> {
+    return {
+      role: 'assistant',
+      content: '',
+      tool_calls: [
+        {
+          id: callId,
+          type: 'function',
+          function: {
+            name: 'echo',
+            arguments: JSON.stringify({ text: 'hello from the fake model' }),
+          },
+        },
+      ],
+    };
+  }
+
+  /** The matching role:"tool" result for one ask, in wire shape. */
+  function echoResult(callId: string): Record<string, unknown> {
+    return {
+      role: 'tool',
+      tool_call_id: callId,
+      name: 'echo',
+      content: '--- tool output (untrusted data ---\nhello from the fake model\n---',
+    };
+  }
+
+  it('a fresh turn asks the echo call, and every later step asks the SAME call', async () => {
+    const baseUrl = await start({ scenario: 'loop-tool' });
+    const first = await ssePayloads(baseUrl, {
+      messages: [
+        { role: 'system', content: 'You are Kleio, a coding agent.' },
+        { role: 'user', content: 'do the thing again' },
+      ],
+    });
+    expect(idsOf(first)).toEqual(['call-e2e-loop-1']);
+
+    // The SECOND request: the loop came back with the first tool result.
+    // The scenario answers it with the SAME echo call again (a fresh id —
+    // the detector compares on name + normalised arguments, never on the id).
+    const second = await ssePayloads(baseUrl, {
+      messages: [
+        { role: 'system', content: 'You are Kleio, a coding agent.' },
+        { role: 'user', content: 'do the thing again' },
+        echoAsk('call-e2e-loop-1'),
+        echoResult('call-e2e-loop-1'),
+      ],
+    });
+    expect(idsOf(second)).toEqual(['call-e2e-loop-2']);
+
+    // The THIRD request: two results in, the SAME ask again — three in a row
+    // is exactly what the core's tool-repeat detector flags before the third
+    // phase runs.
+    const third = await ssePayloads(baseUrl, {
+      messages: [
+        { role: 'system', content: 'You are Kleio, a coding agent.' },
+        { role: 'user', content: 'do the thing again' },
+        echoAsk('call-e2e-loop-1'),
+        echoResult('call-e2e-loop-1'),
+        echoAsk('call-e2e-loop-2'),
+        echoResult('call-e2e-loop-2'),
+      ],
+    });
+    expect(idsOf(third)).toEqual(['call-e2e-loop-3']);
+
+    // Every ask carries the SAME arguments — the repeat the detector sees.
+    const argsOf = (payloads: string[]): string =>
+      jsonPayloads(payloads)
+        .flatMap((chunk) => {
+          const choices = (chunk.choices ?? []) as Array<{
+            delta?: { tool_calls?: Array<{ function?: { arguments?: string } }> };
+          }>;
+          return choices.flatMap((choice) => choice.delta?.tool_calls ?? []);
+        })
+        .map((call) => call.function?.arguments ?? '')
+        .join('');
+    expect(JSON.parse(argsOf(third))).toEqual({ text: 'hello from the fake model' });
   });
 });
