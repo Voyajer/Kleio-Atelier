@@ -152,7 +152,9 @@ repeated-failure brake), and again on 2026-12-22 on the user's explicit "upload 
 lock, invalid-arguments brake, transcript ordering, banners above composer, inline notes, the
 real-window transcript-order check, and the stage-2e report), and again on 2026-12-24 on the user's
 explicit "commit to github" request (`git push origin main`, `132ba45..3d0343e`: the whole stage-3a
-line — items 1–11, the four item-10 bug fixes and the stage-3a report). Future pushes still require
+line — items 1–11, the four item-10 bug fixes and the stage-3a report), and again on 2026-12-28 on
+the user's explicit "push to github" request (`git push origin main`, `44ca277..b549b2c`: the whole
+stage-3d line — items 1–8, decision 047 and the stage-3d report). Future pushes still require
 an explicit instruction.
 
 ## Plan (stage 1)
