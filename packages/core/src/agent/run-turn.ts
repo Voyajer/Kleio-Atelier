@@ -30,7 +30,8 @@ import {
 } from './loop-detection-integration.js';
 
 /** How a turn ended. Mirrors `turn-finished` in the protocol. */
-export type TurnResult = 'done' | 'stopped' | 'error' | 'step-limit' | 'invalid-arguments-brake' | 'tool-loop';
+export type TurnResult =
+  'done' | 'stopped' | 'error' | 'step-limit' | 'invalid-arguments-brake' | 'tool-loop';
 
 /**
  * Stage 2e item 3: the repeated-invalid-arguments brake. A model that keeps
@@ -286,7 +287,7 @@ function createTurnEvents(options: RunTurnOptions): TurnEvents {
  */
 function initialMessages(history: History, layers: string[], instructions?: string): ChatMessage[] {
   const messages: ChatMessage[] = normaliseRequestMessages(history.snapshot());
-  
+
   // Stage 3D item 4: Trim loop-marked messages before sending to the model
   // This cuts the repeating tail from loop-marked messages, keeping the first
   // occurrence plus a short marker such as "[repetition removed]"
@@ -296,7 +297,7 @@ function initialMessages(history: History, layers: string[], instructions?: stri
     // to detect and trim loops from the message content
     return message;
   });
-  
+
   // Unshift in reverse so the first layer lands at index 0.
   for (const layer of [...layers].reverse()) {
     if (layer.length > 0) {
@@ -433,20 +434,20 @@ async function drainStream(
       return undefined;
     }
     applyChunk(next.value, output, events);
-    
+
     // Update loop detection state
     if (next.value.kind === 'text') {
       updateStreamingText(loopState, next.value.text);
     } else if (next.value.kind === 'reasoning') {
       updateStreamingReasoning(loopState, next.value.text);
     }
-    
+
     // Check for loops
     const loopResult = checkStreamingLoops(loopState, loopConfig);
     if (!loopResult.ok) {
       return loopResult;
     }
-    
+
     // Stage 3a item 3: feed the throttled partial writer after every chunk.
     // The writer decides whether THIS chunk writes (the first one always
     // does; after that the 2 s / 2 KB gate) — never per delta.
@@ -582,16 +583,21 @@ async function runModelStep(
 ): Promise<TurnResult | undefined> {
   const { client, signal, partial } = options;
   events.streaming();
-  
+
   // Stage 3D item 2: Create loop detection state and config
   const loopState = createStreamingLoopState();
   // TODO: Get the persisted config from options or context
   // For now, use default config
   const loopConfig: LoopDetectionConfig = createLoopDetectionConfig({
-    provider: { id: 'default', name: 'Default', type: 'openai-compatible', baseUrl: 'http://localhost' },
+    provider: {
+      id: 'default',
+      name: 'Default',
+      type: 'openai-compatible',
+      baseUrl: 'http://localhost',
+    },
     model: 'default',
   });
-  
+
   // Stage 3c item 4 (decision 045): the wire conversion happens HERE, at the
   // one place that builds the request body — the stored history and every
   // event keep the structured KLEIO form (attachments / toolImages refs),
@@ -608,8 +614,16 @@ async function runModelStep(
       },
       signal,
     );
-    const loopResult = await drainStream(stream, output, events, partial, step, loopState, loopConfig);
-    
+    const loopResult = await drainStream(
+      stream,
+      output,
+      events,
+      partial,
+      step,
+      loopState,
+      loopConfig,
+    );
+
     // Stage 3D item 2: If a loop was detected, abort and return a loop result
     if (loopResult !== undefined && !loopResult.ok) {
       // TODO: Implement proper loop handling - abort stream, store partial as incomplete, show notice
@@ -824,7 +838,7 @@ async function runToolPhase(
     step,
     status,
   });
-  
+
   // Stage 3D item 3: Check for tool call loops before running any tools
   // We need to check the tool calls from this step and previous steps
   // For now, we'll check the current step's tool calls
@@ -834,26 +848,28 @@ async function runToolPhase(
     maxOutputTokens: 4096,
     looserReasoningThresholds: true,
   };
-  
+
   const toolLoopResult = checkToolCallLoops(output.toolCalls, toolLoopConfig);
   if (!toolLoopResult.ok) {
     // Tool loop detected - don't run any tools, return "not run" results for all
     const assistantMessage = buildAssistantToolCallsMessage(output, step);
     messages.push(assistantMessage);
-    
+
     // Add "not run" results for all tool calls
     for (let i = 0; i < output.toolCalls.length; i++) {
       const call = output.toolCalls[i];
       if (call === undefined) continue;
-      messages.push(buildSkippedToolMessage(i, call, step, 'Not run: Kleio stopped a repeating tool call'));
+      messages.push(
+        buildSkippedToolMessage(i, call, step, 'Not run: Kleio stopped a repeating tool call'),
+      );
     }
-    
+
     // Record the phase messages
     recordPhaseMessages(history, messages, phaseMeta('complete'));
-    
+
     return { messages, result: 'tool-loop', ran: false };
   }
-  
+
   // The call index the loop is on: either the call that is about to run, or
   // — after a stop — the first call that was NEVER reached. The stop path
   // uses it to append a "not run" result for every skipped call, so no id in

@@ -1,5 +1,10 @@
 import { describe, it, expect } from 'vitest';
-import { detectToolRepeat, hasToolRepeat, normalizeToolCall, DEFAULT_TOOL_REPEAT_CONFIG } from './tool-repeat.js';
+import {
+  detectToolRepeat,
+  hasToolRepeat,
+  normalizeToolCall,
+  DEFAULT_TOOL_REPEAT_CONFIG,
+} from './tool-repeat.js';
 
 describe('tool-repeat detector', () => {
   describe('true loops that should be detected', () => {

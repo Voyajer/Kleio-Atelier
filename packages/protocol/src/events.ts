@@ -38,7 +38,14 @@ export const turnFinishedEventSchema = eventBaseSchema.extend({
   type: z.literal('turn-finished'),
   messageId: messageIdSchema,
   /** How the turn ended. `stopped` means the user pressed stop. */
-  reason: z.enum(['done', 'stopped', 'error', 'step-limit', 'invalid-arguments-brake', 'tool-loop']),
+  reason: z.enum([
+    'done',
+    'stopped',
+    'error',
+    'step-limit',
+    'invalid-arguments-brake',
+    'tool-loop',
+  ]),
   /**
    * Stage 2e item 3: a short visible explanation when the turn ended for a
    * reason the user must understand (the invalid-arguments brake). Absent for

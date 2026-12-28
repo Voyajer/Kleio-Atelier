@@ -330,12 +330,14 @@ export const connectionConfigSchema = z.object({
    * All unset by default and never changed by Kleio, since penalties hurt reasoning
    * and tool use. They are passed through only when the user sets them.
    */
-  samplerSettings: z.object({
-    repeatPenalty: z.number().min(0).max(2).optional(),
-    dryMultiplier: z.number().min(0).max(10).optional(),
-    dryBase: z.number().min(0).max(10).optional(),
-    dryAllowedLength: z.number().int().min(0).optional(),
-  }).optional(),
+  samplerSettings: z
+    .object({
+      repeatPenalty: z.number().min(0).max(2).optional(),
+      dryMultiplier: z.number().min(0).max(10).optional(),
+      dryBase: z.number().min(0).max(10).optional(),
+      dryAllowedLength: z.number().int().min(0).optional(),
+    })
+    .optional(),
   /**
    * Stage 3D item 5: Optional "retry once after a text loop with a small temperature increase".
    * Off by default; never for tool loops.
@@ -383,12 +385,14 @@ export const persistedConfigSchema = z.object({
   /** See `looserReasoningThresholds` on the live config. Persisted as typed. */
   looserReasoningThresholds: z.boolean().optional(),
   /** See `samplerSettings` on the live config. Persisted as typed. */
-  samplerSettings: z.object({
-    repeatPenalty: z.number().min(0).max(2).optional(),
-    dryMultiplier: z.number().min(0).max(10).optional(),
-    dryBase: z.number().min(0).max(10).optional(),
-    dryAllowedLength: z.number().int().min(0).optional(),
-  }).optional(),
+  samplerSettings: z
+    .object({
+      repeatPenalty: z.number().min(0).max(2).optional(),
+      dryMultiplier: z.number().min(0).max(10).optional(),
+      dryBase: z.number().min(0).max(10).optional(),
+      dryAllowedLength: z.number().int().min(0).optional(),
+    })
+    .optional(),
   /** See `retryAfterTextLoop` on the live config. Persisted as typed. */
   retryAfterTextLoop: z.boolean().optional(),
 });

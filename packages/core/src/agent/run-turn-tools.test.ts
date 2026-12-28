@@ -176,7 +176,9 @@ describe('tool calls are part of the conversation (stage 2b fix 1)', () => {
     registry: ReturnType<typeof createToolRegistry>;
     history?: History;
     signal?: AbortSignal;
-  }): Promise<'done' | 'stopped' | 'error' | 'step-limit' | 'invalid-arguments-brake' | 'tool-loop'> {
+  }): Promise<
+    'done' | 'stopped' | 'error' | 'step-limit' | 'invalid-arguments-brake' | 'tool-loop'
+  > {
     return runTurn({
       client: options.client,
       history: options.history ?? createInMemoryHistory([{ role: 'user', content: 'go' }]),

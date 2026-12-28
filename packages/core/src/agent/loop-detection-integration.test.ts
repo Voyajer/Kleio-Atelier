@@ -161,7 +161,12 @@ describe('loop-detection-integration', () => {
   describe('createLoopDetectionConfig', () => {
     it('creates config with default values', () => {
       const config = createLoopDetectionConfig({
-        provider: { id: 'default', name: 'Default', type: 'openai-compatible', baseUrl: 'http://localhost' },
+        provider: {
+          id: 'default',
+          name: 'Default',
+          type: 'openai-compatible',
+          baseUrl: 'http://localhost',
+        },
         model: 'default',
       });
       expect(config.enabled).toBe(true);
@@ -172,7 +177,12 @@ describe('loop-detection-integration', () => {
 
     it('uses values from persisted config when provided', () => {
       const config = createLoopDetectionConfig({
-        provider: { id: 'default', name: 'Default', type: 'openai-compatible', baseUrl: 'http://localhost' },
+        provider: {
+          id: 'default',
+          name: 'Default',
+          type: 'openai-compatible',
+          baseUrl: 'http://localhost',
+        },
         model: 'default',
         loopDetectionEnabled: false,
         maxReasoningLength: 5000,

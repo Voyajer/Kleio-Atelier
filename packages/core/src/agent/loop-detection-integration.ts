@@ -15,7 +15,14 @@ import type { PersistedConnectionConfig } from '@kleio/protocol';
 /** Result of running loop detection on a stream. */
 export type LoopDetectionResult =
   | { ok: true }
-  | { ok: false; kind: 'short-repeat' | 'block-repeat' | 'tool-repeat'; evidence: string; startIndex?: number; callCount?: number; pattern?: 'same' | 'cycle' };
+  | {
+      ok: false;
+      kind: 'short-repeat' | 'block-repeat' | 'tool-repeat';
+      evidence: string;
+      startIndex?: number;
+      callCount?: number;
+      pattern?: 'same' | 'cycle';
+    };
 
 /** Configuration for the loop detection integration. */
 export interface LoopDetectionConfig {
@@ -84,14 +91,14 @@ export function createStreamingLoopState(): StreamingLoopState {
 
 /**
  * Check for loops in the accumulated text and reasoning.
- * 
+ *
  * @param state - The current streaming state
  * @param config - Loop detection configuration
  * @returns Loop detection result
  */
 export function checkStreamingLoops(
   state: StreamingLoopState,
-  config: LoopDetectionConfig = DEFAULT_LOOP_DETECTION_CONFIG
+  config: LoopDetectionConfig = DEFAULT_LOOP_DETECTION_CONFIG,
 ): LoopDetectionResult {
   if (!config.enabled) {
     return { ok: true };
@@ -159,26 +166,33 @@ export function checkStreamingLoops(
 
 /**
  * Check for tool call loops.
- * 
+ *
  * @param toolCalls - The tool calls to check
  * @param config - Loop detection configuration
  * @returns Loop detection result
  */
 export function checkToolCallLoops(
   toolCalls: ToolCall[],
-  config: LoopDetectionConfig = DEFAULT_LOOP_DETECTION_CONFIG
+  config: LoopDetectionConfig = DEFAULT_LOOP_DETECTION_CONFIG,
 ): LoopDetectionResult {
   if (!config.enabled || toolCalls.length === 0) {
     return { ok: true };
   }
 
   // Normalize tool calls for comparison
-  const normalizedCalls = toolCalls.map((call) =>
-    normalizeToolCall(call.name, JSON.parse(call.arguments) as Record<string, unknown>)
-  );
+  // Handle malformed arguments gracefully - use empty object if parse fails
+  const normalizedCalls = toolCalls.map((call) => {
+    try {
+      const args = JSON.parse(call.arguments) as Record<string, unknown>;
+      return normalizeToolCall(call.name, args);
+    } catch {
+      // If arguments are malformed, use empty object
+      return normalizeToolCall(call.name, {});
+    }
+  });
 
   const result = detectToolRepeat(normalizedCalls);
-  
+
   if (!result.ok) {
     return {
       ok: false,
@@ -194,7 +208,7 @@ export function checkToolCallLoops(
 
 /**
  * Update the streaming state with new text.
- * 
+ *
  * @param state - The current streaming state
  * @param text - New text chunk
  */
@@ -204,7 +218,7 @@ export function updateStreamingText(state: StreamingLoopState, text: string): vo
 
 /**
  * Update the streaming state with new reasoning.
- * 
+ *
  * @param state - The current streaming state
  * @param reasoning - New reasoning chunk
  */
@@ -214,7 +228,7 @@ export function updateStreamingReasoning(state: StreamingLoopState, reasoning: s
 
 /**
  * Update the streaming state with a new tool call.
- * 
+ *
  * @param state - The current streaming state
  * @param call - The tool call to add
  */
@@ -224,7 +238,7 @@ export function updateStreamingToolCall(state: StreamingLoopState, call: ToolCal
 
 /**
  * Get the loop detection result if a loop was detected.
- * 
+ *
  * @param state - The current streaming state
  * @returns Loop detection result or undefined if no loop detected
  */
@@ -234,7 +248,7 @@ export function getLoopResult(state: StreamingLoopState): LoopDetectionResult | 
 
 /**
  * Check if a loop has been detected.
- * 
+ *
  * @param state - The current streaming state
  * @returns true if a loop was detected, false otherwise
  */
