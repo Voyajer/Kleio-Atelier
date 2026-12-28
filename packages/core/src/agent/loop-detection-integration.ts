@@ -9,8 +9,7 @@
  * Pure functions only — no I/O (decision 008).
  */
 
-import { detectShortRepeat } from './loop-detect/short-repeat.js';
-import { detectBlockRepeat } from './loop-detect/block-repeat.js';
+import { detectSuffixRepeat } from './loop-detect/suffix-repeat.js';
 import { detectToolRepeat, normalizeToolCall } from './loop-detect/tool-repeat.js';
 
 /** One tool call as the tool-loop detector sees it: the call plus its result. */
@@ -24,7 +23,7 @@ export interface ToolCallHistoryEntry {
 }
 
 /** The verdict kinds the detectors can return, as the integration reports them. */
-export type LoopVerdictKind = 'short-repeat' | 'block-repeat' | 'tool-repeat' | 'reasoning-cap';
+export type LoopVerdictKind = 'suffix-repeat' | 'tool-repeat' | 'reasoning-cap';
 
 /** Result of running loop detection. `ok` means no loop was found. */
 export type LoopDetectionResult =
@@ -69,34 +68,29 @@ export interface StreamingLoopState {
   /** The reasoning accumulated so far this step. */
   reasoning: string;
   /**
-   * The text length the block detector last ran at. The block detector is
-   * checked "every few hundred characters, not per token" (stage 3d item 1),
-   * so this gate keeps it off the per-chunk path.
+   * The character counts the suffix detector last ran at, for the text and
+   * the reasoning stream. The suffix check runs "every 200 new characters"
+   * (not per chunk), so these gates keep it off the per-chunk path.
    */
-  lastBlockCheckLength: number;
+  lastTextCheckLength: number;
+  lastReasoningCheckLength: number;
 }
 
 /** Create a fresh per-step streaming state. */
 export function createStreamingLoopState(): StreamingLoopState {
-  return { text: '', reasoning: '', lastBlockCheckLength: 0 };
+  return { text: '', reasoning: '', lastTextCheckLength: 0, lastReasoningCheckLength: 0 };
 }
 
-/** How much text must accumulate before the block detector runs again. */
-const BLOCK_CHECK_INTERVAL = 300;
-
-/**
- * A "looser" reasoning check only flags a repeat unit of at least this many
- * characters: reasoning legitimately re-reads and re-states short phrases,
- * so the tiny-unit detector would false-positive on it (stage 3d item 2).
- */
-const REASONING_MIN_UNIT = 12;
+/** How much text must accumulate before the suffix check runs again. */
+const SUFFIX_CHECK_INTERVAL = 200;
 
 /**
  * Run the streaming detectors over what has accumulated so far.
  *
- * Order matters: the short-repeat detector is the cheap per-chunk check,
- * the block detector runs on the interval gate, and the reasoning checks use
- * looser thresholds. Returns the FIRST verdict found; `ok` when nothing fired.
+ * The suffix check is the ONE repeat detector, used for both streams, and it
+ * runs on the 200-character gate. The reasoning cap is a hard length bound,
+ * not a repeat check. Returns the FIRST verdict found; `ok` when nothing
+ * fired.
  */
 export function checkStreamingLoops(
   state: StreamingLoopState,
@@ -106,18 +100,31 @@ export function checkStreamingLoops(
     return { ok: true };
   }
 
-  // 1. Short repeats in the text stream — cheap, every chunk.
-  const textResult = detectShortRepeat(state.text);
-  if (!textResult.ok) {
-    return { ok: false, kind: 'short-repeat', evidence: textResult.evidence };
+  // 1. The suffix repeat check on the text stream — every 200 new characters.
+  if (state.text.length - state.lastTextCheckLength >= SUFFIX_CHECK_INTERVAL) {
+    state.lastTextCheckLength = state.text.length;
+    const textResult = detectSuffixRepeat(state.text);
+    if (!textResult.ok) {
+      return {
+        ok: false,
+        kind: 'suffix-repeat',
+        evidence: textResult.evidence,
+        startIndex: textResult.startIndex,
+      };
+    }
   }
 
-  // 2. Block repeats in the text stream — every few hundred characters.
-  if (state.text.length - state.lastBlockCheckLength >= BLOCK_CHECK_INTERVAL) {
-    const blockResult = detectBlockRepeat(state.text);
-    state.lastBlockCheckLength = state.text.length;
-    if (!blockResult.ok) {
-      return { ok: false, kind: 'block-repeat', evidence: blockResult.evidence };
+  // 2. The suffix repeat check on the reasoning stream — same rule, same gate.
+  if (state.reasoning.length - state.lastReasoningCheckLength >= SUFFIX_CHECK_INTERVAL) {
+    state.lastReasoningCheckLength = state.reasoning.length;
+    const reasoningResult = detectSuffixRepeat(state.reasoning);
+    if (!reasoningResult.ok) {
+      return {
+        ok: false,
+        kind: 'suffix-repeat',
+        evidence: reasoningResult.evidence,
+        startIndex: reasoningResult.startIndex,
+      };
     }
   }
 
@@ -129,14 +136,6 @@ export function checkStreamingLoops(
       kind: 'reasoning-cap',
       evidence: `reasoning exceeds ${config.maxReasoningLength} characters`,
     };
-  }
-
-  // 4. Looser repeats in the reasoning stream.
-  if (config.looserReasoningThresholds && state.reasoning.length > 0) {
-    const reasoningResult = detectShortRepeat(state.reasoning);
-    if (!reasoningResult.ok && reasoningResult.evidence.length >= REASONING_MIN_UNIT) {
-      return { ok: false, kind: 'short-repeat', evidence: reasoningResult.evidence };
-    }
   }
 
   return { ok: true };

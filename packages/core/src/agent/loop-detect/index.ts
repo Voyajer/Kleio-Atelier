@@ -1,9 +1,9 @@
 /**
- * Loop detection system for Kleio (STAGE-3.md item 1).
+ * Loop detection system for Kleio.
  *
- * This module provides three detectors:
- * - Short repeat: detects units of 1-40 characters repeated back to back
- * - Block repeat: detects repeated lines/paragraphs and A-B-A-B cycles
+ * This module provides two detectors:
+ * - Suffix repeat: ONE check for text and reasoning — a unit of up to 4000
+ *   characters repeated at the end of the last 16000 characters
  * - Tool-call repeat: detects repeated tool calls and A-B-A-B patterns
  *
  * All detectors are pure functions with no I/O, returning 'ok' or a verdict
@@ -11,20 +11,12 @@
  */
 
 export {
-  detectShortRepeat,
-  hasShortRepeat,
-  DEFAULT_SHORT_REPEAT_CONFIG,
-  type ShortRepeatVerdict,
-  type ShortRepeatConfig,
-} from './short-repeat.js';
-
-export {
-  detectBlockRepeat,
-  hasBlockRepeat,
-  DEFAULT_BLOCK_REPEAT_CONFIG,
-  type BlockRepeatVerdict,
-  type BlockRepeatConfig,
-} from './block-repeat.js';
+  detectSuffixRepeat,
+  hasSuffixRepeat,
+  DEFAULT_SUFFIX_REPEAT_CONFIG,
+  type SuffixRepeatVerdict,
+  type SuffixRepeatConfig,
+} from './suffix-repeat.js';
 
 export {
   detectToolRepeat,

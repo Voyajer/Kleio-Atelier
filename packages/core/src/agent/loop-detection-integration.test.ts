@@ -13,7 +13,8 @@ describe('loop-detection-integration', () => {
       const state = createStreamingLoopState();
       expect(state.text).toBe('');
       expect(state.reasoning).toBe('');
-      expect(state.lastBlockCheckLength).toBe(0);
+      expect(state.lastTextCheckLength).toBe(0);
+      expect(state.lastReasoningCheckLength).toBe(0);
     });
   });
 
@@ -25,35 +26,50 @@ describe('loop-detection-integration', () => {
       expect(result.ok).toBe(true);
     });
 
-    it('detects a short repeat in the text', () => {
+    it('detects a repeated unit in the text', () => {
       const state = createStreamingLoopState();
-      // The short-repeat detector flags tiny units at a high repeat count.
-      state.text = 'ab'.repeat(120);
+      // A 190-character paragraph repeated 6 times: the suffix check fires.
+      const paragraph =
+        'The quick brown fox jumps over the lazy dog 0123456789. ' +
+        'Pack my box with five dozen liquor jugs. ' +
+        'How vexingly quick daft zebras jump. ' +
+        'Sphinx of black quartz, judge my vow — the end.';
+      state.text = paragraph.repeat(6);
       const result = checkStreamingLoops(state, DEFAULT_LOOP_DETECTION_CONFIG);
       expect(result.ok).toBe(false);
       if (!result.ok) {
-        expect(result.kind).toBe('short-repeat');
+        expect(result.kind).toBe('suffix-repeat');
       }
     });
-    it('detects a repeated block in the text', () => {
+    it('detects a repeated 3-line block after an introduction', () => {
       const state = createStreamingLoopState();
-      // Three distinct 40+ char lines, each appearing 3 times in the recent
-      // window: above the short-repeat's unit cap (40), so only the block
-      // detector's 3-occurrence count can flag it.
-      const a = 'This is block line alpha with plenty of words.';
-      const b = 'This is block line beta with plenty of words.';
-      const c = 'This is block line gamma with plenty of words.';
-      state.text = `${a}\n${b}\n${c}\n`.repeat(3);
+      // A 3-line block repeated after an introduction: the suffix check's
+      // period spans the whole block, so one check catches it.
+      const block =
+        'The first line of the repeating block is here now.\n' +
+        'The second line of the repeating block follows.\n' +
+        'The third line completes the repeating block today.\n';
+      state.text = `Introduction paragraph.\n\n${block.repeat(4)}`;
       const result = checkStreamingLoops(state, DEFAULT_LOOP_DETECTION_CONFIG);
       expect(result.ok).toBe(false);
       if (!result.ok) {
-        expect(result.kind).toBe('block-repeat');
+        expect(result.kind).toBe('suffix-repeat');
       }
     });
 
     it('detects the reasoning cap', () => {
       const state = createStreamingLoopState();
-      state.reasoning = 'a'.repeat(100_001);
+      // Non-repeating filler over the cap: each block carries its own index,
+      // so no suffix of >= 200 characters repeats and the suffix check
+      // cannot fire — the hard cap is the verdict.
+      let reasoning = '';
+      let block = 0;
+      while (reasoning.length <= 100_000) {
+        reasoning += `block-${block}-`;
+        block += 1;
+      }
+      expect(reasoning.length).toBeGreaterThan(100_000);
+      state.reasoning = reasoning;
       const result = checkStreamingLoops(state, DEFAULT_LOOP_DETECTION_CONFIG);
       expect(result.ok).toBe(false);
       if (!result.ok) {
@@ -63,7 +79,12 @@ describe('loop-detection-integration', () => {
 
     it('returns ok when disabled', () => {
       const state = createStreamingLoopState();
-      state.text = 'ab'.repeat(30);
+      const paragraph =
+        'The quick brown fox jumps over the lazy dog 0123456789. ' +
+        'Pack my box with five dozen liquor jugs. ' +
+        'How vexingly quick daft zebras jump. ' +
+        'Sphinx of black quartz, judge my vow — the end.';
+      state.text = paragraph.repeat(6);
       const result = checkStreamingLoops(state, {
         ...DEFAULT_LOOP_DETECTION_CONFIG,
         enabled: false,
@@ -71,20 +92,29 @@ describe('loop-detection-integration', () => {
       expect(result.ok).toBe(true);
     });
 
-    it('does not flag a short reasoning repeat (looser thresholds)', () => {
+    it('does not flag a short reasoning repeat', () => {
       const state = createStreamingLoopState();
-      // A 5-char unit repeat: below the reasoning minimum unit, so ok.
+      // A repeated phrase below the 200-character floor: ok.
       state.reasoning = 'ha ha ha ha ha ha ha ha ha ha ha ha';
       const result = checkStreamingLoops(state, DEFAULT_LOOP_DETECTION_CONFIG);
       expect(result.ok).toBe(true);
     });
 
-    it('flags a long reasoning repeat (looser thresholds)', () => {
+    it('flags a long reasoning repeat', () => {
       const state = createStreamingLoopState();
-      // A 14-char unit repeat: above the reasoning minimum unit, so flagged.
-      state.reasoning = 'repeating phrase!'.repeat(20);
+      // A long unit repeated enough times: the same suffix check fires on the
+      // reasoning stream.
+      const paragraph =
+        'The quick brown fox jumps over the lazy dog 0123456789. ' +
+        'Pack my box with five dozen liquor jugs. ' +
+        'How vexingly quick daft zebras jump. ' +
+        'Sphinx of black quartz, judge my vow — the end.';
+      state.reasoning = paragraph.repeat(6);
       const result = checkStreamingLoops(state, DEFAULT_LOOP_DETECTION_CONFIG);
       expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.kind).toBe('suffix-repeat');
+      }
     });
   });
 
