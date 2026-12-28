@@ -511,9 +511,16 @@ describe('db-backed history: the five stored-history scenarios (stage 3a item 2)
   });
 
   it('a brake turn: three invalid calls, every id paired, no orphans', async () => {
-    const invalidStep = { toolCalls: [{ name: 'echo', malformedArguments: true }] };
+    // The brake's own case: three DIFFERENT malformed texts. The tool-loop
+    // detector never sees malformed calls (stage 2e item 3 owns them), and
+    // distinct raw texts are never a repeat even if they were.
     const client = createFakeModel({
-      steps: [invalidStep, invalidStep, invalidStep, { textChunks: ['Stopped.'] }],
+      steps: [
+        { toolCalls: [{ name: 'echo', arguments: '{one', malformedArguments: true }] },
+        { toolCalls: [{ name: 'echo', arguments: '{two', malformedArguments: true }] },
+        { toolCalls: [{ name: 'echo', arguments: '{three', malformedArguments: true }] },
+        { textChunks: ['Stopped.'] },
+      ],
     });
     const h = harness({ client });
     await connect(h);

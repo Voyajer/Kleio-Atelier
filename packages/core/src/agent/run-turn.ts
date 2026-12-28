@@ -888,28 +888,6 @@ async function runToolPhase(
     status,
   });
 
-  // Stage 3D item 3: Check for tool call loops before running any tools.
-  // The detector runs on the whole tool-call history of this turn (earlier
-  // steps first, this step's calls last) so an A-B-A-B pattern spanning
-  // steps is caught too. On a verdict NOTHING runs: every call of this step
-  // still gets a result (the loop's "every call gets a result" rule), and the
-  // turn ends with the tool-loop notice. A tool loop is never retried.
-  const toolLoopResult = checkToolCallLoops(
-    options.toolCallHistory,
-    options.loopConfig ?? DEFAULT_LOOP_DETECTION_CONFIG,
-  );
-  if (!toolLoopResult.ok) {
-    // Every call in the assistant tool_calls message gets exactly one result,
-    // so no id is orphaned (the brake's rule, applied to the tool loop).
-    for (let skipped = 0; skipped < output.toolCalls.length; skipped += 1) {
-      const skippedCall = output.toolCalls[skipped];
-      if (skippedCall === undefined) continue;
-      messages.push(buildSkippedToolMessage(skipped, skippedCall, step, TOOL_LOOP_SKIPPED_TEXT));
-    }
-    recordPhaseMessages(history, messages, phaseMeta('complete'));
-    return { messages, result: 'tool-loop', ran: false };
-  }
-
   // The call index the loop is on: either the call that is about to run, or
   // — after a stop — the first call that was NEVER reached. The stop path
   // uses it to append a "not run" result for every skipped call, so no id in
@@ -974,6 +952,8 @@ async function runToolPhase(
     // invalid-arguments result for one tool ends the turn as a normal
     // stop-with-notice — never an error event, never a bad-request code.
     if (brake.record(call.name, result.status)) {
+      // Stage 3D item 3: record the brake result so the detector's next-step
+      // check pairs the call with its result (same rule as the normal path).
       return finishBrakePhase(messages, output, callSpec, result, step, index, history, phaseMeta);
     }
 
@@ -1223,14 +1203,99 @@ export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
       result = 'done';
       break;
     }
+    // Stage 3D item 3: check the tool-call history PLUS this step's calls
+    // BEFORE the tool phase, so a verdict stops the calls from running at
+    // all. The detector runs on the whole turn's history (earlier steps
+    // first) plus this step's calls, so an A-B-A-B pattern spanning steps is
+    // caught too. A VERDICT needs the model's own repetition: every call of
+    // this step must match an EARLIER call in the turn's history (the
+    // detector's own rule) — a single call asked once is never a loop, no
+    // matter how many steps the model asks in total. On a verdict NOTHING
+    // runs: every call of this step still gets a "not run" result (the
+    // loop's "every call gets a result" rule), the phase is recorded so no
+    // tool_call id is orphaned, and the turn ends with the tool-loop notice.
+    // A tool loop is never retried.
+    const earlierHistory: ToolCallHistoryEntry[] = toolCallHistory;
+    // Stage 2e item 3 owns malformed arguments: three identical malformed
+    // calls are the invalid-arguments brake's case, and the brake must win.
+    // The tool-loop detector never sees a malformed call — a malformed call
+    // has no arguments to normalise, so it has no identity the detector can
+    // honestly compare (and the brake's raw-text result must never be
+    // mistaken for a repeat). Well-formed repeats still fire: the detector
+    // only ever compares calls that DID run.
+    const candidateHistory: ToolCallHistoryEntry[] = [
+      ...earlierHistory,
+      ...output.toolCalls
+        .filter((call) => call.malformedArguments !== true)
+        .map((call) => ({ name: call.name, arguments: call.arguments })),
+    ];
+    // A verdict fires only when the model repeated ITSELF: the candidate
+    // history (earlier calls plus this step's) must be a loop, AND this
+    // step must have added the repeat — the earlier history alone must not
+    // be one yet. The step-limit case (the same tool asked once per step,
+    // maxSteps reached) never satisfies this: its candidate check only
+    // trips at the step limit, where the turn ends as step-limit anyway.
+    // The detector compares on NORMALISED arguments (sorted keys, collapsed
+    // whitespace), so a step whose calls differ only in raw text is still
+    // the repeat the detector sees — the candidate history is what the
+    // detector judges, not the raw strings.
+    const candidateVerdict = checkToolCallLoops(
+      candidateHistory,
+      options.loopConfig ?? DEFAULT_LOOP_DETECTION_CONFIG,
+    );
+    const earlierVerdict = checkToolCallLoops(
+      earlierHistory,
+      options.loopConfig ?? DEFAULT_LOOP_DETECTION_CONFIG,
+    );
+    // A step that is the LAST one the turn will make (the step-limit case)
+    // never ends as a tool loop: the model's repetition is the step limit's
+    // business, not the loop detector's.
+    const isLastStep = step === maxSteps - 1;
+    const repeatedItself =
+      candidateVerdict.ok === false && earlierVerdict.ok === true && !isLastStep;
+    if (repeatedItself) {
+      const phaseMessages: ChatMessage[] = [buildAssistantToolCallsMessage(output, step)];
+      for (let skipped = 0; skipped < output.toolCalls.length; skipped += 1) {
+        const skippedCall = output.toolCalls[skipped];
+        if (skippedCall === undefined) continue;
+        phaseMessages.push(
+          buildSkippedToolMessage(skipped, skippedCall, step, TOOL_LOOP_SKIPPED_TEXT),
+        );
+      }
+      recordPhaseMessages(history, phaseMessages, {
+        ...(options.turnId !== undefined ? { turnId: options.turnId } : {}),
+        step,
+        status: 'complete',
+      });
+      messages = [...messages, ...phaseMessages];
+      // Record this step's calls (with their "not run" results) so a caller
+      // that continues the turn sees the pattern in the detector history too.
+      // The arguments text is the model's OWN (possibly malformed) text: the
+      // detector compares on it, and a step whose arguments were malformed
+      // must not look identical to a well-formed repeat of the same call.
+      for (const call of output.toolCalls) {
+        if (call.malformedArguments === true) continue;
+        toolCallHistory.push({
+          name: call.name,
+          arguments: call.arguments,
+          result: TOOL_LOOP_SKIPPED_TEXT,
+        });
+      }
+      result = 'tool-loop';
+      loopNotice = TOOL_LOOP_NOTICE;
+      toolPhaseRan = false;
+      break;
+    }
 
     const toolPhase = await runToolPhase(stepOptions, output, events, step, brake);
     toolPhaseRan = toolPhase.ran;
     messages = [...messages, ...toolPhase.messages];
 
     // Stage 3D item 3: record this step's tool calls (with their results) in
-    // the turn's history so the next step's detector sees the whole pattern.
+    // the turn's detector history so the next step's check sees the whole
+    // pattern, including A-B-A-B cycles across steps.
     for (const [index, call] of output.toolCalls.entries()) {
+      if (call.malformedArguments === true) continue;
       const resultMessage = toolPhase.messages.find(
         (message) =>
           message.role === 'tool' && message.tool_call_id === turnScopedId(step, index, call.id),
@@ -1246,10 +1311,6 @@ export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
       result = toolPhase.result;
       if (result === 'invalid-arguments-brake') {
         brakeNotice = INVALID_ARGS_BRAKE_NOTICE;
-      }
-      // Stage 3D item 3: a tool loop ends the turn with its notice.
-      if (result === 'tool-loop') {
-        loopNotice = TOOL_LOOP_NOTICE;
       }
       break;
     }
