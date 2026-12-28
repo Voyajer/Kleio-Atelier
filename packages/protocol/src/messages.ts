@@ -35,14 +35,14 @@ export const chatToolCallSchema = z.object({
  * them. ChatMessage IS the wire shape — the OpenAI client puts `messages`
  * straight into the POST body — so these fields serialize as-is.
  *
- * `reasoning` (stage 3a item 2): the model's thinking, stored in the DB
- * history ALWAYS (DESIGN.md storage addendum) and sent back ONLY when the
- * model's profile has "preserve reasoning in history" on (default off).
- * The field is optional and additive: it rides the wire only when the
- * service puts it there, so a server that has never seen it still gets the
- * exact shape it gets today. llama.cpp and other OpenAI-compatible servers
- * ignore unrecognised fields on a message, so an absent field is invisible
- * to them.
+ * `reasoning` (stage 3a item 2, flip in fix pass item 3 / decision 046):
+ * the model's thinking, stored in the DB history ALWAYS (DESIGN.md storage
+ * addendum) and sent back unless the model's profile turns "preserve
+ * reasoning in history" off (the default is ON). The field is optional and
+ * additive: it rides the wire only when the service puts it there, so a
+ * server that has never seen it still gets the exact shape it gets today.
+ * llama.cpp and other OpenAI-compatible servers ignore unrecognised fields
+ * on a message, so an absent field is invisible to them.
  *
  * `rowId` (decision 043, fix pass item 1): the STORED database row id
  * (`messages.id`, a UUIDv7) of this message — the durable identity the UI

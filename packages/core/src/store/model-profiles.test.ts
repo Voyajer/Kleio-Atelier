@@ -2,16 +2,23 @@ import { describe, expect, it } from 'vitest';
 
 import { preserveReasoningFor, resolveCapabilities, type ModelProfiles } from './model-profiles.js';
 
-describe('preserveReasoningFor (stage 3a item 2)', () => {
-  it('reads false for an absent map, an unknown model and an absent field', () => {
-    expect(preserveReasoningFor(undefined, 'm')).toBe(false);
-    expect(preserveReasoningFor({}, 'm')).toBe(false);
-    expect(preserveReasoningFor({ other: { preserveReasoning: true } }, 'm')).toBe(false);
+describe('preserveReasoningFor (stage 3a item 2, default ON since fix pass item 3)', () => {
+  it('reads true by default: absent map, unknown model and absent field all mean ON', () => {
+    // Fix pass item 3: the toggle defaults ON. Absence is "the user has not
+    // said", which reads as on — never as off.
+    expect(preserveReasoningFor(undefined, 'm')).toBe(true);
+    expect(preserveReasoningFor({}, 'm')).toBe(true);
+    expect(preserveReasoningFor({ other: { preserveReasoning: false } }, 'm')).toBe(true);
   });
 
-  it('reads true only when the profile says so', () => {
-    expect(preserveReasoningFor({ m: { preserveReasoning: true } }, 'm')).toBe(true);
+  it("reads false only when this model's profile turns it OFF", () => {
     expect(preserveReasoningFor({ m: { preserveReasoning: false } }, 'm')).toBe(false);
+    // Another model's profile is never this model's answer.
+    expect(preserveReasoningFor({ other: { preserveReasoning: false } }, 'm')).toBe(true);
+  });
+
+  it('an explicit true stays true', () => {
+    expect(preserveReasoningFor({ m: { preserveReasoning: true } }, 'm')).toBe(true);
   });
 });
 
@@ -26,8 +33,10 @@ describe('resolveCapabilities (stage 3c item 1)', () => {
     expect(resolved.parallelToolCalls).toBeUndefined();
     expect(resolved.structuredOutput).toBeUndefined();
     expect(resolved.systemRole).toBeUndefined();
-    // Fail-closed, like every other option in this codebase.
-    expect(resolved.preserveReasoning).toBe(false);
+    // The capability flags are fail-closed (an honest unknown); the
+    // preserve-reasoning toggle is NOT a capability — fix pass item 3 made
+    // it default ON, so absence reads as on.
+    expect(resolved.preserveReasoning).toBe(true);
   });
 
   it('the manual flag wins over detection (manual always wins)', () => {

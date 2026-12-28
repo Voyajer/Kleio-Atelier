@@ -129,6 +129,12 @@ export function toConnectionConfig(raw: unknown): SettingsLoadResult {
       ...(persisted.attachmentMaxMb !== undefined
         ? { attachmentMaxMb: persisted.attachmentMaxMb }
         : {}),
+      // Fix pass item 3: the per-model profiles. Carried through so a saved
+      // "preserve reasoning" choice survives startup. Absent means no model
+      // has said anything — the toggle's default (ON) then applies.
+      ...(persisted.modelProfiles !== undefined
+        ? { modelProfiles: { ...persisted.modelProfiles } }
+        : {}),
     },
   };
 }
@@ -214,6 +220,12 @@ export function toPersistedConfig(config: ConnectionConfig): PersistedConnection
   // absent stays absent (the default: full resolution, no downscaling).
   if (config.attachmentMaxMb !== undefined) {
     persisted.attachmentMaxMb = config.attachmentMaxMb;
+  }
+  // Fix pass item 3: the per-model profiles. Written only when at least one
+  // model has a profile; an empty map is the ABSENCE of one (the toggle's
+  // default then applies), never written as `{}`.
+  if (config.modelProfiles !== undefined && Object.keys(config.modelProfiles).length > 0) {
+    persisted.modelProfiles = { ...config.modelProfiles };
   }
   return persisted;
 }

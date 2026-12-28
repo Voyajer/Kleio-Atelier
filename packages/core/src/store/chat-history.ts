@@ -49,11 +49,12 @@ export interface DbHistoryOptions {
   newId?: Uuidv7Options;
   /**
    * Whether reasoning is preserved for the CURRENT model (the per-model
-   * profile setting, default off). Read at every MODEL snapshot, so a saved
-   * change takes effect on the next request without restarting. Absent means
-   * the setting is off — reasoning is stored but never sent back to the
-   * model. The UI snapshot (`snapshotForUi`) always carries the stored
-   * reasoning, whatever this says.
+   * profile setting; the SERVICE default is ON — decision 046). Read at every
+   * MODEL snapshot, so a saved change takes effect on the next request
+   * without restarting. When this getter is absent (a bare history, no
+   * service), the unit-level default is off: reasoning is stored but never
+   * sent back to the model. The UI snapshot (`snapshotForUi`) always carries
+   * the stored reasoning, whatever this says.
    */
   preserveReasoning?: () => boolean;
 }

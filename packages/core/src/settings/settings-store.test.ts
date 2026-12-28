@@ -759,3 +759,78 @@ describe('attachmentMaxMb round trip (stage 3c item 3)', () => {
     }
   });
 });
+
+describe('modelProfiles round trip (fix pass item 3)', () => {
+  const PROFILES = { qwen3: { preserveReasoning: false } };
+
+  it('carries the per-model profiles through toConnectionConfig', () => {
+    const result = toConnectionConfig({
+      provider: {
+        id: 'unsloth',
+        name: 'Unsloth Studio',
+        type: 'openai-compatible',
+        baseUrl: 'http://localhost:8888/v1',
+      },
+      model: 'qwen3',
+      modelProfiles: PROFILES,
+    });
+    expect('settings' in result).toBe(true);
+    if ('settings' in result) {
+      expect(result.settings.modelProfiles).toEqual(PROFILES);
+    }
+  });
+
+  it('writes the per-model profiles to the persisted shape', () => {
+    const persisted = toPersistedConfig({
+      provider: {
+        id: 'unsloth',
+        name: 'Unsloth Studio',
+        type: 'openai-compatible',
+        baseUrl: 'http://localhost:8888/v1',
+      },
+      model: 'qwen3',
+      modelProfiles: PROFILES,
+    });
+    expect(persisted.modelProfiles).toEqual(PROFILES);
+  });
+
+  it('omits the profiles when none is set, and never writes an empty map', () => {
+    const persisted = toPersistedConfig({
+      provider: {
+        id: 'unsloth',
+        name: 'Unsloth Studio',
+        type: 'openai-compatible',
+        baseUrl: 'http://localhost:8888/v1',
+      },
+      model: 'qwen3',
+    });
+    expect(persisted.modelProfiles).toBeUndefined();
+    const empty = toPersistedConfig({
+      provider: {
+        id: 'unsloth',
+        name: 'Unsloth Studio',
+        type: 'openai-compatible',
+        baseUrl: 'http://localhost:8888/v1',
+      },
+      model: 'qwen3',
+      modelProfiles: {},
+    });
+    expect(empty.modelProfiles).toBeUndefined();
+  });
+
+  it('round-trips: a saved profile survives startup, and none stays absent', () => {
+    const text = serialiseSettings(toPersistedConfig({ ...FULL_CONFIG, modelProfiles: PROFILES }));
+    const reloaded = toConnectionConfig(text);
+    expect('settings' in reloaded).toBe(true);
+    if ('settings' in reloaded) {
+      expect(reloaded.settings.modelProfiles).toEqual(PROFILES);
+    }
+
+    const plain = serialiseSettings(toPersistedConfig(FULL_CONFIG));
+    const reloadedPlain = toConnectionConfig(plain);
+    expect('settings' in reloadedPlain).toBe(true);
+    if ('settings' in reloadedPlain) {
+      expect(reloadedPlain.settings.modelProfiles).toBeUndefined();
+    }
+  });
+});

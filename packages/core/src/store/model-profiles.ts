@@ -3,19 +3,26 @@ import type { DetectedCapabilities } from '@kleio/protocol';
 /**
  * Per-model profiles (stage 3a item 2, extended by stage 3c item 1).
  *
- * The stage asks for a per-model preserve-reasoning setting, default OFF, and
- * (3c item 1) the full capability flag set: vision, audio input, thinking /
- * reasoning (and how it is switched), native tool calling, parallel tool
- * calls, structured output, system role supported, preserve reasoning in
- * history. The flags are the MANUAL layer — the user's per-model switches —
- * and they always win over detection. Detection (the server's own report,
- * e.g. llama.cpp `/props` `modalities`) is probe output carried on the
- * connection state; `resolveCapabilities` merges the two.
+ * The stage asks for a per-model preserve-reasoning setting and (3c item 1)
+ * the full capability flag set: vision, audio input, thinking / reasoning
+ * (and how it is switched), native tool calling, parallel tool calls,
+ * structured output, system role supported, preserve reasoning in history.
+ * The flags are the MANUAL layer — the user's per-model switches — and they
+ * always win over detection. Detection (the server's own report, e.g.
+ * llama.cpp `/props` `modalities`) is probe output carried on the connection
+ * state; `resolveCapabilities` merges the two.
  *
- * Default is fail-closed everywhere: an unknown model, an absent map and an
- * absent profile all read false — the shape of every other option in this
- * codebase. Reasoning is ALWAYS stored (DESIGN.md storage addendum) and sent
- * back only when the user opted in for that model.
+ * Fix pass item 3: the preserve-reasoning toggle is saved WITH the model
+ * profile (the persisted connection config carries `modelProfiles`, keyed by
+ * model id) and defaults ON — a model that has not said anything preserves
+ * its own reasoning back to it, and the user turns it OFF per model when
+ * they do not want that. The other capability flags stay fail-closed: an
+ * unknown model, an absent map and an absent profile read false, because
+ * those flags describe what a model CAN do and a false claim is worse than
+ * an honest unknown.
+ *
+ * Reasoning is ALWAYS stored (DESIGN.md storage addendum); this setting
+ * decides only whether the stored copy rides back onto the wire.
  */
 
 /** How a model's thinking / reasoning is switched on, when it can be at all. */
@@ -31,6 +38,12 @@ export type ThinkingMode =
  * One model's profile. Every field is optional: absent means "the user has
  * not said", which `resolveCapabilities` reads as unknown (never as false —
  * the manual layer only ever ADDS an answer, it never contradicts one).
+ *
+ * Fix pass item 3: the one flag the settings form edits (`preserveReasoning`)
+ * is persisted WITH the model on the connection config, so the protocol owns
+ * that shape (`modelProfileSchema`) and both readers share it. The rest of
+ * the flags stay core-internal: their manual layer arrives with the
+ * model-profile editor.
  */
 export interface ModelProfile {
   /** Image input supported (stage 3c item 1). */
@@ -51,7 +64,9 @@ export interface ModelProfile {
   systemRole?: boolean;
   /**
    * Preserve the model's reasoning in the history SENT BACK to it (the
-   * stored copy is always kept). Default off.
+   * stored copy is always kept). Default ON (fix pass item 3): absent means
+   * "the user has not said", which reads as on; `false` turns it off for
+   * this model.
    */
   preserveReasoning?: boolean;
 }
@@ -60,12 +75,14 @@ export interface ModelProfile {
 export type ModelProfiles = Record<string, ModelProfile>;
 
 /**
- * Whether reasoning is preserved for `model`. Absent map, unknown model and
- * absent field all read false — the setting is off until the user turns it
- * on for this model.
+ * Whether reasoning is preserved for `model`. Default ON (fix pass item 3):
+ * an absent map, an unknown model and an absent field all read true — the
+ * user turns it OFF per model with `preserveReasoning: false` when they do
+ * not want a model to see its own thinking again. The stored copy is always
+ * kept; this decides only what rides back onto the wire.
  */
 export function preserveReasoningFor(profiles: ModelProfiles | undefined, model: string): boolean {
-  return profiles?.[model]?.preserveReasoning === true;
+  return profiles?.[model]?.preserveReasoning !== false;
 }
 
 /**
@@ -109,6 +126,7 @@ export function resolveCapabilities(
     parallelToolCalls: profile?.parallelToolCalls,
     structuredOutput: profile?.structuredOutput,
     systemRole: profile?.systemRole,
-    preserveReasoning: profile?.preserveReasoning === true,
+    // Fix pass item 3: default ON, like `preserveReasoningFor`.
+    preserveReasoning: profile?.preserveReasoning !== false,
   };
 }

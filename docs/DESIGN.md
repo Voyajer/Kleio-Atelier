@@ -355,13 +355,13 @@ Paste at the bottom of docs/DESIGN.md. It overrides earlier text where they diff
 ## Prompts and models
 
 - **System prompt layers**, in request order: the global system prompt (Settings), then the character's own prompt (stage 5; added on top, never replacing), then tools, then memory and summaries, then recent messages. Subagents inherit the global prompt. A global prompt cannot be overridden by a card.
-- **Capability flags per model profile:** vision, audio input, thinking and how it is switched, native tool calls, parallel tool calls, structured output, system role, preserve reasoning in history. Detected where the server says, manual switch wins. Warn instead of failing.
+- **Capability flags per model profile:** vision, audio input, thinking and how it is switched, native tool calls, parallel tool calls, structured output, system role, preserve reasoning in history (ON by default; the Settings toggle and the stored profile say when it is off). Detected where the server says, manual switch wins. Warn instead of failing.
 - **Utility model** (global, stage 3): titles, later recaps, shortening, memory suggestions, web condensing; falls back to the chat's model with a notice. **Vision model** (global, optional, stage 3c): describes images for text-only models, cached by hash.
 
 ## Storage (stage 3)
 
 - SQLite through an injected database interface; SQL lives in `core/store`. WAL, UUIDv7 ids, integer-millisecond times, forward-only migrations with a copy before each, a daily copy keeping seven, trash purged after 30 days.
-- A message row is exactly what the model conversation contains, with typed parts; one assistant message per model step; reasoning always stored, sent back only when the profile says so.
+- A message row is exactly what the model conversation contains, with typed parts; one assistant message per model step; reasoning always stored, sent back unless the model's profile turns preservation off (it is on by default).
 - Crash safety: the user message is saved first; a streaming reply is saved periodically as incomplete; at startup calls with no result get "Not run: Kleio restarted", running turns are not resumed (the chat comes back idle with a notice), approvals still pending are marked cancelled because their turn is gone, terminals are gone.
 - Search is FTS5 over titles and message text; tool output and reasoning are excluded by default with a toggle.
 - Titles: utility model, after the first finished turn, `NONE` means retry, three tries, never overwrite a typed title.

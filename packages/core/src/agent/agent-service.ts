@@ -373,7 +373,12 @@ export interface AgentServiceOptions {
    * Per-model profiles (stage 3a item 2, minimal slice). The DB history
    * reads the CURRENT model's `preserveReasoning` at snapshot time to
    * decide whether a stored reasoning part rides back onto the wire.
-   * Absent means every model reads the default: off.
+   *
+   * Fix pass item 3: the profiles now live on the persisted connection
+   * config (`config.modelProfiles`, saved WITH the model), which the getter
+   * reads FIRST — this injected map is only the fallback for a service built
+   * without a config (the tests). Absent everywhere means every model reads
+   * the default: ON.
    */
   modelProfiles?: ModelProfiles;
   /**
@@ -878,7 +883,12 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       options.database !== undefined
         ? createDbHistory(options.database, chatId, {
             agentId,
-            preserveReasoning: () => preserveReasoningFor(options.modelProfiles, config.model),
+            // Fix pass item 3: the profiles ride the persisted config, so
+            // they are read from the LIVE config here (a saved change takes
+            // effect on the next request without restarting); the injected
+            // map is the fallback for a service built without a config.
+            preserveReasoning: () =>
+              preserveReasoningFor(config.modelProfiles ?? options.modelProfiles, config.model),
           })
         : createInMemoryHistory();
     // Stage 3a item 3 (decision 032): the working folder survives a restart.
@@ -1941,6 +1951,12 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         // on the next title call without a restart.
         ...(loaded.settings.utilityModel !== undefined
           ? { utilityModel: loaded.settings.utilityModel }
+          : {}),
+        // Fix pass item 3: the per-model profiles, carried into the live
+        // config so a saved "preserve reasoning" choice takes effect on the
+        // next request without a restart.
+        ...(loaded.settings.modelProfiles !== undefined
+          ? { modelProfiles: loaded.settings.modelProfiles }
           : {}),
       }),
     );

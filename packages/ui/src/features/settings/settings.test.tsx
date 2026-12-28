@@ -35,6 +35,8 @@ function draft(overrides: Partial<Draft> = {}): Draft {
     visionBaseUrl: '',
     visionModel: '',
     attachmentMaxMb: '',
+    // Fix pass item 3: the preserve-reasoning toggle defaults ON.
+    preserveReasoning: true,
     ...overrides,
   };
 }
@@ -1795,6 +1797,95 @@ describe('attachment cap field (stage 3c item 3)', () => {
     render(<SettingsForm {...baseProps} config={config} />);
     openModels();
     expect((screen.getByTestId('attachment-max-mb') as HTMLInputElement).value).toBe('7');
+  });
+});
+
+describe('preserve-reasoning toggle (fix pass item 3)', () => {
+  afterEach(cleanup);
+
+  const baseProps = {
+    config: undefined,
+    models: ['qwen3', 'llama'],
+    detectedContextSize: undefined,
+    connectionState: undefined,
+    contextSizeDetectionFailed: undefined,
+    probeStatus: 'unchecked' as const,
+    hasApiKey: false,
+    warning: undefined,
+    onSave: vi.fn(),
+    onTest: vi.fn(),
+    onRefreshModels: vi.fn(),
+    onSetApiKey: vi.fn(),
+    onClearApiKey: vi.fn(),
+    rules: [] as RuleUi[],
+    onClose: vi.fn(),
+  };
+
+  function openModels(): void {
+    fireEvent.click(screen.getByTestId('settings-nav-button-models'));
+  }
+
+  it('the toggle defaults ON (checked) and says what it decides', () => {
+    render(<SettingsForm {...baseProps} />);
+    openModels();
+    expect(screen.getByTestId('preserve-reasoning-section')).toBeTruthy();
+    const box = screen.getByTestId('preserve-reasoning') as HTMLInputElement;
+    expect(box.checked).toBe(true);
+    // The help text says the stored copy is always kept; the setting gates
+    // only what rides back to the model.
+    expect(screen.getByTestId('preserve-reasoning-section').textContent).toContain('always kept');
+  });
+
+  it('unchecking it writes preserveReasoning: false for the draft model', () => {
+    const onSave = vi.fn();
+    // A saved model id, so the draft carries a profile (an empty model is the
+    // absence of one — see the draftToConfig test below).
+    const config = {
+      provider: {
+        id: 'unsloth' as const,
+        name: 'Unsloth Studio',
+        type: 'openai-compatible' as const,
+        baseUrl: 'http://localhost:8888/v1',
+      },
+      model: 'qwen3',
+    };
+    render(<SettingsForm {...baseProps} config={config} onSave={onSave} />);
+    openModels();
+    const box = screen.getByTestId('preserve-reasoning') as HTMLInputElement;
+    fireEvent.click(box);
+    expect(box.checked).toBe(false);
+    const save = screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement;
+    fireEvent.click(save);
+    const saved = onSave.mock.calls[0]?.[0];
+    expect(saved?.modelProfiles?.['qwen3']?.preserveReasoning).toBe(false);
+  });
+
+  it('a saved profile comes back checked; a saved false comes back unchecked', () => {
+    const config = {
+      provider: {
+        id: 'unsloth' as const,
+        name: 'Unsloth Studio',
+        type: 'openai-compatible' as const,
+        baseUrl: 'http://localhost:8888/v1',
+      },
+      model: 'qwen3',
+      modelProfiles: { qwen3: { preserveReasoning: false } },
+    };
+    render(<SettingsForm {...baseProps} config={config} />);
+    openModels();
+    expect((screen.getByTestId('preserve-reasoning') as HTMLInputElement).checked).toBe(false);
+  });
+
+  it('a draft without a model id carries no profile (the absence of one)', () => {
+    const config = draftToConfig(draft({ model: '', preserveReasoning: false }));
+    expect(config.modelProfiles).toBeUndefined();
+  });
+
+  it('a draft with a model id carries the profile, explicitly', () => {
+    const on = draftToConfig(draft({ model: 'qwen3', preserveReasoning: true }));
+    expect(on.modelProfiles?.['qwen3']?.preserveReasoning).toBe(true);
+    const off = draftToConfig(draft({ model: 'qwen3', preserveReasoning: false }));
+    expect(off.modelProfiles?.['qwen3']?.preserveReasoning).toBe(false);
   });
 });
 

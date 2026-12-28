@@ -206,6 +206,14 @@ export interface Draft {
    * itself (said in the field's help text).
    */
   attachmentMaxMb: string;
+  /**
+   * Fix pass item 3: whether the model's reasoning is preserved in the
+   * history sent back to it, saved WITH the model. Default ON — the toggle
+   * starts checked; unchecking it writes `preserveReasoning: false` for the
+   * draft's model id. Saved only when the draft carries a model id (an empty
+   * model is the absence of one, like every other field).
+   */
+  preserveReasoning: boolean;
 }
 
 const EMPTY_DRAFT: Draft = {
@@ -220,6 +228,8 @@ const EMPTY_DRAFT: Draft = {
   visionBaseUrl: '',
   visionModel: '',
   attachmentMaxMb: '',
+  // Fix pass item 3: the toggle defaults ON (checked).
+  preserveReasoning: true,
 };
 
 /**
@@ -276,6 +286,9 @@ function toDraft(config: ConnectionConfig | undefined): Draft {
     // Stage 3c item 3: the attachment cap. Blank means off (full resolution,
     // no downscaling) — the absence of a setting, never a value of its own.
     attachmentMaxMb: config.attachmentMaxMb === undefined ? '' : String(config.attachmentMaxMb),
+    // Fix pass item 3: the per-model preserve-reasoning toggle. Absent means
+    // "the user has not said", which reads as the default: ON (checked).
+    preserveReasoning: config.modelProfiles?.[config.model]?.preserveReasoning !== false,
   };
 }
 
@@ -547,6 +560,16 @@ export function draftToConfig(draft: Draft): ConnectionConfig {
     config.attachmentMaxMb = attachmentMaxMb;
   }
 
+  // Fix pass item 3: the per-model preserve-reasoning toggle, saved WITH the
+  // model. Only a draft with a model id carries a profile (an empty model is
+  // the absence of one); the flag is written EXPLICITLY (true or false) so a
+  // saved choice always round-trips, and the toggle's default (ON) is the
+  // only value the core reads absence as.
+  const modelId = draft.model.trim();
+  if (modelId.length > 0) {
+    config.modelProfiles = { [modelId]: { preserveReasoning: draft.preserveReasoning } };
+  }
+
   // Stage 2g item 2: the terminal theme. Undefined means the default theme.
   if (draft.terminalTheme !== undefined) {
     config.terminalTheme = draft.terminalTheme;
@@ -649,6 +672,30 @@ function ModelsSection({
   const badges = capabilityBadges(connectionState?.detectedCapabilities, undefined);
   return (
     <div className="settings-form-fields" data-testid="settings-section-models">
+      {/* Fix pass item 3: the per-model preserve-reasoning toggle, saved WITH
+        the model. Default ON (checked); unchecking writes
+        `preserveReasoning: false` for the draft's model id. */}
+      <div className="settings-section" data-testid="preserve-reasoning-section">
+        <h3>Preserve reasoning</h3>
+        <p className="settings-hint">
+          Keep this model's reasoning in the history sent back to it. The stored copy is always
+          kept; this decides only whether it rides back to the model. On by default.
+        </p>
+        <div className="settings-field">
+          <label htmlFor="preserve-reasoning">
+            <input
+              id="preserve-reasoning"
+              data-testid="preserve-reasoning"
+              type="checkbox"
+              checked={draft.preserveReasoning}
+              onChange={(event) => {
+                setDraft({ ...draft, preserveReasoning: event.target.checked });
+              }}
+            />
+            Preserve reasoning in history for this model
+          </label>
+        </div>
+      </div>
       {/* Stage 3a item 6: the utility model (small background calls: chat titles).
         Labeled as "Models" in the nav. */}
       <div className="settings-section" data-testid="utility-model-section">

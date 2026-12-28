@@ -352,6 +352,7 @@ interface Harness {
 function harness(options: {
   client?: ReturnType<typeof createFakeModel>;
   tools?: Parameters<typeof createAgentService>[0]['tools'];
+  modelProfiles?: Parameters<typeof createAgentService>[0]['modelProfiles'];
 }): Harness {
   const { db, dbPath } = openDb();
   const client = options.client ?? createFakeModel({ textChunks: ['reply'] });
@@ -370,6 +371,7 @@ function harness(options: {
     createClient: () => client,
     agentId: AGENT_ID,
     database: db,
+    ...(options.modelProfiles !== undefined ? { modelProfiles: options.modelProfiles } : {}),
     ...(options.tools !== undefined ? { tools: options.tools } : {}),
   });
   const connection: CoreConnection = {
@@ -1210,7 +1212,7 @@ describe('fix item 1: snapshotForUi always carries stored reasoning', () => {
 
     // A RESTART: a fresh service over the SAME database file (the temp db the
     // harness created). Its UI view (get-state) carries the reasoning; its
-    // model view does not — the setting is off (no model profile supplied).
+    // model view does not — the model profile keeps preserve-reasoning off.
     const db2 = createNodeSqliteDatabase(h.dbPath);
     const events2: CoreEvent[] = [];
     const client2 = createFakeModel({ textChunks: ['again'] });
@@ -1221,6 +1223,7 @@ describe('fix item 1: snapshotForUi always carries stored reasoning', () => {
       createClient: () => client2,
       agentId: AGENT_ID,
       database: db2,
+      modelProfiles: { [CONFIG.model]: { preserveReasoning: false } },
     });
     const state = await service2.handle({ type: 'get-state', agentId: AGENT_ID, chatId: CHAT_ID });
     expect(state.ok).toBe(true);
@@ -1380,7 +1383,11 @@ describe('fix item 1: snapshotForUi always carries stored reasoning', () => {
     const client = createFakeModel({
       steps: [{ reasoningChunks: ['secret think'], textChunks: ['ok'] }],
     });
-    const h = harness({ client });
+    const h = harness({
+      client,
+      // The default is ON now: the profile has to say so explicitly.
+      modelProfiles: { [CONFIG.model]: { preserveReasoning: false } },
+    });
     await connect(h);
     await sendAndSettle(h, 'think quietly');
     // A second turn: the stored reasoning is in the history, but the request

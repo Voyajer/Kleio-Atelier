@@ -495,12 +495,17 @@ describe('db-backed history: the five stored-history scenarios (stage 3a item 2)
 });
 
 describe('db-backed history: reasoning storage (stage 3a item 2)', () => {
-  it('reasoning is stored on the assistant row and NOT sent back by default', async () => {
+  it('reasoning is stored on the assistant row and NOT sent back when the profile turns it off', async () => {
+    // Fix pass item 3: the preserve toggle defaults ON, so "off" is now an
+    // explicit profile choice — this test pins that explicit off.
     const client = createFakeModel({
       reasoningChunks: ['thinking hard'],
       textChunks: ['the answer'],
     });
-    const h = harness({ client });
+    const h = harness({
+      client,
+      modelProfiles: { 'fake-model': { preserveReasoning: false } },
+    });
     await connect(h);
     await h.service.handle({ ...base, type: 'send-message', text: 'hi' });
 
@@ -512,7 +517,7 @@ describe('db-backed history: reasoning storage (stage 3a item 2)', () => {
     const reasoningPart = partsOf(assistant!).find((part) => part['kind'] === 'reasoning');
     expect(String(reasoningPart?.['text'])).toBe('thinking hard');
 
-    // The DEFAULT is off: the wire never carries reasoning back. The second
+    // The profile says OFF: the wire never carries reasoning back. The second
     // request (the follow-up turn's snapshot) must not contain a reasoning
     // field.
     await h.service.handle({ ...base, type: 'send-message', text: 'again' });
@@ -542,23 +547,25 @@ describe('db-backed history: reasoning storage (stage 3a item 2)', () => {
     h.db.close();
   });
 
-  it('the preserve default is fail-closed: an unknown model stores, never sends', async () => {
+  it('an explicit off on ANOTHER model never touches this model (the default is ON)', async () => {
     const client = createFakeModel({
       reasoningChunks: ['thinking'],
       textChunks: ['answer'],
     });
-    const h = harness({ client, modelProfiles: { 'other-model': { preserveReasoning: true } } });
+    const h = harness({
+      client,
+      modelProfiles: { 'other-model': { preserveReasoning: false } },
+    });
     await connect(h);
     await h.service.handle({ ...base, type: 'send-message', text: 'hi' });
     await h.service.handle({ ...base, type: 'send-message', text: 'again' });
 
-    // The chat runs on 'fake-model', which has NO profile: the default
-    // (off) wins even though another model would preserve.
+    // The chat runs on 'fake-model', which has NO profile: the default (ON)
+    // wins even though another model would not preserve.
     const secondRequest = fakeRequests(h).at(-1)?.messages ?? [];
-    for (const message of secondRequest) {
-      expect(message).not.toHaveProperty('reasoning');
-    }
-    // But the stored row still carries the reasoning part.
+    const assistant = secondRequest.find((message) => message.role === 'assistant');
+    expect(assistant?.reasoning).toBe('thinking');
+    // The stored row still carries the reasoning part.
     const rows = storedRows(h.db);
     expect(kindOf(rows.at(-1)!)).toContain('reasoning');
     h.db.close();
@@ -675,8 +682,10 @@ describe('db-backed history: reasoning storage (stage 3a item 2)', () => {
     });
 
     it('with preserve OFF the HTTP body carries no reasoning_content', async () => {
-      // The title flow shares the client: its two-message no-tools request
-      // answers NONE; every other body is a chat turn carrying the reasoning.
+      // Fix pass item 3: "off" is now an explicit profile choice (the toggle
+      // defaults ON), so this test pins the explicit off. The title flow
+      // shares the client: its two-message no-tools request answers NONE;
+      // every other body is a chat turn carrying the reasoning.
       const { impl, bodies } = stubBodies((_index, body) =>
         isTitleRequest(body)
           ? 'data: {"choices":[{"delta":{"content":"NONE"}}]}\ndata: [DONE]\n\n'
@@ -686,7 +695,10 @@ describe('db-backed history: reasoning storage (stage 3a item 2)', () => {
         baseUrl: 'http://x/v1',
         fetchImpl: impl,
       });
-      const h = harness({ client: openAiClient });
+      const h = harness({
+        client: openAiClient,
+        modelProfiles: { 'fake-model': { preserveReasoning: false } },
+      });
       await connect(h);
       await h.service.handle({ ...base, type: 'send-message', text: 'hi' });
       await h.service.handle({ ...base, type: 'send-message', text: 'again' });

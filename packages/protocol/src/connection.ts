@@ -162,6 +162,21 @@ export const persistedProviderSchema = z.object({
 });
 
 /**
+ * Fix pass item 3: the per-model MANUAL profile flags, persisted WITH the
+ * model. `preserveReasoning` is the only flag the settings form edits today
+ * (the rest arrive with the model-profile editor); absent means "the user has
+ * not said", which the core reads as the toggle's default — ON.
+ *
+ * Lives in the protocol because the settings file carries it and both the
+ * core and the settings form read it (DESIGN.md §3: the UI may not import
+ * the core, so the shape must live where both can see it).
+ */
+export const modelProfileSchema = z.object({
+  /** Preserve this model's reasoning in the history sent back to it. Default ON. */
+  preserveReasoning: z.boolean().optional(),
+});
+
+/**
  * The optional utility model (stage 3a item 6). A provider and a model, both
  * required when the field is present: a utility model with no model id is not
  * a utility model, it is the absence of one. The base URL is required too —
@@ -257,6 +272,14 @@ export const connectionConfigSchema = z.object({
    * itself; this setting bounds only Kleio's own side.
    */
   attachmentMaxMb: attachmentMaxMbSchema.optional(),
+  /**
+   * Fix pass item 3: the per-model manual profiles, keyed by the exact model
+   * id the config carries. Saved WITH the model (the settings file round-trips
+   * them), so a saved "preserve reasoning" choice survives startup. Absent or
+   * an unknown key means the model has not said anything — which the core
+   * reads as the toggle's default (ON for preserve reasoning).
+   */
+  modelProfiles: z.record(z.string(), modelProfileSchema).optional(),
 });
 
 export const persistedConfigSchema = z.object({
@@ -288,6 +311,8 @@ export const persistedConfigSchema = z.object({
   visionModel: utilityModelSchema.optional(),
   /** See `attachmentMaxMb` on the live config. Persisted as typed. */
   attachmentMaxMb: attachmentMaxMbSchema.optional(),
+  /** See `modelProfiles` on the live config. Persisted as typed. */
+  modelProfiles: z.record(z.string(), modelProfileSchema).optional(),
 });
 
 /**
@@ -428,6 +453,7 @@ export type ProviderSettings = z.infer<typeof providerSettingsSchema>;
 export type ConnectionConfig = z.infer<typeof connectionConfigSchema>;
 export type ConnectionState = z.infer<typeof connectionStateSchema>;
 export type TerminalTheme = z.infer<typeof terminalThemeSchema>;
+export type ModelProfile = z.infer<typeof modelProfileSchema>;
 export type DetectedCapabilities = z.infer<typeof detectedCapabilitiesSchema>;
 export type SettingsLoadProblem = z.infer<typeof settingsLoadProblemSchema>;
 export type SettingsResultPayload = z.infer<typeof settingsResultPayloadSchema>;
