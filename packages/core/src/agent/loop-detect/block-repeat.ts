@@ -24,7 +24,7 @@ interface BlockEntry {
 
 /** Configuration for the block repeat detector. */
 export interface BlockRepeatConfig {
-  /** Minimum occurrences to flag the same block (default 3). */
+  /** Minimum occurrences to flag the same block (default 4). */
   minOccurrences: number;
   /** Minimum cycle length for A-B-A-B patterns (default 2). */
   minCycleLength: number;
@@ -36,16 +36,22 @@ export interface BlockRepeatConfig {
   checkInterval: number;
   /** Higher threshold for code blocks and tables. */
   specialContextThreshold: number;
+  /** Must cover at least this many characters for groups of 1-8 lines. */
+  minCharacterCoverage: number;
+  /** Single characters and punctuation runs need this many characters. */
+  singleCharThreshold: number;
 }
 
 /** Default configuration with sensible defaults from STAGE-3.md. */
 export const DEFAULT_BLOCK_REPEAT_CONFIG: BlockRepeatConfig = {
-  minOccurrences: 3,
+  minOccurrences: 4, // Must repeat at least 4 times
   minCycleLength: 2,
   maxCycleLength: 5,
   windowSize: 500,
   checkInterval: 300,
   specialContextThreshold: 5,
+  minCharacterCoverage: 200, // Must cover at least 200 characters for groups of 1-8 lines
+  singleCharThreshold: 500, // Single chars and punctuation runs need 500 characters
 };
 
 /**
@@ -221,30 +227,79 @@ export function detectBlockRepeat(
     };
   });
 
-  // Count occurrences of each hash
+  // Count occurrences of each hash and track positions
   const hashCounts = new Map<string, number>();
-  for (const block of blockEntries) {
+  const hashPositions = new Map<string, number[]>();
+
+  for (let i = 0; i < blockEntries.length; i++) {
+    const block = blockEntries[i];
+    if (!block) continue;
+
     const count = hashCounts.get(block.hash) ?? 0;
     hashCounts.set(block.hash, count + 1);
+
+    const positions = hashPositions.get(block.hash) ?? [];
+    positions.push(i);
+    hashPositions.set(block.hash, positions);
   }
 
   // Check for repeated blocks (use higher threshold for special contexts)
+  // Must be back-to-back AND reach the latest character
   for (const [hash, count] of hashCounts) {
     const block = blockEntries.find((b) => b.hash === hash);
-    if (!block) continue;
+    const positions = hashPositions.get(hash) ?? [];
+
+    if (!block || positions.length === 0) continue;
 
     const threshold = block.inSpecialContext
       ? config.specialContextThreshold
       : config.minOccurrences;
 
     if (count >= threshold) {
-      return {
-        ok: false,
-        kind: 'block-repeat',
-        evidence: block.normalized,
-        blockCount: count,
-        startIndex: block.startIndex,
-      };
+      // Check if the repetitions are back-to-back (consecutive positions)
+      let isBackToBack = true;
+      for (let i = 1; i < positions.length; i++) {
+        const prevPos = positions[i - 1];
+        const currPos = positions[i];
+        if (prevPos === undefined || currPos === undefined || currPos !== prevPos + 1) {
+          isBackToBack = false;
+          break;
+        }
+      }
+
+      if (!isBackToBack) continue;
+
+      // Check if the last repetition reaches the end of the text
+      const lastPosition = positions[positions.length - 1];
+      if (lastPosition === undefined) continue;
+
+      const lastBlock = blockEntries[lastPosition];
+      if (!lastBlock || lastBlock.endIndex !== text.length) continue;
+
+      // Check character coverage requirement
+      const firstPosition = positions[0];
+      if (firstPosition === undefined) continue;
+
+      const firstBlock = blockEntries[firstPosition];
+      if (!firstBlock) continue;
+
+      const coveredChars = lastBlock.endIndex - firstBlock.startIndex;
+
+      // For single characters and punctuation runs, use the higher threshold
+      const isTinyUnit = block.normalized.length === 1 || /^[^\w\s]$/.test(block.normalized);
+      const minCharsRequired = isTinyUnit
+        ? config.singleCharThreshold
+        : config.minCharacterCoverage;
+
+      if (coveredChars >= minCharsRequired) {
+        return {
+          ok: false,
+          kind: 'block-repeat',
+          evidence: block.normalized,
+          blockCount: count,
+          startIndex: firstBlock.startIndex,
+        };
+      }
     }
   }
 

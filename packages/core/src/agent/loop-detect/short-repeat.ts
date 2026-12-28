@@ -22,6 +22,12 @@ export interface ShortRepeatConfig {
   windowCoverage: number;
   /** Maximum recent window size in characters. */
   maxWindowSize: number;
+  /** Must repeat at least this many times in a row. */
+  minRepeatCount: number;
+  /** Must cover at least this many characters (for multi-char units). */
+  minCharacterCoverage: number;
+  /** Single characters and punctuation runs need this many characters. */
+  singleCharThreshold: number;
 }
 
 /** Default configuration with sensible defaults from STAGE-3.md. */
@@ -31,6 +37,9 @@ export const DEFAULT_SHORT_REPEAT_CONFIG: ShortRepeatConfig = {
   baseRepeatCount: 20,
   windowCoverage: 0.7, // 70% of recent window
   maxWindowSize: 1000, // Check last 1000 characters
+  minRepeatCount: 4, // Must repeat at least 4 times in a row
+  minCharacterCoverage: 200, // Must cover at least 200 characters (500 for single char/punctuation)
+  singleCharThreshold: 500, // Single chars and punctuation runs need 500 characters
 };
 
 /**
@@ -61,7 +70,7 @@ export function detectShortRepeat(
     // For longer units, require fewer
     const requiredRepeats = Math.max(
       Math.floor(config.baseRepeatCount * (5 / unitLength)),
-      3, // Minimum 3 repeats
+      config.minRepeatCount, // Use new minimum repeat count
     );
 
     // Check if this unit is repeated at least requiredRepeats times
@@ -83,15 +92,30 @@ export function detectShortRepeat(
     // Check if we have enough repeats and they cover most of the window
     if (repeatCount >= requiredRepeats) {
       const coveredChars = repeatCount * unitLength;
-      const coverageRatio = coveredChars / recentText.length;
 
-      if (coverageRatio >= config.windowCoverage) {
-        return {
-          ok: false,
-          kind: 'short-repeat',
-          evidence: unit,
-          startIndex: startIndex, // Absolute position in original text
-        };
+      // For single characters and punctuation runs, use the higher threshold
+      const isTinyUnit = unitLength === 1 || /^[^\w\s]$/.test(unit);
+      const minCharsRequired = isTinyUnit
+        ? config.singleCharThreshold
+        : config.minCharacterCoverage;
+
+      // Check if we meet the minimum character coverage requirement
+      if (coveredChars >= minCharsRequired) {
+        // The repetition must be back-to-back AND reach the latest character
+        // This means the repeated sequence must extend to the end of the text
+        const lastRepeatEnd = startIndex + repeatCount * unitLength;
+        if (lastRepeatEnd === text.length) {
+          const coverageRatio = coveredChars / recentText.length;
+
+          if (coverageRatio >= config.windowCoverage) {
+            return {
+              ok: false,
+              kind: 'short-repeat',
+              evidence: unit,
+              startIndex: startIndex, // Absolute position in original text
+            };
+          }
+        }
       }
     }
   }
