@@ -1912,6 +1912,197 @@ describe('db-backed state: the chat state (stage 3e item 1)', () => {
   });
 });
 
+describe('db-backed state: the away duration expires on its own (stage 3e fix pass item 3)', () => {
+  /** The stored state columns of one chats row, read with SQL — the truth. */
+  function stateRow(
+    db: Database,
+    chatId: string,
+  ): { attendance: string; awayUntil: number | null } {
+    const row = db.prepare('SELECT attendance, away_until FROM chats WHERE id = ?').get(chatId);
+    if (row === undefined) throw new Error(`no chats row for ${chatId}`);
+    return {
+      attendance: String(row['attendance']),
+      awayUntil: typeof row['away_until'] === 'number' ? row['away_until'] : null,
+    };
+  }
+
+  /**
+   * Fake timers scoped to ONE service: a restart test builds two services over
+   * one timer set, and each must only see its own armed timers (the first
+   * service's timer dies with the process, exactly as a real one does).
+   */
+  interface FakeTimers {
+    schedule: (delayMs: number, callback: () => void) => unknown;
+    cancel: (handle: unknown) => void;
+    setOwner: (owner: unknown) => void;
+    claim: (handle: unknown, owner: unknown) => void;
+    claimAll: (owner: unknown) => void;
+    fire: () => void;
+    clear: () => void;
+    armed: () => number;
+  }
+
+  function fakeTimers(): FakeTimers {
+    const pending = new Map<unknown, () => void>();
+    const owners = new Map<unknown, unknown>();
+    let owner: unknown;
+    let nextId = 0;
+    const mine = (): Map<unknown, () => void> => {
+      const scoped = new Map<unknown, () => void>();
+      for (const [handle, callback] of pending) {
+        if (owners.get(handle) === owner) scoped.set(handle, callback);
+      }
+      return scoped;
+    };
+    return {
+      setOwner(next) {
+        owner = next;
+      },
+      claim(handle, claimedOwner) {
+        owners.set(handle, claimedOwner);
+      },
+      claimAll(claimedOwner) {
+        for (const handle of pending.keys()) owners.set(handle, claimedOwner);
+      },
+      schedule(delayMs, callback) {
+        const handle = { id: nextId++, delayMs, callback };
+        pending.set(handle, callback);
+        owners.set(handle, owner);
+        return handle;
+      },
+      cancel(handle) {
+        pending.delete(handle);
+        owners.delete(handle);
+      },
+      fire() {
+        const scoped = mine();
+        const callbacks = [...scoped.values()];
+        for (const handle of scoped.keys()) {
+          pending.delete(handle);
+          owners.delete(handle);
+        }
+        for (const callback of callbacks) callback();
+      },
+      clear() {
+        pending.clear();
+        owners.clear();
+      },
+      armed() {
+        return mine().size;
+      },
+    };
+  }
+
+  /** A service over a database with the injected clock and away timers. */
+  function serviceOver(
+    db: Database,
+    clock: { now: number },
+    timers: FakeTimers,
+  ): { service: AgentService; events: CoreEvent[] } {
+    const events: CoreEvent[] = [];
+    // The service is created FIRST and claimed afterwards: the startup sweep
+    // runs inside `createAgentService`, so its timers are claimed by the
+    // wrapper below (the service is the owner of every timer it arms).
+    const claimed: { service: AgentService | undefined } = { service: undefined };
+    const service = createAgentService({
+      emit: (event) => events.push(event),
+      createClient: () => createFakeModel({ textChunks: ['Hello there.'] }),
+      agentId: 'main',
+      database: db,
+      now: () => clock.now,
+      // Every timer this service arms belongs to it — including the ones the
+      // startup sweep armed before the test could set an owner. The holder is
+      // filled the moment `createAgentService` returns; the sweep's own timer
+      // is claimed then (the sweep runs during construction, so the holder is
+      // still empty and the timer is claimed by the first command instead).
+      scheduleAwayTimer: (delayMs, callback) => {
+        const handle = timers.schedule(delayMs, callback);
+        timers.claim(handle, claimed.service);
+        return handle;
+      },
+      cancelAwayTimer: (handle) => {
+        timers.cancel(handle);
+      },
+    });
+    claimed.service = service;
+    timers.setOwner(service);
+    // The startup sweep armed its timers while the holder was still empty;
+    // claim every timer the service holds now that it exists.
+    timers.claimAll(service);
+    return { service, events };
+  }
+
+  it('an away that passed while the app was closed opens present at startup', async () => {
+    const clock = { now: 1_000_000 };
+    const timers = fakeTimers();
+    const { db } = openDb();
+    const first = serviceOver(db, clock, timers);
+    await first.service.handle({
+      ...base,
+      chatId: 'chat-1',
+      type: 'send-message',
+      text: '/away 30m',
+    });
+    expect(stateRow(db, 'chat-1').attendance).toBe('away');
+    expect(stateRow(db, 'chat-1').awayUntil).toBe(1_000_000 + 30 * 60_000);
+    // The app closed: the armed timer is gone with the process.
+    timers.clear();
+    // Time passes; the end time is now in the past.
+    clock.now += 60 * 60_000;
+    // The app restarted over the same file: the sweep opens it PRESENT.
+    const second = serviceOver(db, clock, timers);
+    expect(stateRow(db, 'chat-1').attendance).toBe('present');
+    expect(stateRow(db, 'chat-1').awayUntil).toBeNull();
+    // No timer was armed: there is nothing left to expire.
+    expect(timers.armed()).toBe(0);
+    // And the restarted service answers with the honest present state.
+    const state = await second.service.handle({
+      ...base,
+      chatId: 'chat-1',
+      type: 'get-chat-state',
+    });
+    expect(state.ok).toBe(true);
+    db.close();
+  });
+
+  it('an away still in the future survives the restart with a live timer', async () => {
+    const clock = { now: 1_000_000 };
+    const timers = fakeTimers();
+    const { db } = openDb();
+    const first = serviceOver(db, clock, timers);
+    await first.service.handle({
+      ...base,
+      chatId: 'chat-1',
+      type: 'send-message',
+      text: '/away 30m',
+    });
+    expect(timers.armed()).toBe(1);
+    // The app closed: the armed timer is gone with the process.
+    timers.clear();
+    // Only five minutes passed: the away is still on.
+    clock.now += 5 * 60_000;
+    // The app restarted over the same file: the away SURVIVES and the restart
+    // arms the remaining time, so it still expires on its own.
+    const second = serviceOver(db, clock, timers);
+    expect(stateRow(db, 'chat-1').attendance).toBe('away');
+    expect(stateRow(db, 'chat-1').awayUntil).toBe(1_000_000 + 30 * 60_000);
+    expect(timers.armed()).toBe(1);
+    timers.fire();
+    expect(stateRow(db, 'chat-1').attendance).toBe('present');
+    expect(stateRow(db, 'chat-1').awayUntil).toBeNull();
+    // The expiry said so, in the same kind of note the send-ends-away uses.
+    expect(
+      second.events.some(
+        (event) =>
+          event.type === 'message-completed' &&
+          event.message.role === 'local_note' &&
+          event.message.content === 'Away mode ended: its duration passed.',
+      ),
+    ).toBe(true);
+    db.close();
+  });
+});
+
 describe('db-backed state: the title flow (stage 3a item 6, decision 035)', () => {
   /** Run one turn to completion (the fake model answers immediately). */
   async function turn(h: Harness, chatId: string, text: string): Promise<void> {

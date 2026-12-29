@@ -60,6 +60,13 @@ export interface ChatState {
   readOnly: boolean;
   careful: boolean;
   memoryOff: boolean;
+  /**
+   * Stage 3e fix pass (item 3): when an `/away [duration]` ends, in epoch
+   * milliseconds. `undefined` means no expiry — away lasts until a user message
+   * or `/away` again, which is what a plain `/away` means. Stored with the chat
+   * so the expiry survives a restart (the spec: "expires on its own").
+   */
+  awayUntil: number | undefined;
 }
 
 /** The default state: normal (nothing on). */
@@ -68,13 +75,14 @@ export const DEFAULT_CHAT_STATE: ChatState = {
   readOnly: false,
   careful: false,
   memoryOff: false,
+  awayUntil: undefined,
 };
 
 /** The one SQL statement that reads chat rows for the list. */
 const SELECT_CHATS = `
   SELECT id, parent_id, title, title_source, pinned, archived_at, trashed_at,
          working_folder, created_at, updated_at, last_message_at,
-         attendance, read_only, careful, memory_off
+         attendance, read_only, careful, memory_off, away_until
   FROM chats
 `;
 
@@ -135,6 +143,9 @@ function chatStateFromRow(row: SqlRow): ChatState {
     readOnly: boolOf(row.read_only),
     careful: boolOf(row.careful),
     memoryOff: boolOf(row.memory_off),
+    // Stage 3e fix pass (item 3): the away end time, absent when the column is
+    // NULL (no expiry) or when an older row predates the column at all.
+    awayUntil: numberOrUndefined(row.away_until),
   };
 }
 
@@ -187,8 +198,23 @@ export interface DbChatStore {
    * the values; this writes what it is given. A chat with no row gets one
    * (the state is user-visible state, not message content — unlike a chat's
    * messages, a chat whose state the user changed must survive).
+   *
+   * Stage 3e fix pass (item 3): the state carries `awayUntil`, so one write
+   * stores the whole state INCLUDING the away end time.
    */
   setState(chatId: string, state: ChatState): boolean;
+  /**
+   * Stage 3e fix pass (item 3): the instant an `/away [duration]` ends, or
+   * undefined when the chat has no expiry (a plain `/away`, or nothing on).
+   * Read straight from the stored column — the core is the single holder.
+   */
+  awayUntilFor(chatId: string): number | undefined;
+  /**
+   * Stage 3e fix pass (item 3): set (or clear, with undefined) the chat's away
+   * end time. Returns whether a row existed. Like `setState` this creates the
+   * row when it is missing: an end time the user set must survive a restart.
+   */
+  setAwayUntil(chatId: string, awayUntil: number | undefined): boolean;
   /** Record that the chat was opened now (clears its unread badge). */
   markOpened(chatId: string): void;
   /** The last-open chat id, or undefined when nothing was ever opened. */
@@ -361,7 +387,7 @@ export function createDbChatStore(db: Database, options: DbChatStoreOptions = {}
     const result = db
       .prepare(
         `UPDATE chats SET attendance = ?, read_only = ?, careful = ?, memory_off = ?,
-                updated_at = ?
+                away_until = ?, updated_at = ?
          WHERE id = ?`,
       )
       .run(
@@ -369,6 +395,7 @@ export function createDbChatStore(db: Database, options: DbChatStoreOptions = {}
         state.readOnly ? 1 : 0,
         state.careful ? 1 : 0,
         state.memoryOff ? 1 : 0,
+        state.awayUntil ?? null,
         now(),
         chatId,
       );
@@ -378,13 +405,34 @@ export function createDbChatStore(db: Database, options: DbChatStoreOptions = {}
     ensureRow(chatId);
     db.prepare(
       `UPDATE chats SET attendance = ?, read_only = ?, careful = ?, memory_off = ?,
-              updated_at = ?
+              away_until = ?, updated_at = ?
        WHERE id = ?`,
     ).run(
       state.attendance,
       state.readOnly ? 1 : 0,
       state.careful ? 1 : 0,
       state.memoryOff ? 1 : 0,
+      state.awayUntil ?? null,
+      now(),
+      chatId,
+    );
+    return true;
+  };
+
+  // Stage 3e fix pass (item 3): the away end time. Read straight from the
+  // stored column; written by its own statement so the four state toggles keep
+  // their exact shape (the `/away` duration path is the only writer).
+  const awayUntilFor = (chatId: string): number | undefined =>
+    numberOrUndefined(db.prepare(`${SELECT_CHATS} WHERE id = ?`).get(chatId)?.away_until);
+
+  const setAwayUntil = (chatId: string, awayUntil: number | undefined): boolean => {
+    const result = db
+      .prepare(`UPDATE chats SET away_until = ?, updated_at = ? WHERE id = ?`)
+      .run(awayUntil ?? null, now(), chatId);
+    if (result.changes > 0) return true;
+    ensureRow(chatId);
+    db.prepare(`UPDATE chats SET away_until = ?, updated_at = ? WHERE id = ?`).run(
+      awayUntil ?? null,
       now(),
       chatId,
     );
@@ -409,6 +457,8 @@ export function createDbChatStore(db: Database, options: DbChatStoreOptions = {}
     rememberLastOpen,
     getState,
     setState,
+    awayUntilFor,
+    setAwayUntil,
     // The agent service swaps in its own live-state lookup after construction.
     setLiveStateFor,
   };

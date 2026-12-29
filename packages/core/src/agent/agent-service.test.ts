@@ -3686,11 +3686,27 @@ describe('slash commands handled by the core (stage 3b item 9)', () => {
       attendance: string;
       read_only: number;
       careful: number;
+      /** Stage 3e fix pass item 3: when an `/away [duration]` ends (ms), null = none. */
+      away_until: number | null;
     }
 
-    const rows: ChatRow[] = [];
     const messageRows: MessageRow[] = [];
     let nextMessageId = 0;
+    /**
+     * The chats rows of ONE service. Per-service (not one array for the whole
+     * describe): a restart test builds a second service over the same clock,
+     * and a shared array would let the first service's rows answer the second
+     * one's reads — `stateRow(second.db, ...)` would silently read the first
+     * service's row.
+     */
+    /**
+     * The chats rows of the service built LAST. A restart test reads the
+     * SECOND service's stored state, so `stateRow` reads this array; the fake
+     * database itself answers from the array its own service was built with.
+     */
+    let rows: ChatRow[] = [];
+    /** The rows of every service built so far, newest last. */
+    const allRows: ChatRow[][] = [];
 
     function dbSetup(
       options: {
@@ -3699,22 +3715,46 @@ describe('slash commands handled by the core (stage 3b item 9)', () => {
         steps?: Array<{ toolCalls?: Array<{ id: string; name: string; arguments: string }> }>;
         /** The TEST SEAM hook (item 1): fired right before a tool call runs. */
         onToolCallAboutToRun?: (chatId: string, toolName: string) => void;
+        /**
+         * Stage 3e fix pass item 3: the injected clock and away timers. The
+         * fake clock proves the `/away [duration]` expiry without waiting real
+         * minutes; the fake timers are driven by the test (`fire()`).
+         */
+        clock?: { now: number };
+        timers?: {
+          schedule: (delayMs: number, callback: () => void) => unknown;
+          cancel: (handle: unknown) => void;
+          /**
+           * Scope the timer set to ONE service. A restart test builds two
+           * services over one timer set; without this the first service's armed
+           * timer would answer the second's `armed()` count.
+           */
+          setOwner?: (owner: unknown) => void;
+        };
       } = {},
     ) {
-      rows.length = 0; // reset for each test
+      // The clock and the timer set are shared across a whole test (a restart
+      // test builds two services over one clock); the ROWS belong to the
+      // service built here, so this call starts a fresh set.
+      const thisRows: ChatRow[] = [];
+      allRows.push(thisRows);
+      rows = thisRows;
       messageRows.length = 0;
       nextMessageId = 0;
       const events: CoreEvent[] = [];
       // Pre-insert the chat row so the UPDATE has something to update
-      rows.push({
+      thisRows.push({
         id: 'chat-1',
         attendance: 'present',
         read_only: 0,
         careful: 0,
+        away_until: null,
       });
       // `hang` keeps a turn in flight (the fake emits one chunk, then waits for
       // the abort), so a second command can arrive WHILE a reply is running —
       // the stage 3e fix pass item 1 case.
+      /** This service's own rows, for the test seams that flip a column. */
+      const chatRows = thisRows;
       const client = createFakeModel({
         textChunks: options.steps === undefined ? ['model reply'] : undefined,
         ...(options.steps !== undefined ? { steps: options.steps } : {}),
@@ -3725,7 +3765,7 @@ describe('slash commands handled by the core (stage 3b item 9)', () => {
           const normalised = sql.trim().replace(/\s+/g, ' ');
           // The db-chats SELECT that includes the state columns
           if (
-            /^SELECT id, parent_id.*attendance, read_only, careful, memory_off FROM chats/.test(
+            /^SELECT id, parent_id.*attendance, read_only, careful, memory_off, away_until FROM chats/.test(
               normalised,
             )
           ) {
@@ -3733,7 +3773,7 @@ describe('slash commands handled by the core (stage 3b item 9)', () => {
               run: () => ({ changes: 0, lastInsertRowid: 0 }),
               get: (...params: SqlValue[]) => {
                 const [id] = params;
-                const row = rows.find((r) => r.id === id);
+                const row = thisRows.find((r) => r.id === id);
                 if (row === undefined) return undefined;
                 return {
                   id: row.id,
@@ -3751,10 +3791,11 @@ describe('slash commands handled by the core (stage 3b item 9)', () => {
                   read_only: row.read_only,
                   careful: row.careful,
                   memory_off: 0,
+                  away_until: row.away_until,
                 };
               },
               all: () =>
-                rows.map((r) => ({
+                thisRows.map((r) => ({
                   id: r.id,
                   parent_id: null,
                   title: '',
@@ -3770,6 +3811,7 @@ describe('slash commands handled by the core (stage 3b item 9)', () => {
                   read_only: r.read_only,
                   careful: r.careful,
                   memory_off: 0,
+                  away_until: r.away_until,
                 })),
             };
           }
@@ -3778,12 +3820,13 @@ describe('slash commands handled by the core (stage 3b item 9)', () => {
             return {
               run: (...params: SqlValue[]) => {
                 const [id] = params;
-                if (rows.some((r) => r.id === id)) return { changes: 0, lastInsertRowid: 0 };
-                rows.push({
+                if (thisRows.some((r) => r.id === id)) return { changes: 0, lastInsertRowid: 0 };
+                thisRows.push({
                   id: String(id ?? ''),
                   attendance: 'present',
                   read_only: 0,
                   careful: 0,
+                  away_until: null,
                 });
                 return { changes: 1, lastInsertRowid: 0 };
               },
@@ -3886,21 +3929,41 @@ describe('slash commands handled by the core (stage 3b item 9)', () => {
               all: () => [],
             };
           }
+          // Stage 3e fix pass item 3: the away end time on its own statement
+          // (`setAwayUntil`). MUST come before the state-toggle UPDATE below:
+          // the toggle writes `away_until` too, and the bare `UPDATE chats`
+          // alternative would swallow it.
+          if (/^UPDATE chats SET away_until = \?, updated_at = \? WHERE id = \?/.test(normalised)) {
+            return {
+              run: (...params: SqlValue[]) => {
+                // UPDATE params: away_until, updated_at, chatId
+                const [awayUntil, , id] = params;
+                const row = thisRows.find((r) => r.id === id);
+                if (row === undefined) return { changes: 0, lastInsertRowid: 0 };
+                row.away_until = typeof awayUntil === 'number' ? awayUntil : null;
+                return { changes: 1, lastInsertRowid: 0 };
+              },
+              get: () => undefined,
+              all: () => [],
+            };
+          }
           if (
-            /^UPDATE chats SET attendance = \?, read_only = \?, careful = \?, memory_off = \?/.test(
+            /^UPDATE chats SET attendance = \?, read_only = \?, careful = \?, memory_off = \?,[\s\S]*away_until = \?/.test(
               normalised,
             )
           ) {
             return {
               run: (...params: SqlValue[]) => {
-                // UPDATE params: attendance, readOnly, careful, memoryOff, updated_at, chatId
-                // The 6th param (index 5) is the chatId, not the 4th!
-                const [attendance, readOnly, careful, , , id] = params;
-                const row = rows.find((r) => r.id === id);
+                // UPDATE params: attendance, readOnly, careful, memoryOff,
+                // awayUntil, updated_at, chatId
+                // The 7th param (index 6) is the chatId, not the 4th!
+                const [attendance, readOnly, careful, , awayUntil, , id] = params;
+                const row = thisRows.find((r) => r.id === id);
                 if (row === undefined) return { changes: 0, lastInsertRowid: 0 };
                 row.attendance = String(attendance ?? 'present');
                 row.read_only = Number(readOnly ?? 0);
                 row.careful = Number(careful ?? 0);
+                row.away_until = typeof awayUntil === 'number' ? awayUntil : null;
                 return { changes: 1, lastInsertRowid: 0 };
               },
               get: () => undefined,
@@ -3924,26 +3987,44 @@ describe('slash commands handled by the core (stage 3b item 9)', () => {
         database: db,
         // The production tool path (echo) needs the dev-tools gate open.
         env: { KLEIO_DEV_TOOLS: '1', KLEIO_DEV_TOOLS_PORT: '9333' },
+        // Stage 3e fix pass item 3: the injected clock and away timers, so a
+        // test drives the `/away [duration]` expiry on its own schedule.
+        ...(options.clock !== undefined ? { now: () => options.clock?.now ?? 0 } : {}),
+        ...(options.timers !== undefined
+          ? {
+              scheduleAwayTimer: options.timers.schedule,
+              cancelAwayTimer: options.timers.cancel,
+            }
+          : {}),
         // Stage 3e fix pass item 1 (TEST SEAM): a test can flip the chat state
         // at the exact moment a tool call is about to run.
         ...(options.onToolCallAboutToRun !== undefined
           ? { onToolCallAboutToRun: options.onToolCallAboutToRun }
           : {}),
       });
-      return { service, events, client, db };
+      // Stage 3e fix pass item 3: the fake timers are scoped per service, so a
+      // restart test can tell which service armed what. The service object is
+      // the owner (one per dbSetup call).
+      options.timers?.setOwner?.(service);
+      return { service, events, client, db, chatRows };
     }
 
-    /** The stored state columns of one chats row, read from the in-memory rows array. */
+    /**
+     * The stored state columns of one chats row, read from the rows array the
+     * fake database writes (the fake's SELECT for these columns returns the
+     * row it holds, so reading through the array is the same truth).
+     */
     function stateRow(
       _db: Database,
       chatId: string,
-    ): { attendance: string; readOnly: number; careful: number } {
+    ): { attendance: string; readOnly: number; careful: number; awayUntil: number | null } {
       const row = rows.find((r) => r.id === chatId);
       if (row === undefined) throw new Error(`no chats row for ${chatId}`);
       return {
-        attendance: row.attendance,
-        readOnly: row.read_only,
-        careful: row.careful,
+        attendance: String(row['attendance']),
+        readOnly: Number(row['read_only']),
+        careful: Number(row['careful']),
+        awayUntil: typeof row['away_until'] === 'number' ? row['away_until'] : null,
       };
     }
 
@@ -4190,7 +4271,10 @@ describe('slash commands handled by the core (stage 3b item 9)', () => {
         // state is read LIVE at the tool call (decision 048 §1: state only ever
         // tightens mid-turn), not only at the next turn.
         let flipped = false;
-        const { service, events, db } = dbSetup({
+        // The seam closure needs the service's rows, which only exist once
+        // dbSetup runs, so the rows are handed to the hook through a holder.
+        const holder: { rows: ChatRow[] } = { rows: [] };
+        const { service, events, db, chatRows } = dbSetup({
           steps: [{ toolCalls: [{ id: 'call-1', name: 'echo', arguments: '{"text":"hi"}' }] }],
           // The TEST SEAM: flip read-only ON at the exact moment the tool call
           // is about to run, so the registry reads the NEW state. This writes
@@ -4198,10 +4282,11 @@ describe('slash commands handled by the core (stage 3b item 9)', () => {
           onToolCallAboutToRun: (chatId) => {
             if (flipped) return;
             flipped = true;
-            const row = rows.find((r) => r.id === chatId);
+            const row = holder.rows.find((r) => r.id === chatId);
             if (row !== undefined) row.read_only = 1;
           },
         });
+        holder.rows = chatRows;
         await service.handle({ ...base, type: 'send-message', text: 'echo that' });
         // The echo call was refused: no approval was created, and the tool
         // result carries the read-only refusal text.
@@ -4222,7 +4307,8 @@ describe('slash commands handled by the core (stage 3b item 9)', () => {
         // the whole turn even if the user toggles read-only OFF mid-turn — the
         // OFF is seen on the NEXT turn, not this one.
         let flipped = false;
-        const { service, events, db } = dbSetup({
+        const holder: { rows: ChatRow[] } = { rows: [] };
+        const { service, events, db, chatRows } = dbSetup({
           steps: [{ toolCalls: [{ id: 'call-1', name: 'echo', arguments: '{"text":"hi"}' }] }],
           // The chat starts read-only (the row is pre-set below). At the tool
           // call the test toggles read-only OFF — the running turn must NOT
@@ -4230,12 +4316,13 @@ describe('slash commands handled by the core (stage 3b item 9)', () => {
           onToolCallAboutToRun: (chatId) => {
             if (flipped) return;
             flipped = true;
-            const row = rows.find((r) => r.id === chatId);
+            const row = holder.rows.find((r) => r.id === chatId);
             if (row !== undefined) row.read_only = 0;
           },
         });
+        holder.rows = chatRows;
         // Start the chat read-only BEFORE the turn, so the turn captures it.
-        const startRow = rows.find((r) => r.id === 'chat-1');
+        const startRow = holder.rows.find((r) => r.id === 'chat-1');
         if (startRow !== undefined) startRow.read_only = 1;
         await service.handle({ ...base, type: 'send-message', text: 'echo that' });
         // The call was refused by the CAPTURED read-only flag (the mid-turn OFF
@@ -4250,6 +4337,226 @@ describe('slash commands handled by the core (stage 3b item 9)', () => {
         );
         db.close();
       });
+    });
+
+    describe('the away duration expires on its own (stage 3e fix pass item 3)', () => {
+      /**
+       * The fake clock and fake timers of the spec: `/away 30m` stores WHEN it
+       * ends (epoch ms) and the expiry flips the chat back to present WITHOUT
+       * real minutes passing. `fire()` runs the armed callback by hand, so the
+       * test controls the instant; the clock moves only when the test moves it.
+       */
+      interface Clock {
+        now: number;
+      }
+      interface FakeTimers {
+        schedule: (delayMs: number, callback: () => void) => unknown;
+        cancel: (handle: unknown) => void;
+        fire: () => void;
+        clear: () => void;
+        armed: () => number;
+      }
+
+      /**
+       * The fake timers, keyed by the OWNER SERVICE. A restart test builds two
+       * services over one timer set; each service must only be able to see and
+       * cancel ITS OWN timers, or the first service's armed timer would answer
+       * the second's `armed()` count. `owner` is set by the test after the
+       * service exists (the schedule call happens later, from a command).
+       */
+      function fakeTimers(): FakeTimers & { setOwner: (owner: unknown) => void } {
+        const pending = new Map<unknown, () => void>();
+        const owners = new Map<unknown, unknown>();
+        let owner: unknown;
+        let nextId = 0;
+        const mine = (): Map<unknown, () => void> => {
+          const scoped = new Map<unknown, () => void>();
+          for (const [handle, callback] of pending) {
+            if (owners.get(handle) === owner) scoped.set(handle, callback);
+          }
+          return scoped;
+        };
+        return {
+          setOwner(next) {
+            owner = next;
+          },
+          schedule(delayMs, callback) {
+            const handle = { id: nextId++, delayMs, callback };
+            pending.set(handle, callback);
+            owners.set(handle, owner);
+            return handle;
+          },
+          cancel(handle) {
+            pending.delete(handle);
+            owners.delete(handle);
+          },
+          fire() {
+            const scoped = mine();
+            const callbacks = [...scoped.values()];
+            for (const handle of scoped.keys()) {
+              pending.delete(handle);
+              owners.delete(handle);
+            }
+            for (const callback of callbacks) callback();
+          },
+          /** Drop every armed timer without firing it (a process end). */
+          clear() {
+            pending.clear();
+            owners.clear();
+          },
+          armed() {
+            return mine().size;
+          },
+        };
+      }
+
+      /**
+       * The fake clock, created FRESH per test (below): a leaked value from an
+       * earlier test can never move a later one. `newClock()` is the one place
+       * the starting instant lives.
+       */
+      function newClock(): Clock {
+        return { now: 1_000_000 };
+      }
+
+      it('an away with a duration stores the end time and arms one timer', async () => {
+        const clock = newClock();
+        const timers = fakeTimers();
+        const { service, db } = dbSetup({ clock, timers });
+        await service.handle({
+          ...base,
+          chatId: 'chat-1',
+          type: 'send-message',
+          text: '/away 30m',
+        });
+        expect(stateRow(db, 'chat-1').attendance).toBe('away');
+        // The end time is stored WITH the chat: now + 30 minutes.
+        expect(stateRow(db, 'chat-1').awayUntil).toBe(1_000_000 + 30 * 60_000);
+        expect(timers.armed()).toBe(1);
+        db.close();
+      });
+
+      it('a plain /away stores NO end time and arms nothing', async () => {
+        const clock = newClock();
+        const timers = fakeTimers();
+        const { service, db } = dbSetup({ clock, timers });
+        await service.handle({ ...base, chatId: 'chat-1', type: 'send-message', text: '/away' });
+        expect(stateRow(db, 'chat-1').attendance).toBe('away');
+        expect(stateRow(db, 'chat-1').awayUntil).toBeNull();
+        expect(timers.armed()).toBe(0);
+        db.close();
+      });
+
+      it('the reply says when the away ends (the user can see it)', async () => {
+        const clock = newClock();
+        const timers = fakeTimers();
+        const { service, events, db } = dbSetup({ clock, timers });
+        await service.handle({
+          ...base,
+          chatId: 'chat-1',
+          type: 'send-message',
+          text: '/away 30m',
+        });
+        const text = JSON.stringify(events.filter((e) => e.type === 'message-completed'));
+        expect(text).toContain('Away mode on until');
+        db.close();
+      });
+
+      it('when the duration passes the chat opens present with the note', async () => {
+        const clock = newClock();
+        const timers = fakeTimers();
+        const { service, events, db } = dbSetup({ clock, timers });
+        await service.handle({
+          ...base,
+          chatId: 'chat-1',
+          type: 'send-message',
+          text: '/away 30m',
+        });
+        clock.now += 30 * 60_000;
+        timers.fire();
+        // Attendance is back to present, the stored end time is gone.
+        expect(stateRow(db, 'chat-1').attendance).toBe('present');
+        expect(stateRow(db, 'chat-1').awayUntil).toBeNull();
+        // The note is the same kind the send-ends-away note is.
+        const notes = events.filter(
+          (e) => e.type === 'message-completed' && e.message.role === 'local_note',
+        );
+        expect(JSON.stringify(notes)).toContain('Away mode ended: its duration passed.');
+        // And the chip rides the change.
+        expect(events.some((e) => e.type === 'chats-changed' && e.reason === 'state')).toBe(true);
+        // The expiry is not a reply of its own: it emits no assistant message.
+        // (The `/away` command that ARMED it emitted its own slash reply before
+        // the expiry ran — that is item 2 behaviour, kept, so the count here is
+        // measured from the expiry onward.)
+        const afterArm = events.findIndex(
+          (e) => e.type === 'message-completed' && e.message.role === 'local_note',
+        );
+        expect(
+          events
+            .slice(afterArm)
+            .some((e) => e.type === 'message-completed' && e.message.role === 'assistant'),
+        ).toBe(false);
+        db.close();
+      });
+
+      it('an expiry before the duration passes does nothing', async () => {
+        const clock = newClock();
+        const timers = fakeTimers();
+        const { service, db } = dbSetup({ clock, timers });
+        await service.handle({
+          ...base,
+          chatId: 'chat-1',
+          type: 'send-message',
+          text: '/away 30m',
+        });
+        // The timer is armed but not fired: the chat stays away.
+        expect(stateRow(db, 'chat-1').attendance).toBe('away');
+        expect(stateRow(db, 'chat-1').awayUntil).toBe(1_000_000 + 30 * 60_000);
+        db.close();
+      });
+
+      it('a second /away 30m replaces the first timer instead of stacking', async () => {
+        const clock = newClock();
+        const timers = fakeTimers();
+        const { service, db } = dbSetup({ clock, timers });
+        await service.handle({
+          ...base,
+          chatId: 'chat-1',
+          type: 'send-message',
+          text: '/away 30m',
+        });
+        await service.handle({ ...base, chatId: 'chat-1', type: 'send-message', text: 'hi' });
+        await service.handle({ ...base, chatId: 'chat-1', type: 'send-message', text: '/away 1h' });
+        expect(timers.armed()).toBe(1);
+        expect(stateRow(db, 'chat-1').awayUntil).toBe(1_000_000 + 3_600_000);
+        db.close();
+      });
+
+      it('a user message ends the away and disarms its expiry', async () => {
+        const clock = newClock();
+        const timers = fakeTimers();
+        const { service, db } = dbSetup({ clock, timers });
+        await service.handle({
+          ...base,
+          chatId: 'chat-1',
+          type: 'send-message',
+          text: '/away 30m',
+        });
+        expect(timers.armed()).toBe(1);
+        await service.handle({ ...base, chatId: 'chat-1', type: 'send-message', text: 'hello' });
+        expect(stateRow(db, 'chat-1').attendance).toBe('present');
+        expect(stateRow(db, 'chat-1').awayUntil).toBeNull();
+        // The armed timer is gone, so it cannot fire a second note later.
+        expect(timers.armed()).toBe(0);
+        db.close();
+      });
+
+      // The two restart cases live in the desktop host's suite, over a REAL
+      // migrated database file (the in-memory fake gives every service its own
+      // rows, so a restart over it would prove nothing about storage):
+      // "an away that passed while the app was closed opens present at startup"
+      // and "an away still in the future survives the restart with a live
+      // timer" — see apps/desktop/src/core-host/db-history.test.ts.
     });
   });
 

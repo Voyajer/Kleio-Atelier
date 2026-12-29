@@ -15,7 +15,7 @@
 import type { Database } from './database.js';
 
 /** The schema version this build of Kleio writes. Bump it with a new migration. */
-export const SCHEMA_VERSION = 7;
+export const SCHEMA_VERSION = 8;
 
 /**
  * Why opening a database failed. The codes are distinct on purpose: a
@@ -308,6 +308,23 @@ export const MIGRATIONS: Migration[] = [
         ALTER TABLE approvals ADD COLUMN call_id TEXT;
         ALTER TABLE approvals ADD COLUMN rule_suggestion_json TEXT;
         ALTER TABLE approvals ADD COLUMN segments_json TEXT;
+      `);
+    },
+  },
+  {
+    version: 8,
+    up(db) {
+      // Stage 3e fix pass (item 3): when an `/away [duration]` ends. `/away 30m`
+      // parses the duration and the spec says the away state "expires on its
+      // own" — the end instant has to survive a restart, so it is stored WITH
+      // the chat rather than kept only in a timer. NULL (the default) means no
+      // expiry: away lasts until a user message or `/away` again, which is
+      // exactly what a plain `/away` means.
+      //
+      // The column is nullable and NOT NULL-free by design: an absent expiry is
+      // the honest "no end time", never a guessed instant.
+      db.exec(`
+        ALTER TABLE chats ADD COLUMN away_until INTEGER;
       `);
     },
   },

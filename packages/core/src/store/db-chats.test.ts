@@ -112,20 +112,34 @@ class FakeDatabase implements Database {
         all: () => [],
       };
     }
+    if (/^UPDATE chats SET away_until = \?, updated_at = \? WHERE id = \?/.test(normalised)) {
+      return {
+        run: (...params: SqlValue[]) => {
+          const [awayUntil, , id] = params;
+          const row = this.rows.find((candidate) => candidate.id === id);
+          if (row === undefined) return { changes: 0, lastInsertRowid: 0 };
+          row.away_until = awayUntil ?? null;
+          return { changes: 1, lastInsertRowid: 0 };
+        },
+        get: () => undefined,
+        all: () => [],
+      };
+    }
     if (
-      /^UPDATE chats SET attendance = \?, read_only = \?, careful = \?, memory_off = \?/.test(
+      /^UPDATE chats SET attendance = \?, read_only = \?, careful = \?, memory_off = \?, away_until = \?/.test(
         normalised,
       )
     ) {
       return {
         run: (...params: SqlValue[]) => {
-          const [attendance, readOnly, careful, memoryOff, , id] = params;
+          const [attendance, readOnly, careful, memoryOff, awayUntil, , id] = params;
           const row = this.rows.find((candidate) => candidate.id === id);
           if (row === undefined) return { changes: 0, lastInsertRowid: 0 };
           row.attendance = attendance ?? 'present';
           row.read_only = readOnly ?? 0;
           row.careful = careful ?? 0;
           row.memory_off = memoryOff ?? 0;
+          row.away_until = awayUntil ?? null;
           return { changes: 1, lastInsertRowid: 0 };
         },
         get: () => undefined,
@@ -282,11 +296,12 @@ describe('store/db-chats: the chat state (stage 3e item 1)', () => {
       readOnly: false,
       careful: false,
       memoryOff: false,
+      awayUntil: undefined,
     });
     db.close();
   });
 
-  it('setState writes the four columns and getState reads them back', () => {
+  it('setState writes the five columns and getState reads them back', () => {
     const { db, chats } = store();
     chats.ensureRow('chat-1');
     expect(
@@ -295,6 +310,7 @@ describe('store/db-chats: the chat state (stage 3e item 1)', () => {
         readOnly: true,
         careful: false,
         memoryOff: true,
+        awayUntil: undefined,
       }),
     ).toBe(true);
     expect(chats.getState('chat-1')).toEqual({
@@ -302,6 +318,7 @@ describe('store/db-chats: the chat state (stage 3e item 1)', () => {
       readOnly: true,
       careful: false,
       memoryOff: true,
+      awayUntil: undefined,
     });
     db.close();
   });
@@ -314,6 +331,7 @@ describe('store/db-chats: the chat state (stage 3e item 1)', () => {
         readOnly: false,
         careful: true,
         memoryOff: false,
+        awayUntil: undefined,
       }),
     ).toBe(true);
     expect(chats.getState('chat-stateless')).toEqual({
@@ -321,6 +339,7 @@ describe('store/db-chats: the chat state (stage 3e item 1)', () => {
       readOnly: false,
       careful: true,
       memoryOff: false,
+      awayUntil: undefined,
     });
     // The row exists now (the state is user-visible state, not message content).
     expect(chats.get('chat-stateless')?.state.attendance).toBe('away');
@@ -335,13 +354,42 @@ describe('store/db-chats: the chat state (stage 3e item 1)', () => {
       readOnly: true,
       careful: false,
       memoryOff: false,
+      awayUntil: undefined,
     });
     expect(chats.get('chat-1')?.state).toEqual({
       attendance: 'away',
       readOnly: true,
       careful: false,
       memoryOff: false,
+      awayUntil: undefined,
     });
+    db.close();
+  });
+
+  it('stage 3e fix pass item 3: setAwayUntil stores the end time and reads it back', () => {
+    const { db, chats } = store();
+    chats.ensureRow('chat-1');
+    expect(chats.setAwayUntil('chat-1', 1_700_000_000_000)).toBe(true);
+    expect(chats.awayUntilFor('chat-1')).toBe(1_700_000_000_000);
+    // The end time rides the state too (one write carries the whole state).
+    expect(chats.getState('chat-1').awayUntil).toBe(1_700_000_000_000);
+    // Clearing it (undefined) is the honest "no expiry", never a guessed instant.
+    expect(chats.setAwayUntil('chat-1', undefined)).toBe(true);
+    expect(chats.awayUntilFor('chat-1')).toBeUndefined();
+    db.close();
+  });
+
+  it('stage 3e fix pass item 3: setAwayUntil on a chat with NO row creates one', () => {
+    const { db, chats } = store();
+    expect(chats.setAwayUntil('chat-lazy', 42)).toBe(true);
+    expect(chats.awayUntilFor('chat-lazy')).toBe(42);
+    expect(chats.getState('chat-lazy').awayUntil).toBe(42);
+    db.close();
+  });
+
+  it('stage 3e fix pass item 3: a chat with no row has no end time', () => {
+    const { db, chats } = store();
+    expect(chats.awayUntilFor('chat-never')).toBeUndefined();
     db.close();
   });
 });

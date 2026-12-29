@@ -54,7 +54,12 @@ import {
   type AttachmentRef,
 } from '@kleio/protocol';
 
-import { createApprovals, type Approvals, type PendingApproval } from '../approvals/approvals.js';
+import {
+  createApprovals,
+  type Approvals,
+  type PendingApproval,
+  type TimerHandle,
+} from '../approvals/approvals.js';
 import { createRuleStore, type Rule, type RuleStore } from '../approvals/rules.js';
 import { createDbRuleStore } from '../store/db-rules.js';
 import {
@@ -453,6 +458,19 @@ export interface AgentServiceOptions {
    */
   now?: () => number;
   /**
+   * Stage 3e fix pass (item 3, TEST SEAM): the timer that ends an `/away
+   * [duration]` on its own. Production never sets these: the desktop host
+   * supplies real Node timers, exactly as it supplies the approvals registry's
+   * `scheduleTimer`/`cancelTimer`. A test injects its own fake clock and fake
+   * timers, so the expiry is proven without waiting real minutes. Absent means
+   * no timers: an away WITH a duration still stores its end time and the
+   * startup sweep still clears one that passed while the app was closed — only
+   * the live timer is missing.
+   */
+  scheduleAwayTimer?: (delayMs: number, callback: () => void) => TimerHandle;
+  /** Cancel an armed away-expiry timer (item 3). */
+  cancelAwayTimer?: (handle: TimerHandle) => void;
+  /**
    * Stage 3e fix pass item 1 (TEST SEAM): called right before a tool call runs,
    * with the chat id and the tool name. Production never sets this. A test uses
    * it to toggle the chat state at the exact moment the tool phase is about to
@@ -566,6 +584,21 @@ function chatStateNotesFor(state: { attendance: string; readOnly: boolean }): st
     notes.push('This chat is read-only. Tools that change anything will not run.');
   }
   return notes;
+}
+
+/**
+ * Stage 3e fix pass (item 3): the reply text for a `/away` toggle. With a
+ * duration the reply says WHEN away ends ("Away mode on for 30m."), because
+ * the state expires on its own and the user must be able to see that; without
+ * one it is the plain on/off line, exactly as before.
+ */
+function awayText(attendance: 'present' | 'away', awayUntil: number | undefined): string {
+  if (attendance === 'away') {
+    return awayUntil === undefined
+      ? 'Away mode on.'
+      : `Away mode on until ${new Date(awayUntil).toISOString().slice(11, 16)} UTC.`;
+  }
+  return 'Away mode off.';
 }
 
 function globalSystemPromptFor(config: ConnectionConfig): string | undefined {
@@ -737,6 +770,13 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
    */
   const temporaryStates = new Map<string, DbChatState>();
   /**
+   * Stage 3e fix pass (item 3): the in-memory away end time of a TEMPORARY
+   * chat's `/away [duration]`. A temporary chat has no row, so the end time
+   * lives here (and dies with the service, which is the honest behaviour for a
+   * chat that leaves no trace). Undefined means no expiry.
+   */
+  const tempAwayUntil = new Map<string, number>();
+  /**
    * Stage 3e item 7: the in-memory state for a temporary chat. Defaults are
    * the same as the stored defaults, with memoryOff forced on (the state
    * only tightens; a temporary chat is already memory-off by construction).
@@ -749,6 +789,7 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       readOnly: false,
       careful: false,
       memoryOff: true,
+      awayUntil: undefined,
     };
     temporaryStates.set(chatId, fresh);
     return fresh;
@@ -811,6 +852,138 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     };
   };
   const temporaryApprovalQueue = createTemporaryApprovalQueue();
+  /**
+   * Stage 3e fix pass (item 3): the clock. Injected so a test can drive the
+   * `/away` expiry with a fake clock (the same shape as `AgentServiceOptions.now`
+   * and every other injected clock here); `Date.now` in production.
+   */
+  const now = options.now ?? Date.now;
+  /**
+   * Stage 3e fix pass (item 3): the armed away-expiry timers, keyed by chat.
+   * One timer per chat at a time; re-arming cancels the previous one. The
+   * scheduler is INJECTED (decision 008's rule: the core never names
+   * `setTimeout` in its type environment) — the same shape as the approvals
+   * registry's `scheduleTimer`/`cancelTimer` and the terminal manager's.
+   */
+  const awayTimers = new Map<string, TimerHandle>();
+  const scheduleAwayTimer =
+    options.scheduleAwayTimer ?? ((delayMs, callback) => setTimeout(callback, delayMs));
+  const cancelAwayTimer =
+    options.cancelAwayTimer ??
+    ((handle) => {
+      clearTimeout(handle as ReturnType<typeof setTimeout>);
+    });
+
+  /**
+   * Stage 3e fix pass (item 3): the away end time of a chat, read the same way
+   * the state itself is read — a temporary chat from the in-memory map, every
+   * other chat from the stored column. Undefined means no expiry (a plain
+   * `/away`, or nothing on), so nothing is armed.
+   */
+  const awayUntilFor = (chatId: string): number | undefined =>
+    temporaryChats.has(chatId) ? tempAwayUntil.get(chatId) : chatStore?.awayUntilFor(chatId);
+
+  /**
+   * Stage 3e fix pass (item 3): drop the chat's stored expiry and its armed
+   * timer. Used whenever away ends by some other route (a user message, a plain
+   * `/away`, or a toggle), so a stale end time never expires an away that is
+   * already over.
+   */
+  const clearAwayExpiry = (chatId: string): void => {
+    cancelAwayTimer(awayTimers.get(chatId) as TimerHandle);
+    awayTimers.delete(chatId);
+    if (temporaryChats.has(chatId)) tempAwayUntil.delete(chatId);
+    else chatStore?.setAwayUntil(chatId, undefined);
+  };
+
+  /**
+   * Stage 3e fix pass (item 3): the away state ends on its own once its stored
+   * duration has passed. The end time is cleared first, then attendance flips
+   * back to present, then the chat list is re-emitted (`reason: 'state'`, so
+   * the header chip updates) and a local note says so — the SAME kind of note
+   * "Away mode ended: you sent a message." uses, so the user sees why away
+   * stopped. Nothing here ends a running turn: the expiry is not a reply.
+   */
+  const expireAway = (chatId: string): void => {
+    const isTemp = temporaryChats.has(chatId);
+    if (!isTemp && chatStore === undefined) return;
+    const current = isTemp
+      ? tempState(chatId)
+      : (chatStore?.getState(chatId) ?? DEFAULT_CHAT_STATE);
+    if (current.attendance !== 'away') return;
+    const text = 'Away mode ended: its duration passed.';
+    // The note is a stored local_note row on the chat's history, exactly like
+    // every other slash reply note (decision 043: it carries its row id when a
+    // database is present, so the user can delete or edit it immediately).
+    chatState(chatId).history.append({ role: 'local_note', content: text });
+    clearAwayExpiry(chatId);
+    const next: DbChatState = { ...current, attendance: 'present', awayUntil: undefined };
+    if (isTemp) setTempState(chatId, next);
+    else chatStore?.setState(chatId, next);
+    emitChatsChanged(chatId, 'state');
+    const noteRowId =
+      options.database !== undefined
+        ? latestRowIdFor(options.database, chatId, 'local_note')
+        : undefined;
+    emitFor(chatId, {
+      type: 'message-completed',
+      message: {
+        id: `away-expired-${chatId}-${Date.now()}`,
+        role: 'local_note',
+        content: text,
+        ...(noteRowId !== undefined ? { rowId: noteRowId } : {}),
+      },
+    });
+  };
+
+  /**
+   * Stage 3e fix pass (item 3): arm (or re-arm, or disarm) the chat's away
+   * expiry. One timer per chat: an earlier one is always cancelled first, so a
+   * second `/away 30m` replaces the first rather than stacking. An end time in
+   * the past (or no end time) leaves no timer — the startup sweep handles a
+   * time that passed while the app was closed.
+   */
+  const armAwayExpiry = (chatId: string): void => {
+    const previous = awayTimers.get(chatId);
+    if (previous !== undefined) cancelAwayTimer(previous);
+    awayTimers.delete(chatId);
+    const awayUntil = awayUntilFor(chatId);
+    if (awayUntil === undefined) return;
+    const delayMs = Math.max(0, awayUntil - now());
+    awayTimers.set(
+      chatId,
+      scheduleAwayTimer(delayMs, () => {
+        awayTimers.delete(chatId);
+        expireAway(chatId);
+      }),
+    );
+  };
+
+  /**
+   * Stage 3e fix pass (item 3): the startup sweep. An `/away 30m` whose end
+   * time passed while the app was closed must open PRESENT, not stay away for
+   * ever (the spec: the away state "expires on its own"). Runs once at service
+   * creation over the stored rows; a future end time keeps its state and gets
+   * a live timer armed here, so the expiry also survives a restart. No note is
+   * stored and nothing is emitted — a chat nobody has opened yet has no UI to
+   * notify, and the note belongs to the chat's first view, not to the process.
+   */
+  const sweepExpiredAway = (): void => {
+    if (chatStore === undefined) return;
+    for (const chat of chatStore.list()) {
+      const awayUntil = chatStore.awayUntilFor(chat.id);
+      if (awayUntil === undefined) continue;
+      if (awayUntil <= now()) {
+        const current = chatStore.getState(chat.id);
+        chatStore.setAwayUntil(chat.id, undefined);
+        if (current.attendance === 'away') {
+          chatStore.setState(chat.id, { ...current, attendance: 'present', awayUntil: undefined });
+        }
+        continue;
+      }
+      armAwayExpiry(chat.id);
+    }
+  };
   /**
    * Stage 3e item 7: resolve the queue for a chat. A temporary chat uses the
    * in-memory queue; every other chat uses the DB queue when a database is
@@ -959,8 +1132,11 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     // the FTS5 index rows cascade). The clock is injected so the boundary is
     // proven with a fake clock in tests; restored chats (trashed_at null) are
     // never touched.
-    const now = options.now ?? Date.now;
     chatStore?.purgeTrashed(now() - TRASH_RETENTION_MS);
+    // Stage 3e fix pass (item 3): an `/away [duration]` that passed while the
+    // app was closed opens PRESENT. Runs after the purge so a purged chat is
+    // never swept.
+    sweepExpiredAway();
   }
   /**
    * The terminal manager (stage 2c item 1). Built only when the host supplied
@@ -2494,21 +2670,35 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         const current = isTemp
           ? tempState(chatId)
           : (chatStore?.getState(chatId) ?? DEFAULT_CHAT_STATE);
+        // Stage 3e fix pass (item 3): `/away [duration]` records WHEN the away
+        // state ends, stored with the chat so it survives a restart. Turning
+        // away OFF (or a plain `/away`, or any other toggle) clears it.
+        const durationMs = result.kind === 'toggle-away' ? result.durationMs : undefined;
+        const turningAwayOn = result.kind === 'toggle-away' && current.attendance !== 'away';
         const next: DbChatState =
           result.kind === 'toggle-away'
             ? { ...current, attendance: current.attendance === 'away' ? 'present' : 'away' }
             : result.kind === 'toggle-read-only'
               ? { ...current, readOnly: !current.readOnly }
               : { ...current, careful: !current.careful };
+        const awayUntil =
+          turningAwayOn && durationMs !== undefined ? now() + durationMs : undefined;
         if (isTemp) {
-          setTempState(chatId, next);
+          setTempState(chatId, { ...next, awayUntil });
+          if (awayUntil === undefined) tempAwayUntil.delete(chatId);
+          else tempAwayUntil.set(chatId, awayUntil);
         } else {
-          chatStore?.setState(chatId, next);
+          chatStore?.setState(chatId, { ...next, awayUntil });
           emitChatsChanged(chatId, 'state');
         }
+        // Stage 3e fix pass (item 3): arm the expiry for an away WITH a
+        // duration, disarm it for everything else (a plain `/away`, turning
+        // away off, or another toggle). Re-arming cancels the previous timer,
+        // so two `/away 30m` in a row do not stack.
+        armAwayExpiry(chatId);
         const text =
           result.kind === 'toggle-away'
-            ? `Away mode ${next.attendance === 'away' ? 'on' : 'off'}.`
+            ? awayText(next.attendance, awayUntil)
             : result.kind === 'toggle-read-only'
               ? `Read-only mode ${next.readOnly ? 'on' : 'off'}.`
               : `Careful mode ${next.careful ? 'on' : 'off'}.`;
@@ -3089,16 +3279,22 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
    * user-visible state, not message content).
    */
   const handleSetChatState = (command: SetChatStateCommand): CommandResult => {
+    // Stage 3e fix pass (item 3): the wire state carries the four user-facing
+    // fields only; the away end time is the core's own (set by `/away [duration]`
+    // and cleared by the expiry), so a `set-chat-state` write keeps whatever
+    // end time the chat already had instead of silently dropping it.
+    const awayUntil = awayUntilFor(command.chatId);
+    const state: DbChatState = { ...command.state, awayUntil };
     // Stage 3e item 7: a temporary chat's state lives in the in-memory map —
     // no row is created (the row would be a durable trace the chat promised
     // not to leave). The result reports the state AS SET, with memoryOff
     // forced on so the UI shows the honest picture.
     if (temporaryChats.has(command.chatId)) {
-      setTempState(command.chatId, command.state);
+      setTempState(command.chatId, state);
       return { ok: true, chatState: tempState(command.chatId) };
     }
     if (chatStore === undefined) return noDatabaseResult();
-    chatStore.setState(command.chatId, command.state);
+    chatStore.setState(command.chatId, state);
     emitChatsChanged(command.chatId, 'state');
     return { ok: true, chatState: chatStore.getState(command.chatId) };
   };
@@ -3545,7 +3741,12 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
           careful: currentState?.careful === true,
         };
         if (wasAway) {
-          const next = { ...currentState, attendance: 'present' as const };
+          // Stage 3e fix pass (item 3): a message ends away, so any stored
+          // `/away [duration]` end time goes with it — the timer is disarmed
+          // and the column cleared, otherwise the expiry would fire later and
+          // emit a second "away ended" note for an away that is already over.
+          clearAwayExpiry(chatId);
+          const next = { ...currentState, attendance: 'present' as const, awayUntil: undefined };
           if (isTemp) {
             setTempState(chatId, next);
           } else {
