@@ -663,15 +663,57 @@ button.chat-menu-button:hover {
   background: var(--panel);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+  /* Fix B: the text INSIDE a user bubble stays left-aligned even though the
+     bubble itself sits on the right. */
+  text-align: left;
 }
 
-.message-user {
+/*
+ * Fix B: the message ROW carries the alignment, not the bubble. The wrapper
+ * (`.message-row`) is a flex column that sizes to its content and pins itself
+ * to one side of the pane: user messages on the right, everything else on the
+ * left. The bubble inside keeps `max-width: 80%` so it sizes to content up to
+ * 80% of the pane and the text stays left-aligned inside it. The action bar
+ * (`.message-actions`) is right-aligned under a user bubble by the row's own
+ * `align-items: flex-end`, so the buttons sit under the bubble's right edge.
+ *
+ * `min-width: 0` on the row is the same guard as on `.message`: a flex item
+ * refuses to shrink below min-content, and an unbroken token run has a very
+ * large min-content width — without this the row would push the pane sideways
+ * instead of wrapping.
+ */
+.message-row {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  max-width: 100%;
+  /* The row sizes to its content, NOT to the pane: a row that filled the pane
+     would put the bubble on the left edge no matter which way `align-items`
+     pointed. `align-self` pins the row itself; `align-items` then aligns the
+     bubble and the action bar INSIDE it. */
+  align-self: flex-start;
+}
+
+.message-row-user {
   align-self: flex-end;
+  align-items: flex-end;
+}
+
+.message-row-assistant,
+.message-row-local_note,
+.message-row-system-note {
+  align-self: flex-start;
+  align-items: flex-start;
+}
+
+/* The role class on the bubble itself: the user palette stays "this is you";
+   the assistant keeps the default panel. */
+.message-user {
   background: var(--panel-2);
 }
 
 .message-assistant {
-  align-self: flex-start;
+  background: var(--panel);
 }
 
 .message-role {
@@ -753,6 +795,25 @@ button.chat-menu-button:hover {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   min-width: 0;
+}
+
+/*
+ * Fix B: the rendered-markdown box and its code blocks. The renderer emits
+ * `pre.code-block` inside `.message-content-markdown`; a `<pre>` keeps line
+ * breaks and its UA stylesheet gives it `white-space: pre`, so a long unbroken
+ * code line would widen the pane. Restating the wrapping declarations here —
+ * the same pattern `.reasoning-text` uses — makes the code line wrap inside
+ * the bubble instead of scrolling the messages area sideways. The wrapper and
+ * toolbar inherit the guard from `.message`.
+ */
+.message-content-markdown,
+.message-content-markdown pre,
+.message-content-markdown pre code,
+.message-content-markdown .code-block-wrapper {
+  min-width: 0;
+  max-width: 100%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 /*

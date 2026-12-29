@@ -118,6 +118,10 @@ const CHAT_SELECTORS = [
   '.message',
   '.message-user',
   '.message-assistant',
+  // Fix B: the message ROW carries the alignment (user right, rest left).
+  '.message-row',
+  '.message-row-user',
+  '.message-row-assistant',
   '.message-role',
   '.reasoning',
   '.reasoning-toggle',
@@ -217,6 +221,50 @@ describe('chat wrapping and scrolling (item 5)', () => {
     expect(has('.message-content', 'white-space: pre-wrap')).toBe(true);
     expect(has('.message-content', 'overflow-wrap: anywhere')).toBe(true);
     expect(has('.message-content', 'min-width: 0')).toBe(true);
+  });
+
+  /**
+   * Fix B: the alignment contract. The ROW (`.message-row`) carries the
+   * alignment, not the bubble: user messages sit on the right, assistant and
+   * notes on the left, and the action bar under a user bubble is right-aligned
+   * with it. The bubble keeps `max-width: 80%` (sizes to content up to 80% of
+   * the pane) and its text stays left-aligned inside the bubble. The row can
+   * shrink (`min-width: 0`) so an unbroken run wraps instead of widening the
+   * pane — the same guard the bubble itself carries.
+   */
+  it('aligns user messages right and everything else left, without overflow', () => {
+    // The row is a shrinkable flex column.
+    expect(has('.message-row', 'display: flex')).toBe(true);
+    expect(has('.message-row', 'flex-direction: column')).toBe(true);
+    expect(has('.message-row', 'min-width: 0')).toBe(true);
+    expect(has('.message-row', 'max-width: 100%')).toBe(true);
+    // The row pins ITSELF to one side of the pane (align-self); align-items
+    // alone would only align the bubble inside a full-width row.
+    expect(has('.message-row', 'align-self: flex-start')).toBe(true);
+    // User: right. The action bar rides the same alignment (align-items).
+    expect(has('.message-row-user', 'align-self: flex-end')).toBe(true);
+    expect(has('.message-row-user', 'align-items: flex-end')).toBe(true);
+    // Assistant, local note and system note: left.
+    expect(has('.message-row-assistant', 'align-self: flex-start')).toBe(true);
+    expect(has('.message-row-assistant', 'align-items: flex-start')).toBe(true);
+    // The bubble's text stays left-aligned even when the bubble sits right.
+    expect(has('.message', 'text-align: left')).toBe(true);
+    // The bubble still sizes to content up to 80% of the pane.
+    expect(has('.message', 'max-width: 80%')).toBe(true);
+  });
+
+  it('wraps the rendered-markdown box and its code blocks, so a long line cannot widen the pane', () => {
+    // Fix B: the renderer's `pre.code-block` keeps line breaks and the UA
+    // stylesheet gives `<pre>` white-space: pre — a long unbroken code line
+    // would widen the pane. The wrapping declarations are restated on the
+    // markdown box and the pre/code/wrapper selectors (the `.reasoning-text`
+    // pattern), not inherited.
+    expect(has('.message-content-markdown', 'white-space: pre-wrap')).toBe(true);
+    expect(has('.message-content-markdown', 'overflow-wrap: anywhere')).toBe(true);
+    expect(has('.message-content-markdown pre', 'white-space: pre-wrap')).toBe(true);
+    expect(has('.message-content-markdown pre', 'overflow-wrap: anywhere')).toBe(true);
+    expect(has('.message-content-markdown pre code', 'white-space: pre-wrap')).toBe(true);
+    expect(has('.message-content-markdown .code-block-wrapper', 'max-width: 100%')).toBe(true);
   });
 
   it('keeps the conversation a flex child that can give up space', () => {

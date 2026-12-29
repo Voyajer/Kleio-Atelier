@@ -1832,7 +1832,10 @@ export function ChatView({
         )}
         {state.transcript.map((entry, index) =>
           entry.kind === 'message' ? (
-            <div key={entry.message.id}>
+            // Fix B: the wrapper carries the ROLE class so the bubble and its
+            // action bar align together — user messages sit on the right,
+            // assistant/notes on the left (styles.css `.message-row-user`).
+            <div key={entry.message.id} className={`message-row message-row-${entry.message.role}`}>
               {/* Decision 043: the toggle is read by the message's STORED row
                   id; a message with no row id reads as "not set" (rendered),
                   which is the honest default. */}

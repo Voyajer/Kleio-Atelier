@@ -220,6 +220,11 @@ export type Scenario =
   // table, math, link) so the real-window driver can assert the renderer
   // renders every markdown feature in a real window.
   | 'markdown'
+  // Fix B (stage 3e prep): a reply carrying the WORST-CASE content for
+  // the chat wrapping — one long unbroken token run (no spaces), a long
+  // unbroken code line, and an inline image — so a real-window check can
+  // assert the bubbles wrap and the messages area never scrolls sideways.
+  | 'overflow'
   // Stage 3d item 7: a TEXT loop — a short unit repeated back to back,
   // streamed in small fragments, so the core's short-repeat detector aborts
   // the stream mid-reply.
@@ -412,6 +417,8 @@ const SCENARIOS: Scenario[] = [
   'title',
   'plain',
   'markdown',
+  // Fix B (stage 3e prep): the worst-case wrapping content scenario.
+  'overflow',
   // Stage 3d item 7: the loop-detection real-window scenarios.
   'loop-text',
   'loop-tool',
@@ -742,6 +749,49 @@ function buildMarkdownReplyFrames(): string[] {
   ].join('\n');
   const frames: string[] = [frame({ role: 'assistant', content: null })];
   // Stream in fragments so the streaming path is exercised.
+  for (let index = 0; index < markdown.length; index += 24) {
+    frames.push(frame({ content: markdown.slice(index, index + 24) }));
+  }
+  frames.push(frame({}, 'stop'));
+  frames.push(
+    `data: ${JSON.stringify({
+      id: 'chatcmpl-e2e-tools',
+      object: 'chat.completion.chunk',
+      model: MODELS[0],
+      choices: [],
+      usage: { prompt_tokens: 30, completion_tokens: 12 },
+    })}`,
+  );
+  frames.push('data: [DONE]');
+  return frames;
+}
+
+/**
+ * The frames of the WORST-CASE wrapping reply (Fix B): one long unbroken
+ * token run with no spaces, a long unbroken code line, and a wide image,
+ * so a real-window check can assert the bubbles wrap (word-break /
+ * overflow-wrap) and the messages area never scrolls sideways. Streamed in
+ * fragments like the markdown reply.
+ */
+function buildOverflowReplyFrames(): string[] {
+  const markdown = [
+    'A long unbroken token with no spaces at all so the bubble must wrap it:',
+    '',
+    'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    '',
+    'A long unbroken code line that must not widen the transcript:',
+    '',
+    '```ts',
+    'const unbrokenIdentifierName = "thisIsAnVeryLongUnbrokenStringWithNoSpacesThatCouldWidenTheTranscriptIfTheBubbleDidNotWrap";',
+    '```',
+    '',
+    'An image far wider than the pane:',
+    '',
+    '![wide](https://example.com/very-wide-image.png)',
+    '',
+    'Normal words again after the wide content.',
+  ].join('\n');
+  const frames: string[] = [frame({ role: 'assistant', content: null })];
   for (let index = 0; index < markdown.length; index += 24) {
     frames.push(frame({ content: markdown.slice(index, index + 24) }));
   }
@@ -2050,6 +2100,17 @@ export function createFakeToolsServer(options: Options) {
       const outcome = await streamFrames(response, buildMarkdownReplyFrames(), options.delayMs);
       log(
         `markdown stream finished: sent=${outcome.sent} disconnected=${String(outcome.disconnected)}`,
+      );
+      return;
+    }
+
+    // Fix B (stage 3e prep): the `overflow` scenario answers EVERY request
+    // with the worst-case wrapping content — no tool call, so the check
+    // runs with the dev gate closed.
+    if (options.scenario === 'overflow') {
+      const outcome = await streamFrames(response, buildOverflowReplyFrames(), options.delayMs);
+      log(
+        `overflow stream finished: sent=${outcome.sent} disconnected=${String(outcome.disconnected)}`,
       );
       return;
     }
