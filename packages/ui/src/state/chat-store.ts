@@ -1,6 +1,7 @@
 import type {
   ChatInfo,
   ChatMessage,
+  ChatStateWire,
   CommandResult,
   QueuedApproval,
   ConnectionConfig,
@@ -665,6 +666,14 @@ export interface ChatStoreState {
         unknown: boolean;
       }
     | undefined;
+  /**
+   * Stage 3e fix pass (item 2): the chat's state (attendance, read-only,
+   * careful, memory-off) as the core stores it. The header chip reads this to
+   * show "Normal" or the active states joined, coloured when any is on.
+   * Undefined until the first `get-state` or `chats-changed` event arrives —
+   * the honest "not loaded yet" state, never a guessed default.
+   */
+  chatState: ChatStateWire | undefined;
 }
 
 /**
@@ -773,6 +782,10 @@ export class ChatStore {
     commandChatId: '',
     // Stage 3c item 6: no no-vision prompt until the core refuses a send.
     noVisionPrompt: undefined,
+    // Stage 3e fix pass (item 2): the chat's state is not loaded yet — the
+    // honest "unknown" state, never a guessed default. The first `get-state`
+    // or `chats-changed` event fills it.
+    chatState: undefined,
   };
 
   private readonly listeners = new Set<(state: ChatStoreState) => void>();
@@ -1142,7 +1155,17 @@ export class ChatStore {
         // without re-reading (the core is the single holder). The last-open
         // record is NOT carried by the event (it rides `list-chats`), so it
         // is left alone here.
-        this.set({ chats: event.chats });
+        //
+        // Stage 3e fix pass (item 2): when the change is about THIS chat's
+        // state (`reason: 'state'`), the chat's state rides the event's chat
+        // entry — the store keeps `chatState` in step without a second read.
+        // The header chip reads `chatState` and updates live.
+        const patch: Partial<ChatStoreState> = { chats: event.chats };
+        if (event.reason === 'state' && event.changedChatId === this.chatId) {
+          const entry = event.chats.find((chat) => chat.id === this.chatId);
+          if (entry !== undefined) patch.chatState = entry.state;
+        }
+        this.set(patch);
         break;
       }
 
@@ -2323,6 +2346,11 @@ export class ChatStore {
         swipeGroups: 'swipeGroups' in result ? result.swipeGroups : [],
         markdownToggles: normalizeMarkdownToggles(result),
       });
+      // Stage 3e fix pass (item 2): the chat's state rides its own command —
+      // `get-chat-state` is the single holder, so the state is read on load.
+      // The header chip reads `chatState` and renders "Normal" or the active
+      // states joined.
+      void this.loadChatState();
       // Stage 3e item 5: the away queue rides its own command — the chat's
       // stored rows ARE the source, so the list is re-read on load.
       void this.loadQueuedApprovals();
@@ -2943,6 +2971,9 @@ export class ChatStore {
         swipeGroups: 'swipeGroups' in result ? result.swipeGroups : [],
         markdownToggles: normalizeMarkdownToggles(result),
       });
+      // Stage 3e fix pass (item 2): the opened chat's state replaces the
+      // visible one — the chip must show the NEW chat's state, not the old one.
+      void this.loadChatState();
       // Stage 3e item 5: the opened chat's queue replaces the visible one.
       void this.loadQueuedApprovals();
     }
@@ -3169,6 +3200,55 @@ export class ChatStore {
       return result;
     }
     this.recordFailure(result);
+    return result;
+  }
+
+  /**
+   * Stage 3e fix pass (item 2): the chat's state. The core is the single
+   * holder (the stored `chats` row columns), so the state is a command —
+   * never a local cache. Called on load and on chat open; the `chats-changed`
+   * event with `reason: 'state'` keeps the live state in step meanwhile.
+   *
+   * The header chip reads `chatState` and renders "Normal" or the active
+   * states joined, coloured when any is on. Clicking the chip toggles through
+   * `setChatState` (the same command the slash commands use).
+   */
+  async loadChatState(): Promise<CommandResult> {
+    const result = await this.connection.send({
+      type: 'get-chat-state',
+      agentId: this.agentId,
+      chatId: this.chatId,
+    });
+    if (result.ok && 'chatState' in result) {
+      this.set({ chatState: result.chatState });
+      return result;
+    }
+    if (!result.ok) {
+      this.recordFailure(result);
+    }
+    return result;
+  }
+
+  /**
+   * Stage 3e fix pass (item 2): set the chat's state (the header chip's
+   * toggles). The core is the single holder; the result carries the state AS
+   * STORED, so the chip shows it without a second read. A temporary chat
+   * toggles its in-memory state — no row is created.
+   */
+  async setChatState(state: ChatStateWire): Promise<CommandResult> {
+    const result = await this.connection.send({
+      type: 'set-chat-state',
+      agentId: this.agentId,
+      chatId: this.chatId,
+      state,
+    });
+    if (!result.ok) {
+      this.recordFailure(result);
+      return result;
+    }
+    if ('chatState' in result) {
+      this.set({ chatState: result.chatState });
+    }
     return result;
   }
 }
