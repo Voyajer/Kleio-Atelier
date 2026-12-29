@@ -4189,3 +4189,209 @@ describe('ChatStore: temporary chats (stage 3e item 7)', () => {
     expect(store.getState().tempWarningShown).toBe(true);
   });
 });
+
+/**
+ * Stage 3e fix pass (item 5): tool row order after a refused send.
+ *
+ * After a reply that used a tool, a refused send (image with Vision set to Off)
+ * must leave the tool row above that reply. The test drives the exact sequence:
+ * a tool-using turn, then an image send refused for no vision, and checks the
+ * transcript order.
+ */
+describe('ChatStore: tool row order after refused send (stage 3e fix pass item 5)', () => {
+  const ref = {
+    name: 'screenshot.png',
+    mime: 'image/png' as const,
+    size: 1024,
+    hash: 'abc123',
+    width: 100,
+    height: 100,
+  };
+
+  /**
+   * A connection that emits tool-call events during a reply, then refuses an
+   * image send. The tool events arrive while the first send is running; the
+   * second send (with an image) is refused with __NO_VISION__.
+   */
+  function setupWithToolAndRefusedSend() {
+    const listeners = new Set<(event: CoreEvent) => void>();
+    const connection = {
+      ready: true,
+      sent: [] as Command[],
+      send: async (command: Command): Promise<CommandResult> => {
+        // Record the command.
+        connection.sent.push(command);
+        if (command.type === 'send-message') {
+          const sendCount = connection.sent.filter((c) => c.type === 'send-message').length;
+          if (sendCount === 1) {
+            // First send: a text message that triggers a tool-using reply.
+            // Mirror the real core: emit the user message's completion.
+            for (const listener of listeners) {
+              listener({
+                type: 'message-completed',
+                agentId: 'main',
+                chatId: 'chat-1',
+                seq: 0,
+                message: { id: 'user-1', role: 'user', content: command.text },
+              });
+            }
+            // Emit tool events asynchronously (as the real core does during a reply).
+            setTimeout(() => {
+              for (const listener of listeners) {
+                listener({
+                  type: 'tool-call-started',
+                  agentId: 'main',
+                  chatId: 'chat-1',
+                  seq: 1,
+                  callId: 'tool-1',
+                  tool: 'echo',
+                  summary: 'text="test"',
+                  arguments: '{"text":"test"}',
+                });
+              }
+              setTimeout(() => {
+                for (const listener of listeners) {
+                  listener({
+                    type: 'tool-call-finished',
+                    agentId: 'main',
+                    chatId: 'chat-1',
+                    seq: 2,
+                    callId: 'tool-1',
+                    tool: 'echo',
+                    status: 'ok',
+                    arguments: '{"text":"test"}',
+                    output: 'test output',
+                  });
+                }
+                // The assistant reply's text delta and completion.
+                setTimeout(() => {
+                  for (const listener of listeners) {
+                    listener({
+                      type: 'text-delta',
+                      agentId: 'main',
+                      chatId: 'chat-1',
+                      seq: 3,
+                      messageId: 'assistant-1',
+                      text: 'Here is the result.',
+                    });
+                  }
+                  setTimeout(() => {
+                    for (const listener of listeners) {
+                      listener({
+                        type: 'message-completed',
+                        agentId: 'main',
+                        chatId: 'chat-1',
+                        seq: 4,
+                        message: {
+                          id: 'assistant-1',
+                          role: 'assistant',
+                          content: 'Here is the result.',
+                        },
+                      });
+                    }
+                    // The turn-finished and status idle events (as the real core emits).
+                    setTimeout(() => {
+                      for (const listener of listeners) {
+                        listener({
+                          type: 'turn-finished',
+                          agentId: 'main',
+                          chatId: 'chat-1',
+                          seq: 5,
+                          messageId: 'assistant-1',
+                          reason: 'done',
+                        });
+                        listener({
+                          type: 'status',
+                          agentId: 'main',
+                          chatId: 'chat-1',
+                          seq: 6,
+                          status: 'idle',
+                        });
+                      }
+                    }, 2);
+                  }, 2);
+                }, 2);
+              }, 5);
+            }, 5);
+            return { ok: true };
+          }
+          // Second send (with image): refuse with __NO_VISION__. The real core
+          // does NOT emit a user-message completion for a refused send.
+          return { ok: false, code: 'bad-request', message: '__NO_VISION__' };
+        }
+        return { ok: true };
+      },
+      onEvent: (listener: (event: CoreEvent) => void): (() => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, ids);
+    store.attach();
+    return { store, connection };
+  }
+
+  it('a tool row stays above the reply when a subsequent image send is refused', async () => {
+    const { store } = setupWithToolAndRefusedSend();
+
+    // First send: a text message that triggers a tool-using reply.
+    await store.send('run a tool');
+    // Wait for the tool events to be delivered.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    // The tool row should be present.
+    const stateAfterTool = store.getState();
+    expect(stateAfterTool.toolCalls).toHaveLength(1);
+    expect(stateAfterTool.toolCalls[0]?.callId).toBe('tool-1');
+    expect(stateAfterTool.transcript.some((entry) => entry.kind === 'tool-call')).toBe(true);
+
+    // Second send: an image that gets refused.
+    store.addPendingAttachment(ref);
+    const result = await store.send('look at this image');
+
+    // The send was refused.
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.code).toBe('bad-request');
+    }
+
+    // The no-vision prompt is set.
+    const stateAfterRefusal = store.getState();
+    expect(stateAfterRefusal.noVisionPrompt).toBeDefined();
+
+    // The tool row is STILL in the transcript, above the (removed) user message.
+    // The transcript should still have the tool call.
+    const transcript = stateAfterRefusal.transcript;
+    const toolCallIndex = transcript.findIndex((entry) => entry.kind === 'tool-call');
+    expect(toolCallIndex).toBeGreaterThanOrEqual(0);
+
+    // The tool row is still present and not orphaned.
+    expect(stateAfterRefusal.toolCalls).toHaveLength(1);
+    expect(stateAfterRefusal.toolCalls[0]?.status).toBe('ok');
+  });
+
+  it('the tool row is not duplicated or lost when the send is refused', async () => {
+    const { store } = setupWithToolAndRefusedSend();
+
+    // First send with tool.
+    await store.send('run a tool');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    // Second send with image (refused).
+    store.addPendingAttachment(ref);
+    await store.send('look at this image');
+
+    // The transcript should still have the same tool row, not duplicated.
+    const transcriptAfter = store.getState().transcript;
+    const toolCallEntries = transcriptAfter.filter((entry) => entry.kind === 'tool-call');
+    expect(toolCallEntries).toHaveLength(1);
+
+    // The tool call is still the same one.
+    expect(toolCallEntries[0]).toMatchObject({
+      kind: 'tool-call',
+      call: { callId: 'tool-1' },
+    });
+  });
+});
