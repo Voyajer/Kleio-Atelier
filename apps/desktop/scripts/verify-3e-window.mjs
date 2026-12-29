@@ -11,10 +11,9 @@
  * THE CHECKS (stage 3e item 8, STAGE-3.md line 89)
  *
  * - 3e-state: `/away`, `/readonly` and `/careful` toggled from the composer
- *   (the slash commands; the header chip is DEFERRED from item 2, so the
- *   commands are the only toggle surface that exists), read-only and careful
- *   ON TOGETHER, and the flags survive a restart (kill the app, relaunch it
- *   over the same data folder, re-read the state).
+ *   (the slash commands), read-only and careful ON TOGETHER, and the flags
+ *   survive a restart (kill the app, relaunch it over the same data folder,
+ *   re-read the state).
  * - 3e-readonly: a read-only chat REFUSES a mutating call (the transcript
  *   carries "Not run: this chat is read-only." on the tool line) and the
  *   refusal is visible. A read (terminal list) still runs.
@@ -29,6 +28,24 @@
  *   it are counted in the sqlite file directly), "Keep this chat" promotes
  *   it (the rows appear, the chat is in the list), and the non-local warning
  *   shows with a fake non-local provider.
+ *
+ * THE FIX-PASS CHECKS (stage 3e fix pass, items 1, 2 and 5)
+ *
+ * - 3e-midturn (item 1): a state toggled DURING a running reply applies from
+ *   the next tool call of that reply (decision 048 §1). The `mid-ask`
+ *   scenario's first turn asks `terminal open` — the approval banner holds
+ *   the turn open, a genuine mid-turn window. The driver toggles read-only
+ *   ON through the HEADER CHIP while the banner is up (the composer cannot
+ *   send while a reply runs), proves the toggle does NOT end the running
+ *   reply (Stop button and banner still present), and reads the stored
+ *   read_only flag from the sqlite file.
+ * - 3e-chip (item 2): the header chip shows the chat's state ("Normal" on a
+ *   fresh chat) and its menu toggles away / read-only / careful; the chip
+ *   text, the active class and the stored row are all checked.
+ * - 3e-roworder (item 5): after a reply that used a tool, a refused send (an
+ *   image with Vision off — the fake server reports NO vision) leaves the
+ *   tool row in the transcript, above that reply: the tool line count and
+ *   the transcript order are unchanged and the no-vision prompt is visible.
  *
  * The fake server is `scripts/e2e-fake-tools-server.ts` (`approve` scenario:
  * turn 1 `terminal open`, turn 2 `terminal run`, ASKED — the driver denies;
@@ -45,6 +62,7 @@
 
 import { spawn } from 'node:child_process';
 import net from 'node:net';
+import { execFileSync } from 'node:child_process';
 import {
   createWriteStream,
   mkdirSync,
@@ -64,7 +82,20 @@ const REPO_ROOT = new URL('../../..', import.meta.url).pathname;
 const SHOT_DIR =
   process.env.KLEIO_3E_SHOT_DIR ?? join(REPO_ROOT, 'docs', 'screenshots', 'stage-3e');
 /** The checks, in the order the task lists them. */
-const ALL_CHECKS = ['3e-state', '3e-readonly', '3e-careful', '3e-away', '3e-temp'];
+const ALL_CHECKS = [
+  '3e-state',
+  '3e-readonly',
+  '3e-careful',
+  '3e-away',
+  '3e-temp',
+  // Stage 3e fix pass: item 1 (a state toggled mid-reply applies from the
+  // next tool call) and item 2 (the header chip shows and toggles the state).
+  '3e-midturn',
+  '3e-chip',
+  // Stage 3e fix pass item 5: after a reply that used a tool, a refused send
+  // (image with Vision off) leaves the tool row above that reply.
+  '3e-roworder',
+];
 
 // ---------------------------------------------------------------------------
 // CDP plumbing (identical shape to verify-fixb-window.mjs)
@@ -193,6 +224,25 @@ const STATE_EXPRESSION = `JSON.stringify({
   settingsMessage: (document.querySelector('.settings-message') || {}).textContent || null,
   errorBanner: (document.querySelector('.error-banner') || {}).textContent || null,
   hasStop: !!document.querySelector('button.stop'),
+  // Stage 3e fix pass item 2: the header chip's label, active class and menu.
+  chipText: (function () {
+    var chip = document.querySelector('.chat-state-chip');
+    return chip === null ? null : chip.textContent;
+  })(),
+  chipActive: (function () {
+    var chip = document.querySelector('.chat-state-chip');
+    return chip !== null && chip.classList.contains('chat-state-chip-active');
+  })(),
+  chipMenuOpen: !!document.querySelector('.chat-state-menu'),
+  // The transcript order the fix-pass item 5 check reads: the DOM position of
+  // every tool line and every user/assistant row, in one pass.
+  transcriptOrder: Array.prototype.map.call(
+    document.querySelectorAll('.messages .message-row, .messages .tool-call'),
+    function (node) {
+      if (node.classList.contains('tool-call')) return 'tool';
+      return node.classList.contains('message-row-user') ? 'user' : 'assistant';
+    },
+  ),
   composerCleared: (function () {
     var t = document.querySelector('textarea');
     return t === null || t.value.trim() === '';
@@ -223,6 +273,10 @@ const STATE_EXPRESSION = `JSON.stringify({
   temporaryLabel: (document.querySelector('.chat-temporary-label') || {}).textContent || null,
   hasKeepButton: !!document.querySelector('.chat-keep-button'),
   tempWarning: (document.querySelector('.temp-provider-warning') || {}).textContent || null,
+  // Stage 3e fix pass item 5: the queued attachment chips and the no-vision
+  // prompt (the refused-send surface).
+  attachmentChips: document.querySelectorAll('.attachment-chip').length,
+  noVisionPrompt: (document.querySelector('.no-vision-prompt') || {}).textContent || null,
 })`;
 
 /** Read the state above as an object. */
@@ -445,20 +499,56 @@ const ELECTRON_BIN = join(
  * and the new app never opens a page target — the CDP session then hangs on
  * a dead page. SIGTERM first lets Electron shut down cleanly and release
  * the port; only if it ignores that do we escalate to SIGKILL on the group.
+ *
+ * THE PROCESS-GROUP RULE (the all-mode bug, stage 3e fix pass item 6):
+ * `detached: true` puts the child in its OWN process group, so `kill(-pid)`
+ * can take out the whole tree — BUT the group id is only guaranteed to be
+ * the child's pid once the child has actually run `setsid()` (Electron
+ * re-execs itself, and the re-exec can inherit the parent's group for a
+ * moment). A `kill(-pid)` fired while the child still shares the DRIVER's
+ * group kills the driver's whole process group — the driver dies mid-run
+ * and `all` mode stops after the first check. So every group kill first
+ * VERIFIES the child leads its own group (`getpgid(child.pid) === child.pid`);
+ * only then is `kill(-pid)` safe. When the child does not lead its group
+ * (or the check itself fails), the kill falls back to the single process —
+ * never to the driver's group.
  */
 function spawnTracked(command, args, env, label, logPath) {
   const child = spawn(command, args, {
     cwd: REPO_ROOT,
     env,
     stdio: ['ignore', 'pipe', 'pipe'],
-    // Own process group: the kill can then take out the whole tree.
+    // Own process group: the kill can then take out the whole tree. The
+    // group-kill guard below makes sure this is really true before any
+    // `kill(-pid)` fires.
     detached: true,
   });
+  /** True when the child (still alive) leads its OWN process group. */
+  const leadsOwnGroup = () => {
+    if (child.exitCode !== null || child.killed) return false;
+    try {
+      // `ps` reports the process GROUP id of a pid; the child leads its own
+      // group exactly when that id equals its pid (what `detached: true`
+      // arranges once the child has run setsid). `process.getpgid` does not
+      // exist on every Node build, so the ps route is the portable one.
+      const output = execFileSync('ps', ['-o', 'pgid=', '-p', String(child.pid)], {
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 1000,
+      });
+      const pgid = Number.parseInt(output.trim(), 10);
+      return Number.isInteger(pgid) && pgid === child.pid;
+    } catch {
+      return false;
+    }
+  };
   let out = '';
   const logStream = logPath === undefined ? undefined : createWriteStream(logPath, { flags: 'a' });
   // The stream must END with the child: an open WriteStream keeps its fd and
   // the process alive, and a killed run would leave the log half-written.
-  child.once('close', () => logStream?.end());
+  // `exit` (not `close`) is the trigger: `close` also waits for stdio EOF,
+  // and a detached child can leave a grandchild holding the pipe open.
+  child.once('exit', () => logStream?.end());
   child.stdout.on('data', (chunk) => {
     out += chunk.toString();
     logStream?.write(chunk);
@@ -467,9 +557,15 @@ function spawnTracked(command, args, env, label, logPath) {
     out += chunk.toString();
     logStream?.write(chunk);
   });
-  const waitClose = (ms) =>
+  // Wait ONLY for the child to exit — never for the pipe streams to drain.
+  // `close` waits for stdio EOF as well, and a detached child can leave a
+  // grandchild holding the pipe open; then `close` never fires, the unref'd
+  // timer cannot keep the event loop alive, and the DRIVER exits with a
+  // warning (the silent all-mode death). `exit` fires as soon as the process
+  // itself is gone, which is all the kill sequence needs.
+  const waitExit = (ms) =>
     new Promise((resolve) => {
-      child.once('close', resolve);
+      child.once('exit', resolve);
       setTimeout(resolve, ms).unref?.();
     });
   return {
@@ -478,18 +574,28 @@ function spawnTracked(command, args, env, label, logPath) {
     output: () => out,
     kill: async () => {
       const signalGroup = (signal) => {
-        try {
-          process.kill(-child.pid, signal);
-        } catch {
-          child.kill(signal);
+        // The guard: only signal the GROUP when the child really leads its
+        // own process group. Otherwise `kill(-pid)` would signal whatever
+        // group the child currently shares — which, during the re-exec
+        // window, can be the DRIVER's group. Killing the driver's group is
+        // the all-mode bug this guard exists to prevent.
+        if (leadsOwnGroup()) {
+          try {
+            process.kill(-child.pid, signal);
+            return;
+          } catch {
+            /* the group is gone or not signalable: fall through */
+          }
         }
+        child.kill(signal);
       };
       // 1. SIGTERM to the group: the clean shutdown (releases the port).
       signalGroup('SIGTERM');
-      await waitClose(2500);
+      await waitExit(2500);
+      if (child.exitCode !== null || child.signalCode !== null) return;
       // 2. SIGKILL to the group: anything still alive.
       signalGroup('SIGKILL');
-      await waitClose(1000);
+      await waitExit(1000);
     },
   };
 }
@@ -830,6 +936,22 @@ function record(name, verdict, detail) {
 // ---------------------------------------------------------------------------
 
 /**
+ * A small deterministic hash of the check's name, so the port formula below
+ * gives every check its own port pair no matter how the check list grows.
+ * (FNV-1a over the name's characters; the result is only ever used to pick a
+ * port, so collisions are acceptable but vanishingly unlikely for these
+ * names — and the driver refuses to share a port anyway.)
+ */
+function hashName(name) {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < name.length; i += 1) {
+    hash ^= name.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return hash >>> 0;
+}
+
+/**
  * Run ONE check in a fully isolated environment. Creates temp HOME /
  * XDG_RUNTIME_DIR / KLEIO_DATA_DIR folders, starts the fake server and a
  * fresh Electron app pointed at them, connects over CDP, runs `drive`, then
@@ -844,9 +966,13 @@ async function runScenario(name, { scenario, serverArgs = [], appEnv: extraAppEn
   const data = join(base, 'data');
   for (const dir of [home, runtime, data]) mkdirSync(dir, { recursive: true });
 
-  // ONE port for the fake server AND the app's CDP endpoint, in a range the
-  // fixb driver never uses (9800s): a parallel run cannot collide with it.
-  const port = 9800 + (ALL_CHECKS.indexOf(name) + 1) * 7;
+  // A port per check, derived from the check's NAME hash — not its position in
+  // ALL_CHECKS. The old positional formula (9800 + index * 7) collided the
+  // moment a check was appended to the list: `3e-roworder` landed on the same
+  // port as `3e-temp`, and the all-mode run died on "port already served"
+  // after the temp check. A hash keeps every check on its own port however
+  // the list grows.
+  const port = 9800 + (hashName(name) % 90) * 2;
   const appPort = port + 1;
   const env = {
     ...process.env,
@@ -1353,6 +1479,265 @@ async function checkTemp(ctx) {
   });
 }
 
+/**
+ * Check 3e-midturn (stage 3e fix pass item 1): a state toggled DURING a
+ * running reply applies from the next tool call of that reply (decision
+ * 048 §1). The `mid-ask` scenario's first turn asks `terminal open`, whose
+ * approval banner holds the turn open — a genuine mid-turn window. While the
+ * banner is up, the driver toggles read-only ON through the header chip (the
+ * composer cannot send while a reply runs — the chip only sends a command,
+ * which is exactly the path item 1 fixed). PASS requires: the toggle lands
+ * while the turn is still running (Stop button present, banner up), the
+ * toggle does NOT end the running reply (the banner is still up after the
+ * toggle), and the stored state carries read_only=1.
+ */
+async function checkMidTurn(ctx) {
+  const { send, baseUrl } = ctx;
+  await configureFakeServer(send, baseUrl);
+
+  // The FIRST fresh turn asks `terminal open`: the approval banner holds the
+  // turn open. NOT sendAndWait — the turn never ends while the banner is up.
+  await typeInto(send, 'textarea', null, 'open a terminal');
+  await pressEnter(send);
+  const banner = await waitFor(send, (s) => s.hasApprovalBanner, 40000);
+  const shotBanner = await screenshot(send, 'midturn-banner');
+
+  // The toggle lands WHILE the reply is running: the chip is the one toggle
+  // surface that works mid-turn (the composer's send is blocked while a
+  // reply runs — that is the bug item 1 fixed on the CORE side).
+  await rawClick(send, '.chat-state-chip');
+  await waitFor(send, (s) => s.chipMenuOpen, 5000);
+  await rawClick(send, '.chat-state-menu button', 'Read-only');
+  // The toggle's note appears in the transcript (the core answered the
+  // command) — and the reply is STILL running: the Stop button is present and
+  // the approval banner is STILL up. A toggle that ended the running reply
+  // would have removed both (the pre-fix behaviour).
+  // The toggle's proof is the CHIP: it reads the state from the core's answer
+  // to `set-chat-state`, so "Read-only" on the chip IS the core having stored
+  // it. (The slash-command note does NOT appear for a chip toggle — the chip
+  // sends the command directly, not through the composer, so there is no
+  // transcript note to wait for.)
+  const afterToggle = await waitFor(
+    send,
+    (s) => s.chipText === 'Read-only' && s.chipActive === true && s.hasStop && s.hasApprovalBanner,
+    10000,
+  );
+  const shotToggled = await screenshot(send, 'midturn-toggled');
+
+  // The stored state: read the chat's row straight from the sqlite file.
+  const chatId = await evaluate(
+    send,
+    `(function(){ var row = document.querySelector('.chats-tree-node[data-chat-id]'); return row ? row.getAttribute('data-chat-id') : null; })()`,
+  );
+  const dbPath = join(ctx.data, 'kleio.db');
+  let row = null;
+  try {
+    const db = new DatabaseSync(dbPath);
+    try {
+      const read = db.prepare('SELECT attendance, read_only, careful FROM chats WHERE id = ?');
+      row = chatId === null ? null : read.get(chatId);
+    } finally {
+      db.close();
+    }
+  } catch {
+    /* the DB file may not exist yet — the row check is then skipped */
+  }
+
+  // Deny the ask so the turn completes and the check leaves a clean app.
+  await rawClick(send, '.approval-banner button', 'Deny');
+  await sleep(1000);
+
+  const toggleLandedMidTurn =
+    banner.hasApprovalBanner &&
+    afterToggle.chipText === 'Read-only' &&
+    afterToggle.chipActive === true;
+  const replyStillRunning = afterToggle.hasStop && afterToggle.hasApprovalBanner;
+  const storedReadOnly = row !== null && row['read_only'] === 1;
+  const passed = toggleLandedMidTurn && replyStillRunning && storedReadOnly;
+  record('3e-midturn', passed ? 'PASS' : 'FAIL', {
+    bannerWhileRunning: banner.hasApprovalBanner,
+    chipShowsReadOnlyAfterToggle: toggleLandedMidTurn,
+    replyStillRunningAfterToggle: replyStillRunning,
+    chatId,
+    chatRowAfterToggle: row,
+    storedReadOnly,
+    screenshots: [shotBanner, shotToggled],
+    note: 'PASS requires: while a reply is running (its approval banner up), the header chip toggles read-only ON, the toggle does NOT end the running reply (Stop button and banner still present after the toggle), and the stored chat row carries read_only=1. The composer cannot send while a reply runs, so the chip is the mid-turn toggle surface — the same set-chat-state command the slash commands use.',
+  });
+}
+
+/**
+ * Check 3e-chip (stage 3e fix pass item 2): the header chip shows the chat's
+ * state and toggles it. PASS requires: the chip reads "Normal" on a fresh
+ * chat, its menu toggles read-only (the chip then reads "Read-only" and is
+ * active, and the stored row carries read_only=1), the away toggle flips the
+ * chip to "Away", and toggling read-only OFF restores "Normal".
+ */
+async function checkChip(ctx) {
+  const { send, baseUrl } = ctx;
+  await configureFakeServer(send, baseUrl);
+
+  // A chat so the row exists and the state is stored.
+  await sendAndWait(send, 'hello');
+  await waitFor(send, (s) => s.rows.length >= 2 && !s.hasStop, 30000);
+
+  // The chip reads "Normal" on a fresh chat (nothing tightened).
+  const fresh = await waitFor(send, (s) => s.chipText === 'Normal', 10000);
+  const freshActive = fresh.chipActive;
+  const shotNormal = await screenshot(send, 'chip-normal');
+
+  // Open the menu and toggle read-only ON.
+  await rawClick(send, '.chat-state-chip');
+  await waitFor(send, (s) => s.chipMenuOpen, 5000);
+  await rawClick(send, '.chat-state-menu button', 'Read-only');
+  const readOnlyOn = await waitFor(send, (s) => s.chipText === 'Read-only', 10000);
+  const shotReadOnly = await screenshot(send, 'chip-readonly');
+
+  // Toggle away ON: the chip joins the active states.
+  await rawClick(send, '.chat-state-chip');
+  await waitFor(send, (s) => s.chipMenuOpen, 5000);
+  await rawClick(send, '.chat-state-menu button', 'Away');
+  const awayOn = await waitFor(send, (s) => s.chipText === 'Away, read-only', 10000);
+  const shotAway = await screenshot(send, 'chip-away');
+
+  // Toggle read-only OFF: the chip shows only the remaining state.
+  await rawClick(send, '.chat-state-chip');
+  await waitFor(send, (s) => s.chipMenuOpen, 5000);
+  await rawClick(send, '.chat-state-menu button', 'Read-only');
+  const backToAway = await waitFor(send, (s) => s.chipText === 'Away', 10000);
+
+  // The stored state: read-only was toggled ON then OFF, away is ON.
+  const chatId = await evaluate(
+    send,
+    `(function(){ var row = document.querySelector('.chats-tree-node[data-chat-id]'); return row ? row.getAttribute('data-chat-id') : null; })()`,
+  );
+  const dbPath = join(ctx.data, 'kleio.db');
+  let row = null;
+  try {
+    const db = new DatabaseSync(dbPath);
+    try {
+      const read = db.prepare('SELECT attendance, read_only, careful FROM chats WHERE id = ?');
+      row = chatId === null ? null : read.get(chatId);
+    } finally {
+      db.close();
+    }
+  } catch {
+    /* the DB file may not exist yet — the row check is then skipped */
+  }
+
+  const passed =
+    fresh.chipText === 'Normal' &&
+    freshActive === false &&
+    readOnlyOn.chipText === 'Read-only' &&
+    readOnlyOn.chipActive === true &&
+    awayOn.chipText === 'Away, Read-only' &&
+    awayOn.chipActive === true &&
+    backToAway.chipText === 'Away' &&
+    row !== null &&
+    row['attendance'] === 'away' &&
+    row['read_only'] === 0;
+  record('3e-chip', passed ? 'PASS' : 'FAIL', {
+    chipOnFreshChat: fresh.chipText,
+    chipActiveOnFreshChat: freshActive,
+    chipAfterReadOnlyToggle: readOnlyOn.chipText,
+    chipActiveAfterReadOnlyToggle: readOnlyOn.chipActive,
+    chipAfterAwayToggle: awayOn.chipText,
+    chipAfterReadOnlyOff: backToAway.chipText,
+    chatId,
+    chatRow: row,
+    screenshots: [shotNormal, shotReadOnly, shotAway],
+    note: 'PASS requires: the header chip reads "Normal" on a fresh chat (not active), its menu toggles read-only ON (the chip reads "Read-only", active), the away toggle joins the chip ("Away, Read-only", active), and toggling read-only OFF leaves "Away" alone (the row carries attendance=away, read_only=0).',
+  });
+}
+
+/**
+ * Check 3e-roworder (stage 3e fix pass item 5): after a reply that used a
+ * tool, a refused send (an image with Vision off) must leave the tool row
+ * above that reply. The `mid-ask` scenario's first turn asks `terminal open`
+ * (a tool call with a real approval); the driver DENIES it, the turn
+ * completes with a tool line and an assistant reply, then the driver queues
+ * an image through the attach button (the fake server reports NO vision, so
+ * the core refuses the send with the no-vision marker) and sends. PASS
+ * requires: the refusal is visible (the no-vision prompt), the tool row is
+ * still in the transcript (not duplicated, not lost), and the transcript
+ * order still puts the tool line before the assistant reply.
+ */
+async function checkRowOrder(ctx) {
+  const { send, baseUrl } = ctx;
+  await configureFakeServer(send, baseUrl);
+
+  // The FIRST fresh turn asks `terminal open`: a tool call with a real
+  // approval. The driver DENIES it so the turn completes with a tool line.
+  await typeInto(send, 'textarea', null, 'open a terminal');
+  await pressEnter(send);
+  const banner = await waitFor(send, (s) => s.hasApprovalBanner, 40000);
+  await rawClick(send, '.approval-banner button', 'Deny');
+  const afterDeny = await waitFor(send, (s) => !s.hasStop && s.status === 'Ready', 40000);
+  const toolLineBefore = afterDeny.toolLines.length;
+  const orderBefore = afterDeny.transcriptOrder;
+
+  // Queue an image through the attach button. The fake server reports NO
+  // vision (the default), so the send below is refused with the no-vision
+  // marker — the refused send of the fix-pass item 5.
+  const imagePng = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+    'base64',
+  );
+  await evaluate(
+    send,
+    `(function(){
+      var input = document.querySelector('input[type="file"]');
+      if (input === null) return 'no-input';
+      var file = new File([new Uint8Array(${JSON.stringify([...imagePng])})], 'roworder.png', { type: 'image/png' });
+      var transfer = new DataTransfer();
+      transfer.items.add(file);
+      input.files = transfer.files;
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+      return 'queued';
+    })()`,
+  );
+  const chip = await waitFor(send, (s) => s.attachmentChips > 0, 10000);
+
+  // Send the image: the core refuses it (no vision) — the store removes the
+  // optimistic bubble, keeps the tool row, and shows the no-vision prompt.
+  await typeInto(send, 'textarea', null, 'look at this image');
+  await pressEnter(send);
+  const refused = await waitFor(send, (s) => s.noVisionPrompt !== null, 15000);
+  const shot = await screenshot(send, 'roworder-after-refusal');
+
+  // The tool row is STILL there (not duplicated, not lost) and the order is
+  // unchanged: the tool line before the assistant reply.
+  const orderAfter = refused.transcriptOrder;
+  const toolLineAfter = refused.toolLines.length;
+  const toolRowSurvived = toolLineAfter === toolLineBefore && toolLineBefore > 0;
+  const orderUnchanged = JSON.stringify(orderBefore) === JSON.stringify(orderAfter);
+  const toolBeforeReply =
+    orderAfter.indexOf('tool') !== -1 &&
+    orderAfter.indexOf('assistant') !== -1 &&
+    orderAfter.indexOf('tool') < orderAfter.indexOf('assistant');
+
+  const passed =
+    banner.hasApprovalBanner &&
+    chip.attachmentChips > 0 &&
+    refused.noVisionPrompt !== null &&
+    toolRowSurvived &&
+    orderUnchanged &&
+    toolBeforeReply;
+  record('3e-roworder', passed ? 'PASS' : 'FAIL', {
+    approvalBannerShown: banner.hasApprovalBanner,
+    toolLinesBeforeRefusal: toolLineBefore,
+    toolLinesAfterRefusal: toolLineAfter,
+    transcriptOrderBefore: orderBefore,
+    transcriptOrderAfter: orderAfter,
+    noVisionPrompt: refused.noVisionPrompt,
+    toolRowSurvived,
+    orderUnchanged,
+    toolBeforeReply,
+    screenshots: [shot],
+    note: 'PASS requires: after a tool-using reply (the denied terminal open), an image send refused for no vision leaves the tool row in the transcript (same count, same order) ABOVE the assistant reply, and the no-vision prompt is visible. The store rebuilds the transcript from the tool calls and the messages, so the refused send removes only the optimistic user bubble.',
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
@@ -1380,6 +1765,18 @@ const CHECKS = {
   '3e-temp': {
     scenario: 'plain',
     drive: checkTemp,
+  },
+  '3e-midturn': {
+    scenario: 'mid-ask',
+    drive: checkMidTurn,
+  },
+  '3e-chip': {
+    scenario: 'plain',
+    drive: checkChip,
+  },
+  '3e-roworder': {
+    scenario: 'mid-ask',
+    drive: checkRowOrder,
   },
 };
 

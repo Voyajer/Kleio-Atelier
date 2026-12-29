@@ -1895,6 +1895,75 @@ describe('the plain scenario (stage 3a item 10)', () => {
   });
 });
 
+describe('the mid-ask scenario (stage 3e fix pass item 1)', () => {
+  /** A tool result message carrying the given tool output content. */
+  function toolResult(callId: string, toolName: string, content: string): Record<string, unknown> {
+    return { role: 'tool', tool_call_id: callId, name: toolName, content };
+  }
+
+  it('a fresh turn asks terminal open; a later turn answers plain', async () => {
+    const baseUrl = await start({ scenario: 'mid-ask' });
+    const first = await ssePayloads(baseUrl, {
+      messages: [
+        { role: 'system', content: 'You are Kleio, a coding agent.' },
+        { role: 'user', content: 'open a terminal' },
+      ],
+    });
+    // The FIRST fresh turn asks the terminal open call (the ask that holds the
+    // approval banner open — the mid-turn window the check toggles in). The
+    // arguments arrive FRAGMENTED (decision 010's shape), so they are joined
+    // per call index before the open action is asserted — the same rule the
+    // loop-tool test uses.
+    const asked = jsonPayloads(first).flatMap((chunk) => {
+      const choices = (chunk.choices ?? []) as Array<{
+        delta?: {
+          tool_calls?: Array<{ index?: number; function?: { name?: string; arguments?: string } }>;
+        };
+      }>;
+      return choices.flatMap((choice) => choice.delta?.tool_calls ?? []);
+    });
+    expect(asked.some((call) => call.function?.name === 'terminal')).toBe(true);
+    const argsByIndex = new Map<number, string>();
+    for (const call of asked) {
+      const index = call.index ?? 0;
+      argsByIndex.set(index, (argsByIndex.get(index) ?? '') + (call.function?.arguments ?? ''));
+    }
+    expect([...argsByIndex.values()].some((args) => args.includes('"open"'))).toBe(true);
+
+    // A LATER fresh turn (the second user message, after the ask was denied)
+    // answers with a plain text reply — the check then proves the toggle did
+    // not end the running reply by the banner staying up.
+    const second = await ssePayloads(baseUrl, {
+      messages: [
+        { role: 'system', content: 'You are Kleio, a coding agent.' },
+        { role: 'user', content: 'open a terminal' },
+        {
+          role: 'assistant',
+          content: '',
+          tool_calls: [
+            {
+              id: 'call-e2e-term-open',
+              type: 'function',
+              function: { name: 'terminal', arguments: JSON.stringify({ action: 'open' }) },
+            },
+          ],
+        },
+        toolResult('call-e2e-term-open', 'terminal', 'The user denied this action.'),
+        { role: 'assistant', content: 'I did not run it.' },
+        { role: 'user', content: 'still here' },
+      ],
+    });
+    expect(second.some((payload) => payload.includes('tool_calls'))).toBe(false);
+    const text = jsonPayloads(second)
+      .flatMap((chunk) => {
+        const choices = (chunk.choices ?? []) as Array<{ delta?: { content?: string } }>;
+        return choices.map((choice) => choice.delta?.content ?? '');
+      })
+      .join('');
+    expect(text).toContain('Plain reply. ');
+  });
+});
+
 describe('the markdown scenario (stage 3b item 10)', () => {
   it('a chat-shaped request gets the rich markdown reply — no tool call', async () => {
     const baseUrl = await start({ scenario: 'markdown' });

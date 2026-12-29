@@ -238,7 +238,14 @@ export type Scenario =
   // the SECOND user turn asks `terminal open` (a mutating action the
   // read-only / careful / away checks drive). The first-turn-plain shape is
   // what a real chat looks like: a greeting, then a request.
-  | 'term-after-plain';
+  | 'term-after-plain'
+  // Stage 3e fix pass item 1: the FIRST fresh turn asks `terminal open`
+  // (the ask holds the approval banner open — a genuine mid-turn window),
+  // and EVERY later fresh turn answers with a plain text reply. The
+  // mid-turn-tightening check toggles read-only WHILE that first ask is
+  // pending: the banner stays up (the toggle does not end the running
+  // reply) and the driver then proves the tightened state is stored.
+  | 'mid-ask';
 
 /** The knobs, all settable from the command line or the environment. */
 interface Options {
@@ -430,6 +437,8 @@ const SCENARIOS: Scenario[] = [
   'loop-tool',
   // Stage 3e item 8: first turn plain, second turn asks `terminal open`.
   'term-after-plain',
+  // Stage 3e fix pass item 1: first turn asks `terminal open`, later turns plain.
+  'mid-ask',
 ];
 const ROUTE_MODES: RouteMode[] = ['both', 'v1', 'root'];
 
@@ -2052,6 +2061,35 @@ export function createFakeToolsServer(options: Options) {
               lastTerminalId ?? 'term-1',
             );
       await stream2cStep(response, options, ask, sawRefusal, log);
+      return;
+    }
+
+    // Stage 3e fix pass item 1: the `mid-ask` scenario — the FIRST fresh turn
+    // asks `terminal open` (the approval banner holds the turn open: a genuine
+    // mid-turn window for the mid-turn-tightening check), and EVERY later
+    // fresh turn answers with a plain text reply (the check's proof that the
+    // toggle did not end the running reply is the banner staying up, not a
+    // second ask).
+    if (options.scenario === 'mid-ask') {
+      if (toolResultCount === 0 && freshTurn) {
+        await streamScenarioFrames(
+          response,
+          log,
+          'mid-ask terminal open ask',
+          buildToolCallFramesFor(
+            'call-e2e-term-open',
+            'terminal',
+            JSON.stringify({ action: 'open' }),
+          ),
+        );
+        return;
+      }
+      await streamScenarioFrames(
+        response,
+        log,
+        'mid-ask plain reply',
+        buildToolFollowUpFrames('Plain reply. '),
+      );
       return;
     }
 
