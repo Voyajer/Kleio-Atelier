@@ -40,6 +40,7 @@ import {
   type CreateChatCommand,
   type DeleteChatCommand,
   type GetChatStateCommand,
+  type KeepChatCommand,
   type ListChatsCommand,
   type OpenChatCommand,
   type PinChatCommand,
@@ -77,6 +78,7 @@ import {
 } from '../store/chat-history.js';
 import {
   createDbChatStore,
+  DEFAULT_CHAT_STATE,
   type ChatState as DbChatState,
   type DbChatStore,
 } from '../store/db-chats.js';
@@ -140,6 +142,8 @@ import {
   type ToolDefinition,
   type ToolRegistry,
 } from '../tools/tools.js';
+import { newUuidv7 } from '../store/ids.js';
+import type { QueuedApproval } from '@kleio/protocol';
 
 /** The trash retention window (stage 3a item 8): 30 days in milliseconds. */
 const TRASH_RETENTION_MS = 30 * 86_400_000;
@@ -680,6 +684,104 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
   // refuses readably and no request is ever queued.
   const approvalQueue: DbApprovalQueue | undefined =
     options.database !== undefined ? createDbApprovalQueue(options.database) : undefined;
+  /**
+   * Stage 3e item 7: the set of temporary chat ids. A temporary chat lives
+   * in memory only — no row, no messages, no approvals, no audit rows. The
+   * set is the ONLY truth about which chats are temporary (a restart clears
+   * it with the memory, which is the honest behaviour: nothing remains).
+   */
+  const temporaryChats = new Set<string>();
+  /**
+   * Stage 3e item 7: the in-memory state map for temporary chats. The state
+   * is the same ChatState shape as the stored one, but memoryOff is implied
+   * true (the model never sees the chat's content on a later chat). A state
+   * written here never touches the database; `keep-chat` copies it out when
+   * the chat is promoted.
+   */
+  const temporaryStates = new Map<string, DbChatState>();
+  /**
+   * Stage 3e item 7: the in-memory state for a temporary chat. Defaults are
+   * the same as the stored defaults, with memoryOff forced on (the state
+   * only tightens; a temporary chat is already memory-off by construction).
+   */
+  const tempState = (chatId: string): DbChatState => {
+    const existing = temporaryStates.get(chatId);
+    if (existing !== undefined) return existing;
+    const fresh: DbChatState = {
+      attendance: 'present',
+      readOnly: false,
+      careful: false,
+      memoryOff: true,
+    };
+    temporaryStates.set(chatId, fresh);
+    return fresh;
+  };
+  /**
+   * Stage 3e item 7: write a state for a temporary chat. `memoryOff` is
+   * always forced on: the state only tightens, and a temporary chat is
+   * memory-off by construction — the toggle exists so the user can SEE the
+   * state, not to turn memory back on for a chat that leaves no trace.
+   */
+  const setTempState = (chatId: string, state: DbChatState): void => {
+    temporaryStates.set(chatId, { ...state, memoryOff: true });
+  };
+  /**
+   * Stage 3e item 7: an in-memory approval queue for temporary chats — the
+   * same interface as {@link DbApprovalQueue}, but nothing is ever written
+   * to disk. The queue dies with the service, which is the honest behaviour
+   * for a chat that leaves no trace. Entries are keyed by chat id so
+   * `listQueued` / `dismissQueued` stay per-chat exactly like the DB queue.
+   */
+  const createTemporaryApprovalQueue = (): DbApprovalQueue => {
+    const entries = new Map<string, QueuedApproval[]>();
+    const byId = new Map<string, QueuedApproval>();
+    return {
+      queueApproval(input) {
+        const requestId = newUuidv7();
+        const stamp = Date.now();
+        const entry: QueuedApproval = {
+          requestId,
+          tool: input.tool,
+          summary: input.summary,
+          exactAction: input.exactAction,
+          ...(input.justification !== undefined ? { justification: input.justification } : {}),
+          ...(input.callId !== undefined ? { callId: input.callId } : {}),
+          queuedAt: stamp,
+          ...(input.ruleSuggestion !== undefined ? { ruleSuggestion: input.ruleSuggestion } : {}),
+          ...(input.segments !== undefined ? { segments: input.segments } : {}),
+        };
+        const list = entries.get(input.chatId) ?? [];
+        list.push(entry);
+        entries.set(input.chatId, list);
+        byId.set(requestId, entry);
+        return requestId;
+      },
+      listQueued(chatId) {
+        return [...(entries.get(chatId) ?? [])];
+      },
+      dismissQueued(requestId) {
+        const entry = byId.get(requestId);
+        if (entry === undefined) return false;
+        byId.delete(requestId);
+        for (const [chatId, list] of entries) {
+          const kept = list.filter((item) => item.requestId !== requestId);
+          if (kept.length !== list.length) {
+            entries.set(chatId, kept);
+          }
+        }
+        return true;
+      },
+    };
+  };
+  const temporaryApprovalQueue = createTemporaryApprovalQueue();
+  /**
+   * Stage 3e item 7: resolve the queue for a chat. A temporary chat uses the
+   * in-memory queue; every other chat uses the DB queue when a database is
+   * present. Without a database there is no queue at all (the fail-closed
+   * shape: the registry simply does not get an `approvalsStore`).
+   */
+  const queueFor = (chatId: string): DbApprovalQueue | undefined =>
+    temporaryChats.has(chatId) ? temporaryApprovalQueue : approvalQueue;
   let config: ConnectionConfig = DEFAULT_CONFIG;
   let state: ConnectionState = { reachable: false, models: [] };
   // Stage 2a: the in-memory approval registry. Created with the service's own
@@ -761,8 +863,15 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     decision?: 'approve' | 'deny' | 'defer' | 'dismiss';
     note?: string;
   }): void => {
+    // Stage 3e item 7: a temporary chat leaves NO audit rows — the approval
+    // registry's audit trail is in memory only for this chat (the queue and
+    // the history both live in memory; the audit rows would be the only
+    // durable trace left behind, and the chat's whole promise is that none
+    // are). A promoted chat (keep-chat) is no longer temporary, so its
+    // later requests are audited normally from the promotion moment on.
     const db = options.database;
     if (db === undefined) return;
+    if (temporaryChats.has(event.chatId)) return;
     const nowMs = Date.now();
     if (event.kind === 'request') {
       db.prepare(
@@ -963,8 +1072,14 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     // in-memory history stays the fail-closed fallback. The DB history reads
     // the CURRENT model's preserve-reasoning profile at every snapshot, so a
     // saved settings change takes effect on the next request.
+    // Stage 3e item 7: a TEMPORARY chat never gets a DB history — the whole
+    // point is that nothing is stored. The in-memory history is the same
+    // fail-closed shape as the no-database path, and the chat's rows simply
+    // never exist. Promotion (`keep-chat`) copies the snapshot into a fresh
+    // DB history at that moment, so the DB history is only ever built for a
+    // chat that is NOT temporary at creation time.
     const history: History =
-      options.database !== undefined
+      options.database !== undefined && !temporaryChats.has(chatId)
         ? createDbHistory(options.database, chatId, {
             agentId,
             // Fix pass item 3: the profiles ride the persisted config, so
@@ -1069,6 +1184,9 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
    */
   const runTitleFlow = async (chatId: string): Promise<void> => {
     try {
+      // Stage 3e item 7: a temporary chat never gets a title — no row exists
+      // to hold one, and the flow would write through the store. Skip it.
+      if (temporaryChats.has(chatId)) return;
       const chat = chatState(chatId);
       if (chatStore === undefined) return;
       const info = chatStore.get(chatId);
@@ -1306,7 +1424,13 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     // "Not run: needs approval and the user is away; queued." and the request
     // is stored in the chat's queue (the approvals table, status 'queued'), so
     // it survives a restart.
-    const chatStateData = chatStore?.getState(chatId);
+    // Stage 3e item 7: a temporary chat reads its state from the in-memory
+    // map (the row may not exist — the whole point is that nothing is
+    // stored); every other chat reads the stored state as before. The shape
+    // is identical either way, so the three flags below are unchanged.
+    const chatStateData = temporaryChats.has(chatId)
+      ? tempState(chatId)
+      : chatStore?.getState(chatId);
     const isReadOnly = chatStateData?.readOnly === true;
     const isCareful = chatStateData?.careful === true;
     // Stage 3e item 5: the away queue keys off the attendance as it was when
@@ -1315,6 +1439,11 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     // the flipped state would ask normally and hang on an absent user. The
     // flag is set per turn by `runChat` and cleared when the turn ends.
     const isAway = chat.turnAway === true || chatStateData?.attendance === 'away';
+    // Stage 3e item 7: the queue this chat's calls land in — the in-memory
+    // one for a temporary chat, the DB one for everyone else. A temporary
+    // chat gets a queue even without a database (the fail-closed rule is
+    // about the DB path; the in-memory queue always exists).
+    const queue = queueFor(chatId);
     chat.tools = createToolRegistry({
       tools: definitions,
       approvals,
@@ -1326,7 +1455,7 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       // The away queue store: it emits the `approval-queued` event through the
       // chat's one sink and returns the stored request id, so a queued call
       // never waits on the approval flow at all.
-      ...(approvalQueue !== undefined
+      ...(queue !== undefined
         ? {
             approvalsStore: {
               queueApproval: (input: {
@@ -1339,7 +1468,7 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
                 ruleSuggestion?: { tool: string; words: string[] };
                 segments?: unknown[];
               }) => {
-                const requestId = approvalQueue.queueApproval({
+                const requestId = queue.queueApproval({
                   chatId: input.chatId,
                   tool: input.tool,
                   summary: input.summary,
@@ -1705,12 +1834,19 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     // chat back to present) — the same source the item-5 away queue reads, so
     // the note and the queue never disagree. Read-only has no flip: it reads
     // the stored state directly.
+    // Stage 3e item 7: a temporary chat reads its state from the in-memory
+    // map — the row may not exist, and the note must still be accurate.
     systemLayers: [
       ...systemPromptLayersFor(config),
       ...chatStateNotesFor({
         attendance:
-          chat.turnAway === true ? 'away' : (chatStore?.getState(chatId).attendance ?? 'present'),
-        readOnly: chatStore?.getState(chatId).readOnly ?? false,
+          chat.turnAway === true
+            ? 'away'
+            : ((temporaryChats.has(chatId) ? tempState(chatId) : chatStore?.getState(chatId))
+                ?.attendance ?? 'present'),
+        readOnly:
+          (temporaryChats.has(chatId) ? tempState(chatId) : chatStore?.getState(chatId))
+            ?.readOnly ?? false,
       }),
     ],
     // Stage 2b item 2: the tools are part of the turn — advertised in every
@@ -2183,16 +2319,26 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         // The handler only signalled the request; the agent-service flips the
         // stored column, emits the change (the header chip rides the
         // chats-changed event), and reports the new state as the reply.
-        if (chatStore === undefined) return noDatabaseResult();
-        const current = chatStore.getState(chatId);
+        //
+        // Stage 3e item 7: a temporary chat toggles its IN-MEMORY state — no
+        // row is created for a chat that promised to leave no trace.
+        const isTemp = temporaryChats.has(chatId);
+        if (!isTemp && chatStore === undefined) return noDatabaseResult();
+        const current = isTemp
+          ? tempState(chatId)
+          : (chatStore?.getState(chatId) ?? DEFAULT_CHAT_STATE);
         const next: DbChatState =
           result.kind === 'toggle-away'
             ? { ...current, attendance: current.attendance === 'away' ? 'present' : 'away' }
             : result.kind === 'toggle-read-only'
               ? { ...current, readOnly: !current.readOnly }
               : { ...current, careful: !current.careful };
-        chatStore.setState(chatId, next);
-        emitChatsChanged(chatId, 'state');
+        if (isTemp) {
+          setTempState(chatId, next);
+        } else {
+          chatStore?.setState(chatId, next);
+          emitChatsChanged(chatId, 'state');
+        }
         const text =
           result.kind === 'toggle-away'
             ? `Away mode ${next.attendance === 'away' ? 'on' : 'off'}.`
@@ -2658,6 +2804,17 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     // write NOTHING. The row appears on the first stored write (the DB
     // history's ensureChat). An optional starting title is remembered through
     // the row when it is created; the id is the answer.
+    //
+    // Stage 3e item 7: a TEMPORARY chat asks for the same allocation but is
+    // remembered in the in-memory set — the row never appears (the history
+    // is in-memory by construction), the state lives in the in-memory map,
+    // and the flag rides the result so the UI can label the chat and warn
+    // once about non-local providers. A temporary chat is still a chat:
+    // open, send, tools, approvals all work exactly as they do elsewhere.
+    if (command.temporary === true) {
+      temporaryChats.add(command.newChatId);
+      return { ok: true, chatId: command.newChatId, temporary: true };
+    }
     return { ok: true, chatId: command.newChatId };
   };
 
@@ -2767,6 +2924,14 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
    * user-visible state, not message content).
    */
   const handleSetChatState = (command: SetChatStateCommand): CommandResult => {
+    // Stage 3e item 7: a temporary chat's state lives in the in-memory map —
+    // no row is created (the row would be a durable trace the chat promised
+    // not to leave). The result reports the state AS SET, with memoryOff
+    // forced on so the UI shows the honest picture.
+    if (temporaryChats.has(command.chatId)) {
+      setTempState(command.chatId, command.state);
+      return { ok: true, chatState: tempState(command.chatId) };
+    }
     if (chatStore === undefined) return noDatabaseResult();
     chatStore.setState(command.chatId, command.state);
     emitChatsChanged(command.chatId, 'state');
@@ -2775,6 +2940,11 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
 
   /** Stage 3e item 1: read the chat's state (default when the chat has no row). */
   const handleGetChatState = (command: GetChatStateCommand): CommandResult => {
+    // Stage 3e item 7: a temporary chat reads its in-memory state; the
+    // default there has memoryOff on by construction.
+    if (temporaryChats.has(command.chatId)) {
+      return { ok: true, chatState: tempState(command.chatId) };
+    }
     if (chatStore === undefined) return noDatabaseResult();
     return { ok: true, chatState: chatStore.getState(command.chatId) };
   };
@@ -2786,8 +2956,11 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
    * error" rule as `list-chats` and `list-rules`).
    */
   const handleListQueuedApprovals = (command: ListQueuedApprovalsCommand): CommandResult => {
-    if (approvalQueue === undefined) return noDatabaseResult();
-    return { ok: true, queued: approvalQueue.listQueued(command.chatId) };
+    // Stage 3e item 7: a temporary chat's queue is the in-memory one — the
+    // list is the honest answer even without a database.
+    const queue = queueFor(command.chatId);
+    if (queue === undefined) return noDatabaseResult();
+    return { ok: true, queued: queue.listQueued(command.chatId) };
   };
 
   /**
@@ -2798,8 +2971,11 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
    * agent to try again instead.
    */
   const handleDismissQueuedApproval = (command: DismissQueuedApprovalCommand): CommandResult => {
-    if (approvalQueue === undefined) return noDatabaseResult();
-    const dropped = approvalQueue.dismissQueued(command.requestId);
+    // Stage 3e item 7: the same chat-aware resolution as list — a temporary
+    // chat dismisses from the in-memory queue, everyone else from the DB one.
+    const queue = temporaryChats.has(command.chatId) ? temporaryApprovalQueue : approvalQueue;
+    if (queue === undefined) return noDatabaseResult();
+    const dropped = queue.dismissQueued(command.requestId);
     if (!dropped) {
       return {
         ok: false,
@@ -2811,6 +2987,29 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
   };
 
   const handleDeleteChat = (command: DeleteChatCommand): CommandResult => {
+    // Stage 3e item 7: closing a TEMPORARY chat is a pure memory operation —
+    // drop it from the set, wipe any attachment files through the same
+    // injected callback the DB path uses (the host owns the real fs), and
+    // answer ok. There is no row to delete and nothing to emit: the chat was
+    // never in the list, so the list is unchanged. A chat that is not
+    // temporary goes down the stored path below.
+    if (temporaryChats.has(command.chatId)) {
+      temporaryChats.delete(command.chatId);
+      temporaryStates.delete(command.chatId);
+      if (options.onAttachmentsRemoved !== undefined) {
+        try {
+          const result = options.onAttachmentsRemoved(command.chatId);
+          if (result instanceof Promise) {
+            void result.catch(() => {
+              /* residue, not a failure */
+            });
+          }
+        } catch {
+          /* residue, not a failure */
+        }
+      }
+      return { ok: true };
+    }
     if (chatStore === undefined) return noDatabaseResult();
     // Delete forever: the row goes; messages and approvals cascade (FK). The
     // event goes on the chat's sink BEFORE the row is gone — the sink is
@@ -2841,6 +3040,48 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     }
     emitChatsChanged(command.chatId, 'deleted');
     return { ok: true };
+  };
+
+  /**
+   * Stage 3e item 7: "Keep this chat" — promote a temporary chat into a
+   * stored one. The history (in-memory messages, model view) is copied into
+   * a fresh DB history under the SAME chat id, the row is created, the
+   * temporary flags are dropped, and the chat becomes an ordinary stored
+   * chat from the next write on. The approval queue is NOT copied: queued
+   * requests die with the chat's temporary life (the audit rows never
+   * existed), and the user simply asks again after promoting.
+   */
+  const handleKeepChat = (command: KeepChatCommand): CommandResult => {
+    if (!temporaryChats.has(command.chatId)) {
+      return {
+        ok: false,
+        code: 'bad-request',
+        message: `Chat ${command.chatId} is not a temporary chat`,
+      };
+    }
+    if (options.database === undefined || chatStore === undefined) return noDatabaseResult();
+    // The chat must have been opened (its state exists) to have a history to
+    // copy. A chat that was created but never touched has nothing to
+    // promote — the copy is empty either way, so promote regardless.
+    const chat = chatState(command.chatId);
+    const messages = chat.history.snapshot();
+    // The row is created through the store (ensureRow is idempotent), then a
+    // FRESH db history is built for the chat and the messages are written in
+    // one replaceAll — the same shape the branch-from path uses.
+    chatStore.ensureRow(command.chatId);
+    const promoted = createDbHistory(options.database, command.chatId, {
+      agentId,
+      preserveReasoning: () =>
+        preserveReasoningFor(config.modelProfiles ?? options.modelProfiles, config.model),
+    });
+    promoted.replaceAll(messages);
+    // Swap the chat's history in place: the live chat keeps running on the
+    // stored history from this moment; the in-memory one is simply dropped.
+    chat.history = promoted;
+    temporaryChats.delete(command.chatId);
+    temporaryStates.delete(command.chatId);
+    emitChatsChanged(command.chatId, 'created');
+    return { ok: true, chatId: command.chatId };
   };
 
   const handleChatCommand = async (chatId: string, command: Command): Promise<CommandResult> => {
@@ -2932,6 +3173,12 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         if (cmd.type !== 'create-chat')
           return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
         return handleCreateChat(cmd);
+      },
+      // Stage 3e item 7: "Keep this chat" — promote a temporary chat.
+      'keep-chat': async (cmd: Command) => {
+        if (cmd.type !== 'keep-chat')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        return handleKeepChat(cmd);
       },
       'open-chat': async (cmd: Command) => {
         if (cmd.type !== 'open-chat')
@@ -3098,10 +3345,19 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
           // present (the chip updates and a short notice says so). The state
           // flip happens BEFORE the command runs, so a `/away` sent from an
           // away chat still toggles (it is the user acting, not a message).
-          if (chatStore !== undefined && chatStore.getState(chatId).attendance === 'away') {
-            const next = { ...chatStore.getState(chatId), attendance: 'present' as const };
-            chatStore.setState(chatId, next);
-            emitChatsChanged(chatId, 'state');
+          //
+          // Stage 3e item 7: a temporary chat flips its IN-MEMORY state — no
+          // row is created. The notice is the same either way.
+          const isTemp = temporaryChats.has(chatId);
+          const current = isTemp ? tempState(chatId) : chatStore?.getState(chatId);
+          if (current?.attendance === 'away') {
+            const next = { ...current, attendance: 'present' as const };
+            if (isTemp) {
+              setTempState(chatId, next);
+            } else {
+              chatStore?.setState(chatId, next);
+              emitChatsChanged(chatId, 'state');
+            }
             emitFor(chatId, {
               type: 'message-completed',
               message: {
@@ -3121,11 +3377,20 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         // a short notice says so) BEFORE the turn runs. The attendance the
         // turn started with is captured FIRST: the away queue (stage 3e item 5)
         // keys off it, so the flip cannot make the turn ask instead of queue.
-        const wasAway = chatStore !== undefined && chatStore.getState(chatId).attendance === 'away';
+        //
+        // Stage 3e item 7: a temporary chat flips its IN-MEMORY state; the
+        // capture and the queue keying are unchanged.
+        const isTemp = temporaryChats.has(chatId);
+        const currentState = isTemp ? tempState(chatId) : chatStore?.getState(chatId);
+        const wasAway = currentState?.attendance === 'away';
         if (wasAway) {
-          const next = { ...chatStore.getState(chatId), attendance: 'present' as const };
-          chatStore.setState(chatId, next);
-          emitChatsChanged(chatId, 'state');
+          const next = { ...currentState, attendance: 'present' as const };
+          if (isTemp) {
+            setTempState(chatId, next);
+          } else {
+            chatStore?.setState(chatId, next);
+            emitChatsChanged(chatId, 'state');
+          }
           emitFor(chatId, {
             type: 'message-completed',
             message: {

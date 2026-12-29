@@ -64,6 +64,8 @@ function renderChat(
     onDismissTitleNotice?: () => void;
     /** Stage 3e item 5: drop one queued approval (the away queue). */
     onDismissQueued?: (requestId: string) => void;
+    /** Stage 3e item 7: "Keep this chat" promotes the temporary chat. */
+    onKeepChat?: (chatId: string) => void;
     /**
      * Stage 3c item 2: the attachment surface the shell would give the view.
      * Tests provide a fake bridge that resolves references without touching
@@ -100,9 +102,11 @@ function renderChat(
   const onAlwaysRule = handlers.onAlwaysRule;
   const onAlwaysSegment = handlers.onAlwaysSegment;
   const onDismissQueued = handlers.onDismissQueued;
+  const onKeepChat = handlers.onKeepChat;
   const view = render(
     <ChatView
       state={store.getState()}
+      temporaryChatId={store.getState().temporaryChatId}
       noVisionPrompt={noVisionPromptFor(store)}
       onSend={onSend}
       onRetry={onRetry}
@@ -126,6 +130,7 @@ function renderChat(
       onSetMarkdownToggle={handlers.onSetMarkdownToggle}
       onDismissTitleNotice={handlers.onDismissTitleNotice}
       onDismissQueued={onDismissQueued}
+      onKeepChat={onKeepChat}
       attachments={attachmentsLive}
     />,
   );
@@ -133,6 +138,7 @@ function renderChat(
     view.rerender(
       <ChatView
         state={state}
+        temporaryChatId={state.temporaryChatId}
         noVisionPrompt={noVisionPromptFor(store)}
         onSend={onSend}
         onRetry={onRetry}
@@ -156,6 +162,7 @@ function renderChat(
         onSetMarkdownToggle={handlers.onSetMarkdownToggle}
         onDismissTitleNotice={handlers.onDismissTitleNotice}
         onDismissQueued={onDismissQueued}
+        onKeepChat={onKeepChat}
         attachments={attachmentsLive}
       />,
     ),
@@ -4137,5 +4144,97 @@ describe('ChatView: the away queue (stage 3e item 5)', () => {
     renderChat(store, { onAlwaysSegment });
     fireEvent.click(screen.getByTestId('queued-approval-dialog'));
     await waitFor(() => expect(screen.getByTestId('rule-dialog')).toBeTruthy());
+  });
+});
+
+/**
+ * Stage 3e item 7: the temporary chat view — the "Temporary" label, the
+ * "Keep this chat" button and the non-local-provider warning (shown ONCE per
+ * chat). The store is driven through the fake connection exactly as App does:
+ * `createChat(..., true)` marks the chat, `keepChat` promotes it.
+ */
+describe('ChatView: temporary chats (stage 3e item 7)', () => {
+  afterEach(cleanup);
+
+  async function tempSetup(options: Parameters<typeof createFakeConnection>[0] = {}) {
+    const { connection, store } = setup(options);
+    await act(async () => {
+      await store.load();
+      await store.createChat('temp-1', undefined, undefined, true);
+    });
+    return { connection, store };
+  }
+
+  it('a temporary chat shows the "Temporary" label and the Keep button', async () => {
+    const { store } = await tempSetup();
+    renderChat(store, { onKeepChat: vi.fn() });
+    expect(screen.getByTestId('temporary-label-temp-1').textContent).toBe('Temporary');
+    expect(screen.getByTestId('keep-chat-temp-1')).toBeTruthy();
+  });
+
+  it('the Keep button calls onKeepChat with the chat id', async () => {
+    const { store } = await tempSetup();
+    const onKeepChat = vi.fn();
+    renderChat(store, { onKeepChat });
+    fireEvent.click(screen.getByTestId('keep-chat-temp-1'));
+    expect(onKeepChat).toHaveBeenCalledWith('temp-1');
+  });
+
+  it('a stored chat shows NO temporary label and NO Keep button', async () => {
+    const { store } = setup();
+    await act(async () => {
+      await store.load();
+    });
+    renderChat(store);
+    expect(screen.queryByText('Temporary')).toBeNull();
+    expect(screen.queryByRole('button', { name: /keep this chat/i })).toBeNull();
+  });
+
+  it('the non-local warning shows for a non-local provider and names it', async () => {
+    const { store } = await tempSetup();
+    await act(async () => {
+      await store.saveConfig({
+        provider: {
+          id: 'p',
+          name: 'RemoteCo',
+          type: 'openai-compatible',
+          baseUrl: 'http://example.com/v1',
+        },
+        model: 'm',
+      });
+    });
+    renderChat(store);
+    const warning = screen.getByTestId('temp-provider-warning-temp-1');
+    expect(warning.textContent).toContain('RemoteCo');
+  });
+
+  it('the warning does NOT show for a local provider (the fake default)', async () => {
+    const { store } = await tempSetup();
+    expect(store.getState().config?.provider.baseUrl).toBe('http://localhost:8888/v1');
+    renderChat(store);
+    expect(screen.queryByTestId('temp-provider-warning-temp-1')).toBeNull();
+  });
+
+  it('the warning shows ONCE per chat: markTempWarningShown removes it and it stays gone', async () => {
+    const { store } = await tempSetup();
+    await act(async () => {
+      await store.saveConfig({
+        provider: {
+          id: 'p',
+          name: 'RemoteCo',
+          type: 'openai-compatible',
+          baseUrl: 'http://example.com/v1',
+        },
+        model: 'm',
+      });
+    });
+    renderChat(store);
+    expect(screen.getByTestId('temp-provider-warning-temp-1')).toBeTruthy();
+    act(() => {
+      store.markTempWarningShown();
+    });
+    expect(screen.queryByTestId('temp-provider-warning-temp-1')).toBeNull();
+    // A re-render after the flag is set shows it again NOT (the store owns it).
+    expect(store.getState().tempWarningShown).toBe(true);
   });
 });

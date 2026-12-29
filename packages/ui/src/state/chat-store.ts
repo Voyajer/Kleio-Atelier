@@ -587,6 +587,24 @@ export interface ChatStoreState {
    */
   draftChatId: string | undefined;
   /**
+   * Stage 3e item 7: the id of the TEMPORARY chat the view is showing, when
+   * it is one. A temporary chat never touches the database (its history is
+   * in-memory, its attachments are wiped on close), so the UI needs to know
+   * to render the "Temporary" label, the "Keep this chat" button and the
+   * one-per-chat non-local-provider warning. `undefined` for every stored
+   * chat (the honest default). It is set when a temporary chat is created
+   * and cleared when the chat is promoted or closed.
+   */
+  temporaryChatId: string | undefined;
+  /**
+   * Stage 3e item 7: whether the non-local-provider warning has already been
+   * shown for the current temporary chat (once per chat, by design). The
+   * view reads this to decide whether to render the warning; the store sets
+   * it when the warning is shown and clears it when the temporary chat
+   * changes.
+   */
+  tempWarningShown: boolean;
+  /**
    * Stage 3b fix pass (item 7, decision 035 amendment): the quiet inline
    * notice for a failed title regeneration. The title flow is background
    * work (decision 035(c): silent in the UI, loud in the log) and the
@@ -740,6 +758,10 @@ export class ChatStore {
     // Stage 3b fix pass (item 5): no draft chat yet — the visible chat is a
     // stored one until "+ New" allocates an id.
     draftChatId: undefined,
+    // Stage 3e item 7: no temporary chat yet; the visible chat is a stored one.
+    temporaryChatId: undefined,
+    // Stage 3e item 7: the non-local warning has not been shown yet.
+    tempWarningShown: false,
     // Stage 3b fix pass (item 7): no title notice until a regeneration fails.
     titleNotice: undefined,
     // Stage 3D item 5: no turn notice until a turn-finished event carries one.
@@ -2747,7 +2769,12 @@ export class ChatStore {
    * events are routed by the chat's own sink and land in that chat when it is
    * opened again.
    */
-  async createChat(newChatId: string, parentId?: string, title?: string): Promise<CommandResult> {
+  async createChat(
+    newChatId: string,
+    parentId?: string,
+    title?: string,
+    temporary?: boolean,
+  ): Promise<CommandResult> {
     const result = await this.connection.send({
       type: 'create-chat',
       agentId: this.agentId,
@@ -2755,6 +2782,7 @@ export class ChatStore {
       newChatId,
       ...(parentId !== undefined ? { parentId } : {}),
       ...(title !== undefined ? { title } : {}),
+      ...(temporary === true ? { temporary: true } : {}),
     });
     if (!result.ok) {
       this.recordFailure(result);
@@ -2771,11 +2799,58 @@ export class ChatStore {
       // transcript, no approvals, no notices and no tabs of the old chat —
       // the honest state of a chat that has never run a turn.
       this.clearVisibleChat();
+      // Stage 3e item 7: a TEMPORARY chat is marked so the view renders the
+      // "Temporary" label, the "Keep this chat" button and the one-per-chat
+      // non-local warning. The flag is the core's answer, not a guess.
+      const isTemporary = temporary === true && 'temporary' in result && result.temporary === true;
+      if (isTemporary) {
+        this.set({ temporaryChatId: result.chatId, tempWarningShown: false });
+      } else if (this.state.temporaryChatId !== undefined) {
+        // Switching to a stored chat clears any temporary marker.
+        this.set({ temporaryChatId: undefined, tempWarningShown: false });
+      }
       // The attachment id follows the anchor too: the shell must save the new
       // chat's files under the id the next send carries (stage 3c item 2).
       this.set({ draftChatId: result.chatId, commandChatId: this.chatId });
     }
     return result;
+  }
+
+  /**
+   * Stage 3e item 7: "Keep this chat" — promote the current temporary chat
+   * into the database. The command copies the in-memory history into the
+   * database under the same chat id; after it the chat is an ordinary stored
+   * chat and the temporary marker is cleared (the label and the button go
+   * with it). The queued approvals are NOT promoted (they died with the
+   * chat's temporary life; the user simply asks again).
+   */
+  async keepChat(chatId: string): Promise<CommandResult> {
+    const result = await this.connection.send({
+      type: 'keep-chat',
+      agentId: this.agentId,
+      chatId,
+    });
+    if (result.ok) {
+      this.set({ temporaryChatId: undefined, tempWarningShown: false });
+      // The promoted chat now has a row: refresh the list so the panel shows
+      // it as a normal chat (the `chats-changed` event also does this, but a
+      // direct refresh makes the button feel instant).
+      void this.loadChats();
+    } else {
+      this.recordFailure(result);
+    }
+    return result;
+  }
+
+  /**
+   * Stage 3e item 7: mark the non-local-provider warning as shown for the
+   * current temporary chat (once per chat, by design). The view calls this
+   * when it renders the warning; the store records it so a re-render or a
+   * model switch does not show it again for the same chat.
+   */
+  markTempWarningShown(): void {
+    if (this.state.tempWarningShown) return;
+    this.set({ tempWarningShown: true });
   }
 
   /**

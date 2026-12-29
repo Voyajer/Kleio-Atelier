@@ -1771,6 +1771,66 @@ describe('chat management (stage 3a item 5, decision 034)', () => {
     expect(result.chatId).toBe('chat-new');
   });
 
+  it('stage 3e item 7: a create-chat can ask for a temporary chat', () => {
+    const create = commandSchema.parse({
+      ...base,
+      type: 'create-chat',
+      newChatId: 'chat-temp',
+      temporary: true,
+    });
+    if (create.type !== 'create-chat') throw new Error('unreachable');
+    expect(create.temporary).toBe(true);
+    // The flag is optional: a normal create-chat has no `temporary` key.
+    const plain = commandSchema.parse({ ...base, type: 'create-chat', newChatId: 'chat-new' });
+    if (plain.type !== 'create-chat') throw new Error('unreachable');
+    expect(plain.temporary).toBeUndefined();
+  });
+
+  it('stage 3e item 7: the keep-chat command promotes a temporary chat by its base chatId', () => {
+    const command = commandSchema.parse({ ...base, type: 'keep-chat' });
+    if (command.type !== 'keep-chat') throw new Error('unreachable');
+    expect(command.chatId).toBe('chat-1');
+  });
+
+  it('stage 3e item 7: the create-chat result carries the temporary flag', () => {
+    const result = commandResultSchema.parse({ ok: true, chatId: 'chat-temp', temporary: true });
+    if (!result.ok || !('chatId' in result)) throw new Error('unreachable');
+    expect(result.chatId).toBe('chat-temp');
+    if (!('temporary' in result)) throw new Error('temporary key was stripped by the union');
+    expect(result.temporary).toBe(true);
+  });
+
+  it('stage 3e item 7: the keep-chat result keeps its chatId out of okResult', () => {
+    const result = commandResultSchema.parse({ ok: true, chatId: 'chat-stored' });
+    if (!result.ok || !('chatId' in result)) throw new Error('unreachable');
+    expect(result.chatId).toBe('chat-stored');
+  });
+
+  it('stage 3e item 7: a chat entry can carry the temporary flag', () => {
+    const result = commandResultSchema.parse({
+      ok: true,
+      chats: [
+        {
+          id: 'chat-temp',
+          title: 'Temporary',
+          titleSource: 'auto',
+          section: 'active',
+          pinned: false,
+          running: false,
+          waiting: false,
+          unread: 0,
+          createdAt: 1,
+          updatedAt: 2,
+          state: { attendance: 'present', readOnly: false, careful: false, memoryOff: false },
+          temporary: true,
+        },
+      ],
+      lastOpenChatId: 'chat-temp',
+    });
+    if (!result.ok || !('chats' in result)) throw new Error('unreachable');
+    if (result.chats[0]?.temporary !== true) throw new Error('temporary key was stripped');
+  });
+
   it('parses the open-chat result (the full get-state shape)', () => {
     const result = commandResultSchema.parse({
       ok: true,

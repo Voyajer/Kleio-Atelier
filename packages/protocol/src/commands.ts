@@ -227,6 +227,13 @@ export const chatInfoSchema = z.object({
   updatedAt: z.number().int().nonnegative(),
   /** Stage 3e item 1: the chat's state (attendance, read-only, careful, memory-off). */
   state: chatStateSchema,
+  /**
+   * Stage 3e item 7: true while the chat is TEMPORARY (in-memory only, never
+   * in the database). The panel and header show a clear "Temporary" label.
+   * A promoted chat ("Keep this chat") is no longer temporary. Absent means
+   * a normal, stored chat.
+   */
+  temporary: z.boolean().optional(),
 });
 
 export type ChatInfoWire = z.infer<typeof chatInfoSchema>;
@@ -265,6 +272,28 @@ export const createChatCommandSchema = commandBaseSchema.extend({
   parentId: z.string().min(1).optional(),
   /** An optional starting title. */
   title: z.string().min(1).optional(),
+  /**
+   * Stage 3e item 7: create a TEMPORARY chat. A temporary chat never touches
+   * the database: its history is an in-memory store behind the same store
+   * interface, its attachments go to a temp folder wiped when the chat closes
+   * or Kleio exits, and it is excluded from search, backups, titles, the
+   * recent list and the approvals audit (in memory only). `memory_off` is
+   * implied. Rules created from it are saved normally (they belong to the
+   * user). It disappears when closed (with a confirmation) and on restart or
+   * crash by design; "Keep this chat" promotes it into the database.
+   */
+  temporary: z.boolean().optional(),
+});
+
+/**
+ * Stage 3e item 7: promote a temporary chat into the database ("Keep this
+ * chat"). The base `chatId` IS the temporary chat. The command copies its
+ * history into the database as a normal chat (then it is no longer
+ * temporary) and returns the stored chat id. A chat that is not temporary is
+ * refused (bad-request), so the promotion is never a silent no-op.
+ */
+export const keepChatCommandSchema = commandBaseSchema.extend({
+  type: z.literal('keep-chat'),
 });
 
 /**
@@ -1037,6 +1066,7 @@ export const commandSchema = z.discriminatedUnion('type', [
   sendMessageCommandSchema,
   listChatsCommandSchema,
   createChatCommandSchema,
+  keepChatCommandSchema,
   openChatCommandSchema,
   renameChatCommandSchema,
   regenerateTitleCommandSchema,
@@ -1133,3 +1163,4 @@ export type TrashChatCommand = z.infer<typeof trashChatCommandSchema>;
 export type DeleteChatCommand = z.infer<typeof deleteChatCommandSchema>;
 export type SetChatStateCommand = z.infer<typeof setChatStateCommandSchema>;
 export type GetChatStateCommand = z.infer<typeof getChatStateCommandSchema>;
+export type KeepChatCommand = z.infer<typeof keepChatCommandSchema>;

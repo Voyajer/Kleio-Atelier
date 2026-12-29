@@ -12,6 +12,13 @@ export interface ChatsPanelProps {
   onLoad: () => void;
   /** Create a chat lazily (the core allocates the id and writes nothing). */
   onCreate: () => void;
+  /**
+   * Stage 3e item 7: create a TEMPORARY chat (the panel's second button).
+   * The temporary chat never touches the database; the view labels it and
+   * offers "Keep this chat". Absent when the shell cannot create one — the
+   * button then renders nothing.
+   */
+  onCreateTemporary?: () => void;
   /** Open a chat (the caller swaps the transcript afterwards). */
   onOpen: (chatId: string) => void;
   /** Rename a chat in place (a typed title is never overwritten — item 6). */
@@ -54,6 +61,7 @@ export function ChatsPanel({
   activeChatId,
   onLoad,
   onCreate,
+  onCreateTemporary,
   onOpen,
   onRename,
   onRegenerateTitle,
@@ -162,6 +170,10 @@ export function ChatsPanel({
     const draftChatId = state.draftChatId;
     if (draftChatId === undefined) return null;
     if (state.chats.some((chat) => chat.id === draftChatId)) return null;
+    // Stage 3e item 7: a TEMPORARY chat's draft row says so — the label is
+    // the same "Temporary" badge the header shows, so the list and the view
+    // never disagree about what this chat is.
+    const isTemporary = state.temporaryChatId === draftChatId;
     return (
       <div className="chats-tree-node" data-chat-id={draftChatId}>
         <div
@@ -169,8 +181,19 @@ export function ChatsPanel({
           data-testid={`draft-chat-row-${draftChatId}`}
           aria-current="true"
         >
-          <span className="chat-title chat-draft-title">New chat</span>
+          <span className="chat-title chat-draft-title">
+            {isTemporary ? 'Temporary chat' : 'New chat'}
+          </span>
           <span className="chat-badges">
+            {isTemporary && (
+              <span
+                className="chat-badge chat-badge-temporary"
+                data-testid={`temporary-badge-${draftChatId}`}
+                title="This chat is never stored — it disappears when you close it or restart Kleio"
+              >
+                Temporary
+              </span>
+            )}
             <span
               className="chat-badge chat-badge-draft"
               title="Not saved yet — nothing is stored until the first message"
@@ -433,9 +456,27 @@ export function ChatsPanel({
     <aside className="chats-panel" aria-label="Chats">
       <header className="chats-header">
         <span className="chats-header-title">Chats</span>
-        <button type="button" className="chats-new-button" aria-label="New chat" onClick={onCreate}>
-          + New
-        </button>
+        <div className="chats-header-actions">
+          <button
+            type="button"
+            className="chats-new-button"
+            aria-label="New chat"
+            onClick={onCreate}
+          >
+            + New
+          </button>
+          {onCreateTemporary !== undefined && (
+            <button
+              type="button"
+              className="chats-new-button chats-temporary-button"
+              aria-label="New temporary chat"
+              title="A temporary chat is never stored: it disappears when you close it or restart Kleio."
+              onClick={onCreateTemporary}
+            >
+              + Temp
+            </button>
+          )}
+        </div>
       </header>
       {onSearch !== undefined && (
         <div className="chats-search">

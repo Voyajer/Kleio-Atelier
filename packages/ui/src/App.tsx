@@ -180,6 +180,34 @@ export function App({
       });
   }, [store]);
   /**
+   * Stage 3e item 7: "+ Temp" — create a TEMPORARY chat. The core allocates
+   * the id and remembers it in memory only; the row never appears until the
+   * user promotes the chat ("Keep this chat"). The view labels it and shows
+   * the one-per-chat non-local warning when the provider is not local.
+   */
+  const createTemporaryChat = useCallback(() => {
+    void store
+      .createChat(
+        `temp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        undefined,
+        undefined,
+        true,
+      )
+      .then((result) => {
+        if (result.ok && 'chatId' in result) {
+          setActiveChatId(result.chatId);
+          store.setDraftChat(result.chatId);
+        }
+      });
+  }, [store]);
+  /** Stage 3e item 7: "Keep this chat" — promote the current temporary chat. */
+  const keepChat = useCallback(
+    (chatId: string) => {
+      void store.keepChat(chatId);
+    },
+    [store],
+  );
+  /**
    * Open a chat: the store loads it AND puts its transcript in the store
    * (amendment to decision 034, stage 3b fix pass item 5), so the rendered
    * view follows the visible chat — the old chat's transcript, approvals,
@@ -251,6 +279,7 @@ export function App({
           activeChatId={activeChatId}
           onLoad={loadChats}
           onCreate={createChat}
+          onCreateTemporary={createTemporaryChat}
           onOpen={openChat}
           onRename={renameChat}
           onRegenerateTitle={regenerateTitle}
@@ -265,6 +294,26 @@ export function App({
           // Stage 3b fix pass (item 5): the draft chat's visible identity and
           // the composer focus. Only set while the visible chat is a draft.
           draftChatId={state.draftChatId === activeChatId ? state.draftChatId : undefined}
+          // Stage 3e item 7: the TEMPORARY chat's identity and the promotion.
+          // Only set while the visible chat is the temporary one; the view
+          // renders the "Temporary" label, the "Keep this chat" button and
+          // the one-per-chat non-local warning for it.
+          temporaryChatId={
+            state.temporaryChatId === activeChatId ? state.temporaryChatId : undefined
+          }
+          onKeepChat={
+            state.temporaryChatId === activeChatId && state.temporaryChatId !== undefined
+              ? () => keepChat(state.temporaryChatId as string)
+              : undefined
+          }
+          // Stage 3e item 7: the view calls this once when it renders the
+          // non-local warning for the temporary chat; the store records it so
+          // the warning is genuinely shown once per chat.
+          onTempWarningShown={
+            state.temporaryChatId === activeChatId && state.temporaryChatId !== undefined
+              ? () => store.markTempWarningShown()
+              : undefined
+          }
           onSend={(text) => void store.send(text)}
           // Stage 3c item 6: the no-vision prompt. Set when the core refuses a
           // send that carries images to a model without vision; the view

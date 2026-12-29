@@ -34,6 +34,10 @@ function renderPanel(
     onTrash?: (chatId: string, trashed: boolean) => void;
     onDelete?: (chatId: string) => void;
     onCreate?: () => void;
+    onCreateTemporary?: () => void;
+    /** Stage 3e item 7: the draft row's chat id and temporary marker. */
+    draftChatId?: string;
+    temporaryChatId?: string;
     activeChatId?: string;
     onSearch?: (
       query: string,
@@ -50,6 +54,7 @@ function renderPanel(
   const onTrash = handlers.onTrash ?? (() => undefined);
   const onDelete = handlers.onDelete ?? (() => undefined);
   const onCreate = handlers.onCreate ?? (() => undefined);
+  const onCreateTemporary = handlers.onCreateTemporary;
   const onSearch = handlers.onSearch;
   const state: ChatStoreState = {
     messages: [],
@@ -81,7 +86,9 @@ function renderPanel(
     searchResults: handlers.searchResults ?? [],
     swipeGroups: [],
     markdownToggles: {},
-    draftChatId: undefined,
+    draftChatId: handlers.draftChatId,
+    temporaryChatId: handlers.temporaryChatId,
+    tempWarningShown: false,
     titleNotice: undefined,
     turnNotice: undefined,
   };
@@ -91,6 +98,7 @@ function renderPanel(
       activeChatId={handlers.activeChatId ?? 'chat-1'}
       onLoad={() => undefined}
       onCreate={onCreate}
+      {...(onCreateTemporary !== undefined ? { onCreateTemporary } : {})}
       onOpen={onOpen}
       onRename={onRename}
       onRegenerateTitle={onRegenerateTitle}
@@ -189,6 +197,26 @@ describe('ChatsPanel (stage 3a item 5, decision 034)', () => {
     renderPanel([], { onCreate });
     fireEvent.click(screen.getByLabelText('New chat'));
     expect(onCreate).toHaveBeenCalledTimes(1);
+  });
+
+  it('the temporary chat button fires onCreateTemporary (stage 3e item 7)', () => {
+    const onCreateTemporary = vi.fn();
+    renderPanel([], { onCreateTemporary });
+    fireEvent.click(screen.getByLabelText('New temporary chat'));
+    expect(onCreateTemporary).toHaveBeenCalledTimes(1);
+  });
+
+  it('a temporary draft row carries the Temporary badge and title (stage 3e item 7)', () => {
+    renderPanel([], { draftChatId: 'temp-1', temporaryChatId: 'temp-1' });
+    expect(screen.getByTestId('draft-chat-row-temp-1')).toBeTruthy();
+    expect(screen.getByTestId('temporary-badge-temp-1').textContent).toBe('Temporary');
+    expect(screen.getByText('Temporary chat')).toBeTruthy();
+  });
+
+  it('a plain draft row carries NO Temporary badge (stage 3e item 7)', () => {
+    renderPanel([], { draftChatId: 'draft-1' });
+    expect(screen.getByText('New chat')).toBeTruthy();
+    expect(screen.queryByTestId(/^temporary-badge-/)).toBeNull();
   });
 
   it('rename in place: double-click opens the input, Enter commits', () => {

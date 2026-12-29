@@ -8,7 +8,7 @@ import {
   type SetStateAction,
 } from 'react';
 
-import type { SwipeGroup } from '@kleio/protocol';
+import type { ConnectionConfig, SwipeGroup } from '@kleio/protocol';
 
 import { capabilityBadges } from '../settings/SettingsForm.js';
 
@@ -20,8 +20,33 @@ import type { SlashCommandUi } from './slash-commands.js';
 import { knownSlashCommand, matchingSlashCommands } from './slash-commands.js';
 import { ToolCallLine } from './ToolCallLine.js';
 
+/**
+ * Stage 3e item 7: whether a provider's base URL points at a LOCAL server.
+ * localhost / 127.0.0.1 / ::1 (and their explicit-port forms) are local; the
+ * comparison is on the hostname only, so a trailing path or port does not
+ * matter. A malformed URL is treated as NON-local (fail closed: the warning
+ * shows when Kleio cannot tell, which is the honest answer for a temporary
+ * chat that promises not to store).
+ */
+function isLocalProvider(config: ConnectionConfig): boolean {
+  try {
+    const url = new URL(config.provider.baseUrl);
+    const host = url.hostname.toLowerCase();
+    return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
+  } catch {
+    return false;
+  }
+}
+
 export interface ChatViewProps {
   state: ChatStoreState;
+  /**
+   * Stage 3e item 7: called ONCE when the non-local-provider warning is
+   * rendered for a temporary chat. The store records it (`tempWarningShown`)
+   * so the warning never shows again for the same chat — "show once per chat"
+   * means the user was told once, not once per render.
+   */
+  onTempWarningShown?: () => void;
   onSend: (text: string) => void;
   /** Retry the failed message (stage 1.6 item 6). Resends it, no new copy. */
   onRetry: () => void;
@@ -161,6 +186,20 @@ export interface ChatViewProps {
    * appeared to do nothing. Absent for a stored chat.
    */
   draftChatId?: string;
+  /**
+   * Stage 3e item 7: the id of the TEMPORARY chat the view is showing, when
+   * it is one. The view renders the "Temporary" label in the header, the
+   * "Keep this chat" button and the one-per-chat non-local-provider warning
+   * for it. Absent for every stored chat (the honest default).
+   */
+  temporaryChatId?: string;
+  /**
+   * Stage 3e item 7: "Keep this chat" — promote the temporary chat into the
+   * database. Absent when the view is not showing a temporary chat (no
+   * button is rendered) or the shell cannot promote. Carries the chat id so
+   * the shell knows what to promote even if it tracks several.
+   */
+  onKeepChat?: (chatId: string) => void;
   /**
    * Stage 3c item 6: the no-vision prompt state. When the user has queued an
    * image but the current model has NO vision, the composer shows a clear
@@ -1406,6 +1445,9 @@ function useSlashSelection(draft: string): {
 export function ChatView({
   state,
   draftChatId,
+  temporaryChatId,
+  onKeepChat,
+  onTempWarningShown,
   noVisionPrompt,
   onSend,
   onRetry,
@@ -1473,6 +1515,23 @@ export function ChatView({
       }
     }
   }, [state.transcript]);
+
+  // Stage 3e item 7: the non-local warning for a temporary chat is shown ONCE
+  // per chat. The render condition below is evaluated here too; when it holds,
+  // the warning IS on screen this commit, so record it in the store — every
+  // later render (re-render, model switch, chat switch) sees `tempWarningShown`
+  // and shows nothing. The effect runs only when the condition changes, so the
+  // callback fires at most once per chat per warning.
+  const tempWarningVisible =
+    temporaryChatId !== undefined &&
+    !state.tempWarningShown &&
+    state.config !== undefined &&
+    !isLocalProvider(state.config);
+  useEffect(() => {
+    if (tempWarningVisible && onTempWarningShown !== undefined) {
+      onTempWarningShown();
+    }
+  }, [tempWarningVisible, onTempWarningShown]);
 
   // Stage 2g item 3 (REPLACES stage 2e item 5): an approval that appears while
   // the user is scrolled up does NOT scroll the page. It would be a jump out
@@ -1693,6 +1752,26 @@ export function ChatView({
       onDrop={handleDrop}
     >
       <header className="chat-header">
+        {/* Stage 3e item 7: the TEMPORARY chat's label and promotion. The
+            label is always visible while the chat is temporary (the user must
+            know it leaves no trace); the button promotes it into the database
+            ("Keep this chat" — then it is an ordinary stored chat). */}
+        {temporaryChatId !== undefined && (
+          <span className="chat-temporary-label" data-testid={`temporary-label-${temporaryChatId}`}>
+            Temporary
+          </span>
+        )}
+        {temporaryChatId !== undefined && onKeepChat !== undefined && (
+          <button
+            type="button"
+            className="chat-keep-button"
+            data-testid={`keep-chat-${temporaryChatId}`}
+            title="Keep this chat: copy it into the database as a normal chat"
+            onClick={() => onKeepChat(temporaryChatId)}
+          >
+            Keep this chat
+          </button>
+        )}
         <span className={`status status-${state.status}`}>
           {state.status === 'streaming'
             ? 'Replying…'
@@ -1848,9 +1927,31 @@ export function ChatView({
           first message has been stored). */}
       {draftChatId !== undefined && state.transcript.length === 0 && (
         <div className="draft-chat-notice" data-testid={`draft-chat-${draftChatId}`} role="status">
-          New chat — nothing is stored until you send the first message.
+          {temporaryChatId === draftChatId
+            ? 'Temporary chat — nothing is stored. It disappears when you close it or restart Kleio.'
+            : 'New chat — nothing is stored until you send the first message.'}
         </div>
       )}
+      {/* Stage 3e item 7: the non-local-provider warning for a TEMPORARY chat.
+          Shown ONCE per chat: the first render that shows it calls
+          `onTempWarningShown`, which sets the store's `tempWarningShown` —
+          the model's server still receives the conversation even though Kleio
+          stores nothing; the warning protects what Kleio stores, not what a
+          remote provider sees. Local providers (localhost / 127.0.0.1 / ::1)
+          never show it. */}
+      {temporaryChatId !== undefined &&
+        !state.tempWarningShown &&
+        state.config !== undefined &&
+        !isLocalProvider(state.config) && (
+          <div
+            className="temp-provider-warning"
+            data-testid={`temp-provider-warning-${temporaryChatId}`}
+            role="status"
+          >
+            This chat is temporary, but the model's server ({state.config.provider.name}) still
+            receives the conversation. Kleio stores nothing; the provider sees what you send.
+          </div>
+        )}
 
       <div className="messages" ref={scrollRef} onScroll={handleScroll}>
         {state.transcript.length === 0 && draftChatId === undefined && (

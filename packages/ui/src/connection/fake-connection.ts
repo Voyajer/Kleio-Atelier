@@ -673,6 +673,24 @@ export function createFakeConnection(options: FakeConnectionOptions = {}): FakeC
           // list shrinks when the core confirms).
           return { ok: true };
         }
+        case 'create-chat': {
+          // Stage 3e item 7: the fake mirrors the core's command — the core
+          // allocates the id and remembers a TEMPORARY chat in memory. The
+          // UI's job is only to SEND it and render what comes back; the fake
+          // answers with the allocated id and echoes the temporary flag, so a
+          // UI test can assert the label and the warning.
+          return {
+            ok: true,
+            chatId: command.newChatId,
+            ...(command.temporary === true ? { temporary: true } : {}),
+          };
+        }
+        case 'keep-chat': {
+          // Stage 3e item 7: the fake mirrors the core's command — the core
+          // promotes the temporary chat into the database. The UI's job is
+          // only to SEND it; the fake answers with the promoted chat id.
+          return { ok: true, chatId: command.chatId };
+        }
         default: {
           const delegated = terminalCommandResult(command) ?? rowCommandResult(command);
           return delegated ?? { ok: false, code: 'invalid-command', message: 'Unknown command' };

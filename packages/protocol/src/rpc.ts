@@ -131,8 +131,22 @@ export const chatListResultSchema = z.object({
 /**
  * Stage 3a item 5: the answer to `create-chat` — the allocated id, and
  * nothing else. No row is written (lazy creation: no empty chats saved).
+ * Stage 3e item 7: a temporary chat carries `temporary: true` so the UI can
+ * label it immediately, without a second read.
  */
 export const createChatResultSchema = z.object({
+  ok: z.literal(true),
+  chatId: z.string().min(1),
+  /** Stage 3e item 7: true when the created chat is temporary. */
+  temporary: z.boolean().optional(),
+});
+
+/**
+ * Stage 3e item 7: the answer to `keep-chat` ("Keep this chat") — the STORED
+ * chat id the temporary chat was promoted into. The promoted chat is a normal
+ * chat now; the UI switches its anchor to the new id.
+ */
+export const keepChatResultSchema = z.object({
   ok: z.literal(true),
   chatId: z.string().min(1),
 });
@@ -298,6 +312,7 @@ export const commandResultSchema = z.union([
   // results carry a `chatState` key for the same reason.
   chatListResultSchema,
   createChatResultSchema,
+  keepChatResultSchema,
   chatStateResultSchema,
   // Stage 3a item 7: the search result carries a `hits` key that `okResult`
   // would strip, so it must precede it too. Stage 3e item 5: the away-queue
@@ -328,6 +343,7 @@ export type TerminalReadResult = z.infer<typeof terminalReadResultSchema>;
 export type ListRulesResult = z.infer<typeof listRulesResultSchema>;
 export type ChatListResult = z.infer<typeof chatListResultSchema>;
 export type CreateChatResult = z.infer<typeof createChatResultSchema>;
+export type KeepChatResult = z.infer<typeof keepChatResultSchema>;
 export type OpenChatResult = z.infer<typeof openChatResultSchema>;
 export type SearchResult = z.infer<typeof searchResultSchema>;
 export type SwipeStateResult = z.infer<typeof swipeStateResultSchema>;

@@ -4098,3 +4098,94 @@ describe('ChatStore: the away queue (stage 3e item 5)', () => {
     expect(store.getState().queuedApprovals).toHaveLength(1);
   });
 });
+
+describe('ChatStore: temporary chats (stage 3e item 7)', () => {
+  it('createChat with temporary marks the chat as the temporary one', async () => {
+    const { store } = setup();
+    const result = await store.createChat('temp-1', undefined, undefined, true);
+    expect(result.ok).toBe(true);
+    const state = store.getState();
+    expect(state.temporaryChatId).toBe('temp-1');
+    expect(state.tempWarningShown).toBe(false);
+  });
+
+  it('createChat without temporary leaves the marker alone', async () => {
+    const { store } = setup();
+    await store.createChat('temp-1', undefined, undefined, true);
+    await store.createChat('chat-2');
+    const state = store.getState();
+    expect(state.temporaryChatId).toBeUndefined();
+    expect(state.tempWarningShown).toBe(false);
+  });
+
+  it('keepChat sends keep-chat and clears the temporary marker', async () => {
+    const sent: Command[] = [];
+    const connection = {
+      ready: true,
+      sent: sent as unknown[],
+      send: async (command: Command): Promise<CommandResult> => {
+        sent.push(command);
+        if (command.type === 'create-chat') {
+          return {
+            ok: true,
+            chatId: command.newChatId,
+            ...(command.temporary === true ? { temporary: true } : {}),
+          };
+        }
+        if (command.type === 'keep-chat') return { ok: true, chatId: command.chatId };
+        if (command.type === 'list-chats') return { ok: true, chats: [] };
+        return { ok: true };
+      },
+      onEvent: (): (() => void) => () => undefined,
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, ids);
+    store.attach();
+    await store.createChat('temp-1', undefined, undefined, true);
+    expect(store.getState().temporaryChatId).toBe('temp-1');
+    const result = await store.keepChat('temp-1');
+    expect(result.ok).toBe(true);
+    const keep = sent.find((command) => command.type === 'keep-chat');
+    expect(keep).toBeDefined();
+    expect(keep).toMatchObject({ type: 'keep-chat', chatId: 'temp-1' });
+    expect(store.getState().temporaryChatId).toBeUndefined();
+  });
+
+  it('a refused keepChat keeps the marker (the chat is still temporary)', async () => {
+    const connection = {
+      ready: true,
+      sent: [] as unknown[],
+      send: async (command: Command): Promise<CommandResult> => {
+        if (command.type === 'create-chat') {
+          return {
+            ok: true,
+            chatId: command.newChatId,
+            ...(command.temporary === true ? { temporary: true } : {}),
+          };
+        }
+        if (command.type === 'keep-chat') {
+          return { ok: false, code: 'bad-request', message: 'Not a temporary chat' };
+        }
+        return { ok: true };
+      },
+      onEvent: (): (() => void) => () => undefined,
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, ids);
+    store.attach();
+    await store.createChat('temp-1', undefined, undefined, true);
+    const result = await store.keepChat('temp-1');
+    expect(result.ok).toBe(false);
+    expect(store.getState().temporaryChatId).toBe('temp-1');
+  });
+
+  it('markTempWarningShown sets the once-per-chat flag', async () => {
+    const { store } = setup();
+    await store.createChat('temp-1', undefined, undefined, true);
+    expect(store.getState().tempWarningShown).toBe(false);
+    store.markTempWarningShown();
+    expect(store.getState().tempWarningShown).toBe(true);
+  });
+});
