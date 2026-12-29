@@ -65,6 +65,15 @@ export interface FakeModelOptions {
   failAfterChunks?: number;
   /** Emit this many text chunks then hang until aborted. */
   hangAfterChunks?: number;
+  /**
+   * Stage 3e fix pass item 1: emit the scripted tool calls of this step and
+   * THEN hang until aborted — the model step's stream stays open after the
+   * tool calls were delivered, so a turn is mid-flight WHEN the tool phase
+   * would run. A test toggles the chat state in that window and asserts the
+   * tool call enforces the NEW state (the state applies from the next tool
+   * call of a running reply, decision 048 §1).
+   */
+  hangAfterToolCalls?: boolean;
   usage?: StreamUsage;
   models?: string[];
   contextSize?: number;
@@ -276,6 +285,22 @@ export function createFakeModel(options: FakeModelOptions = {}): FakeModel {
       }
 
       yield* yieldChunks(chunks, options.hangAfterChunks ?? chunks.length, signal);
+
+      // Stage 3e fix pass item 1: the tool calls were delivered above; now the
+      // stream stays open so the turn is mid-flight when the tool phase runs.
+      if (
+        options.hangAfterToolCalls === true &&
+        chunks.some((chunk) => chunk.kind === 'tool-call')
+      ) {
+        await new Promise<never>((_resolve, reject) => {
+          const onAbort = (): void => reject(new DOMException('Aborted', 'AbortError'));
+          if (signal.aborted) {
+            onAbort();
+            return;
+          }
+          signal.addEventListener('abort', onAbort, { once: true });
+        });
+      }
 
       if (options.hangAfterChunks !== undefined) {
         // Never finishes on its own; only the abort signal ends it.

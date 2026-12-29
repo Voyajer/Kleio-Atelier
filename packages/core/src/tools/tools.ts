@@ -371,24 +371,35 @@ export interface ToolRegistryOptions {
    * The per-action table (chat-state.ts) classifies each action; the refusal
    * happens BEFORE the approval flow — no approval request is created. Absent
    * (undefined) or false means the chat is not read-only.
+   *
+   * Stage 3e fix pass item 1: a getter is accepted so the registry reads the
+   * state LIVE at every tool call — a state toggled DURING a running reply
+   * (decision 048 §1: state only ever tightens mid-turn) applies from the
+   * next tool call, not just the next turn.
    */
-  readOnly?: boolean;
+  readOnly?: boolean | (() => boolean);
   /**
    * Stage 3e item 4: when true, the chat is in careful mode. Always rules are
    * IGNORED (Never rules still block); every tool call asks for approval,
    * including the ones the action table normally lets through (list, read).
    * The approval box says why ("Careful mode: every call asks"). Absent
    * (undefined) or false means the chat is not in careful mode.
+   *
+   * Stage 3e fix pass item 1: a getter is accepted (live read, same as
+   * `readOnly`).
    */
-  careful?: boolean;
+  careful?: boolean | (() => boolean);
   /**
    * Stage 3e item 5: when true, the user is away. A call that would ask for
    * approval does not wait: it returns immediately "Not run: needs approval
    * and the user is away; queued." and the request is kept in a queue for
    * that chat. The queue survives a restart. Absent (undefined) or false means
    * the user is present.
+   *
+   * Stage 3e fix pass item 1: a getter is accepted (live read, same as
+   * `readOnly`).
    */
-  away?: boolean;
+  away?: boolean | (() => boolean);
   /**
    * Stage 3e item 5: the store for the away queue. When the chat is away and
    * a call would ask, the request is stored here with status 'queued'. The
@@ -407,6 +418,15 @@ export interface ToolRegistryOptions {
       segments?: ApprovalSegment[];
     }): string;
   };
+  /**
+   * Stage 3e fix pass item 1 (TEST SEAM): called right before a tool call runs,
+   * with the chat id and the tool name. Production never sets this. A test uses
+   * it to toggle the chat state at the exact moment the tool phase is about to
+   * run, proving the state applies from the NEXT tool call of a running reply
+   * (decision 048 §1). Awaited, so the state flip lands before the registry
+   * reads it.
+   */
+  onBeforeRun?: (chatId: string, toolName: string) => void | Promise<void>;
 }
 
 /**
@@ -603,6 +623,17 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
   const maxOutputChars = options.maxOutputChars ?? TOOL_OUTPUT_MAX_CHARS;
   const log = options.log ?? (() => undefined);
 
+  // Stage 3e fix pass item 1: the three state flags accept a getter so the
+  // registry reads them LIVE at every tool call — a state toggled DURING a
+  // running reply (decision 048 §1: state only ever tightens mid-turn) applies
+  // from the next tool call, not just the next turn. A plain boolean still
+  // works (every existing caller passes one).
+  const resolveFlag = (flag: boolean | (() => boolean) | undefined): boolean =>
+    typeof flag === 'function' ? flag() : flag === true;
+  const isReadOnlyNow = (): boolean => resolveFlag(options.readOnly);
+  const isCarefulNow = (): boolean => resolveFlag(options.careful);
+  const isAwayNow = (): boolean => resolveFlag(options.away);
+
   const registry: ToolRegistry = {
     definitions(): ToolDefinition[] {
       return [...tools.values()];
@@ -619,6 +650,14 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
     async run(call: ToolCall, signal: AbortSignal): Promise<ToolCallResult> {
       const base = { callId: call.id, toolName: call.name };
       log(`tools.run: start ${call.name} (${call.id || 'no-id'})`);
+
+      // (0) Stage 3e fix pass item 1 (TEST SEAM): let a test flip the chat
+      // state at the exact moment this call is about to run, so the test can
+      // prove the state applies from the NEXT tool call of a running reply.
+      // Production never sets `onBeforeRun`.
+      if (options.onBeforeRun !== undefined) {
+        await options.onBeforeRun(options.chatId, call.name);
+      }
 
       // (3, early) The stop signal is checked before anything else: a call
       // the user stopped must not validate, ask or run.
@@ -724,7 +763,7 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
     base: { callId: string; toolName: string },
     data: z.infer<z.ZodType>,
   ): ToolCallResult | undefined => {
-    if (options.readOnly !== true) return undefined;
+    if (!isReadOnlyNow()) return undefined;
     if (!isMutatingAction(call.name, data as Record<string, unknown>)) return undefined;
     return {
       ...base,
@@ -747,8 +786,8 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
     tool: ToolDefinition<z.ZodType>,
     data: z.infer<z.ZodType>,
   ): ToolCallResult | undefined => {
-    if (options.away !== true || options.approvalsStore === undefined) return undefined;
-    if (!wouldCallAskForApproval(tool, data, options.careful === true)) return undefined;
+    if (!isAwayNow() || options.approvalsStore === undefined) return undefined;
+    if (!wouldCallAskForApproval(tool, data, isCarefulNow())) return undefined;
     const approval = approvalFieldsFor(tool, data);
     const ruleSuggestion = tool.ruleSuggestion?.(data);
     const segments = tool.segments?.(data);
@@ -806,18 +845,17 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
     // Stage 3e item 4: careful mode ignores Always rules (Never rules still
     // block, handled above). Every call asks, including the ones the action
     // table normally lets through (list, read).
-    const coveredByRule = options.careful === true ? false : covered?.outcome === 'always';
+    const coveredByRule = isCarefulNow() ? false : covered?.outcome === 'always';
     // Stage 2g item 9: the per-action approval policy. `approvalFor` (when
     // the tool has one) answers whether THIS action asks; without it the
     // tool-level `approval` field decides, exactly as before.
     // Stage 3e item 4: in careful mode, every call asks regardless of the
     // action table (list/read normally do not ask, but careful mode does).
-    const asksForThisCall =
-      options.careful === true
-        ? true
-        : tool.approvalFor !== undefined
-          ? tool.approvalFor(validatedData)
-          : (tool.approval ?? 'always') === 'always';
+    const asksForThisCall = isCarefulNow()
+      ? true
+      : tool.approvalFor !== undefined
+        ? tool.approvalFor(validatedData)
+        : (tool.approval ?? 'always') === 'always';
     if (!asksForThisCall || coveredByRule) {
       return { covered, coveredByRule };
     }
@@ -868,10 +906,9 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
     const segments = tool.segments?.(validatedData);
     log(`tools.run: ${call.name} requesting approval`);
     // Stage 3e item 4: in careful mode, the approval box says why.
-    const summary =
-      options.careful === true
-        ? `Careful mode: every call asks. ${approval.summary}`
-        : approval.summary;
+    const summary = isCarefulNow()
+      ? `Careful mode: every call asks. ${approval.summary}`
+      : approval.summary;
     const settled = options.approvals.request({
       chatId: options.chatId,
       agentId: options.agentId,

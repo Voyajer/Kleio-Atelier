@@ -3660,12 +3660,50 @@ describe('slash commands handled by the core (stage 3b item 9)', () => {
      * A setup over an in-memory database, so the toggles write stored columns the
      * test can read back (the stage spec: the tests read the stored values).
      * Uses a minimal fake Database implementation with just enough SQL for the
-     * chats table (INSERT/SELECT/UPDATE), the same pattern as db-chats.test.ts.
+     * chats table (INSERT/SELECT/UPDATE), the same pattern as db-chats.test.ts,
+     * PLUS a real `messages` table: a turn cannot run without it (the DB
+     * history appends the user message before the model is ever called, and a
+     * fake that swallows that insert leaves a turn with no rows).
      */
-    const rows: Array<{ id: string; attendance: string; read_only: number; careful: number }> = [];
+    interface MessageRow {
+      id: string;
+      chat_id: string;
+      seq: number;
+      role: string;
+      status: string;
+      turn_id: string | null;
+      step: number | null;
+      parent_id: string | null;
+      is_active: number | null;
+      parts_json: string;
+      usage_json: string | null;
+      created_at: number;
+    }
 
-    function dbSetup() {
+    /** The chats columns the state toggles read and write. */
+    interface ChatRow {
+      id: string;
+      attendance: string;
+      read_only: number;
+      careful: number;
+    }
+
+    const rows: ChatRow[] = [];
+    const messageRows: MessageRow[] = [];
+    let nextMessageId = 0;
+
+    function dbSetup(
+      options: {
+        hang?: boolean;
+        /** Scripted tool-call steps (the production tool path tests). */
+        steps?: Array<{ toolCalls?: Array<{ id: string; name: string; arguments: string }> }>;
+        /** The TEST SEAM hook (item 1): fired right before a tool call runs. */
+        onToolCallAboutToRun?: (chatId: string, toolName: string) => void;
+      } = {},
+    ) {
       rows.length = 0; // reset for each test
+      messageRows.length = 0;
+      nextMessageId = 0;
       const events: CoreEvent[] = [];
       // Pre-insert the chat row so the UPDATE has something to update
       rows.push({
@@ -3674,7 +3712,14 @@ describe('slash commands handled by the core (stage 3b item 9)', () => {
         read_only: 0,
         careful: 0,
       });
-      const client = createFakeModel({ textChunks: ['model reply'] });
+      // `hang` keeps a turn in flight (the fake emits one chunk, then waits for
+      // the abort), so a second command can arrive WHILE a reply is running —
+      // the stage 3e fix pass item 1 case.
+      const client = createFakeModel({
+        textChunks: options.steps === undefined ? ['model reply'] : undefined,
+        ...(options.steps !== undefined ? { steps: options.steps } : {}),
+        ...(options.hang === true ? { hangAfterChunks: 1 } : {}),
+      });
       const db: Database = {
         prepare(sql: string) {
           const normalised = sql.trim().replace(/\s+/g, ' ');
@@ -3746,6 +3791,101 @@ describe('slash commands handled by the core (stage 3b item 9)', () => {
               all: () => [],
             };
           }
+          // The DB history's message INSERT (id, chat_id, seq, role, agent_id,
+          // turn_id, step, status, usage_json, parts_json, created_at). A turn
+          // writes its user message through here BEFORE the model is called, so
+          // a fake without this table cannot carry a turn at all.
+          if (/^INSERT INTO messages/.test(normalised)) {
+            return {
+              run: (...params: SqlValue[]) => {
+                const [id, chatId, seq, role, , turnId, step, status, usage, parts, createdAt] =
+                  params;
+                messageRows.push({
+                  id: String(id ?? `msg-${nextMessageId++}`),
+                  chat_id: String(chatId ?? ''),
+                  seq: typeof seq === 'number' ? seq : 0,
+                  role: String(role ?? ''),
+                  status: String(status ?? 'complete'),
+                  turn_id: typeof turnId === 'string' ? turnId : null,
+                  step: typeof step === 'number' ? step : null,
+                  parent_id: null,
+                  is_active: null,
+                  parts_json: typeof parts === 'string' ? parts : '',
+                  usage_json: typeof usage === 'string' ? usage : null,
+                  created_at: typeof createdAt === 'number' ? createdAt : 0,
+                });
+                return { changes: 1, lastInsertRowid: 0 };
+              },
+              get: () => undefined,
+              all: () => [],
+            };
+          }
+          // The history's per-turn / per-step lookups (promotion and the
+          // partial writer's "is there a row already" check).
+          if (
+            /^SELECT id FROM messages WHERE chat_id = \? AND turn_id = \? AND step = \?/.test(
+              normalised,
+            )
+          ) {
+            return {
+              run: () => ({ changes: 0, lastInsertRowid: 0 }),
+              get: (...params: SqlValue[]) => {
+                const [chatId, turnId, step] = params;
+                const row = messageRows.find(
+                  (m) =>
+                    m.chat_id === chatId &&
+                    m.turn_id === turnId &&
+                    m.step === step &&
+                    m.status === 'incomplete',
+                );
+                return row === undefined ? undefined : { id: row.id };
+              },
+              all: () => [],
+            };
+          }
+          // `SELECT status FROM messages WHERE chat_id = ? ORDER BY seq` — the
+          // incomplete markers a get-state read reports.
+          if (/^SELECT status FROM messages WHERE chat_id = \?/.test(normalised)) {
+            return {
+              run: () => ({ changes: 0, lastInsertRowid: 0 }),
+              get: () => undefined,
+              all: (...params: SqlValue[]) => {
+                const [chatId] = params;
+                return messageRows
+                  .filter((m) => m.chat_id === chatId)
+                  .sort((a, b) => a.seq - b.seq)
+                  .map((m) => ({ status: m.status }));
+              },
+            };
+          }
+          // `SELECT COALESCE(MAX(seq), -1) AS seq FROM messages ...` — the
+          // history's next sequence number.
+          if (/^SELECT COALESCE\(MAX\(seq\)/.test(normalised)) {
+            return {
+              run: () => ({ changes: 0, lastInsertRowid: 0 }),
+              get: () => ({
+                seq: messageRows.length === 0 ? -1 : Math.max(...messageRows.map((m) => m.seq)),
+              }),
+              all: () => [],
+            };
+          }
+          // The swipe-candidate cleanup and the model read: nothing swiped and
+          // no rows to read back in these tests, so the honest empty answer.
+          // NOTE: this must NOT match `UPDATE chats SET attendance = ...` (the
+          // state toggle) — that has its own handler below. The bare `UPDATE`
+          // alternative would swallow it, so the swipe cleanup is matched on
+          // the messages table only.
+          if (
+            /^(DELETE FROM messages|UPDATE messages|SELECT role, parts_json|SELECT id, role, parts_json)/.test(
+              normalised,
+            )
+          ) {
+            return {
+              run: () => ({ changes: 0, lastInsertRowid: 0 }),
+              get: () => undefined,
+              all: () => [],
+            };
+          }
           if (
             /^UPDATE chats SET attendance = \?, read_only = \?, careful = \?, memory_off = \?/.test(
               normalised,
@@ -3782,6 +3922,13 @@ describe('slash commands handled by the core (stage 3b item 9)', () => {
         emit: (event) => events.push(event),
         createClient: () => client,
         database: db,
+        // The production tool path (echo) needs the dev-tools gate open.
+        env: { KLEIO_DEV_TOOLS: '1', KLEIO_DEV_TOOLS_PORT: '9333' },
+        // Stage 3e fix pass item 1 (TEST SEAM): a test can flip the chat state
+        // at the exact moment a tool call is about to run.
+        ...(options.onToolCallAboutToRun !== undefined
+          ? { onToolCallAboutToRun: options.onToolCallAboutToRun }
+          : {}),
       });
       return { service, events, client, db };
     }
@@ -3902,6 +4049,207 @@ describe('slash commands handled by the core (stage 3b item 9)', () => {
       );
       expect(JSON.stringify(notes)).toContain('Away mode ended');
       db.close();
+    });
+
+    describe('mid-turn state toggles (stage 3e fix pass item 1)', () => {
+      /**
+       * Each test starts a turn on a model that HANGS after its first chunk,
+       * waits 5 ms for it to reach the hang, then sends a SECOND command while
+       * the reply is still in flight. The 5 ms wait is proven by the first test
+       * (`a hanging turn reaches the model`), which shows the turn really did
+       * reach the model and that stop ends it — so the wait is not silently
+       * racing a turn that never started.
+       */
+
+      it('a hanging turn reaches the model and stop ends it (the setup is proven)', async () => {
+        const { service, events, db } = dbSetup({ hang: true });
+        const running = service.handle({ ...base, type: 'send-message', text: 'hi' });
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        expect(events.some((event) => event.type === 'text-delta')).toBe(true);
+        await service.handle({ ...base, type: 'stop' });
+        await running;
+        expect(events.some((event) => event.type === 'turn-finished')).toBe(true);
+        db.close();
+      });
+
+      it('/readonly during a running reply is accepted and does not end the turn', async () => {
+        const { service, events, db } = dbSetup({ hang: true });
+        const running = service.handle({ ...base, type: 'send-message', text: 'hi' });
+        await new Promise((resolve) => setTimeout(resolve, 5));
+
+        // The toggle arrives while the reply is running. It must be accepted.
+        const toggle = await service.handle({
+          ...base,
+          type: 'send-message',
+          text: '/readonly',
+        });
+        expect(toggle.ok).toBe(true);
+
+        // The running turn is NOT closed by the toggle: no turn-finished yet.
+        expect(events.some((e) => e.type === 'turn-finished')).toBe(false);
+        // And the stored column really flipped (the toggle is not a no-op).
+        expect(stateRow(db, 'chat-1').readOnly).toBe(1);
+
+        await service.handle({ ...base, type: 'stop' });
+        await running;
+        db.close();
+      });
+
+      it('/careful during a running reply is accepted and does not end the turn', async () => {
+        const { service, events, db } = dbSetup({ hang: true });
+        const running = service.handle({ ...base, type: 'send-message', text: 'hi' });
+        await new Promise((resolve) => setTimeout(resolve, 5));
+
+        const toggle = await service.handle({
+          ...base,
+          type: 'send-message',
+          text: '/careful',
+        });
+        expect(toggle.ok).toBe(true);
+        expect(events.some((e) => e.type === 'turn-finished')).toBe(false);
+        expect(stateRow(db, 'chat-1').careful).toBe(1);
+
+        await service.handle({ ...base, type: 'stop' });
+        await running;
+        db.close();
+      });
+
+      it('/away during a running reply is accepted and does not end the turn', async () => {
+        const { service, events, db } = dbSetup({ hang: true });
+        const running = service.handle({ ...base, type: 'send-message', text: 'hi' });
+        await new Promise((resolve) => setTimeout(resolve, 5));
+
+        const toggle = await service.handle({
+          ...base,
+          type: 'send-message',
+          text: '/away',
+        });
+        expect(toggle.ok).toBe(true);
+        expect(events.some((e) => e.type === 'turn-finished')).toBe(false);
+        expect(stateRow(db, 'chat-1').attendance).toBe('away');
+
+        await service.handle({ ...base, type: 'stop' });
+        await running;
+        db.close();
+      });
+
+      it('a toggle during a turn emits chats-changed with reason state (the chip rides it)', async () => {
+        const { service, events, db } = dbSetup({ hang: true });
+        const running = service.handle({ ...base, type: 'send-message', text: 'hi' });
+        await new Promise((resolve) => setTimeout(resolve, 5));
+
+        await service.handle({ ...base, type: 'send-message', text: '/careful' });
+
+        const changed = events.filter((e) => e.type === 'chats-changed' && e.reason === 'state');
+        expect(changed.length).toBeGreaterThan(0);
+
+        await service.handle({ ...base, type: 'stop' });
+        await running;
+        db.close();
+      });
+
+      it('a toggle during a turn does NOT emit turn-finished or status idle', async () => {
+        // The requirement: the toggle must not close the running turn. The
+        // stage 3e item 2 behaviour emits turn-finished + status idle for a
+        // toggle, which would wrongly end the running reply. Item 1 suppresses
+        // those while a turn is running.
+        const { service, events, db } = dbSetup({ hang: true });
+        const running = service.handle({ ...base, type: 'send-message', text: 'hi' });
+        await new Promise((resolve) => setTimeout(resolve, 5));
+
+        await service.handle({ ...base, type: 'send-message', text: '/readonly' });
+
+        // No turn-finished from the toggle (the running turn is still open).
+        expect(events.some((e) => e.type === 'turn-finished')).toBe(false);
+        // No status idle from the toggle either.
+        expect(events.some((e) => e.type === 'status' && e.status === 'idle')).toBe(false);
+        // The reply itself is still shown (the toggle's own note rides it).
+        expect(
+          events.some((e) => e.type === 'message-completed' && e.message.role === 'assistant'),
+        ).toBe(true);
+
+        await service.handle({ ...base, type: 'stop' });
+        await running;
+        db.close();
+      });
+
+      it('a toggle between turns still closes its own turn (the item 2 behaviour is kept)', async () => {
+        // The suppression is ONLY for a turn that is running. With no turn in
+        // flight the toggle still ends its own turn, so the UI never sticks.
+        const { service, events, db } = dbSetup();
+        await service.handle({ ...base, type: 'send-message', text: '/careful' });
+        expect(events.some((e) => e.type === 'turn-finished' && e.reason === 'done')).toBe(true);
+        expect(events.some((e) => e.type === 'status' && e.status === 'idle')).toBe(true);
+        db.close();
+      });
+
+      it('a mid-turn /readonly refuses the NEXT tool call of the running reply', async () => {
+        // The requirement (item 1): turning read-only ON during a running reply
+        // applies from the NEXT tool call of that reply — the call is refused
+        // ("Not run: this chat is read-only.") and NO approval is created. The
+        // state is read LIVE at the tool call (decision 048 §1: state only ever
+        // tightens mid-turn), not only at the next turn.
+        let flipped = false;
+        const { service, events, db } = dbSetup({
+          steps: [{ toolCalls: [{ id: 'call-1', name: 'echo', arguments: '{"text":"hi"}' }] }],
+          // The TEST SEAM: flip read-only ON at the exact moment the tool call
+          // is about to run, so the registry reads the NEW state. This writes
+          // the stored column directly — the same write /readonly makes.
+          onToolCallAboutToRun: (chatId) => {
+            if (flipped) return;
+            flipped = true;
+            const row = rows.find((r) => r.id === chatId);
+            if (row !== undefined) row.read_only = 1;
+          },
+        });
+        await service.handle({ ...base, type: 'send-message', text: 'echo that' });
+        // The echo call was refused: no approval was created, and the tool
+        // result carries the read-only refusal text.
+        expect(events.some((event) => event.type === 'approval-requested')).toBe(false);
+        const toolFinished = events.find((event) => event.type === 'tool-call-finished');
+        expect(toolFinished?.type === 'tool-call-finished' ? toolFinished.status : null).toBe(
+          'not-run',
+        );
+        expect(toolFinished?.type === 'tool-call-finished' ? toolFinished.output : null).toContain(
+          'Not run: this chat is read-only.',
+        );
+        db.close();
+      });
+
+      it('a mid-turn toggle-OFF does NOT change the running turn (the captured flag stays)', async () => {
+        // The requirement (item 1): state only ever TIGHTENS mid-turn
+        // (decision 048 §1). A chat that started read-only keeps refusing for
+        // the whole turn even if the user toggles read-only OFF mid-turn — the
+        // OFF is seen on the NEXT turn, not this one.
+        let flipped = false;
+        const { service, events, db } = dbSetup({
+          steps: [{ toolCalls: [{ id: 'call-1', name: 'echo', arguments: '{"text":"hi"}' }] }],
+          // The chat starts read-only (the row is pre-set below). At the tool
+          // call the test toggles read-only OFF — the running turn must NOT
+          // notice: the captured flag (turnState.readOnly === true) wins.
+          onToolCallAboutToRun: (chatId) => {
+            if (flipped) return;
+            flipped = true;
+            const row = rows.find((r) => r.id === chatId);
+            if (row !== undefined) row.read_only = 0;
+          },
+        });
+        // Start the chat read-only BEFORE the turn, so the turn captures it.
+        const startRow = rows.find((r) => r.id === 'chat-1');
+        if (startRow !== undefined) startRow.read_only = 1;
+        await service.handle({ ...base, type: 'send-message', text: 'echo that' });
+        // The call was refused by the CAPTURED read-only flag (the mid-turn OFF
+        // did not change the running turn), and no approval was created.
+        expect(events.some((event) => event.type === 'approval-requested')).toBe(false);
+        const toolFinished = events.find((event) => event.type === 'tool-call-finished');
+        expect(toolFinished?.type === 'tool-call-finished' ? toolFinished.status : null).toBe(
+          'not-run',
+        );
+        expect(toolFinished?.type === 'tool-call-finished' ? toolFinished.output : null).toContain(
+          'Not run: this chat is read-only.',
+        );
+        db.close();
+      });
     });
   });
 
