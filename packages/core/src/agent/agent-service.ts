@@ -39,12 +39,14 @@ import {
   type ArchiveChatCommand,
   type CreateChatCommand,
   type DeleteChatCommand,
+  type GetChatStateCommand,
   type ListChatsCommand,
   type OpenChatCommand,
   type PinChatCommand,
   type RegenerateTitleCommand,
   type RenameChatCommand,
   type SearchCommand,
+  type SetChatStateCommand,
   type TrashChatCommand,
   type AttachmentRef,
 } from '@kleio/protocol';
@@ -2417,7 +2419,9 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     | 'deleted'
     | 'badges'
     | 'activity'
-    | 'opened';
+    | 'opened'
+    // Stage 3e item 1: the chat's state changed.
+    | 'state';
 
   const emitChatsChanged = (aboutChatId: string, reason: ChatsChangedReason): void => {
     if (chatStore === undefined) return;
@@ -2568,6 +2572,26 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     }
     emitChatsChanged(command.chatId, command.trashed ? 'trashed' : 'restored');
     return { ok: true };
+  };
+
+  /**
+   * Stage 3e item 1: set the chat's state (attendance, read-only, careful,
+   * memory-off). The state only ever TIGHTENS; the values arrive validated by
+   * the protocol schema (an unknown value never reaches here). The result
+   * carries the state AS STORED. A chat with no row gets one (the state is
+   * user-visible state, not message content).
+   */
+  const handleSetChatState = (command: SetChatStateCommand): CommandResult => {
+    if (chatStore === undefined) return noDatabaseResult();
+    chatStore.setState(command.chatId, command.state);
+    emitChatsChanged(command.chatId, 'state');
+    return { ok: true, chatState: chatStore.getState(command.chatId) };
+  };
+
+  /** Stage 3e item 1: read the chat's state (default when the chat has no row). */
+  const handleGetChatState = (command: GetChatStateCommand): CommandResult => {
+    if (chatStore === undefined) return noDatabaseResult();
+    return { ok: true, chatState: chatStore.getState(command.chatId) };
   };
 
   const handleDeleteChat = (command: DeleteChatCommand): CommandResult => {
@@ -2722,6 +2746,16 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         if (cmd.type !== 'delete-chat')
           return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
         return handleDeleteChat(cmd);
+      },
+      'set-chat-state': async (cmd: Command) => {
+        if (cmd.type !== 'set-chat-state')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        return handleSetChatState(cmd);
+      },
+      'get-chat-state': async (cmd: Command) => {
+        if (cmd.type !== 'get-chat-state')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        return handleGetChatState(cmd);
       },
       'regenerate-title': async (cmd: Command) => {
         if (cmd.type !== 'regenerate-title')

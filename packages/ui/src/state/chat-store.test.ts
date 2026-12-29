@@ -2849,6 +2849,7 @@ describe('ChatStore chat management (stage 3a item 5, decision 034)', () => {
       unread: 0,
       createdAt: 1000,
       updatedAt: 2000,
+      state: { attendance: 'present', readOnly: false, careful: false, memoryOff: false },
       ...overrides,
     };
   }

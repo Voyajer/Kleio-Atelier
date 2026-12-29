@@ -87,6 +87,41 @@ describe('node-sqlite-host (real node:sqlite, temp files)', () => {
     }
   });
 
+  it('the chat-state migration (v6) adds the four columns with their defaults', () => {
+    const dir = tempDir();
+    const path = join(dir, 'kleio.db');
+    const db = createNodeSqliteDatabase(path);
+    try {
+      const result = migrate(db, {
+        databasePath: path,
+        backup: (target) => {
+          backupDatabase(path, target);
+        },
+      });
+      expect(result.ok).toBe(true);
+      // The columns exist with the defaults the schema declares.
+      db.exec("INSERT INTO chats (id, title, created_at, updated_at) VALUES ('c1', 'hi', 1, 1)");
+      const row = db
+        .prepare('SELECT attendance, read_only, careful, memory_off FROM chats WHERE id = ?')
+        .get('c1');
+      expect(row?.attendance).toBe('present');
+      expect(Number(row?.read_only)).toBe(0);
+      expect(Number(row?.careful)).toBe(0);
+      expect(Number(row?.memory_off)).toBe(0);
+      // The columns are writable and readable through the store interface.
+      db.exec(
+        "UPDATE chats SET attendance = 'away', read_only = 1, careful = 1, memory_off = 1 WHERE id = 'c1'",
+      );
+      const updated = db
+        .prepare('SELECT attendance, read_only, careful, memory_off FROM chats WHERE id = ?')
+        .get('c1');
+      expect(updated?.attendance).toBe('away');
+      expect(Number(updated?.read_only)).toBe(1);
+    } finally {
+      db.close();
+    }
+  });
+
   it('refuses a database from a newer version and leaves it untouched', () => {
     const dir = tempDir();
     const path = join(dir, 'kleio.db');

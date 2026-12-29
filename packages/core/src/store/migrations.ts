@@ -15,7 +15,7 @@
 import type { Database } from './database.js';
 
 /** The schema version this build of Kleio writes. Bump it with a new migration. */
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 
 /**
  * Why opening a database failed. The codes are distinct on purpose: a
@@ -273,6 +273,23 @@ export const MIGRATIONS: Migration[] = [
       // "render as markdown / show raw" preference in the database.
       db.exec(`
         ALTER TABLE messages ADD COLUMN markdown_toggle INTEGER;
+      `);
+    },
+  },
+  {
+    version: 6,
+    up(db) {
+      // Stage 3e item 1: the chat state columns. Each chat carries a small
+      // state that TIGHTENS what the agent may do (read-only, careful,
+      // away). The state only ever restricts or queues; it never grants
+      // anything beyond the user's rules and the character's own permissions
+      // (STAGE-3.md part 3e intro). `memory_off` is stored now and takes
+      // effect when memory arrives in stage 4; it has no toggle yet.
+      db.exec(`
+        ALTER TABLE chats ADD COLUMN attendance TEXT NOT NULL DEFAULT 'present';
+        ALTER TABLE chats ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE chats ADD COLUMN careful INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE chats ADD COLUMN memory_off INTEGER NOT NULL DEFAULT 0;
       `);
     },
   },

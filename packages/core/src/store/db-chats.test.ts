@@ -113,6 +113,26 @@ class FakeDatabase implements Database {
       };
     }
     if (
+      /^UPDATE chats SET attendance = \?, read_only = \?, careful = \?, memory_off = \?/.test(
+        normalised,
+      )
+    ) {
+      return {
+        run: (...params: SqlValue[]) => {
+          const [attendance, readOnly, careful, memoryOff, , id] = params;
+          const row = this.rows.find((candidate) => candidate.id === id);
+          if (row === undefined) return { changes: 0, lastInsertRowid: 0 };
+          row.attendance = attendance ?? 'present';
+          row.read_only = readOnly ?? 0;
+          row.careful = careful ?? 0;
+          row.memory_off = memoryOff ?? 0;
+          return { changes: 1, lastInsertRowid: 0 };
+        },
+        get: () => undefined,
+        all: () => [],
+      };
+    }
+    if (
       /^SELECT id, parent_id, title, title_source, pinned, archived_at, trashed_at,/.test(
         normalised,
       )
@@ -250,6 +270,78 @@ describe('store/db-chats: setAutoTitle (stage 3a item 6)', () => {
     // appears on the first stored write, so setAutoTitle finds no row.
     expect(chats.get('chat-fresh')).toBeUndefined();
     expect(chats.setAutoTitle('chat-fresh', 'Title')).toBe(false);
+    db.close();
+  });
+});
+
+describe('store/db-chats: the chat state (stage 3e item 1)', () => {
+  it('a chat with no row reads the default state (present, nothing on)', () => {
+    const { db, chats } = store();
+    expect(chats.getState('chat-fresh')).toEqual({
+      attendance: 'present',
+      readOnly: false,
+      careful: false,
+      memoryOff: false,
+    });
+    db.close();
+  });
+
+  it('setState writes the four columns and getState reads them back', () => {
+    const { db, chats } = store();
+    chats.ensureRow('chat-1');
+    expect(
+      chats.setState('chat-1', {
+        attendance: 'away',
+        readOnly: true,
+        careful: false,
+        memoryOff: true,
+      }),
+    ).toBe(true);
+    expect(chats.getState('chat-1')).toEqual({
+      attendance: 'away',
+      readOnly: true,
+      careful: false,
+      memoryOff: true,
+    });
+    db.close();
+  });
+
+  it('setState on a chat with NO row creates one carrying the state', () => {
+    const { db, chats } = store();
+    expect(
+      chats.setState('chat-stateless', {
+        attendance: 'away',
+        readOnly: false,
+        careful: true,
+        memoryOff: false,
+      }),
+    ).toBe(true);
+    expect(chats.getState('chat-stateless')).toEqual({
+      attendance: 'away',
+      readOnly: false,
+      careful: true,
+      memoryOff: false,
+    });
+    // The row exists now (the state is user-visible state, not message content).
+    expect(chats.get('chat-stateless')?.state.attendance).toBe('away');
+    db.close();
+  });
+
+  it('the state rides the wire: get() carries it on the ChatInfo', () => {
+    const { db, chats } = store();
+    chats.ensureRow('chat-1');
+    chats.setState('chat-1', {
+      attendance: 'away',
+      readOnly: true,
+      careful: false,
+      memoryOff: false,
+    });
+    expect(chats.get('chat-1')?.state).toEqual({
+      attendance: 'away',
+      readOnly: true,
+      careful: false,
+      memoryOff: false,
+    });
     db.close();
   });
 });

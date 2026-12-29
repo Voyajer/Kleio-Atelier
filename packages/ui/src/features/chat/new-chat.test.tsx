@@ -169,6 +169,12 @@ describe('item 5 clauses 2 + 3: composer focus and highlighted draft row', () =>
           unread: 0,
           createdAt: 1000,
           updatedAt: 2000,
+          state: {
+            attendance: 'present' as const,
+            readOnly: false,
+            careful: false,
+            memoryOff: false,
+          },
         },
       ],
     };

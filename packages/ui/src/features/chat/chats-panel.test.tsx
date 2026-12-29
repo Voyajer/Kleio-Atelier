@@ -18,6 +18,7 @@ function chatInfo(overrides: Partial<ChatInfo> = {}): ChatInfo {
     unread: 0,
     createdAt: 1000,
     updatedAt: 2000,
+    state: { attendance: 'present', readOnly: false, careful: false, memoryOff: false },
     ...overrides,
   };
 }

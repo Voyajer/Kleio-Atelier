@@ -572,6 +572,10 @@ export const chatsChangedEventSchema = eventBaseSchema.extend({
     'badges',
     'activity',
     'opened',
+    // Stage 3e item 1: the chat's state (attendance / read-only / careful /
+    // memory-off) changed. The event carries the full list, so the header chip
+    // updates from it without a second read.
+    'state',
   ]),
 });
 

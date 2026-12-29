@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { connectionConfigSchema, connectionStateSchema } from './connection.js';
 import {
   chatInfoSchema,
+  chatStateSchema,
   commandSchema,
   ruleSchema,
   searchHitSchema,
@@ -133,6 +134,17 @@ export const chatListResultSchema = z.object({
 export const createChatResultSchema = z.object({
   ok: z.literal(true),
   chatId: z.string().min(1),
+});
+
+/**
+ * Stage 3e item 1: the answer to `set-chat-state` and `get-chat-state` — the
+ * chat's state AS STORED, so the caller shows it without a second read. The
+ * `chatState` key discriminates it from `okResult` (the bugfix-5 lesson:
+ * most-specific-first).
+ */
+export const chatStateResultSchema = z.object({
+  ok: z.literal(true),
+  chatState: chatStateSchema,
 });
 
 /**
@@ -269,9 +281,11 @@ export const commandResultSchema = z.union([
   settingsResultSchema,
   // Stage 3a item 5 (decision 034): the chat results carry discriminating
   // keys (`chats` / `chatId`) that `okResult` would strip, so they must
-  // precede it (the bugfix-5 lesson).
+  // precede it (the bugfix-5 lesson). Stage 3e item 1: the chat-state
+  // results carry a `chatState` key for the same reason.
   chatListResultSchema,
   createChatResultSchema,
+  chatStateResultSchema,
   // Stage 3a item 7: the search result carries a `hits` key that `okResult`
   // would strip, so it must precede it too.
   searchResultSchema,

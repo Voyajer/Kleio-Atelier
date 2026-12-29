@@ -179,6 +179,27 @@ export const applyRulesCommandSchema = commandBaseSchema.extend({
  * Lives here (not rpc.ts) because the result schemas in rpc.ts import this
  * module — importing back would be a cycle (the ruleSchema precedent).
  */
+/**
+ * Stage 3e item 1: the per-chat state. Every field TIGHTENS what the agent
+ * may do; none grants anything beyond the user's rules and the character's
+ * own permissions (STAGE-3.md part 3e intro). `attendance` is `present` or
+ * `away`; the three booleans are independent toggles (read-only and careful
+ * can both be on). `memoryOff` is stored now and takes effect when memory
+ * arrives in stage 4 — no toggle in the UI yet.
+ */
+export const chatStateSchema = z.object({
+  /** Whether the user is present in the chat (away queues approvals). */
+  attendance: z.enum(['present', 'away']),
+  /** True when the chat refuses every mutating tool call. */
+  readOnly: z.boolean(),
+  /** True when every tool call asks for approval. */
+  careful: z.boolean(),
+  /** True when the chat keeps no memory (stage 4; stored now, no toggle yet). */
+  memoryOff: z.boolean(),
+});
+
+export type ChatStateWire = z.infer<typeof chatStateSchema>;
+
 export const chatInfoSchema = z.object({
   /** The chat's id (the `chatId` every command carries). */
   id: z.string().min(1),
@@ -204,6 +225,8 @@ export const chatInfoSchema = z.object({
   createdAt: z.number().int().nonnegative(),
   /** When the chat row was last updated (ms). */
   updatedAt: z.number().int().nonnegative(),
+  /** Stage 3e item 1: the chat's state (attendance, read-only, careful, memory-off). */
+  state: chatStateSchema,
 });
 
 export type ChatInfoWire = z.infer<typeof chatInfoSchema>;
@@ -313,6 +336,28 @@ export const trashChatCommandSchema = commandBaseSchema.extend({
  */
 export const deleteChatCommandSchema = commandBaseSchema.extend({
   type: z.literal('delete-chat'),
+});
+
+/**
+ * Stage 3e item 1: set the chat's state (attendance, read-only, careful,
+ * memory-off). The base `chatId` IS the chat. The state only ever TIGHTENS:
+ * the values are validated like every command (an unknown attendance value or
+ * a non-boolean is an invalid-command, never stored). The result carries the
+ * state as stored, so the caller can show it without a second read.
+ */
+export const setChatStateCommandSchema = commandBaseSchema.extend({
+  type: z.literal('set-chat-state'),
+  /** The state to store (all four fields; the caller sends the whole state). */
+  state: chatStateSchema,
+});
+
+/**
+ * Stage 3e item 1: read the chat's state. The base `chatId` IS the chat. The
+ * result carries the stored state; a chat with no row reads as the default
+ * (nothing on).
+ */
+export const getChatStateCommandSchema = commandBaseSchema.extend({
+  type: z.literal('get-chat-state'),
 });
 
 /**
@@ -918,6 +963,8 @@ export const commandSchema = z.discriminatedUnion('type', [
   archiveChatCommandSchema,
   trashChatCommandSchema,
   deleteChatCommandSchema,
+  setChatStateCommandSchema,
+  getChatStateCommandSchema,
   stopCommandSchema,
   stopAllCommandSchema,
   getSettingsCommandSchema,
@@ -997,3 +1044,5 @@ export type PinChatCommand = z.infer<typeof pinChatCommandSchema>;
 export type ArchiveChatCommand = z.infer<typeof archiveChatCommandSchema>;
 export type TrashChatCommand = z.infer<typeof trashChatCommandSchema>;
 export type DeleteChatCommand = z.infer<typeof deleteChatCommandSchema>;
+export type SetChatStateCommand = z.infer<typeof setChatStateCommandSchema>;
+export type GetChatStateCommand = z.infer<typeof getChatStateCommandSchema>;

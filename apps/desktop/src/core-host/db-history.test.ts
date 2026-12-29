@@ -1763,6 +1763,152 @@ describe('db-backed state: chat management (stage 3a item 5, decision 034)', () 
   });
 });
 
+describe('db-backed state: the chat state (stage 3e item 1)', () => {
+  /** Run one turn to completion (the fake model answers immediately). */
+  async function turn(h: Harness, chatId: string, text: string): Promise<void> {
+    await h.service.handle({ ...base, chatId, type: 'send-message', text });
+  }
+
+  /** The stored state columns of one chats row, read with SQL — the truth. */
+  function stateRow(
+    db: Database,
+    chatId: string,
+  ): { attendance: string; readOnly: number; careful: number; memoryOff: number } {
+    const row = db
+      .prepare('SELECT attendance, read_only, careful, memory_off FROM chats WHERE id = ?')
+      .get(chatId);
+    if (row === undefined) throw new Error(`no chats row for ${chatId}`);
+    return {
+      attendance: String(row['attendance']),
+      readOnly: Number(row['read_only']),
+      careful: Number(row['careful']),
+      memoryOff: Number(row['memory_off']),
+    };
+  }
+
+  /** The `chatState` payload of a set/get-chat-state result. */
+  function chatStateOf(result: CommandResult): {
+    attendance: string;
+    readOnly: boolean;
+    careful: boolean;
+    memoryOff: boolean;
+  } {
+    if (!result.ok || !('chatState' in result)) {
+      throw new Error(`expected a chat-state result, got ${JSON.stringify(result)}`);
+    }
+    return result.chatState as unknown as {
+      attendance: string;
+      readOnly: boolean;
+      careful: boolean;
+      memoryOff: boolean;
+    };
+  }
+
+  it('a fresh chat reads the default state (present, nothing on)', async () => {
+    const { db } = openDb();
+    const h = harness({ db });
+    const result = await h.service.handle({ ...base, chatId: 'chat-1', type: 'get-chat-state' });
+    expect(chatStateOf(result)).toEqual({
+      attendance: 'present',
+      readOnly: false,
+      careful: false,
+      memoryOff: false,
+    });
+    db.close();
+  });
+
+  it('set-chat-state stores the state and the result carries it', async () => {
+    const { db } = openDb();
+    const h = harness({ db });
+    await turn(h, 'chat-1', 'hello');
+    const result = await h.service.handle({
+      ...base,
+      chatId: 'chat-1',
+      type: 'set-chat-state',
+      state: { attendance: 'away', readOnly: true, careful: false, memoryOff: true },
+    });
+    expect(chatStateOf(result)).toEqual({
+      attendance: 'away',
+      readOnly: true,
+      careful: false,
+      memoryOff: true,
+    });
+    // The stored columns are the truth, read with SQL.
+    expect(stateRow(db, 'chat-1')).toEqual({
+      attendance: 'away',
+      readOnly: 1,
+      careful: 0,
+      memoryOff: 1,
+    });
+    db.close();
+  });
+
+  it('the state survives a restart: a second service reads the same columns', async () => {
+    const { db } = openDb();
+    const first = harness({ db });
+    await turn(first, 'chat-1', 'hello');
+    await first.service.handle({
+      ...base,
+      chatId: 'chat-1',
+      type: 'set-chat-state',
+      state: { attendance: 'away', readOnly: true, careful: true, memoryOff: false },
+    });
+    // A SECOND service over the SAME file reads the same columns (the restart).
+    const second = harness({ db });
+    const result = await second.service.handle({
+      ...base,
+      chatId: 'chat-1',
+      type: 'get-chat-state',
+    });
+    expect(chatStateOf(result)).toEqual({
+      attendance: 'away',
+      readOnly: true,
+      careful: true,
+      memoryOff: false,
+    });
+    db.close();
+  });
+
+  it('the state change emits chats-changed with reason state and the new list', async () => {
+    const { db } = openDb();
+    const h = harness({ db });
+    await turn(h, 'chat-1', 'hello');
+    const events: CoreEvent[] = [];
+    const service = createAgentService({
+      emit: (event) => events.push(event),
+      createClient: () => h.client,
+      agentId: 'main',
+      database: db,
+    });
+    await service.handle({
+      ...base,
+      chatId: 'chat-1',
+      type: 'set-chat-state',
+      state: { attendance: 'away', readOnly: false, careful: false, memoryOff: false },
+    });
+    const changed = events.filter((event) => event.type === 'chats-changed');
+    expect(changed.length).toBeGreaterThan(0);
+    expect(
+      changed.some((event) => event.type === 'chats-changed' && event.reason === 'state'),
+    ).toBe(true);
+    db.close();
+  });
+
+  it('a chat with no row can still carry a state (the state creates the row)', async () => {
+    const { db } = openDb();
+    const h = harness({ db });
+    const result = await h.service.handle({
+      ...base,
+      chatId: 'chat-stateless',
+      type: 'set-chat-state',
+      state: { attendance: 'away', readOnly: false, careful: false, memoryOff: false },
+    });
+    expect(chatStateOf(result).attendance).toBe('away');
+    expect(stateRow(db, 'chat-stateless').attendance).toBe('away');
+    db.close();
+  });
+});
+
 describe('db-backed state: the title flow (stage 3a item 6, decision 035)', () => {
   /** Run one turn to completion (the fake model answers immediately). */
   async function turn(h: Harness, chatId: string, text: string): Promise<void> {

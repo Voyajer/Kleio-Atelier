@@ -48,10 +48,33 @@ export interface ChatLiveState {
   waiting: boolean;
 }
 
+/**
+ * Stage 3e item 1: the per-chat state. Every field TIGHTENS what the agent
+ * may do; none grants anything (STAGE-3.md part 3e intro). `attendance` is
+ * `present` or `away`; the three booleans are independent toggles (read-only
+ * and careful can both be on). `memory_off` is stored now and takes effect
+ * when memory arrives in stage 4 — no toggle in the UI yet.
+ */
+export interface ChatState {
+  attendance: 'present' | 'away';
+  readOnly: boolean;
+  careful: boolean;
+  memoryOff: boolean;
+}
+
+/** The default state: normal (nothing on). */
+export const DEFAULT_CHAT_STATE: ChatState = {
+  attendance: 'present',
+  readOnly: false,
+  careful: false,
+  memoryOff: false,
+};
+
 /** The one SQL statement that reads chat rows for the list. */
 const SELECT_CHATS = `
   SELECT id, parent_id, title, title_source, pinned, archived_at, trashed_at,
-         working_folder, created_at, updated_at, last_message_at
+         working_folder, created_at, updated_at, last_message_at,
+         attendance, read_only, careful, memory_off
   FROM chats
 `;
 
@@ -99,6 +122,19 @@ function chatInfoFromRow(
     ...(lastMessageAt !== undefined ? { lastMessageAt } : {}),
     createdAt: createdAt ?? 0,
     updatedAt: updatedAt ?? 0,
+    // Stage 3e item 1: the chat state rides the wire with the chat itself.
+    state: chatStateFromRow(row),
+  };
+}
+
+/** Map the state columns of one `chats` row; a missing column reads as default. */
+function chatStateFromRow(row: SqlRow): ChatState {
+  const attendance = row.attendance === 'away' ? 'away' : 'present';
+  return {
+    attendance,
+    readOnly: boolOf(row.read_only),
+    careful: boolOf(row.careful),
+    memoryOff: boolOf(row.memory_off),
   };
 }
 
@@ -140,6 +176,19 @@ export interface DbChatStore {
   purgeTrashed(before: number): number;
   /** The unread count for a chat (assistant rows after the chat was last opened). */
   unreadFor(chatId: string): number;
+  /**
+   * Stage 3e item 1: the chat's state (attendance, read-only, careful,
+   * memory-off). A chat with NO row (lazy creation) reads as the default.
+   */
+  getState(chatId: string): ChatState;
+  /**
+   * Stage 3e item 1: set the chat's state. Returns whether a row existed.
+   * The state only ever TIGHTENS: the caller (the command handler) validates
+   * the values; this writes what it is given. A chat with no row gets one
+   * (the state is user-visible state, not message content — unlike a chat's
+   * messages, a chat whose state the user changed must survive).
+   */
+  setState(chatId: string, state: ChatState): boolean;
   /** Record that the chat was opened now (clears its unread badge). */
   markOpened(chatId: string): void;
   /** The last-open chat id, or undefined when nothing was ever opened. */
@@ -298,6 +347,50 @@ export function createDbChatStore(db: Database, options: DbChatStoreOptions = {}
     ).run('last-open-chat', chatId);
   };
 
+  // Stage 3e item 1: the chat state. A chat with no row reads as the default
+  // (nothing on). `setState` writes the four columns and stamps `updated_at`;
+  // it creates the row when missing, because a chat whose state the user
+  // changed must survive a restart (the state is user-visible state, not
+  // message content — the lazy-chat rule is about empty chats).
+  const getState = (chatId: string): ChatState => {
+    const row = db.prepare(`${SELECT_CHATS} WHERE id = ?`).get(chatId);
+    return row === undefined ? DEFAULT_CHAT_STATE : chatStateFromRow(row);
+  };
+
+  const setState = (chatId: string, state: ChatState): boolean => {
+    const result = db
+      .prepare(
+        `UPDATE chats SET attendance = ?, read_only = ?, careful = ?, memory_off = ?,
+                updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        state.attendance,
+        state.readOnly ? 1 : 0,
+        state.careful ? 1 : 0,
+        state.memoryOff ? 1 : 0,
+        now(),
+        chatId,
+      );
+    if (result.changes > 0) return true;
+    // No row yet: create one carrying the state (the lazy-chat rule is about
+    // EMPTY chats; a chat whose state the user changed must survive).
+    ensureRow(chatId);
+    db.prepare(
+      `UPDATE chats SET attendance = ?, read_only = ?, careful = ?, memory_off = ?,
+              updated_at = ?
+       WHERE id = ?`,
+    ).run(
+      state.attendance,
+      state.readOnly ? 1 : 0,
+      state.careful ? 1 : 0,
+      state.memoryOff ? 1 : 0,
+      now(),
+      chatId,
+    );
+    return true;
+  };
+
   return {
     list,
     get,
@@ -314,6 +407,8 @@ export function createDbChatStore(db: Database, options: DbChatStoreOptions = {}
     markOpened,
     lastOpenChatId,
     rememberLastOpen,
+    getState,
+    setState,
     // The agent service swaps in its own live-state lookup after construction.
     setLiveStateFor,
   };
