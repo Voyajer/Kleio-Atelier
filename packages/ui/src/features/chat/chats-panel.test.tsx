@@ -91,6 +91,8 @@ function renderPanel(
     tempWarningShown: false,
     titleNotice: undefined,
     turnNotice: undefined,
+    // Stage 3e fix pass (item 2): the chat's state is not loaded in this test.
+    chatState: undefined,
   };
   const view = render(
     <ChatsPanel
