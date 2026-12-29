@@ -232,7 +232,13 @@ export type Scenario =
   // Stage 3d item 7: a TOOL loop — the model asks for the same tool call
   // with the same arguments on every step, so the core's tool-repeat
   // detector stops the calls from running.
-  | 'loop-tool';
+  | 'loop-tool'
+  // Stage 3e item 8: the FIRST user turn answers with a plain text reply
+  // (no tool call — the chat's first message must complete on its own), and
+  // the SECOND user turn asks `terminal open` (a mutating action the
+  // read-only / careful / away checks drive). The first-turn-plain shape is
+  // what a real chat looks like: a greeting, then a request.
+  | 'term-after-plain';
 
 /** The knobs, all settable from the command line or the environment. */
 interface Options {
@@ -422,6 +428,8 @@ const SCENARIOS: Scenario[] = [
   // Stage 3d item 7: the loop-detection real-window scenarios.
   'loop-text',
   'loop-tool',
+  // Stage 3e item 8: first turn plain, second turn asks `terminal open`.
+  'term-after-plain',
 ];
 const ROUTE_MODES: RouteMode[] = ['both', 'v1', 'root'];
 
@@ -946,6 +954,13 @@ interface HistoryScan {
    * with nothing after it but the turn's own closing text.
    */
   refusalIsLastToolResult: boolean;
+  /**
+   * How many genuine USER messages the request carries (stage 3e item 8:
+   * `term-after-plain` answers the FIRST with a plain reply and the SECOND
+   * with the terminal-open ask). The approval note the loop injects is a
+   * user-role message with the note marker — it is NOT counted.
+   */
+  userMessageCount: number;
 }
 
 /**
@@ -992,6 +1007,12 @@ function scanMessage(message: WireMessage, scan: HistoryScan): void {
   }
 
   if (content.includes('The user denied this action.')) scan.sawRefusal = true;
+
+  // Stage 3e item 8: count genuine user messages (the approval note the loop
+  // injects mid-phase is a user-role message with the note marker — not one).
+  if (role === 'user' && !content.startsWith(NOTE_MARKER_PREFIX)) {
+    scan.userMessageCount += 1;
+  }
 }
 
 /**
@@ -1097,6 +1118,8 @@ function inspectHistory(raw: string): {
   lastTerminalId: string | undefined;
   /** Whether the LAST tool result is a refusal (stage 2d scenarios). */
   refusalIsLastToolResult: boolean;
+  /** How many genuine user messages the request carries (stage 3e scenarios). */
+  userMessageCount: number;
 } {
   let body: { messages?: WireMessage[] };
   try {
@@ -1110,6 +1133,7 @@ function inspectHistory(raw: string): {
       freshTurn: true,
       lastTerminalId: undefined,
       refusalIsLastToolResult: false,
+      userMessageCount: 0,
     };
   }
   const scan: HistoryScan = {
@@ -1122,6 +1146,7 @@ function inspectHistory(raw: string): {
     answeredCallIds: new Set<string>(),
     lastTerminalId: undefined,
     refusalIsLastToolResult: false,
+    userMessageCount: 0,
   };
   for (const message of body.messages ?? []) {
     scanMessage(message, scan);
@@ -1182,6 +1207,7 @@ function inspectHistory(raw: string): {
     freshTurn,
     lastTerminalId: scan.lastTerminalId,
     refusalIsLastToolResult,
+    userMessageCount: scan.userMessageCount,
   };
 }
 
@@ -1910,6 +1936,7 @@ export function createFakeToolsServer(options: Options) {
       freshTurn,
       lastTerminalId,
       refusalIsLastToolResult,
+      userMessageCount,
     } = inspectHistory(raw);
     // Stage 2b fix pass 3: log the request's MESSAGE HISTORY — one line
     // per message, role + content (+ tool_call ids) — so a real-window
@@ -1965,6 +1992,7 @@ export function createFakeToolsServer(options: Options) {
       freshTurn,
       lastTerminalId,
       refusalIsLastToolResult,
+      userMessageCount,
     });
   };
 
@@ -1979,10 +2007,53 @@ export function createFakeToolsServer(options: Options) {
       freshTurn: boolean;
       lastTerminalId: string | undefined;
       refusalIsLastToolResult: boolean;
+      userMessageCount: number;
     },
   ): Promise<void> => {
-    const { sawRefusal, toolResultCount, freshTurn, lastTerminalId, refusalIsLastToolResult } =
-      inspection;
+    const {
+      sawRefusal,
+      toolResultCount,
+      freshTurn,
+      lastTerminalId,
+      refusalIsLastToolResult,
+      userMessageCount,
+    } = inspection;
+
+    // Stage 3e: the `term-after-plain` scenario — the FIRST fresh turn answers
+    // with a plain text reply (the driver's "hello" turn must not hit an
+    // approval banner), and EVERY later fresh turn asks to open a terminal,
+    // after which the normal 2c ask sequence (run, read) follows.
+    if (options.scenario === 'term-after-plain') {
+      if (userMessageCount <= 1) {
+        await streamScenarioFrames(
+          response,
+          log,
+          'term-after-plain plain reply',
+          buildToolFollowUpFrames('Plain reply. '),
+        );
+        return;
+      }
+      const ask =
+        toolResultCount === 0 && freshTurn
+          ? {
+              frames: buildToolCallFramesFor(
+                'call-e2e-term-open',
+                'terminal',
+                JSON.stringify({ action: 'open' }),
+              ),
+              followUpLead: undefined,
+              label: 'terminal open ask',
+            }
+          : step2cTerminalAsk(
+              options.scenario,
+              options,
+              freshTurn,
+              toolResultCount,
+              lastTerminalId ?? 'term-1',
+            );
+      await stream2cStep(response, options, ask, sawRefusal, log);
+      return;
+    }
 
     // The STAGE 2C scenarios: decided from the request's own history
     // (the tool-result count + the terminal id the last result carried),
