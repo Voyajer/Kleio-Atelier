@@ -306,14 +306,12 @@ export function App({
               ? () => keepChat(state.temporaryChatId as string)
               : undefined
           }
-          // Stage 3e item 7: the view calls this once when it renders the
-          // non-local warning for the temporary chat; the store records it so
-          // the warning is genuinely shown once per chat.
-          onTempWarningShown={
-            state.temporaryChatId === activeChatId && state.temporaryChatId !== undefined
-              ? () => store.markTempWarningShown()
-              : undefined
-          }
+          // Stage 3e item 7 (real-window fix): the view no longer marks the
+          // non-local warning "shown" on first render — the warning STAYS for
+          // the chat (the old auto-mark made it live one painted frame, which
+          // is why the real-window check never saw it). The store's
+          // `tempWarningShown` flag remains the mechanism that hides it; the
+          // store tests cover `markTempWarningShown` on its own.
           onSend={(text) => void store.send(text)}
           // Stage 3c item 6: the no-vision prompt. Set when the core refuses a
           // send that carries images to a model without vision; the view

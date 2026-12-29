@@ -40,13 +40,6 @@ function isLocalProvider(config: ConnectionConfig): boolean {
 
 export interface ChatViewProps {
   state: ChatStoreState;
-  /**
-   * Stage 3e item 7: called ONCE when the non-local-provider warning is
-   * rendered for a temporary chat. The store records it (`tempWarningShown`)
-   * so the warning never shows again for the same chat — "show once per chat"
-   * means the user was told once, not once per render.
-   */
-  onTempWarningShown?: () => void;
   onSend: (text: string) => void;
   /** Retry the failed message (stage 1.6 item 6). Resends it, no new copy. */
   onRetry: () => void;
@@ -1447,7 +1440,6 @@ export function ChatView({
   draftChatId,
   temporaryChatId,
   onKeepChat,
-  onTempWarningShown,
   noVisionPrompt,
   onSend,
   onRetry,
@@ -1516,22 +1508,16 @@ export function ChatView({
     }
   }, [state.transcript]);
 
-  // Stage 3e item 7: the non-local warning for a temporary chat is shown ONCE
-  // per chat. The render condition below is evaluated here too; when it holds,
-  // the warning IS on screen this commit, so record it in the store — every
-  // later render (re-render, model switch, chat switch) sees `tempWarningShown`
-  // and shows nothing. The effect runs only when the condition changes, so the
-  // callback fires at most once per chat per warning.
-  const tempWarningVisible =
-    temporaryChatId !== undefined &&
-    !state.tempWarningShown &&
-    state.config !== undefined &&
-    !isLocalProvider(state.config);
-  useEffect(() => {
-    if (tempWarningVisible && onTempWarningShown !== undefined) {
-      onTempWarningShown();
-    }
-  }, [tempWarningVisible, onTempWarningShown]);
+  // Stage 3e item 7 (real-window fix): the non-local warning for a temporary
+  // chat STAYS visible while the chat is temporary and the provider is not
+  // local. It used to be marked "shown" the moment it rendered, so the next
+  // re-render (the mark is a state change) removed it — the warning lived one
+  // painted frame and the user never read it (the real-window 3e-temp check
+  // found this: the store provably held the remote config, the label and Keep
+  // button rendered, the warning was in the DOM for a single frame). The
+  // store's `tempWarningShown` flag is still the mechanism that hides it
+  // (`markTempWarningShown`, tested on its own in the store tests); nothing in
+  // the view sets it automatically any more.
 
   // Stage 2g item 3 (REPLACES stage 2e item 5): an approval that appears while
   // the user is scrolled up does NOT scroll the page. It would be a jump out
@@ -1933,12 +1919,14 @@ export function ChatView({
         </div>
       )}
       {/* Stage 3e item 7: the non-local-provider warning for a TEMPORARY chat.
-          Shown ONCE per chat: the first render that shows it calls
-          `onTempWarningShown`, which sets the store's `tempWarningShown` —
-          the model's server still receives the conversation even though Kleio
-          stores nothing; the warning protects what Kleio stores, not what a
-          remote provider sees. Local providers (localhost / 127.0.0.1 / ::1)
-          never show it. */}
+          Stays for the chat while it is temporary and the provider is not
+          local (the real-window fix: the old once-per-render auto-mark made it
+          live a single frame, so the user never read it). The model's server
+          still receives the conversation even though Kleio stores nothing; the
+          warning protects what Kleio stores, not what a remote provider sees.
+          The store's `tempWarningShown` flag hides it (markTempWarningShown,
+          store-tested); local providers (localhost / 127.0.0.1 / ::1) never
+          show it. */}
       {temporaryChatId !== undefined &&
         !state.tempWarningShown &&
         state.config !== undefined &&

@@ -2985,10 +2985,24 @@ describe('ChatView slash commands (stage 3b item 9)', () => {
     expect(screen.getByTestId('slash-menu')).toBeTruthy();
     expect(screen.getByTestId('slash-option-help')).toBeTruthy();
     expect(screen.getByTestId('slash-option-title')).toBeTruthy();
+    // Stage 3e item 2: the chat-state toggles are on the menu.
+    expect(screen.getByTestId('slash-option-away')).toBeTruthy();
+    expect(screen.getByTestId('slash-option-readonly')).toBeTruthy();
+    expect(screen.getByTestId('slash-option-careful')).toBeTruthy();
     // Not everything: the menu narrows as the user types.
     fireEvent.change(screen.getByLabelText('Message'), { target: { value: '/ti' } });
     expect(screen.getByTestId('slash-option-title')).toBeTruthy();
     expect(screen.queryByTestId('slash-option-help')).toBeNull();
+  });
+
+  it('stage 3e: a chat-state toggle command sends straight through (no confirmation)', () => {
+    const { store } = setup();
+    const onSend = vi.fn();
+    renderChat(store, { onSend });
+    fireEvent.change(screen.getByLabelText('Message'), { target: { value: '/readonly' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    expect(onSend).toHaveBeenCalledExactlyOnceWith('/readonly');
+    expect(screen.queryByTestId('slash-confirm')).toBeNull();
   });
 
   it('no menu for plain text; a completed command keeps its one match', () => {
@@ -4215,7 +4229,12 @@ describe('ChatView: temporary chats (stage 3e item 7)', () => {
     expect(screen.queryByTestId('temp-provider-warning-temp-1')).toBeNull();
   });
 
-  it('the warning shows ONCE per chat: markTempWarningShown removes it and it stays gone', async () => {
+  it('the warning STAYS for the chat: it survives re-renders and only the store mark removes it', async () => {
+    // The real-window 3e-temp regression: the old once-per-render auto-mark
+    // made the warning live a single painted frame (the mark is a state
+    // change, the next render removed it). The warning must STAY while the
+    // chat is temporary and the provider is non-local; only
+    // `markTempWarningShown` hides it, and then it stays gone.
     const { store } = await tempSetup();
     await act(async () => {
       await store.saveConfig({
@@ -4230,11 +4249,27 @@ describe('ChatView: temporary chats (stage 3e item 7)', () => {
     });
     renderChat(store);
     expect(screen.getByTestId('temp-provider-warning-temp-1')).toBeTruthy();
+    // A store state change re-renders the view (the subscription in
+    // renderChat re-renders on every state change, exactly as App does). The
+    // warning must SURVIVE that re-render: the old auto-mark made the first
+    // such re-render remove it. (createChat left the draft marker on
+    // 'temp-1', so the marker is cleared and restored — two real state
+    // changes, two re-renders, neither touching the warning's condition.)
+    act(() => {
+      store.setDraftChat(undefined);
+      store.setDraftChat('temp-1');
+    });
+    expect(screen.getByTestId('temp-provider-warning-temp-1')).toBeTruthy();
     act(() => {
       store.markTempWarningShown();
     });
     expect(screen.queryByTestId('temp-provider-warning-temp-1')).toBeNull();
     // A re-render after the flag is set shows it again NOT (the store owns it).
     expect(store.getState().tempWarningShown).toBe(true);
+    act(() => {
+      store.setDraftChat(undefined);
+      store.setDraftChat('temp-1');
+    });
+    expect(screen.queryByTestId('temp-provider-warning-temp-1')).toBeNull();
   });
 });

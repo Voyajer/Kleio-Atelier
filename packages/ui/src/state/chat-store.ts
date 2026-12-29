@@ -2843,10 +2843,12 @@ export class ChatStore {
   }
 
   /**
-   * Stage 3e item 7: mark the non-local-provider warning as shown for the
-   * current temporary chat (once per chat, by design). The view calls this
-   * when it renders the warning; the store records it so a re-render or a
-   * model switch does not show it again for the same chat.
+   * Stage 3e item 7: the flag that hides the non-local-provider warning for
+   * the current temporary chat (once per chat, by design). Nothing sets it
+   * automatically any more — the view used to call this on first render,
+   * which removed the warning after one painted frame (stage 3e fix); the
+   * store now records the mark only when a caller explicitly asks, so the
+   * warning stays visible for the chat until something marks it shown.
    */
   markTempWarningShown(): void {
     if (this.state.tempWarningShown) return;
