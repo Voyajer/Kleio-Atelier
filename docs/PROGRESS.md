@@ -135,29 +135,38 @@ declares the three deferred-enforcement settings (`maxOutputTokens`, `samplerSet
 rendered by the chat UI yet (follow-up). `pnpm check` green: 2221 tests / 93 files at `9a2153e`.
 
 **Stage 3e** (chat state and temporary chats) is COMPLETE as of 2026-12-29 (commits `687e30e` →
-`89d2b57` plus this docs commit; report `docs/STAGE-3E-REPORT.md`): four chat-state columns on the
+`a18b744` plus this docs commit; report `docs/STAGE-3E-REPORT.md`): four chat-state columns on the
 chats table (`attendance` present/away, `read_only`, `careful`, `memory_off` — stored, no UI toggle
 yet) via the 3a forward migration (item 1, `687e30e`); slash commands `/away [duration]`, `/readonly`,
 `/careful` on the 3b framework with a real user message ending away and slash commands NOT ending it
-(item 2, `a744b53`; **header chip DEFERRED**, **duration expiry DEFERRED**); read-only refuses
-mutating tools through the per-action table (`packages/core/src/tools/chat-state.ts`, fail-closed for
-unknown actions) as a tool result, never an approval (item 3, `870f663`); careful ignores Always rules
-(Never still blocks) and asks for every call incl. reads, with the "Careful mode: every call asks"
-note (item 4, `d98f4a8`); the away approval queue — "Not run: needs approval and the user is away;
-queued." returned at once, requests stored `queued` in the approvals table, list/dismiss commands,
-restart-persistent, UI "N waiting while you were away" with Dismiss and NO Approve button
-(decision 049) (item 5, `cf8b188`); away/read-only state notes in the model request after the global
-and character prompts, rebuilt every request, never stored (item 6, `dcb5a03`); temporary chats —
-in-memory store behind the same interface, in-memory approvals audit, temp attachment folder,
-excluded from search/backups/titles, "Temporary" label + Keep button, keep-chat promotion, non-local
-provider warning once per chat (item 7, `9cdd35f`); real-window driver
-`apps/desktop/scripts/verify-3e-window.mjs` **5/5 PASS** (run individually — the `all` mode has a
-pre-existing process-group harness bug, noted honestly) with 8 PNGs in
-`docs/screenshots/stage-3e/` (item 8, `89d2b57`). The driver found and fixed four real bugs: the UI
-slash menu missing the three commands (`cdc41c0`), toggle slash cases not emitting closing events,
-slash commands silently ending away, and the state-blind tools memo (`9cd0926`), plus the non-local
-temp warning being removed after one painted frame (`bf1997c`). Decisions 048–051 record the stage-3e
-design decisions. `pnpm check` green: 2358 tests / 95 files at `89d2b57`.
+(item 2, `a744b53`); read-only refuses mutating tools through the per-action table
+(`packages/core/src/tools/chat-state.ts`, fail-closed for unknown actions) as a tool result, never an
+approval (item 3, `870f663`); careful ignores Always rules (Never still blocks) and asks for every
+call incl. reads, with the "Careful mode: every call asks" note (item 4, `d98f4a8`); the away
+approval queue — "Not run: needs approval and the user is away; queued." returned at once, requests
+stored `queued` in the approvals table, list/dismiss commands, restart-persistent, UI "N waiting
+while you were away" with Dismiss and NO Approve button (decision 049) (item 5, `cf8b188`);
+away/read-only state notes in the model request after the global and character prompts, rebuilt
+every request, never stored (item 6, `dcb5a03`); temporary chats — in-memory store behind the same
+interface, in-memory approvals audit, temp attachment folder, excluded from search/backups/titles,
+"Temporary" label + Keep button, keep-chat promotion, non-local provider warning once per chat
+(item 7, `9cdd35f`); real-window driver `apps/desktop/scripts/verify-3e-window.mjs` (item 8,
+`89d2b57`). The driver found and fixed four real bugs: the UI slash menu missing the three commands
+(`cdc41c0`), toggle slash cases not emitting closing events, slash commands silently ending away,
+and the state-blind tools memo (`9cd0926`), plus the non-local temp warning being removed after one
+painted frame (`bf1997c`). Decisions 048–051 record the stage-3e design decisions.
+
+**Stage 3e fix pass** (7 items, `c05387d` → `a18b744`) closed the four deviations the original
+report listed: a state toggle applies from the next tool call of a running reply (`91a318e`,
+real-window `3e-midturn` PASS); the header chip shows the chat state and toggles it (`c1558e8`,
+real-window `3e-chip` PASS); an away with a duration expires on its own — schema v8 `away_until`,
+injected scheduler, startup sweep (`68ad6fc`, real-window `3e-away` PASS); keep-chat carries the
+queued approvals into the database (`a843033`); tool row order after a refused send is tested
+(`c05387d`, real-window `3e-roworder` PASS); and the driver's `all` mode runs all eight checks
+(`a18b744` — the silent death was the `close`-event wait in `spawnTracked`, fixed by waiting on
+`exit`; ports are hashed by check name now). Real window: **8/8 PASS in `all` mode** (log
+`/tmp/3e-all-run14.log`), 14 PNGs in `docs/screenshots/stage-3e/`. `pnpm check` green: 2395
+tests / 95 files at `a18b744`.
 
 Part 3e is COMPLETE (item 9 is this docs commit). Keep this file
 updated after every working step so work can resume after a context condense. Rule reminder: read
@@ -3511,36 +3520,44 @@ None. Stage 2e fix pass is complete.
 
 ## Stage 3e: chat state and temporary chats (2026-12-29)
 
-**Status:** COMPLETE. All 9 items implemented, tested and committed. Items 1–7 proven by unit/store/registry/service/UI tests; item 8 verified in the real window — all 5 checks PASS against the built app with the fake tools server and temp data dirs (8 PNGs in `docs/screenshots/stage-3e/`). `pnpm check`: typecheck clean, lint clean (0 errors after the driver cleanup), **2358 tests in 95 files pass** at `89d2b57`.
+**Status:** COMPLETE. All 9 items implemented, tested and committed, and the **fix pass** (7 items, `c05387d` → `a18b744`) closed the four deviations the original report listed. Items 1–7 proven by unit/store/registry/service/UI tests; item 8 verified in the real window — all **8 checks PASS in `all` mode** against the built app with the fake tools server and temp data dirs (14 PNGs in `docs/screenshots/stage-3e/`). `pnpm check`: typecheck clean, lint clean (0 errors), **2395 tests in 95 files pass** at `a18b744`.
 
-**Commits:** `687e30e` → `89d2b57` plus this entry's docs commit (11 code commits + this one)
+**Commits:** `687e30e` → `a18b744` plus this entry's docs commit (17 code commits + this one)
 
 ### The 9 items
 
 1. **Fields and migration** (`687e30e`): four columns on the chats table via the 3a forward-migration pattern (copy before, WAL): `attendance` (`present` | `away`, default present), `read_only` (default false), `careful` (default false, independent of read-only), `memory_off` (default false, stored now, no UI toggle yet — stage 4). `getState`/`setState` on the store interface; the state rides the wire on `ChatInfo`; a state write creates the row. Proof: `db-chats.test.ts` (4) + `db-history.test.ts` "db-backed state: the chat state (stage 3e item 1)" (5, incl. survives-a-restart).
-2. **Slash commands + send-ends-away** (`a744b53`, `cdc41c0`, `9cd0926`): `/away [duration]`, `/readonly`, `/careful` on the 3b framework — each toggles its own column, emits `chats-changed` with `reason: 'state'`, closes the turn (fix `9cd0926`), reply stored as a local note. A REAL user message ends away with the "Away mode ended" notice + stored flip; a slash command does NOT end away (fix `9cd0926` — `/readonly` after `/away` used to silently flip the flag back). UI slash menu now lists all three (fix `cdc41c0`); a toggle sends straight through, no confirmation. **Header chip DEFERRED; duration expiry DEFERRED** (parsed, carried, never expires — decision 048). Proof: `agent-service.test.ts` "the state toggles (stage 3e item 2)" (8) + chat-view menu tests.
+2. **Slash commands + send-ends-away** (`a744b53`, `cdc41c0`, `9cd0926`): `/away [duration]`, `/readonly`, `/careful` on the 3b framework — each toggles its own column, emits `chats-changed` with `reason: 'state'`, closes the turn (fix `9cd0926`), reply stored as a local note. A REAL user message ends away with the "Away mode ended" notice + stored flip; a slash command does NOT end away (fix `9cd0926` — `/readonly` after `/away` used to silently flip the flag back). UI slash menu now lists all three (fix `cdc41c0`); a toggle sends straight through, no confirmation. **Header chip BUILT in the fix pass** (`c1558e8`: joined label "Away, Read-only", coloured, menu toggles via `set-chat-state`); **duration expiry BUILT in the fix pass** (`68ad6fc`: schema v8 `away_until`, injected scheduler, startup sweep). Proof: `agent-service.test.ts` "the state toggles (stage 3e item 2)" (8) + chat-view menu tests + 11 chip tests + 7 expiry tests.
 3. **Read-only** (`870f663`): the per-action mutating table (`packages/core/src/tools/chat-state.ts`) — terminal open/run/send_input/interrupt/close + file_edit mutating; terminal list/read + file_read not; unknown action/tool fail-closed as mutating. A mutating call is refused "Not run: this chat is read-only." as a tool result, NEVER an approval; read-only wins over the away queue. Proof: `chat-state.test.ts` (20) + `tools.test.ts` "read-only refusal (stage 3e item 3)" (8, incl. a forged argument trying to change the action).
 4. **Careful** (`d98f4a8`): Always rules are ignored for the chat (Never still blocks); every call asks, including `list`/`read`; the approval box says "Careful mode: every call asks". With read-only also on: mutating refused without asking, reads ask. Proof: `tools.test.ts` "careful mode (stage 3e item 4)" (4).
 5. **Away queue** (`cf8b188`, `9cd0926`): a call that would ask returns "Not run: needs approval and the user is away; queued." at once, stored `queued` in the approvals table (`queueApproval`/`listQueued`/`dismissQueued` in `db-approvals.ts`); commands `list-queued-approvals`/`dismiss-queued-approval`; UI "N waiting while you were away" with the exact action, the 2g segments dialog and Dismiss — **no Approve button** (decision 049); survives a restart; a user message ends away, the queue stays; a present chat never queues. Proof: `db-approvals.test.ts` (6) + `tools.test.ts` away-queue (8) + `db-history.test.ts` "the away queue (stage 3e item 5, real database)" (7) + chat-view (5) + chat-store tests.
 6. **State note in the request** (`dcb5a03`): `chatStateNotesFor` adds the away note ("The user is currently away. Commands that need approval will not run…") and/or the read-only note ("This chat is read-only. Tools that change anything will not run.") AFTER the global + character prompts, BEFORE the conversation, as extra system layers (decision 050), rebuilt every request, never stored, never shown as user text. The away note keys off the PRE-FLIP attendance (`chat.turnAway`, captured in `send-message` before the away flip) so the turn queues, not asks. Proof: `db-history.test.ts` "the state note in the request (stage 3e item 6, real database)" (7, incl. exact request text, both-on four layers with the cache prefix untouched, changing state changes ONLY the note, never stored, no-database service unchanged).
-7. **Temporary chats** (`9cdd35f`, `bf1997c`): `create-chat` can ask for `temporary` — in-memory store behind the same interface (history + state + in-memory approvals audit), temp attachment folder wiped on close/exit, excluded from search/backups/titles, `memory_off` implied, "Temporary" label + Keep button, keep-chat promotion into the database (plain `snapshot()` copy), rules from it save normally, disappears on close/restart/crash by design. Non-local provider warning once per chat — the store's `tempWarningShown` + `markTempWarningShown` are the hiding mechanism; nothing sets it automatically (fix `bf1997c` — the view used to auto-mark on first render and the warning vanished after ONE painted frame; unit tests passed only because `renderChat` never passed the prop). Proof: `protocol.test.ts` (4) + `temp-chats.test.ts` "temporary chats (stage 3e item 7, real database)" (8: full conversation + tool call + away approval leaves NO db rows, keep-chat promotes, closing wipes, kill-the-app leaves nothing, promoted chat survives restart) + chat-store (5) + chats-panel (3).
-8. **Real-window verification** (`cdc41c0`, `9cd0926`, `bf1997c`, `89d2b57`): driver `apps/desktop/scripts/verify-3e-window.mjs` — raw CDP only, fake tools server only, temp dirs per check. **5/5 PASS, run individually**: `3e-state` (three commands toggle, read-only+careful together, sqlite row carries all three, kill+relaunch keeps read-only+careful, user message ends away), `3e-readonly` (mutating `terminal run` refused as a tool result, no approval banner), `3e-careful` (ask with the note, approve proceeds), `3e-away` (queued result at once, queue list with Dismiss, survives restart, rule-from-queue → retry), `3e-temp` (label + Keep, warning names "Unsloth Studio" and STAYS, no db rows, Keep promotes — row written). 8 PNGs in `docs/screenshots/stage-3e/`. **`all` mode has a pre-existing harness bug** — the restart's `process.kill(-pid)` kills the driver's own process group; the sequential loop is the working invocation (not a spec item, not blocking).
-9. **Documentation**: `docs/STAGE-3E-REPORT.md` + this entry (this commit); decisions 048–051 in `docs/decisions/`.
+7. **Temporary chats** (`9cdd35f`, `bf1997c`): `create-chat` can ask for `temporary` — in-memory store behind the same interface (history + state + in-memory approvals audit), temp attachment folder wiped on close/exit, excluded from search/backups/titles, `memory_off` implied, "Temporary" label + Keep button, keep-chat promotion into the database — the plain `snapshot()` copy PLUS the queued approvals (fix pass item 4, `a843033`: the queue rows are written into the approvals table on promotion), rules from it save normally, disappears on close/restart/crash by design. Non-local provider warning once per chat — the store's `tempWarningShown` + `markTempWarningShown` are the hiding mechanism; nothing sets it automatically (fix `bf1997c` — the view used to auto-mark on first render and the warning vanished after ONE painted frame; unit tests passed only because `renderChat` never passed the prop). Proof: `protocol.test.ts` (4) + `temp-chats.test.ts` "temporary chats (stage 3e item 7, real database)" (9: full conversation + tool call + away approval leaves NO db rows, keep-chat promotes, **keep-chat carries the queued approvals** (`a843033`), closing wipes, kill-the-app leaves nothing, promoted chat survives restart) + chat-store (5) + chats-panel (3).
+8. **Real-window verification** (`cdc41c0`, `9cd0926`, `bf1997c`, `89d2b57`; fix pass item 6 `a18b744`): driver `apps/desktop/scripts/verify-3e-window.mjs` — raw CDP only, fake tools server only, temp dirs per check. **8/8 PASS in `all` mode**: `3e-state` (three commands toggle, read-only+careful together, sqlite row carries all three, kill+relaunch keeps read-only+careful, user message ends away), `3e-readonly` (mutating `terminal run` refused as a tool result, no approval banner), `3e-careful` (ask with the note, approve proceeds), `3e-away` (queued result at once, queue list with Dismiss, survives restart, rule-from-queue → retry), `3e-temp` (label + Keep, warning names "Unsloth Studio" and STAYS, no db rows, Keep promotes — row written), `3e-midturn` (`91a318e`: chip toggle mid-turn applies from the next tool call — banner stays up, Stop present, db `read_only=1`), `3e-chip` (`c1558e8`: joined label "Away, Read-only", menu toggles), `3e-roworder` (`c05387d`: tool row survives a refused image send, order unchanged, no-vision prompt visible). 14 PNGs in `docs/screenshots/stage-3e/`. **The `all`-mode harness bug is FIXED** (`a18b744`: `spawnTracked` waited on `close` — stdio EOF — which never fired when a detached child left a grandchild holding the pipe; now waits on `exit`, and ports are hashed by check name).
+
+### The fix pass (7 items, `c05387d` → `a18b744`)
+
+1. **A state toggle applies from the next tool call of a running reply** (`91a318e`): the tools memo rebuilds when the live flags change mid-turn, so a toggle made while a reply is running is enforced from the next tool call. Proof: 356-line `agent-service.test.ts` block + fake-model mid-turn support; real-window `3e-midturn` PASS.
+2. **A header chip shows the chat state and toggles it** (`c1558e8`): "Normal" when nothing is on, the active states joined otherwise ("Away, Read-only"), coloured, menu toggles via `set-chat-state`; renders from the store's `chatState` so it agrees with the slash commands. Proof: 11 chat-view tests; real-window `3e-chip` PASS.
+3. **An away with a duration expires on its own** (`68ad6fc`): schema v8 `chats.away_until` (survives a restart), one timer per chat through an injected scheduler, startup sweep for lapsed aways, expiry flips to present with a local note. Proof: 7 store + 7 service (fake clock) + 2 restart tests; real-window `3e-away` PASS.
+4. **keep-chat carries the queued approvals into the database** (`a843033`): promotion writes the in-memory queue rows into the approvals table. Proof: `temp-chats.test.ts` "keep-chat carries the queued approvals" (real database).
+5. **Tool row order after a refused send** (`c05387d`): a tool-using reply followed by a refused image send leaves the tool row above the reply, not duplicated or lost. Proof: 2 chat-store tests; real-window `3e-roworder` PASS.
+6. **The `all` mode of the driver runs all checks** (`a18b744`): `exit`-instead-of-`close` wait in `spawnTracked`, hashed ports, 3 new checks (`3e-midturn`, `3e-chip`, `3e-roworder`) + the `mid-ask` fake-server scenario. Proof: `all` mode 8/8 PASS (log `/tmp/3e-all-run14.log`).
+7. **Docs** (this commit): `docs/STAGE-3E-REPORT.md` + this entry.
+8. **Documentation**: `docs/STAGE-3E-REPORT.md` + this entry (this commit); decisions 048–051 in `docs/decisions/`.
 
 ### What was verified
 
-- **Test counts progressed across the item commits to 2358 tests / 95 files** (`pnpm check` green at `89d2b57`, the last code commit); the docs commit re-runs the full check before committing.
-- **Real window:** all 5 checks PASS end to end (exit 0 each, run individually), observed in the built app with the fake tools server; screenshots in `docs/screenshots/stage-3e/`.
+- **Test counts progressed across the item commits to 2395 tests / 95 files** (`pnpm check` green at `a18b744`, the last code commit); the docs commit re-runs the full check before committing.
+- **Real window:** all 8 checks PASS end to end in `all` mode (exit 0), observed in the built app with the fake tools server; screenshots in `docs/screenshots/stage-3e/`.
 - **Safety rules:** temp data folders everywhere (`mkdtemp` per check); fake server only — no real model server contacted; no real user settings/database touched; nothing pushed.
 
 ### What could NOT be verified / what still does not match part 3e
 
-1. **Header chip not built** (item 2) — state toggled from slash commands only; UI follow-up (decision 048 §4).
-2. **`/away` duration expiry not implemented** (item 2) — parsed and carried, never expires; needs timer machinery stage 3e deliberately skipped (decision 048 §3).
-3. **The away queue is not promoted by keep-chat** (item 7) — promotion copies the plain in-memory `snapshot()`; the temporary chat's in-memory approvals queue is NOT carried over (decision 051 §3).
-4. **Temporary chats skip the title flow** (item 7) — excluded from titles by design; promotion does not kick off a title request (minor, by design).
-5. **State notes ride as extra system layers** (item 6) — placement and caching requirements met; the "one extra system message" shape is a deviation (decision 050 §2).
-6. **The away note keys off the pre-flip attendance** (item 6) — a user message that ends away still carries the away note for that one request (queue behaviour correct) (decision 050 §3).
-7. **Driver `all` mode harness bug** (item 8) — the restart's process-group kill takes the driver's own group down; checks PASS individually, sequential loop is the working invocation; fix is a follow-up.
+The fix pass closed deviations 1, 2, 3 and 7 of the original list (chip `c1558e8`, expiry `68ad6fc`, queue promotion `a843033`, `all` mode `a18b744`). What remains:
+
+1. **Temporary chats skip the title flow** (item 7) — excluded from titles by design; promotion does not kick off a title request (minor, by design).
+2. **State notes ride as extra system layers** (item 6) — placement and caching requirements met; the "one extra system message" shape is a deviation (decision 050 §2).
+3. **The away note keys off the pre-flip attendance** (item 6) — a user message that ends away still carries the away note for that one request (queue behaviour correct) (decision 050 §3).
 
 **Full report:** `docs/STAGE-3E-REPORT.md`
