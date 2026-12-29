@@ -20,6 +20,7 @@ import {
   type ModelClient,
   type PtyHost,
   type SqlValue,
+  type ToolDefinition,
   type WireMessage,
 } from '@kleio/core';
 import type {
@@ -2458,5 +2459,221 @@ describe('loop detection settings through the service (stage 3d item 5)', () => 
     // Still off after the restart: the looping reply runs to completion.
     expect(finished?.type === 'turn-finished' ? finished.reason : null).toBe('done');
     second.db.close();
+  });
+});
+
+/**
+ * Stage 3e item 5, the REAL end-to-end proof over `node:sqlite` and temp
+ * files: a call that would ask for approval while the user is away returns
+ * immediately ("Not run: needs approval and the user is away; queued."), the
+ * request is stored in the approvals table with status `queued`, the queue
+ * survives a restart, and dismiss works. The core's pure layer (the queue
+ * store, the registry's away branch) is pinned in
+ * packages/core/src/store/db-approvals.test.ts and
+ * packages/core/src/tools/tools.test.ts.
+ */
+describe('the away queue (stage 3e item 5, real database)', () => {
+  /** A tool that asks for approval (the default trust), like every tool. */
+  function queueTool(): ToolDefinition {
+    return defineTool({
+      name: 'queue-tool',
+      description: 'A tool that asks for approval',
+      input: z.object({ text: z.string().min(1) }),
+      async run(input) {
+        return input.text;
+      },
+    });
+  }
+
+  function awayHarness(options: { client?: FakeModel | ModelClient; db?: Database } = {}): Harness {
+    const client = options.client ?? createFakeModel({ textChunks: ['model reply'] });
+    return harness({
+      client,
+      db: options.db,
+      tools: [queueTool()],
+    });
+  }
+
+  async function setAway(h: Harness): Promise<void> {
+    const result = await h.service.handle({ ...base, type: 'send-message', text: '/away' });
+    expect(result.ok).toBe(true);
+  }
+
+  it('the away call returns at once, nothing runs, the agent gets the result and continues', async () => {
+    const h = awayHarness({
+      client: createFakeModel({
+        steps: [
+          { toolCalls: [{ id: 'call-9', name: 'queue-tool', arguments: '{"text":"run it"}' }] },
+          { textChunks: ['done'] },
+        ],
+      }),
+    });
+    await connect(h);
+    await setAway(h);
+    const sendPromise = h.service.handle({ ...base, type: 'send-message', text: 'do the thing' });
+    const result = await sendPromise;
+    expect(result.ok).toBe(true);
+    // The tool call returned the queued text at once (no approval wait).
+    const queued = h.events.filter((event) => event.type === 'approval-queued');
+    expect(queued).toHaveLength(1);
+    const finished = h.events.filter((event) => event.type === 'tool-call-finished');
+    expect(JSON.stringify(finished)).toContain(
+      'Not run: needs approval and the user is away; queued.',
+    );
+    // The agent got the result and continued to its own reply.
+    expect(fakeRequests(h).length).toBeGreaterThan(1);
+    const reply = h.events.filter(
+      (event) => event.type === 'message-completed' && event.message.role === 'assistant',
+    );
+    expect(JSON.stringify(reply)).toContain('done');
+    h.db.close();
+  });
+
+  it('the request is stored with status queued and list-queued-approvals reads it back', async () => {
+    const h = awayHarness({
+      client: createFakeModel({
+        steps: [
+          { toolCalls: [{ id: 'call-9', name: 'queue-tool', arguments: '{"text":"run it"}' }] },
+          { textChunks: ['done'] },
+        ],
+      }),
+    });
+    await connect(h);
+    await setAway(h);
+    await h.service.handle({ ...base, type: 'send-message', text: 'do the thing' });
+    const listed = await h.service.handle({ ...base, type: 'list-queued-approvals' });
+    expect(listed.ok).toBe(true);
+    const queued = listed.ok && 'queued' in listed ? listed.queued : [];
+    expect(queued).toHaveLength(1);
+    expect(queued[0]?.tool).toBe('queue-tool');
+    expect(queued[0]?.exactAction).toContain('run it');
+    // The stored truth: a queued row in the approvals table.
+    const rows = h.db
+      .prepare(`SELECT status, chat_id, tool, exact_action FROM approvals WHERE chat_id = ?`)
+      .all('chat-1') as Array<Record<string, SqlValue>>;
+    expect(rows).toHaveLength(1);
+    expect(String(rows[0]?.['status'])).toBe('queued');
+    expect(String(rows[0]?.['tool'])).toBe('queue-tool');
+    h.db.close();
+  });
+
+  it('the queue survives a restart: a second service reads it from the same file', async () => {
+    const db = openDb().db;
+    const first = awayHarness({
+      client: createFakeModel({
+        steps: [
+          { toolCalls: [{ id: 'call-9', name: 'queue-tool', arguments: '{"text":"run it"}' }] },
+          { textChunks: ['done'] },
+        ],
+      }),
+      db,
+    });
+    await connect(first);
+    await setAway(first);
+    await first.service.handle({ ...base, type: 'send-message', text: 'do the thing' });
+
+    // The restart: a second service over the SAME database file. The first
+    // service's handle is dropped; the db stays open for the second (the file
+    // is the persistence, not the handle).
+    const second = awayHarness({ db });
+    await connect(second);
+    const listed = await second.service.handle({ ...base, type: 'list-queued-approvals' });
+    expect(listed.ok).toBe(true);
+    const queued = listed.ok && 'queued' in listed ? listed.queued : [];
+    expect(queued).toHaveLength(1);
+    expect(queued[0]?.tool).toBe('queue-tool');
+    expect(queued[0]?.exactAction).toContain('run it');
+    db.close();
+  });
+
+  it('a user message ends away: the notice says so and the queue stays', async () => {
+    const h = awayHarness({
+      client: createFakeModel({
+        steps: [
+          { toolCalls: [{ id: 'call-9', name: 'queue-tool', arguments: '{"text":"run it"}' }] },
+          { textChunks: ['done'] },
+          { textChunks: ['second reply'] },
+        ],
+      }),
+    });
+    await connect(h);
+    await setAway(h);
+    await h.service.handle({ ...base, type: 'send-message', text: 'do the thing' });
+    // A plain message ends away (the notice says so) BEFORE the turn runs.
+    await h.service.handle({ ...base, type: 'send-message', text: 'hello again' });
+    const notes = h.events.filter(
+      (event) => event.type === 'message-completed' && event.message.role === 'local_note',
+    );
+    expect(JSON.stringify(notes)).toContain('Away mode ended');
+    // The queue is untouched: the request is still there for the user.
+    const after = await h.service.handle({ ...base, type: 'list-queued-approvals' });
+    expect(after.ok && 'queued' in after && after.queued).toHaveLength(1);
+    h.db.close();
+  });
+
+  it('dismiss-queued-approval drops the entry; an unknown id is an error', async () => {
+    const h = awayHarness({
+      client: createFakeModel({
+        steps: [
+          { toolCalls: [{ id: 'call-9', name: 'queue-tool', arguments: '{"text":"run it"}' }] },
+          { textChunks: ['done'] },
+        ],
+      }),
+    });
+    await connect(h);
+    await setAway(h);
+    await h.service.handle({ ...base, type: 'send-message', text: 'do the thing' });
+    const listed = await h.service.handle({ ...base, type: 'list-queued-approvals' });
+    expect(listed.ok && 'queued' in listed && listed.queued).toHaveLength(1);
+    const requestId = listed.ok && 'queued' in listed ? listed.queued[0]?.requestId : '';
+    const dismissed = await h.service.handle({
+      ...base,
+      type: 'dismiss-queued-approval',
+      requestId: requestId ?? '',
+    });
+    expect(dismissed.ok).toBe(true);
+    const after = await h.service.handle({ ...base, type: 'list-queued-approvals' });
+    expect(after.ok && 'queued' in after && after.queued).toHaveLength(0);
+    const unknown = await h.service.handle({
+      ...base,
+      type: 'dismiss-queued-approval',
+      requestId: 'nope',
+    });
+    expect(unknown.ok).toBe(false);
+    h.db.close();
+  });
+
+  it('a present chat never queues: the call asks and waits as before', async () => {
+    const h = awayHarness({
+      client: createFakeModel({
+        steps: [
+          { toolCalls: [{ id: 'call-9', name: 'queue-tool', arguments: '{"text":"run it"}' }] },
+          { textChunks: ['done'] },
+        ],
+      }),
+    });
+    await connect(h);
+    // No /away: the turn runs, the call asks through the REAL approval flow.
+    const running = h.service.handle({ ...base, type: 'send-message', text: 'do the thing' });
+    let request: ReturnType<typeof h.service.pendingApprovals>[number] | undefined;
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      [request] = h.service.pendingApprovals();
+      if (request !== undefined) break;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    expect(request).toBeDefined();
+    expect(request?.tool).toBe('queue-tool');
+    expect(h.events.filter((event) => event.type === 'approval-queued')).toHaveLength(0);
+    await h.service.handle({
+      ...base,
+      type: 'answer-approval',
+      requestId: request?.requestId ?? 'missing',
+      decision: 'approve',
+    });
+    await running;
+    // Nothing was queued: the queue is empty.
+    const listed = await h.service.handle({ ...base, type: 'list-queued-approvals' });
+    expect(listed.ok && 'queued' in listed && listed.queued).toHaveLength(0);
+    h.db.close();
   });
 });

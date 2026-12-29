@@ -381,6 +381,32 @@ export interface ToolRegistryOptions {
    * (undefined) or false means the chat is not in careful mode.
    */
   careful?: boolean;
+  /**
+   * Stage 3e item 5: when true, the user is away. A call that would ask for
+   * approval does not wait: it returns immediately "Not run: needs approval
+   * and the user is away; queued." and the request is kept in a queue for
+   * that chat. The queue survives a restart. Absent (undefined) or false means
+   * the user is present.
+   */
+  away?: boolean;
+  /**
+   * Stage 3e item 5: the store for the away queue. When the chat is away and
+   * a call would ask, the request is stored here with status 'queued'. The
+   * store is the same interface as the approvals audit (stage 3a item 4).
+   */
+  approvalsStore?: {
+    /** Store a queued approval request. Returns the request id. */
+    queueApproval(input: {
+      chatId: string;
+      tool: string;
+      summary: string;
+      exactAction: string;
+      justification?: string;
+      callId?: string;
+      ruleSuggestion?: { tool: string; words: string[] };
+      segments?: ApprovalSegment[];
+    }): string;
+  };
 }
 
 /**
@@ -513,6 +539,33 @@ function trimOutput(text: string, maxChars: number): string {
 const STOPPED_TEXT = 'Not run: the user stopped.';
 
 /**
+ * Whether this call WOULD ask for a user approval (stage 3e item 5): the same
+ * question the approval flow answers — careful mode always asks; otherwise the
+ * per-action `approvalFor` table decides, falling back to the tool-level
+ * `approval` field. A call covered by an Always rule does NOT ask, and a call
+ * blocked by a Never rule is refused instead (the normal path denies it —
+ * "Never rules beat everything"), so neither is queued. Pure: it answers the
+ * question, it never asks and never queues.
+ */
+function wouldCallAskForApproval(
+  tool: ToolDefinition<z.ZodType>,
+  data: z.infer<z.ZodType>,
+  careful: boolean,
+): boolean {
+  const covered = tool.ruleCheck?.(data);
+  // A Never rule is refused instead (the normal path denies it — "Never rules
+  // beat everything"), so nothing is queued.
+  if (covered?.outcome === 'blocked') return false;
+  // Careful mode ignores Always rules: every call asks.
+  if (careful) return true;
+  // An Always rule covers the call: it runs without asking, nothing queued.
+  if (covered?.outcome === 'always') return false;
+  return tool.approvalFor !== undefined
+    ? tool.approvalFor(data)
+    : (tool.approval ?? 'always') === 'always';
+}
+
+/**
  * The blocked result for a call the tool's rule check refused because a Never
  * rule matched (stage 2d fix item 1, DESIGN.md §7: "Never rules beat
  * everything"), or `undefined` when the check did not block. Extracted into
@@ -625,6 +678,40 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
             ...base,
             status: 'not-run',
             output: 'Not run: this chat is read-only.',
+          };
+        }
+      }
+
+      // Stage 3e item 5: away queue. When the user is away and the call would
+      // ask for approval, it does not wait: it returns immediately and the
+      // request is kept in a queue for that chat. The queue survives a restart.
+      // The check happens AFTER the read-only refusal (read-only wins) and
+      // BEFORE the approval flow (away prevents the wait).
+      if (options.away === true && options.approvalsStore !== undefined) {
+        // Check if this call would ask for approval (the same logic as the
+        // approval flow, but we only need to know IF it would ask, not to ask).
+        const wouldAsk = wouldCallAskForApproval(tool, validated.data, options.careful === true);
+        if (wouldAsk) {
+          log(`tools.run: ${call.name} not run — user is away, queued`);
+          const approval = approvalFieldsFor(tool, validated.data);
+          const ruleSuggestion = tool.ruleSuggestion?.(validated.data);
+          const segments = tool.segments?.(validated.data);
+          options.approvalsStore.queueApproval({
+            chatId: options.chatId,
+            tool: tool.name,
+            summary: approval.summary,
+            exactAction: approval.exactAction,
+            ...(approval.justification !== undefined
+              ? { justification: approval.justification }
+              : {}),
+            ...(call.id.length > 0 ? { callId: call.id } : {}),
+            ...(ruleSuggestion !== undefined ? { ruleSuggestion } : {}),
+            ...(segments !== undefined ? { segments } : {}),
+          });
+          return {
+            ...base,
+            status: 'not-run',
+            output: 'Not run: needs approval and the user is away; queued.',
           };
         }
       }

@@ -423,6 +423,9 @@ describe('runTurn event sequence (characterisation)', () => {
         return `approval-expired:${event.requestId}@${event.seq}`;
       case 'approval-cancelled':
         return `approval-cancelled:${event.requestId}@${event.seq}`;
+      case 'approval-queued':
+        // Stage 3e item 5: a request was queued because the user is away.
+        return `approval-queued:${event.requestId}@${event.seq}`;
       case 'tool-call-started':
         return `tool-call-started:${event.tool}:${event.callId}@${event.seq}`;
       case 'tool-call-finished':

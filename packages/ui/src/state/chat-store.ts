@@ -2,6 +2,7 @@ import type {
   ChatInfo,
   ChatMessage,
   CommandResult,
+  QueuedApproval,
   ConnectionConfig,
   ConnectionState,
   CoreEvent,
@@ -470,6 +471,14 @@ export interface ChatStoreState {
    */
   pendingApprovals: PendingApprovalUi[];
   /**
+   * Stage 3e item 5: the chat's away queue — the calls that would have asked
+   * for approval while the user was away. Rendered as "N waiting while you
+   * were away" with the exact action and a Dismiss button; there is NO
+   * Approve button (a queued request resumes nothing — the turn is gone).
+   * Empty until the core reports one.
+   */
+  queuedApprovals: QueuedApprovalsState;
+  /**
    * Stage 2b item 5: the tool calls of the current transcript, in arrival
    * order. Rendered as collapsed, expandable lines (name, summary, status).
    * Empty until the first tool call starts.
@@ -641,6 +650,16 @@ export interface ChatStoreState {
 }
 
 /**
+ * Stage 3e item 5: the chat's away queue — the requests that would have asked
+ * for approval while the user was away. The core is the single holder (the
+ * stored approvals rows with status `queued`), so the list is a command
+ * (`list-queued-approvals`) and a removal is a command
+ * (`dismiss-queued-approval`); the `approval-queued` event keeps the live
+ * list in step. Empty until the core reports one.
+ */
+type QueuedApprovalsState = QueuedApproval[];
+
+/**
  * Stage 3c item 2: the attachment surface of the desktop shell. Optional, so a
  * connection without it (tests, a headless host) simply has no attachments —
  * the paste/drop/attach affordances stay absent rather than failing. The UI
@@ -705,6 +724,8 @@ export class ChatStore {
     workingFolder: undefined,
     // Stage 3a item 3: no recovery notice until a restart says there is one.
     recoveryNotice: undefined,
+    // Stage 3e item 5: nothing queued yet; the core reports the queue.
+    queuedApprovals: [],
     // Stage 2d item 2: no rules loaded yet; the settings page loads them.
     rules: [],
     // Stage 3a item 5: no chats loaded yet; the panel loads them.
@@ -935,6 +956,37 @@ export class ChatStore {
       case 'approval-requested':
         this.applyApprovalRequested(event);
         break;
+
+      case 'approval-queued': {
+        // Stage 3e item 5: a call that would have asked while the user was
+        // away is STORED in the core's queue instead of waiting. The event
+        // carries the entry as it was queued; the list is the core's (the
+        // `list-queued-approvals` result replaces it wholesale, a dismiss
+        // removes one). Matched by request id so a re-emit updates in place.
+        const entry: QueuedApproval = {
+          requestId: event.requestId,
+          tool: event.tool,
+          summary: event.summary,
+          exactAction: event.exactAction,
+          queuedAt: event.queuedAt,
+          ...(event.justification !== undefined ? { justification: event.justification } : {}),
+          ...(event.callId !== undefined ? { callId: event.callId } : {}),
+          ...(event.ruleSuggestion !== undefined ? { ruleSuggestion: event.ruleSuggestion } : {}),
+          ...(event.segments !== undefined ? { segments: event.segments } : {}),
+        };
+        const existing = this.state.queuedApprovals.find(
+          (queued) => queued.requestId === entry.requestId,
+        );
+        if (existing) {
+          const updated = this.state.queuedApprovals.map((queued) =>
+            queued.requestId === entry.requestId ? entry : queued,
+          );
+          this.set({ queuedApprovals: updated });
+          break;
+        }
+        this.set({ queuedApprovals: [...this.state.queuedApprovals, entry] });
+        break;
+      }
 
       case 'approval-expired': {
         // Stage 2b fix 3 (decision 009): the CORE deferred this request because
@@ -2249,6 +2301,9 @@ export class ChatStore {
         swipeGroups: 'swipeGroups' in result ? result.swipeGroups : [],
         markdownToggles: normalizeMarkdownToggles(result),
       });
+      // Stage 3e item 5: the away queue rides its own command — the chat's
+      // stored rows ARE the source, so the list is re-read on load.
+      void this.loadQueuedApprovals();
     } else if (!result.ok) {
       this.recordFailure(result);
     }
@@ -2811,6 +2866,8 @@ export class ChatStore {
         swipeGroups: 'swipeGroups' in result ? result.swipeGroups : [],
         markdownToggles: normalizeMarkdownToggles(result),
       });
+      // Stage 3e item 5: the opened chat's queue replaces the visible one.
+      void this.loadQueuedApprovals();
     }
     return result;
   }
@@ -2988,6 +3045,53 @@ export class ChatStore {
     if (!result.ok) {
       this.recordFailure(result);
     }
+    return result;
+  }
+
+  /**
+   * Stage 3e item 5: the chat's away queue. The core is the single holder
+   * (the stored approvals rows with status `queued`), so the list is a
+   * command — never a local cache. Called on load and on chat open; the
+   * `approval-queued` event keeps the live list in step meanwhile.
+   */
+  async loadQueuedApprovals(): Promise<CommandResult> {
+    const result = await this.connection.send({
+      type: 'list-queued-approvals',
+      agentId: this.agentId,
+      chatId: this.chatId,
+    });
+    if (result.ok && 'queued' in result) {
+      this.set({ queuedApprovals: result.queued });
+      return result;
+    }
+    if (!result.ok) {
+      this.recordFailure(result);
+    }
+    return result;
+  }
+
+  /**
+   * Stage 3e item 5: drop one queued request. The row goes in the core; the
+   * entry leaves the visible list when the core confirms. An unknown id is
+   * the core's error result, surfaced like any command failure — the list is
+   * left alone, because the core is the single holder.
+   */
+  async dismissQueuedApproval(requestId: string): Promise<CommandResult> {
+    const result = await this.connection.send({
+      type: 'dismiss-queued-approval',
+      agentId: this.agentId,
+      chatId: this.chatId,
+      requestId,
+    });
+    if (result.ok) {
+      this.set({
+        queuedApprovals: this.state.queuedApprovals.filter(
+          (queued) => queued.requestId !== requestId,
+        ),
+      });
+      return result;
+    }
+    this.recordFailure(result);
     return result;
   }
 }

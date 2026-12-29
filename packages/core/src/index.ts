@@ -292,6 +292,13 @@ export {
   type DbRuleStoreOptions,
 } from './store/db-rules.js';
 export {
+  createDbApprovalQueue,
+  type DbApprovalQueue,
+  type DbApprovalQueueOptions,
+  type QueuedApprovalRow,
+  type QueuedSegment,
+} from './store/db-approvals.js';
+export {
   createDbChatStore,
   type ChatLiveState,
   type DbChatStore,

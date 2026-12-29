@@ -1300,6 +1300,84 @@ button.danger {
   padding: 0 16px 12px;
 }
 
+/* Stage 3e item 5: the away queue ("N waiting while you were away"). Same
+   visual family as the approval banners — a stored request with the exact
+   action and a Dismiss button, no Approve (a queued request resumes
+   nothing; the turn that asked is gone). */
+.queued-approvals {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 0 16px 12px;
+}
+
+.queued-approvals-header {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.queued-approval {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin: 0;
+}
+
+.queued-approval-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 13px;
+}
+
+.queued-approval-tool {
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.queued-approval-summary {
+  color: var(--muted);
+}
+
+.queued-approval-action {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
+}
+
+.queued-approval-action-text {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 8px;
+  margin: 0;
+  font-family: monospace;
+  font-size: 13px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.queued-approval-justification {
+  background: var(--panel-2);
+  border-left: 3px solid var(--accent);
+  padding: 8px 12px;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.queued-approval-actions {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
 .approval-banner {
   background: var(--panel);
   border: 1px solid var(--border);

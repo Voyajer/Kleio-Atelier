@@ -1041,3 +1041,179 @@ describe('careful mode (stage 3e item 4)', () => {
     await running;
   });
 });
+
+describe('the away queue (stage 3e item 5)', () => {
+  /** A terminal tool with the per-action approval table (list/read do not ask). */
+  function terminalTool(): ToolDefinition {
+    return defineTool({
+      name: 'terminal',
+      description: 'Terminal tool for testing',
+      input: terminalInputSchema,
+      approval: 'always',
+      approvalFor(input) {
+        return input.action !== 'list' && input.action !== 'read';
+      },
+      async run(input) {
+        return `ran ${input.action}`;
+      },
+    });
+  }
+
+  /** A recording queue store: it captures what the registry would queue. */
+  function queueStore() {
+    const queued: Array<{
+      chatId: string;
+      tool: string;
+      summary: string;
+      exactAction: string;
+      justification?: string;
+      callId?: string;
+      ruleSuggestion?: { tool: string; words: string[] };
+      segments?: unknown[];
+    }> = [];
+    return {
+      queued,
+      store: {
+        queueApproval(input: (typeof queued)[number]): string {
+          queued.push(input);
+          return `queued-${queued.length}`;
+        },
+      },
+    };
+  }
+
+  it('the call returns at once and nothing runs: the result is the queued text', async () => {
+    const { store, queued } = queueStore();
+    const { registry, approvals } = setup([terminalTool()], {
+      away: true,
+      approvalsStore: store,
+    });
+    const result = await registry.run(
+      call('terminal', '{"action":"run","command":"ls"}', 'call-9'),
+      new AbortController().signal,
+    );
+    expect(result.status).toBe('not-run');
+    expect(result.output).toBe('Not run: needs approval and the user is away; queued.');
+    // Nothing ran, nothing waited: no approval request was registered, and the
+    // request went to the queue instead.
+    expect(approvals.pending()).toHaveLength(0);
+    expect(queued).toHaveLength(1);
+  });
+
+  it('the request is queued with the exact action and the call id', async () => {
+    const { store, queued } = queueStore();
+    const { registry } = setup([terminalTool()], { away: true, approvalsStore: store });
+    await registry.run(
+      call('terminal', '{"action":"run","command":"rm x"}', 'call-9'),
+      new AbortController().signal,
+    );
+    expect(queued).toHaveLength(1);
+    expect(queued[0]?.tool).toBe('terminal');
+    expect(queued[0]?.chatId).toBe('chat-1');
+    expect(queued[0]?.callId).toBe('call-9');
+    expect(queued[0]?.exactAction).toContain('rm x');
+  });
+
+  it('a call that would not ask (list) is never queued: it runs', async () => {
+    const { store, queued } = queueStore();
+    const { registry } = setup([terminalTool()], { away: true, approvalsStore: store });
+    const result = await registry.run(
+      call('terminal', '{"action":"list"}'),
+      new AbortController().signal,
+    );
+    expect(result.status).toBe('ok');
+    expect(queued).toHaveLength(0);
+  });
+
+  it('a call covered by an Always rule is never queued: it runs', async () => {
+    const { store, queued } = queueStore();
+    const tool = defineTool({
+      name: 'covered',
+      description: 'A tool that is always covered by a rule',
+      input: z.object({ command: z.string() }),
+      approval: 'always',
+      ruleCheck() {
+        return { outcome: 'always' as const, note: 'Covered by rule-1' };
+      },
+      async run(input) {
+        return input.command;
+      },
+    });
+    const { registry } = setup([tool], { away: true, approvalsStore: store });
+    const result = await registry.run(
+      call('covered', '{"command":"ls"}'),
+      new AbortController().signal,
+    );
+    expect(result.status).toBe('ok');
+    expect(queued).toHaveLength(0);
+  });
+
+  it('a call blocked by a Never rule is not queued: it is refused', async () => {
+    const { store, queued } = queueStore();
+    const tool = defineTool({
+      name: 'blocked',
+      description: 'A tool that is blocked by a Never rule',
+      input: z.object({ command: z.string() }),
+      approval: 'always',
+      ruleCheck() {
+        return { outcome: 'blocked' as const, note: 'Blocked by Never rule', words: ['rm'] };
+      },
+      async run(input) {
+        return input.command;
+      },
+    });
+    const { registry } = setup([tool], { away: true, approvalsStore: store });
+    const result = await registry.run(
+      call('blocked', '{"command":"rm -rf /"}'),
+      new AbortController().signal,
+    );
+    expect(result.status).toBe('denied');
+    expect(result.output).toContain("blocked by the user's Never rule");
+    expect(queued).toHaveLength(0);
+  });
+
+  it('in careful mode a call that would not ask (list) IS queued', async () => {
+    const { store, queued } = queueStore();
+    const { registry } = setup([terminalTool()], {
+      away: true,
+      careful: true,
+      approvalsStore: store,
+    });
+    const result = await registry.run(
+      call('terminal', '{"action":"list"}'),
+      new AbortController().signal,
+    );
+    expect(result.status).toBe('not-run');
+    expect(result.output).toBe('Not run: needs approval and the user is away; queued.');
+    expect(queued).toHaveLength(1);
+    expect(queued[0]?.tool).toBe('terminal');
+  });
+
+  it('read-only still wins over the away queue: mutating calls are refused, not queued', async () => {
+    const { store, queued } = queueStore();
+    const { registry } = setup([terminalTool()], {
+      away: true,
+      readOnly: true,
+      approvalsStore: store,
+    });
+    const result = await registry.run(
+      call('terminal', '{"action":"run","command":"ls"}'),
+      new AbortController().signal,
+    );
+    expect(result.status).toBe('not-run');
+    expect(result.output).toBe('Not run: this chat is read-only.');
+    expect(queued).toHaveLength(0);
+  });
+
+  it('an away chat with no queue store behaves as before: the call asks and waits', async () => {
+    const { registry, approvals } = setup([terminalTool()], { away: true });
+    const running = registry.run(
+      call('terminal', '{"action":"run","command":"ls"}'),
+      new AbortController().signal,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(approvals.pending()).toHaveLength(1);
+    approvals.answer(approvals.pending()[0]?.requestId ?? 'missing', 'user', 'approve');
+    await running;
+  });
+});

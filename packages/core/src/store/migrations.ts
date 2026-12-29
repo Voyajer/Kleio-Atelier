@@ -15,7 +15,7 @@
 import type { Database } from './database.js';
 
 /** The schema version this build of Kleio writes. Bump it with a new migration. */
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 7;
 
 /**
  * Why opening a database failed. The codes are distinct on purpose: a
@@ -290,6 +290,24 @@ export const MIGRATIONS: Migration[] = [
         ALTER TABLE chats ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0;
         ALTER TABLE chats ADD COLUMN careful INTEGER NOT NULL DEFAULT 0;
         ALTER TABLE chats ADD COLUMN memory_off INTEGER NOT NULL DEFAULT 0;
+      `);
+    },
+  },
+  {
+    version: 7,
+    up(db) {
+      // Stage 3e item 5: the approvals queue for away chats. A call that would
+      // ask for approval does not wait: it returns immediately and the request
+      // is kept in a queue for that chat. The queue survives a restart (stored
+      // here with status 'queued'). When the user returns, they can dismiss
+      // queued requests or create Always rules from them; approving does not
+      // resume anything (there is deliberately no Approve button).
+      db.exec(`
+        ALTER TABLE approvals ADD COLUMN status TEXT NOT NULL DEFAULT 'decided';
+        ALTER TABLE approvals ADD COLUMN queued_at INTEGER;
+        ALTER TABLE approvals ADD COLUMN call_id TEXT;
+        ALTER TABLE approvals ADD COLUMN rule_suggestion_json TEXT;
+        ALTER TABLE approvals ADD COLUMN segments_json TEXT;
       `);
     },
   },

@@ -6,7 +6,10 @@ import { z } from 'zod';
 import {
   APPROVAL_TIMEOUT_DEFAULT_SECONDS,
   DEFAULT_SYSTEM_PROMPT,
+  approvalQueuedEventSchema,
   branchFromCommandSchema,
+  listQueuedApprovalsResultSchema,
+  queuedApprovalSchema,
   deleteMessageCommandSchema,
   editMessageCommandSchema,
   regenerateFromCommandSchema,
@@ -2133,5 +2136,114 @@ describe('message addressing by stored row id (decision 043)', () => {
     // The message with no row id is passed through untouched (same reference).
     expect(wire[1]).not.toHaveProperty('rowId');
     expect(wire[1]?.content).toBe('hi');
+  });
+});
+
+/**
+ * Stage 3e item 5: the away queue on the wire. A queued approval is a stored
+ * request, not a live one — the entry carries the exact action, the segments
+ * and the rule suggestion, and there is deliberately NO approve path.
+ */
+describe('the away queue (stage 3e item 5)', () => {
+  const QUEUED = {
+    requestId: 'req-1',
+    tool: 'file_edit',
+    summary: 'Edit src/app.ts',
+    exactAction: 'sed -i s/old/new/ src/app.ts',
+    queuedAt: 1735000000000,
+  };
+
+  it('parses a queued approval with its fields and optional segments', () => {
+    const parsed = queuedApprovalSchema.parse({
+      ...QUEUED,
+      justification: 'rename a variable everywhere',
+      callId: 'call-9',
+      ruleSuggestion: { tool: 'file_edit', words: ['src/app.ts'] },
+      segments: [
+        { text: 'sed', isBroadPrefix: false },
+        { text: '-i', words: ['sed', '-i'], isBroadPrefix: true },
+        {
+          text: 's/old/new/ src/app.ts',
+          isBroadPrefix: false,
+          unparseableReason: 'wrapper-argument-unparseable',
+        },
+      ],
+    });
+    expect(parsed.requestId).toBe('req-1');
+    expect(parsed.tool).toBe('file_edit');
+    expect(parsed.exactAction).toBe('sed -i s/old/new/ src/app.ts');
+    expect(parsed.queuedAt).toBe(1735000000000);
+    expect(parsed.justification).toBe('rename a variable everywhere');
+    expect(parsed.segments?.[1]?.words).toEqual(['sed', '-i']);
+    expect(parsed.segments?.[2]?.unparseableReason).toBe('wrapper-argument-unparseable');
+  });
+
+  it('the optional fields are absent when the tool offered nothing extra', () => {
+    const parsed = queuedApprovalSchema.parse(QUEUED);
+    expect(parsed.justification).toBeUndefined();
+    expect(parsed.callId).toBeUndefined();
+    expect(parsed.ruleSuggestion).toBeUndefined();
+    expect(parsed.segments).toBeUndefined();
+  });
+
+  it('parses the list command through the discriminated union', () => {
+    const command = commandSchema.parse({ ...base, type: 'list-queued-approvals' });
+    if (command.type !== 'list-queued-approvals') throw new Error('unreachable');
+    expect(command.chatId).toBe('chat-1');
+  });
+
+  it('parses the dismiss command and refuses an empty id', () => {
+    const command = commandSchema.parse({
+      ...base,
+      type: 'dismiss-queued-approval',
+      requestId: 'req-1',
+    });
+    if (command.type !== 'dismiss-queued-approval') throw new Error('unreachable');
+    expect(command.requestId).toBe('req-1');
+    expect(() =>
+      commandSchema.parse({ ...base, type: 'dismiss-queued-approval', requestId: '' }),
+    ).toThrow();
+  });
+
+  it('parses the list result through the discriminated union (kept out of okResult)', () => {
+    const result = commandResultSchema.parse({ ok: true, queued: [QUEUED] });
+    if (!result.ok || !('queued' in result)) throw new Error('unreachable');
+    expect(result.queued[0]?.tool).toBe('file_edit');
+    const empty = commandResultSchema.parse({ ok: true, queued: [] });
+    if (!empty.ok || !('queued' in empty)) throw new Error('unreachable');
+    expect(empty.queued).toEqual([]);
+  });
+
+  it('parses the approval-queued event through the core event union', () => {
+    const event = coreEventSchema.parse({
+      ...base,
+      seq: 3,
+      type: 'approval-queued',
+      ...QUEUED,
+      ruleSuggestion: { tool: 'file_edit', words: ['src/app.ts'] },
+    });
+    if (event.type !== 'approval-queued') throw new Error('unreachable');
+    expect(event.requestId).toBe('req-1');
+    expect(event.queuedAt).toBe(1735000000000);
+    expect(event.ruleSuggestion?.words).toEqual(['src/app.ts']);
+  });
+
+  it('the list result parses through its own schema and rejects a missing list', () => {
+    const parsed = listQueuedApprovalsResultSchema.parse({ ok: true, queued: [QUEUED] });
+    expect(parsed.queued).toHaveLength(1);
+    expect(() => listQueuedApprovalsResultSchema.parse({ ok: true })).toThrow();
+  });
+
+  it('the approval-queued event refuses a missing exact action', () => {
+    expect(() =>
+      approvalQueuedEventSchema.parse({
+        ...base,
+        seq: 1,
+        type: 'approval-queued',
+        tool: 'x',
+        summary: 'y',
+        queuedAt: 5,
+      }),
+    ).toThrow();
   });
 });

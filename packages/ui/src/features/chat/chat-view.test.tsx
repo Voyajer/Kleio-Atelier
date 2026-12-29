@@ -62,6 +62,8 @@ function renderChat(
     onSetMarkdownToggle?: (rowId: string, showRaw: boolean) => void;
     /** Stage 3b fix pass (item 7): dismiss the quiet title-failure notice. */
     onDismissTitleNotice?: () => void;
+    /** Stage 3e item 5: drop one queued approval (the away queue). */
+    onDismissQueued?: (requestId: string) => void;
     /**
      * Stage 3c item 2: the attachment surface the shell would give the view.
      * Tests provide a fake bridge that resolves references without touching
@@ -97,6 +99,7 @@ function renderChat(
   const onResumeApprovalTimer = handlers.onResumeApprovalTimer ?? (() => undefined);
   const onAlwaysRule = handlers.onAlwaysRule;
   const onAlwaysSegment = handlers.onAlwaysSegment;
+  const onDismissQueued = handlers.onDismissQueued;
   const view = render(
     <ChatView
       state={store.getState()}
@@ -122,6 +125,7 @@ function renderChat(
       onSwipeSwitch={handlers.onSwipeSwitch}
       onSetMarkdownToggle={handlers.onSetMarkdownToggle}
       onDismissTitleNotice={handlers.onDismissTitleNotice}
+      onDismissQueued={onDismissQueued}
       attachments={attachmentsLive}
     />,
   );
@@ -151,6 +155,7 @@ function renderChat(
         onSwipeSwitch={handlers.onSwipeSwitch}
         onSetMarkdownToggle={handlers.onSetMarkdownToggle}
         onDismissTitleNotice={handlers.onDismissTitleNotice}
+        onDismissQueued={onDismissQueued}
         attachments={attachmentsLive}
       />,
     ),
@@ -4025,5 +4030,112 @@ describe('ChatView: attachments without a shell surface (stage 3c item 2)', () =
     await waitFor(() => expect(screen.getByTestId('attachment-inert-shot.png')).toBeTruthy());
     expect(screen.getByTestId('attachment-inert-shot.png').textContent).toBe('shot.png');
     expect(screen.queryByTestId('attachment-thumb-shot.png')).toBeNull();
+  });
+});
+
+/**
+ * Stage 3e item 5: the away queue in the view. "N waiting while you were
+ * away" with the exact action and a Dismiss button; there is NO Approve
+ * button (a queued request resumes nothing — the turn that asked is gone).
+ */
+describe('ChatView: the away queue (stage 3e item 5)', () => {
+  afterEach(cleanup);
+
+  const QUEUED = {
+    requestId: 'req-1',
+    tool: 'file_edit',
+    summary: 'Edit src/app.ts',
+    exactAction: 'sed -i s/old/new/ src/app.ts',
+    queuedAt: 1_735_000_000_000,
+  };
+
+  it('renders "1 waiting while you were away" with the exact action and Dismiss', async () => {
+    const { store } = setup({ queuedApprovals: [QUEUED] });
+    await act(async () => {
+      await store.load();
+    });
+    renderChat(store);
+    expect(screen.getByTestId('queued-approvals-header').textContent).toBe(
+      '1 waiting while you were away',
+    );
+    expect(screen.getByText('sed -i s/old/new/ src/app.ts')).toBeTruthy();
+    expect(screen.getByTestId('queued-approval-dismiss')).toBeTruthy();
+    // NO Approve button: a queued request resumes nothing (the turn is gone).
+    expect(screen.queryByRole('button', { name: /approve/i })).toBeNull();
+    expect(screen.queryByRole('button', { name: /deny/i })).toBeNull();
+  });
+
+  it('plural counts: "2 waiting while you were away"', async () => {
+    const { store } = setup({
+      queuedApprovals: [QUEUED, { ...QUEUED, requestId: 'req-2', tool: 'terminal' }],
+    });
+    await act(async () => {
+      await store.load();
+    });
+    renderChat(store);
+    expect(screen.getByTestId('queued-approvals-header').textContent).toBe(
+      '2 waiting while you were away',
+    );
+  });
+
+  it('Dismiss sends dismiss-queued-approval and the entry leaves the list', async () => {
+    const sent: Command[] = [];
+    const connection = {
+      ready: true,
+      sent: sent as unknown[],
+      send: async (command: Command): Promise<CommandResult> => {
+        sent.push(command);
+        if (command.type === 'list-queued-approvals') return { ok: true, queued: [QUEUED] };
+        if (command.type === 'dismiss-queued-approval') return { ok: true };
+        return { ok: true };
+      },
+      onEvent: (): (() => void) => () => undefined,
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, { agentId: 'main', chatId: 'chat-1' });
+    store.attach();
+    await act(async () => {
+      await store.loadQueuedApprovals();
+    });
+    const onDismiss = vi.fn((requestId: string) => void store.dismissQueuedApproval(requestId));
+    renderChat(store, { onDismissQueued: onDismiss });
+    fireEvent.click(screen.getByTestId('queued-approval-dismiss'));
+    await waitFor(() => expect(screen.queryByTestId('queued-approvals')).toBeNull());
+    expect(onDismiss).toHaveBeenCalledWith('req-1');
+    const dismissed = sent.find((command) => command.type === 'dismiss-queued-approval');
+    expect(dismissed).toBeDefined();
+  });
+
+  it('the justification is shown labelled as the agent claim', async () => {
+    const { store } = setup({
+      queuedApprovals: [{ ...QUEUED, justification: 'rename a variable everywhere' }],
+    });
+    await act(async () => {
+      await store.load();
+    });
+    renderChat(store);
+    expect(screen.getByText(/rename a variable everywhere/)).toBeTruthy();
+  });
+
+  it('an entry with segments offers the Always/Never dialog', async () => {
+    const { store } = setup({
+      queuedApprovals: [
+        {
+          ...QUEUED,
+          segments: [
+            { text: 'sed', words: ['sed'], isBroadPrefix: false },
+            { text: '-i', words: ['sed', '-i'], isBroadPrefix: true },
+          ],
+        },
+      ],
+    });
+    await act(async () => {
+      await store.load();
+    });
+    const onAlwaysSegment = vi.fn();
+    renderChat(store, { onAlwaysSegment });
+    fireEvent.click(screen.getByTestId('queued-approval-dialog'));
+    await waitFor(() => expect(screen.getByTestId('rule-dialog')).toBeTruthy());
   });
 });

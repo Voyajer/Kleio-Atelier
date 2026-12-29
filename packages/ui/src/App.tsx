@@ -341,6 +341,7 @@ export function App({
           onSwipeSwitch={(groupId, targetId) => void store.swipeSwitch(groupId, targetId)}
           onSetMarkdownToggle={(rowId, showRaw) => void store.setMarkdownToggle(rowId, showRaw)}
           onDismissTitleNotice={() => store.dismissTitleNotice()}
+          onDismissQueued={(requestId) => void store.dismissQueuedApproval(requestId)}
           onRetry={() => void store.retry()}
           onStop={() => void store.stop()}
           onOpenSettings={() => setSettingsOpen(true)}

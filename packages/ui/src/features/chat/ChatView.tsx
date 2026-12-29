@@ -7,6 +7,7 @@ import { capabilityBadges } from '../settings/SettingsForm.js';
 import type { AttachmentRefUi, ChatStoreState, UiMessage } from '../../state/chat-store.js';
 import { ApprovalBanner } from './ApprovalBanner.js';
 import { MarkdownRenderer, hasMarkdown } from './MarkdownRenderer.js';
+import { QueuedApprovals } from './QueuedApprovals.js';
 import type { SlashCommandUi } from './slash-commands.js';
 import { knownSlashCommand, matchingSlashCommands } from './slash-commands.js';
 import { ToolCallLine } from './ToolCallLine.js';
@@ -137,6 +138,13 @@ export interface ChatViewProps {
    * this only clears it (the store's `dismissTurnNotice`).
    */
   onDismissTurnNotice?: () => void;
+  /**
+   * Stage 3e item 5: drop one queued approval (the away queue). The entry
+   * itself lives in `state.queuedApprovals`; this only sends the
+   * `dismiss-queued-approval` command. Absent when the connection cannot
+   * dismiss — the list then renders read-only.
+   */
+  onDismissQueued?: (requestId: string) => void;
   /**
    * Stage 3b fix pass (item 5): the id of the DRAFT chat the view is showing,
    * when it is one (a chat "+ New" created that has stored nothing yet). The
@@ -1388,6 +1396,7 @@ export function ChatView({
   onSetMarkdownToggle,
   onDismissTitleNotice,
   onDismissTurnNotice,
+  onDismissQueued,
 }: ChatViewProps): React.ReactNode {
   const [draft, setDraft] = useState('');
   // Stage 3b fix pass (item 5): the composer element, so "+ New" can put the
@@ -1963,6 +1972,21 @@ export function ChatView({
               />
             ))}
         </div>
+      )}
+
+      {/* Stage 3e item 5: the away queue. "N waiting while you were away"
+          with the exact action, the Always/Never dialog and a Dismiss button —
+          NO Approve button (a queued request resumes nothing; the turn is
+          gone). Rendered above the composer, next to the pending-approval
+          banners, because the queued entries have no live tool call to
+          anchor to. */}
+      {state.queuedApprovals.length > 0 && (
+        <QueuedApprovals
+          queued={state.queuedApprovals}
+          onDismiss={onDismissQueued}
+          onAlways={onAlwaysRule}
+          onAlwaysSegment={onAlwaysSegment}
+        />
       )}
 
       {/* Stage 2g item 3: the approvals pill. ALWAYS shown while approvals are

@@ -4,6 +4,7 @@ import {
   type ChatMessage,
   type Command,
   type CommandResult,
+  type QueuedApproval,
   type ConnectionConfig,
   type ConnectionState,
   type CoreEvent,
@@ -120,6 +121,13 @@ export interface FakeConnectionOptions {
    * sent).
    */
   refuseImageSend?: boolean;
+  /**
+   * Stage 3e item 5: the entries `list-queued-approvals` answers with. Absent
+   * by default — an empty list is the honest "nothing waiting", the same rule
+   * as `list-models` and `terminal-list`. A test that needs the real queue
+   * drives the real core in `apps/desktop/src/core-host/db-history.test.ts`.
+   */
+  queuedApprovals?: QueuedApproval[];
 }
 
 export interface FakeConnection {
@@ -649,6 +657,21 @@ export function createFakeConnection(options: FakeConnectionOptions = {}): FakeC
           // the honest empty list); a test that needs the real index drives
           // the real core in `apps/desktop/src/core-host/db-search.test.ts`.
           return { ok: true, hits: options.searchHits ?? [] };
+        }
+        case 'list-queued-approvals': {
+          // Stage 3e item 5: the fake mirrors the core's command — the UI's
+          // job is only to SEND it and render what comes back. The fake
+          // answers with the scripted `queuedApprovals` (default: the honest
+          // empty list); a test that needs the real queue drives the real
+          // core in `apps/desktop/src/core-host/db-history.test.ts`.
+          return { ok: true, queued: options.queuedApprovals ?? [] };
+        }
+        case 'dismiss-queued-approval': {
+          // Stage 3e item 5: the fake mirrors the core's command — the row
+          // goes in the core, the UI's job is only to SEND it. The fake has
+          // no stored queue of its own; it accepts the command (the store's
+          // list shrinks when the core confirms).
+          return { ok: true };
         }
         default: {
           const delegated = terminalCommandResult(command) ?? rowCommandResult(command);

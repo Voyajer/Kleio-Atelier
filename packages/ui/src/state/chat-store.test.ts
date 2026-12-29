@@ -3969,3 +3969,132 @@ describe('ChatStore: image attachments (stage 3c item 2)', () => {
     expect(store.getState().commandChatId).toBe('chat-new');
   });
 });
+
+/**
+ * Stage 3e item 5: the away queue in the store. The core is the single holder
+ * (the stored approvals rows with status `queued`), so the list is a command
+ * (`list-queued-approvals`) and a removal is a command
+ * (`dismiss-queued-approval`); the `approval-queued` event keeps the live
+ * list in step. A queued request has NO approve path.
+ */
+describe('ChatStore: the away queue (stage 3e item 5)', () => {
+  const QUEUED = {
+    requestId: 'req-1',
+    tool: 'file_edit',
+    summary: 'Edit src/app.ts',
+    exactAction: 'sed -i s/old/new/ src/app.ts',
+    queuedAt: 1_735_000_000_000,
+  };
+
+  it('load() reads the queue through list-queued-approvals', async () => {
+    const { connection, store } = setup({ queuedApprovals: [QUEUED] });
+    await store.load();
+    expect(store.getState().queuedApprovals).toHaveLength(1);
+    expect(store.getState().queuedApprovals[0]?.requestId).toBe('req-1');
+    const listed = connection.sent.find((command) => command.type === 'list-queued-approvals');
+    expect(listed).toBeDefined();
+  });
+
+  it('an empty queue is the honest nothing (never an error)', async () => {
+    const { store } = setup();
+    await store.load();
+    expect(store.getState().queuedApprovals).toEqual([]);
+  });
+
+  it('dismissQueuedApproval sends the command and drops the entry on ok', async () => {
+    const { connection, store } = setup({ queuedApprovals: [QUEUED] });
+    await store.load();
+    const dismissed = await store.dismissQueuedApproval('req-1');
+    expect(dismissed.ok).toBe(true);
+    expect(store.getState().queuedApprovals).toEqual([]);
+    const sent = connection.sent.find((command) => command.type === 'dismiss-queued-approval');
+    expect(sent).toBeDefined();
+  });
+
+  it('an approval-queued event appends the entry to the visible list', () => {
+    const listeners = new Set<(event: CoreEvent) => void>();
+    const connection = {
+      ready: true,
+      sent: [] as unknown[],
+      send: async (): Promise<CommandResult> => ({ ok: true }),
+      onEvent: (listener: (event: CoreEvent) => void): (() => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, ids);
+    store.attach();
+    for (const listener of listeners)
+      listener({
+        type: 'approval-queued',
+        agentId: 'main',
+        chatId: 'chat-1',
+        seq: 0,
+        ...QUEUED,
+        ruleSuggestion: { tool: 'file_edit', words: ['src/app.ts'] },
+      });
+    expect(store.getState().queuedApprovals).toHaveLength(1);
+    expect(store.getState().queuedApprovals[0]?.tool).toBe('file_edit');
+    expect(store.getState().queuedApprovals[0]?.ruleSuggestion?.words).toEqual(['src/app.ts']);
+  });
+
+  it('a re-emit of the same request id updates in place, never duplicates', () => {
+    const listeners = new Set<(event: CoreEvent) => void>();
+    const connection = {
+      ready: true,
+      sent: [] as unknown[],
+      send: async (): Promise<CommandResult> => ({ ok: true }),
+      onEvent: (listener: (event: CoreEvent) => void): (() => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, ids);
+    store.attach();
+    const emit = (): void => {
+      for (const listener of listeners)
+        listener({
+          type: 'approval-queued',
+          agentId: 'main',
+          chatId: 'chat-1',
+          seq: 0,
+          ...QUEUED,
+        });
+    };
+    emit();
+    emit();
+    expect(store.getState().queuedApprovals).toHaveLength(1);
+  });
+
+  it('a refused dismiss leaves the list alone (the core is the single holder)', async () => {
+    const commandsSent: Command[] = [];
+    const connection = {
+      ready: true,
+      sent: commandsSent as unknown[],
+      send: async (command: Command): Promise<CommandResult> => {
+        commandsSent.push(command);
+        if (command.type === 'dismiss-queued-approval') {
+          return { ok: false, code: 'bad-request', message: 'No such queued request' };
+        }
+        if (command.type === 'list-queued-approvals') {
+          return { ok: true, queued: [QUEUED] };
+        }
+        return { ok: true };
+      },
+      onEvent: (): (() => void) => () => undefined,
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, ids);
+    store.attach();
+    await store.loadQueuedApprovals();
+    expect(store.getState().queuedApprovals).toHaveLength(1);
+    const dismissed = await store.dismissQueuedApproval('req-1');
+    expect(dismissed.ok).toBe(false);
+    expect(store.getState().queuedApprovals).toHaveLength(1);
+  });
+});

@@ -7,6 +7,7 @@ import {
   chatInfoSchema,
   chatStateSchema,
   commandSchema,
+  queuedApprovalSchema,
   ruleSchema,
   searchHitSchema,
   swipeGroupSchema,
@@ -145,6 +146,18 @@ export const createChatResultSchema = z.object({
 export const chatStateResultSchema = z.object({
   ok: z.literal(true),
   chatState: chatStateSchema,
+});
+
+/**
+ * Stage 3e item 5: the answer to `list-queued-approvals` — this chat's away
+ * queue, oldest first. An empty array is the honest "nothing is waiting" (the
+ * same "empty is not an error" rule as `list-chats` and `list-rules`). The
+ * `queued` key discriminates it from `okResult` (the bugfix-5 lesson:
+ * most-specific-first).
+ */
+export const listQueuedApprovalsResultSchema = z.object({
+  ok: z.literal(true),
+  queued: z.array(queuedApprovalSchema),
 });
 
 /**
@@ -287,7 +300,9 @@ export const commandResultSchema = z.union([
   createChatResultSchema,
   chatStateResultSchema,
   // Stage 3a item 7: the search result carries a `hits` key that `okResult`
-  // would strip, so it must precede it too.
+  // would strip, so it must precede it too. Stage 3e item 5: the away-queue
+  // result carries a `queued` key for the same reason.
+  listQueuedApprovalsResultSchema,
   searchResultSchema,
   // Stage 2c item 4 (decision 016): most-specific-first — both terminal
   // results carry discriminating keys (`terminals` / `data`) that `okResult`

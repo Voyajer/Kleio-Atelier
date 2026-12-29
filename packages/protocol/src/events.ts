@@ -2,7 +2,7 @@ import './zod-env.js';
 
 import { z } from 'zod';
 
-import { chatInfoSchema, type ChatInfo } from './commands.js';
+import { chatInfoSchema, queuedApprovalSchema, type ChatInfo } from './commands.js';
 import { settingsLoadProblemSchema } from './connection.js';
 import { agentIdSchema, chatIdSchema, messageIdSchema } from './ids.js';
 import { attachmentRefSchema, roleSchema } from './messages.js';
@@ -358,6 +358,45 @@ export const approvalExpiredEventSchema = eventBaseSchema.extend({
 });
 
 /**
+ * Stage 3e item 5: a request was QUEUED because the user is away — the call
+ * that would ask for approval did not wait: it returned "Not run: needs
+ * approval and the user is away; queued." and the request is stored for the
+ * chat's queue. The UI shows the queue ("N waiting while you were away") and
+ * can dismiss an entry or create an Always rule from it. There is deliberately
+ * no approve path: the request is dead (the turn is gone) and approving
+ * resumes nothing.
+ *
+ * Like every approval event it carries no `seq` of its own — the chat's sink
+ * stamps that downstream.
+ */
+export const approvalQueuedEventSchema = eventBaseSchema.extend({
+  type: z.literal('approval-queued'),
+  /** The stored request's id (the queue's entry id). */
+  requestId: z.string().min(1),
+  /** The tool that would have asked for approval. */
+  tool: z.string().min(1),
+  /** Short human-readable description of what the tool wanted to do. */
+  summary: z.string(),
+  /** The literal text that would have run. Shown first, prominently. */
+  exactAction: z.string(),
+  /** The agent's claim, labelled as such in the UI. Never read by rules. */
+  justification: z.string().optional(),
+  /** The tool call's id, when the queued call had one. */
+  callId: z.string().optional(),
+  /** When the request was queued (epoch ms). */
+  queuedAt: z.number().int().nonnegative(),
+  /** The rule suggestion for the Always/Never dialog (stage 2d shape). */
+  ruleSuggestion: z
+    .object({
+      tool: z.string().min(1),
+      words: z.array(z.string().min(1)).min(1),
+    })
+    .optional(),
+  /** The command split into segments (stage 2g shape), when the tool offered one. */
+  segments: queuedApprovalSchema.shape.segments,
+});
+
+/**
  * Stage 2b item 5: a tool call the model asked for, starting now.
  *
  * The loop emits this BEFORE it runs the call, so the UI can show the call
@@ -591,6 +630,8 @@ export const coreEventSchema = z.discriminatedUnion('type', [
   approvalRequestedEventSchema,
   approvalExpiredEventSchema,
   approvalCancelledEventSchema,
+  // Stage 3e item 5: the away queue.
+  approvalQueuedEventSchema,
   toolCallStartedEventSchema,
   toolCallFinishedEventSchema,
   terminalOutputEventSchema,
@@ -613,6 +654,7 @@ export type RulesLoadFailedEvent = z.infer<typeof rulesLoadFailedEventSchema>;
 export type ApprovalRequestedEvent = z.infer<typeof approvalRequestedEventSchema>;
 export type ApprovalExpiredEvent = z.infer<typeof approvalExpiredEventSchema>;
 export type ApprovalCancelledEvent = z.infer<typeof approvalCancelledEventSchema>;
+export type ApprovalQueuedEvent = z.infer<typeof approvalQueuedEventSchema>;
 export type ToolCallStartedEvent = z.infer<typeof toolCallStartedEventSchema>;
 export type ToolCallFinishedEvent = z.infer<typeof toolCallFinishedEventSchema>;
 export type TerminalOutputEvent = z.infer<typeof terminalOutputEventSchema>;

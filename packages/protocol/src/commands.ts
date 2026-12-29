@@ -504,6 +504,88 @@ export const resumeApprovalTimerCommandSchema = commandBaseSchema.extend({
 });
 
 /**
+ * Stage 3e item 5: one request the away queue holds for a chat — a call that
+ * would ask for approval while the user was away. The user returns, the queue
+ * shows ("N waiting while you were away") with the exact action, the segments
+ * and the Always/Never dialog. There is deliberately NO approve button: the
+ * request is dead (the turn is gone) — approving resumes nothing. The user
+ * dismisses the entry or creates an Always rule from it and tells the agent
+ * to try again (a fresh request).
+ */
+export const queuedApprovalSchema = z.object({
+  /** The queued request's id (the stored approvals row id). */
+  requestId: z.string().min(1),
+  /** The tool that asked. */
+  tool: z.string().min(1),
+  /** Short human-readable description of what the tool wanted to do. */
+  summary: z.string(),
+  /** The literal text that would have run. Shown first, prominently. */
+  exactAction: z.string(),
+  /** The agent's claim, labelled as such in the UI. Never read by rules. */
+  justification: z.string().optional(),
+  /** The tool call's id, when the queued call had one. */
+  callId: z.string().optional(),
+  /** When the request was queued (epoch ms). */
+  queuedAt: z.number().int().nonnegative(),
+  /** The rule suggestion for an Always/Never dialog (stage 2d shape). */
+  ruleSuggestion: z
+    .object({
+      tool: z.string().min(1),
+      words: z.array(z.string().min(1)).min(1),
+    })
+    .optional(),
+  /** The command split into segments (stage 2g shape), when the tool offered one. */
+  segments: z
+    .array(
+      z.object({
+        text: z.string(),
+        words: z.array(z.string().min(1)).optional(),
+        defaultRulePrefixLength: z.number().int().min(1).optional(),
+        coveringRule: z
+          .object({
+            id: z.string().min(1),
+            words: z.array(z.string().min(1)).min(1),
+          })
+          .optional(),
+        isBroadPrefix: z.boolean(),
+        unparseableReason: z
+          .enum([
+            'command-substitution',
+            'writing-redirect',
+            'unsupported-operator',
+            'assignment-prefix',
+            'empty',
+            'wrapper-argument-unparseable',
+          ])
+          .optional(),
+      }),
+    )
+    .optional(),
+});
+
+export type QueuedApproval = z.infer<typeof queuedApprovalSchema>;
+
+/**
+ * Stage 3e item 5: list the chat's away queue. The answer is the full list —
+ * an empty one is the honest "nothing is waiting".
+ */
+export const listQueuedApprovalsCommandSchema = commandBaseSchema.extend({
+  type: z.literal('list-queued-approvals'),
+});
+
+/**
+ * Stage 3e item 5: dismiss one queued request. The row goes; the queue list
+ * shrinks. An unknown id is a returned error result, never a crash (same rule
+ * as `answer-approval`). There is NO approve path: a queued request resumes
+ * nothing — the user creates a rule and asks the agent to try again instead.
+ */
+export const dismissQueuedApprovalCommandSchema = commandBaseSchema.extend({
+  type: z.literal('dismiss-queued-approval'),
+  /** The `requestId` of the queued request to drop. */
+  requestId: z.string().min(1),
+});
+
+/**
  * Stage 2c item 1: text the USER typed into a terminal tab (decision 013).
  *
  * Typed input travels as a SEPARATE command and NEVER as an event: the
@@ -979,6 +1061,9 @@ export const commandSchema = z.discriminatedUnion('type', [
   answerApprovalCommandSchema,
   pauseApprovalTimerCommandSchema,
   resumeApprovalTimerCommandSchema,
+  // Stage 3e item 5: the away queue (list + dismiss).
+  listQueuedApprovalsCommandSchema,
+  dismissQueuedApprovalCommandSchema,
   terminalInputCommandSchema,
   terminalListCommandSchema,
   terminalReadCommandSchema,
@@ -1015,6 +1100,8 @@ export type SetApiKeyCommand = z.infer<typeof setApiKeyCommandSchema>;
 export type AnswerApprovalCommand = z.infer<typeof answerApprovalCommandSchema>;
 export type PauseApprovalTimerCommand = z.infer<typeof pauseApprovalTimerCommandSchema>;
 export type ResumeApprovalTimerCommand = z.infer<typeof resumeApprovalTimerCommandSchema>;
+export type ListQueuedApprovalsCommand = z.infer<typeof listQueuedApprovalsCommandSchema>;
+export type DismissQueuedApprovalCommand = z.infer<typeof dismissQueuedApprovalCommandSchema>;
 export type TerminalInputCommand = z.infer<typeof terminalInputCommandSchema>;
 export type TerminalListCommand = z.infer<typeof terminalListCommandSchema>;
 export type TerminalReadCommand = z.infer<typeof terminalReadCommandSchema>;

@@ -47,6 +47,8 @@ import {
   type RenameChatCommand,
   type SearchCommand,
   type SetChatStateCommand,
+  type ListQueuedApprovalsCommand,
+  type DismissQueuedApprovalCommand,
   type TrashChatCommand,
   type AttachmentRef,
 } from '@kleio/protocol';
@@ -78,6 +80,11 @@ import {
   type ChatState as DbChatState,
   type DbChatStore,
 } from '../store/db-chats.js';
+import {
+  createDbApprovalQueue,
+  type DbApprovalQueue,
+  type QueuedSegment,
+} from '../store/db-approvals.js';
 import type { Database } from '../store/database.js';
 import {
   branchChatFromMessageId,
@@ -213,6 +220,15 @@ interface ChatState {
    * when the restart found nothing to say.
    */
   recoveryNotice?: string;
+  /**
+   * Stage 3e item 5: the attendance the CURRENT turn started with. Set per
+   * turn by `runChat` (from `send-message`'s pre-flip capture) and cleared
+   * when the turn ends, so the tool registry (built lazily by `toolsFor`)
+   * sees the state the turn began under — the away queue must not be defeated
+   * by item 2's send-ends-away flip. Undefined for turns that did not go
+   * through `send-message`.
+   */
+  turnAway?: boolean;
 }
 
 export interface AgentServiceOptions {
@@ -637,6 +653,11 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
   // shape as the chat store: without a database, `search` refuses readably.
   const searchStore: DbSearchStore | undefined =
     options.database !== undefined ? createDbSearchStore(options.database) : undefined;
+  // Stage 3e item 5: the away queue over the approvals table (status
+  // 'queued'). Same fail-closed shape: without a database the away queue
+  // refuses readably and no request is ever queued.
+  const approvalQueue: DbApprovalQueue | undefined =
+    options.database !== undefined ? createDbApprovalQueue(options.database) : undefined;
   let config: ConnectionConfig = DEFAULT_CONFIG;
   let state: ConnectionState = { reachable: false, models: [] };
   // Stage 2a: the in-memory approval registry. Created with the service's own
@@ -1259,9 +1280,19 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     // ("Not run: this chat is read-only."). The state is read HERE (at registry
     // creation) so the refusal is immediate and never creates an approval.
     // Stage 3e item 4: careful mode — Always rules are ignored, every call asks.
+    // Stage 3e item 5: away — a call that would ask does not wait: it returns
+    // "Not run: needs approval and the user is away; queued." and the request
+    // is stored in the chat's queue (the approvals table, status 'queued'), so
+    // it survives a restart.
     const chatStateData = chatStore?.getState(chatId);
     const isReadOnly = chatStateData?.readOnly === true;
     const isCareful = chatStateData?.careful === true;
+    // Stage 3e item 5: the away queue keys off the attendance as it was when
+    // the TURN STARTED, not the current one. `send-message` flips an away chat
+    // back to present BEFORE the turn runs (item 2), so a registry built from
+    // the flipped state would ask normally and hang on an absent user. The
+    // flag is set per turn by `runChat` and cleared when the turn ends.
+    const isAway = chat.turnAway === true || chatStateData?.attendance === 'away';
     chat.tools = createToolRegistry({
       tools: definitions,
       approvals,
@@ -1269,6 +1300,62 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       agentId,
       ...(isReadOnly ? { readOnly: true } : {}),
       ...(isCareful ? { careful: true } : {}),
+      ...(isAway ? { away: true } : {}),
+      // The away queue store: it emits the `approval-queued` event through the
+      // chat's one sink and returns the stored request id, so a queued call
+      // never waits on the approval flow at all.
+      ...(approvalQueue !== undefined
+        ? {
+            approvalsStore: {
+              queueApproval: (input: {
+                chatId: string;
+                tool: string;
+                summary: string;
+                exactAction: string;
+                justification?: string;
+                callId?: string;
+                ruleSuggestion?: { tool: string; words: string[] };
+                segments?: unknown[];
+              }) => {
+                const requestId = approvalQueue.queueApproval({
+                  chatId: input.chatId,
+                  tool: input.tool,
+                  summary: input.summary,
+                  exactAction: input.exactAction,
+                  ...(input.justification !== undefined
+                    ? { justification: input.justification }
+                    : {}),
+                  ...(input.callId !== undefined ? { callId: input.callId } : {}),
+                  ...(input.ruleSuggestion !== undefined
+                    ? { ruleSuggestion: input.ruleSuggestion }
+                    : {}),
+                  ...(input.segments !== undefined
+                    ? { segments: input.segments as QueuedSegment[] }
+                    : {}),
+                });
+                emitFor(input.chatId, {
+                  type: 'approval-queued',
+                  requestId,
+                  tool: input.tool,
+                  summary: input.summary,
+                  exactAction: input.exactAction,
+                  ...(input.justification !== undefined
+                    ? { justification: input.justification }
+                    : {}),
+                  ...(input.callId !== undefined ? { callId: input.callId } : {}),
+                  queuedAt: Date.now(),
+                  ...(input.ruleSuggestion !== undefined
+                    ? { ruleSuggestion: input.ruleSuggestion }
+                    : {}),
+                  ...(input.segments !== undefined
+                    ? { segments: input.segments as QueuedSegment[] }
+                    : {}),
+                });
+                return requestId;
+              },
+            },
+          }
+        : {}),
     });
     return chat.tools;
   };
@@ -1588,6 +1675,7 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     systemLayers: systemPromptLayersFor(config),
     // Stage 2b item 2: the tools are part of the turn — advertised in every
     // model request and run through the real registry in the tool phase.
+    // The away flag is the chat's per-turn state, read by `toolsFor` above.
     tools: toolsFor(chatId),
     // Stage 2b item 2: the guidance/queue hook, per chat.
     takeGuidance: chat.guidance.takeGuidance,
@@ -1789,6 +1877,7 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     chatId: string,
     text: string,
     attachments: AttachmentRef[] = [],
+    turnStartAttendance: boolean = false,
   ): Promise<CommandResult> => {
     const chat = chatState(chatId);
     if (chat.controller) {
@@ -1842,6 +1931,12 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     const controller = new AbortController();
     chat.controller = controller;
     chat.turns += 1;
+    // Stage 3e item 5: the away queue decision for THIS turn keys off the
+    // attendance the turn started with. `send-message` flipped the stored
+    // state back to present just before calling `runChat`, so the flag is
+    // what the registry (built by `toolsFor`) sees; a turn that did not go
+    // through `send-message` (swipe regenerate) leaves it absent.
+    chat.turnAway = turnStartAttendance;
     // Stage 3a item 2: one turn id per turn, stamped on every message row the
     // turn writes (the user message, the assistant reply, the tool phase).
     // Generated here — the one place that knows a turn started — so the DB
@@ -1853,15 +1948,22 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       await appendUserMessageForChat(chatId, chat, turnId, replayedText, replayedAttachments);
     }
 
-    await runTurnForChat(
-      chatId,
-      chat,
-      controller,
-      turnId,
-      isRetry,
-      replayedText,
-      replayedAttachments,
-    );
+    try {
+      await runTurnForChat(
+        chatId,
+        chat,
+        controller,
+        turnId,
+        isRetry,
+        replayedText,
+        replayedAttachments,
+      );
+    } finally {
+      // The per-turn flag is cleared when the turn ends: a later turn re-reads
+      // the stored state, and a mid-turn `/away` toggle never queues calls of
+      // a turn that started present.
+      chat.turnAway = undefined;
+    }
 
     return { ok: true };
   };
@@ -2637,6 +2739,37 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     return { ok: true, chatState: chatStore.getState(command.chatId) };
   };
 
+  /**
+   * Stage 3e item 5: list the chat's away queue — the requests a call would
+   * have asked for while the user was away. The answer is the full list; an
+   * empty one is the honest "nothing is waiting" (the same "empty is not an
+   * error" rule as `list-chats` and `list-rules`).
+   */
+  const handleListQueuedApprovals = (command: ListQueuedApprovalsCommand): CommandResult => {
+    if (approvalQueue === undefined) return noDatabaseResult();
+    return { ok: true, queued: approvalQueue.listQueued(command.chatId) };
+  };
+
+  /**
+   * Stage 3e item 5: dismiss one queued request — the row goes, the queue
+   * shrinks. An unknown id is a returned error result, never a crash (same
+   * rule as `answer-approval`). There is deliberately NO approve path: a
+   * queued request resumes nothing — the user creates a rule and asks the
+   * agent to try again instead.
+   */
+  const handleDismissQueuedApproval = (command: DismissQueuedApprovalCommand): CommandResult => {
+    if (approvalQueue === undefined) return noDatabaseResult();
+    const dropped = approvalQueue.dismissQueued(command.requestId);
+    if (!dropped) {
+      return {
+        ok: false,
+        code: 'bad-request',
+        message: `No queued approval with id ${command.requestId}`,
+      };
+    }
+    return { ok: true };
+  };
+
   const handleDeleteChat = (command: DeleteChatCommand): CommandResult => {
     if (chatStore === undefined) return noDatabaseResult();
     // Delete forever: the row goes; messages and approvals cascade (FK). The
@@ -2800,6 +2933,17 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
           return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
         return handleGetChatState(cmd);
       },
+      // Stage 3e item 5: the away queue (list + dismiss).
+      'list-queued-approvals': async (cmd: Command) => {
+        if (cmd.type !== 'list-queued-approvals')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        return handleListQueuedApprovals(cmd);
+      },
+      'dismiss-queued-approval': async (cmd: Command) => {
+        if (cmd.type !== 'dismiss-queued-approval')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        return handleDismissQueuedApproval(cmd);
+      },
       'regenerate-title': async (cmd: Command) => {
         if (cmd.type !== 'regenerate-title')
           return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
@@ -2934,8 +3078,11 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
           return { ok: false, code: 'bad-request', message: '__UNKNOWN_SLASH_COMMAND__' };
         }
         // Stage 3e item 2: a real user message ends away (the chip updates and
-        // a short notice says so) BEFORE the turn runs.
-        if (chatStore !== undefined && chatStore.getState(chatId).attendance === 'away') {
+        // a short notice says so) BEFORE the turn runs. The attendance the
+        // turn started with is captured FIRST: the away queue (stage 3e item 5)
+        // keys off it, so the flip cannot make the turn ask instead of queue.
+        const wasAway = chatStore !== undefined && chatStore.getState(chatId).attendance === 'away';
+        if (wasAway) {
           const next = { ...chatStore.getState(chatId), attendance: 'present' as const };
           chatStore.setState(chatId, next);
           emitChatsChanged(chatId, 'state');
@@ -2948,7 +3095,7 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
             },
           });
         }
-        return runChat(chatId, cmd.text, cmd.attachments ?? []);
+        return runChat(chatId, cmd.text, cmd.attachments ?? [], wasAway);
       },
 
       stop: async () => {

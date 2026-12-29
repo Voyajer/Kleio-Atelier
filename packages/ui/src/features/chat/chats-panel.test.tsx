@@ -62,6 +62,7 @@ function renderPanel(
     probeStatus: 'unchecked',
     lastUsage: undefined,
     pendingApprovals: [],
+    queuedApprovals: [],
     toolCalls: [],
     transcript: [],
     terminals: [],
