@@ -144,6 +144,7 @@ import { runTurn, type RunTurnOptions } from './run-turn.js';
 import {
   createToolRegistry,
   defineTool,
+  type ApprovalSegment,
   type ToolDefinition,
   type ToolRegistry,
 } from '../tools/tools.js';
@@ -3408,9 +3409,14 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
    * stored one. The history (in-memory messages, model view) is copied into
    * a fresh DB history under the SAME chat id, the row is created, the
    * temporary flags are dropped, and the chat becomes an ordinary stored
-   * chat from the next write on. The approval queue is NOT copied: queued
-   * requests die with the chat's temporary life (the audit rows never
-   * existed), and the user simply asks again after promoting.
+   * chat from the next write on.
+   *
+   * Stage 3e fix pass (item 4): the chat's QUEUED APPROVALS travel with it.
+   * A temporary chat queues approvals in memory (item 7); promoting it copies
+   * every queued entry into the approvals table with status `queued`, so the
+   * user's "N waiting while you were away" list survives the promotion and
+   * the queue is still there after a restart. The audit rows never existed
+   * (a temporary chat leaves no trace), so only the queue rows are copied.
    */
   const handleKeepChat = (command: KeepChatCommand): CommandResult => {
     if (!temporaryChats.has(command.chatId)) {
@@ -3439,8 +3445,42 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     // Swap the chat's history in place: the live chat keeps running on the
     // stored history from this moment; the in-memory one is simply dropped.
     chat.history = promoted;
+    // Stage 3e fix pass (item 4): carry the temporary chat's queued approvals
+    // into the database BEFORE the chat stops being temporary, so `queueFor`
+    // still resolves to the in-memory queue while the entries are read.
+    const queued = temporaryApprovalQueue.listQueued(command.chatId);
     temporaryChats.delete(command.chatId);
     temporaryStates.delete(command.chatId);
+    if (approvalQueue !== undefined) {
+      for (const entry of queued) {
+        // The stored queue's `segments` are the wire shape (optional fields);
+        // the DB queue takes the tool's `ApprovalSegment` shape (the fields
+        // are present, possibly undefined). Re-read them through the store's
+        // own type so the copy is exact — a segment that cannot be parsed is
+        // carried as-is, never dropped.
+        const segments =
+          entry.segments?.map(
+            (segment): ApprovalSegment => ({
+              text: segment.text,
+              words: segment.words,
+              defaultRulePrefixLength: segment.defaultRulePrefixLength,
+              coveringRule: segment.coveringRule,
+              isBroadPrefix: segment.isBroadPrefix,
+              unparseableReason: segment.unparseableReason,
+            }),
+          ) ?? undefined;
+        approvalQueue.queueApproval({
+          chatId: command.chatId,
+          tool: entry.tool,
+          summary: entry.summary,
+          exactAction: entry.exactAction,
+          ...(entry.justification !== undefined ? { justification: entry.justification } : {}),
+          ...(entry.callId !== undefined ? { callId: entry.callId } : {}),
+          ...(entry.ruleSuggestion !== undefined ? { ruleSuggestion: entry.ruleSuggestion } : {}),
+          ...(segments !== undefined ? { segments } : {}),
+        });
+      }
+    }
     emitChatsChanged(command.chatId, 'created');
     return { ok: true, chatId: command.chatId };
   };

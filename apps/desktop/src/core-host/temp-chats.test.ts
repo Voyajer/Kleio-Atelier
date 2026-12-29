@@ -319,6 +319,86 @@ describe('temporary chats (stage 3e item 7, real database)', () => {
     h.db.close();
   });
 
+  it('stage 3e fix pass item 4: keep-chat carries the queued approvals into the database', async () => {
+    const { db } = openDb();
+    const h = harness({
+      db,
+      tools: [queueTool()],
+      client: createFakeModel({
+        steps: [
+          { toolCalls: [{ id: 'call-1', name: 'queue-tool', arguments: '{"text":"run it"}' }] },
+          { textChunks: ['done'] },
+        ],
+      }),
+    });
+    await connect(h);
+    await h.service.handle({
+      agentId: 'main',
+      chatId: 'temp-queue',
+      type: 'create-chat',
+      newChatId: 'temp-queue',
+      temporary: true,
+    });
+    // Away, then a message: the tool call queues in memory (no rows).
+    await h.service.handle({
+      agentId: 'main',
+      chatId: 'temp-queue',
+      type: 'send-message',
+      text: '/away',
+    });
+    await h.service.handle({
+      agentId: 'main',
+      chatId: 'temp-queue',
+      type: 'send-message',
+      text: 'do the thing',
+    });
+    expect(rowCount(db, 'approvals', 'temp-queue')).toBe(0);
+    const before = await h.service.handle({
+      agentId: 'main',
+      chatId: 'temp-queue',
+      type: 'list-queued-approvals',
+    });
+    expect(before.ok && 'queued' in before && before.queued).toHaveLength(1);
+    // Promote: the queue travels with the chat.
+    const kept = await h.service.handle({
+      agentId: 'main',
+      chatId: 'temp-queue',
+      type: 'keep-chat',
+    });
+    expect(kept.ok).toBe(true);
+    // THE PROOF: the queued entry is now a stored row, with the exact action.
+    expect(rowCount(db, 'approvals', 'temp-queue')).toBe(1);
+    const row = db
+      .prepare(
+        `SELECT tool, summary, exact_action, status FROM approvals WHERE chat_id = ? AND status = 'queued'`,
+      )
+      .all('temp-queue') as Array<Record<string, unknown>>;
+    expect(row).toHaveLength(1);
+    expect(String(row[0]?.['tool'])).toBe('queue-tool');
+    expect(String(row[0]?.['exact_action'])).toContain('run it');
+    // And the promoted chat still lists it through the command.
+    const after = await h.service.handle({
+      agentId: 'main',
+      chatId: 'temp-queue',
+      type: 'list-queued-approvals',
+    });
+    expect(after.ok && 'queued' in after && after.queued).toHaveLength(1);
+    // The queue SURVIVES a restart: a fresh service over the file reads it.
+    const restarted = createAgentService({
+      emit: () => undefined,
+      createClient: () => createFakeModel({ textChunks: ['x'] }),
+      agentId: 'main',
+      database: db,
+    });
+    const again = await restarted.handle({
+      agentId: 'main',
+      chatId: 'temp-queue',
+      type: 'list-queued-approvals',
+    });
+    expect(again.ok && 'queued' in again && again.queued).toHaveLength(1);
+    db.close();
+  });
+
   it('keep-chat refuses a chat that is not temporary', async () => {
     const h = harness({});
     await connect(h);
