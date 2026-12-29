@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type Dispatch,
+  type SetStateAction,
+} from 'react';
 
 import type { SwipeGroup } from '@kleio/protocol';
 
@@ -1369,6 +1377,32 @@ function ComposerFooter({
   );
 }
 
+/**
+ * Stage 3b item 9: the slash-command autocomplete state for the composer.
+ * Shown while the draft is a bare `/` or `/partial` (no space yet): the
+ * matching commands from the shared registry. The selection index resets
+ * whenever the draft changes — derived state, so it is computed during
+ * render instead of in an effect (React's "adjusting state when props
+ * change" pattern; no extra commit, no effect dependency). Module-level so
+ * the component stays within the complexity budget; the behaviour is
+ * unchanged.
+ */
+function useSlashSelection(draft: string): {
+  slashMatches: readonly SlashCommandUi[];
+  slashIndex: number;
+  setSlashIndex: Dispatch<SetStateAction<number>>;
+} {
+  const slashMatches =
+    draft.startsWith('/') && !draft.includes(' ') ? matchingSlashCommands(draft.slice(1)) : [];
+  const [slashIndex, setSlashIndex] = useState(0);
+  const [prevDraft, setPrevDraft] = useState(draft);
+  if (prevDraft !== draft) {
+    setPrevDraft(draft);
+    setSlashIndex(0);
+  }
+  return { slashMatches, slashIndex, setSlashIndex };
+}
+
 export function ChatView({
   state,
   draftChatId,
@@ -1487,19 +1521,9 @@ export function ChatView({
   // Stage 3b item 9: the slash-command autocomplete. Shown while the draft is
   // a bare `/` or `/partial` (no space yet): the matching commands from the
   // shared registry. Selecting one fills the draft with `/name ` so the user
-  // can type its arguments.
-  const slashMatches =
-    draft.startsWith('/') && !draft.includes(' ') ? matchingSlashCommands(draft.slice(1)) : [];
-  const [slashIndex, setSlashIndex] = useState(0);
-
-  // The selection resets whenever the draft changes — derived state, so it is
-  // computed during render instead of in an effect (React's "adjusting state
-  // when props change" pattern; no extra commit, no effect dependency).
-  const [prevDraft, setPrevDraft] = useState(draft);
-  if (prevDraft !== draft) {
-    setPrevDraft(draft);
-    setSlashIndex(0);
-  }
+  // can type its arguments. The selection state lives in the module-level
+  // hook above (the component stays within the complexity budget).
+  const { slashMatches, slashIndex, setSlashIndex } = useSlashSelection(draft);
 
   // Stage 3b fix pass (item 5): "+ New" focuses the composer. The focus runs
   // in a layout effect on the switch TO a draft chat, so the caret lands in

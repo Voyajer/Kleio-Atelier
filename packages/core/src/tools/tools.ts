@@ -665,55 +665,22 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
         };
       }
 
-      // Stage 3e item 3: read-only refusal. When the chat is read-only and the
-      // action is mutating (per the per-action table in chat-state.ts), the call
-      // is refused WITHOUT asking — no approval request is created, nothing runs,
-      // and the model gets the result like any other refusal. The check happens
-      // BEFORE the approval flow so a read-only chat never queues an approval.
-      if (options.readOnly === true) {
-        const inputRecord = validated.data as Record<string, unknown>;
-        if (isMutatingAction(call.name, inputRecord)) {
-          log(`tools.run: ${call.name} not run — chat is read-only`);
-          return {
-            ...base,
-            status: 'not-run',
-            output: 'Not run: this chat is read-only.',
-          };
-        }
+      // Stage 3e item 3: read-only refusal (extracted so `run` stays within
+      // the complexity budget). The check happens BEFORE the approval flow so
+      // a read-only chat never queues an approval.
+      const readOnlyResult = readOnlyResultFor(call, base, validated.data);
+      if (readOnlyResult !== undefined) {
+        log(`tools.run: ${call.name} not run — chat is read-only`);
+        return readOnlyResult;
       }
 
-      // Stage 3e item 5: away queue. When the user is away and the call would
-      // ask for approval, it does not wait: it returns immediately and the
-      // request is kept in a queue for that chat. The queue survives a restart.
-      // The check happens AFTER the read-only refusal (read-only wins) and
-      // BEFORE the approval flow (away prevents the wait).
-      if (options.away === true && options.approvalsStore !== undefined) {
-        // Check if this call would ask for approval (the same logic as the
-        // approval flow, but we only need to know IF it would ask, not to ask).
-        const wouldAsk = wouldCallAskForApproval(tool, validated.data, options.careful === true);
-        if (wouldAsk) {
-          log(`tools.run: ${call.name} not run — user is away, queued`);
-          const approval = approvalFieldsFor(tool, validated.data);
-          const ruleSuggestion = tool.ruleSuggestion?.(validated.data);
-          const segments = tool.segments?.(validated.data);
-          options.approvalsStore.queueApproval({
-            chatId: options.chatId,
-            tool: tool.name,
-            summary: approval.summary,
-            exactAction: approval.exactAction,
-            ...(approval.justification !== undefined
-              ? { justification: approval.justification }
-              : {}),
-            ...(call.id.length > 0 ? { callId: call.id } : {}),
-            ...(ruleSuggestion !== undefined ? { ruleSuggestion } : {}),
-            ...(segments !== undefined ? { segments } : {}),
-          });
-          return {
-            ...base,
-            status: 'not-run',
-            output: 'Not run: needs approval and the user is away; queued.',
-          };
-        }
+      // Stage 3e item 5: away queue (extracted so `run` stays within the
+      // complexity budget). The check happens AFTER the read-only refusal
+      // (read-only wins) and BEFORE the approval flow (away prevents the wait).
+      const awayResult = awayQueueResultFor(call, base, tool, validated.data);
+      if (awayResult !== undefined) {
+        log(`tools.run: ${call.name} not run — user is away, queued`);
+        return awayResult;
       }
 
       // (2) Approval — the REAL registry, waited on through the stop signal.
@@ -743,6 +710,63 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
         coveredByRule: coveredByRule ?? false,
       });
     },
+  };
+
+  /**
+   * The read-only refusal for a call whose action mutates (stage 3e item 3),
+   * or `undefined` when the call is allowed. Extracted into one helper so
+   * `run` does not grow: the check happens BEFORE the approval flow so a
+   * read-only chat never queues an approval, and the refusal is delivered
+   * like any other refusal (the model gets the result).
+   */
+  const readOnlyResultFor = (
+    call: ToolCall,
+    base: { callId: string; toolName: string },
+    data: z.infer<z.ZodType>,
+  ): ToolCallResult | undefined => {
+    if (options.readOnly !== true) return undefined;
+    if (!isMutatingAction(call.name, data as Record<string, unknown>)) return undefined;
+    return {
+      ...base,
+      status: 'not-run',
+      output: 'Not run: this chat is read-only.',
+    };
+  };
+
+  /**
+   * The away-queue result for a call that would ask for approval while the
+   * user is away (stage 3e item 5), or `undefined` when the call runs as
+   * normal. Extracted into one helper so `run` does not grow: the request is
+   * kept in the chat's queue (restart-persistent) and the call returns at
+   * once — the check happens AFTER the read-only refusal (read-only wins)
+   * and BEFORE the approval flow (away prevents the wait).
+   */
+  const awayQueueResultFor = (
+    call: ToolCall,
+    base: { callId: string; toolName: string },
+    tool: ToolDefinition<z.ZodType>,
+    data: z.infer<z.ZodType>,
+  ): ToolCallResult | undefined => {
+    if (options.away !== true || options.approvalsStore === undefined) return undefined;
+    if (!wouldCallAskForApproval(tool, data, options.careful === true)) return undefined;
+    const approval = approvalFieldsFor(tool, data);
+    const ruleSuggestion = tool.ruleSuggestion?.(data);
+    const segments = tool.segments?.(data);
+    options.approvalsStore.queueApproval({
+      chatId: options.chatId,
+      tool: tool.name,
+      summary: approval.summary,
+      exactAction: approval.exactAction,
+      ...(approval.justification !== undefined ? { justification: approval.justification } : {}),
+      ...(call.id.length > 0 ? { callId: call.id } : {}),
+      ...(ruleSuggestion !== undefined ? { ruleSuggestion } : {}),
+      ...(segments !== undefined ? { segments } : {}),
+    });
+    return {
+      ...base,
+      status: 'not-run',
+      output: 'Not run: needs approval and the user is away; queued.',
+    };
   };
 
   /**

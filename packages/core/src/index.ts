@@ -118,6 +118,7 @@ export {
 export { createOpenAiClient, type OpenAiClientOptions } from './model/openai-client.js';
 export {
   createAgentService,
+  DEFAULT_AGENT_SYSTEM_PROMPT,
   type AgentService,
   type AgentServiceOptions,
 } from './agent/agent-service.js';

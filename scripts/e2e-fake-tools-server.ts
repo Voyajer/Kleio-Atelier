@@ -2040,9 +2040,57 @@ export function createFakeToolsServer(options: Options) {
   };
 
   /**
+   * Stream frames for one scenario branch and log the outcome — the repeated
+   * "answer this request with these frames" shape every scenario branch
+   * below shares (extracted so the dispatcher stays within the complexity
+   * budget; the log line keeps each branch's own label).
+   */
+  const streamScenarioFrames = async (
+    response: ServerResponse,
+    log: (line: string) => void,
+    label: string,
+    frames: string[],
+  ): Promise<void> => {
+    const outcome = await streamFrames(response, frames, options.delayMs);
+    log(
+      `${label} stream finished: sent=${outcome.sent} disconnected=${String(outcome.disconnected)}`,
+    );
+  };
+
+  /**
    * Stream the reply for the default scenarios (title/plain/markdown echo,
    * the fresh echo tool call, the stop scenario, and the follow-up text).
    */
+  /**
+   * The "answer EVERY request with these frames" scenarios as a lookup
+   * table (extracted so the dispatcher stays within the complexity
+   * budget). Each entry streams its frames and logs its own label.
+   */
+  const REPLY_SCENARIO_FRAMES: Record<string, () => string[]> = {
+    // Stage 3a item 10: the `plain` scenario answers EVERY request
+    // with a short text reply — no tool call at all. The turn
+    // completes on the first model call, so a check that only needs a
+    // completed turn (chat rows, search hits, titles) runs with the
+    // dev gate closed, exactly as production behaves.
+    plain: () => buildToolFollowUpFrames('Plain reply. '),
+    // Stage 3b item 10: the `markdown` scenario answers EVERY request
+    // with the rich markdown reply — headings, list, code fence, table,
+    // math and a link — streamed in fragments. No tool call, so the
+    // rendering checks run with the dev gate closed.
+    markdown: () => buildMarkdownReplyFrames(),
+    // Fix B (stage 3e prep): the `overflow` scenario answers EVERY request
+    // with the worst-case wrapping content — no tool call, so the check
+    // runs with the dev gate closed.
+    overflow: () => buildOverflowReplyFrames(),
+    // Stage 3d item 7: the `loop-text` scenario answers EVERY request with
+    // the repeating text reply — no tool call at all, so the check runs with
+    // the dev gate closed (the production shape). The core's short-repeat
+    // detector aborts the stream mid-reply; with detection OFF the stream
+    // runs to completion. Every stream ENDS after its frames (the same rule
+    // the stop scenario follows).
+    'loop-text': () => buildLoopTextFrames(),
+  };
+
   const streamDefaultScenarioReply = async (
     raw: string,
     response: ServerResponse,
@@ -2064,68 +2112,20 @@ export function createFakeToolsServer(options: Options) {
       log(
         `chat request #${chatRequests}: title call answered with ${JSON.stringify(options.titleAnswer)}`,
       );
-      const outcome = await streamFrames(
+      await streamScenarioFrames(
         response,
+        log,
+        'title',
         buildTitleAnswerFrames(options.titleAnswer),
-        options.delayMs,
-      );
-      log(
-        `title stream finished: sent=${outcome.sent} disconnected=${String(outcome.disconnected)}`,
       );
       return;
     }
 
-    // Stage 3a item 10: the `plain` scenario answers EVERY request
-    // with a short text reply — no tool call at all. The turn
-    // completes on the first model call, so a check that only needs a
-    // completed turn (chat rows, search hits, titles) runs with the
-    // dev gate closed, exactly as production behaves.
-    if (options.scenario === 'plain') {
-      const outcome = await streamFrames(
-        response,
-        buildToolFollowUpFrames('Plain reply. '),
-        options.delayMs,
-      );
-      log(
-        `plain stream finished: sent=${outcome.sent} disconnected=${String(outcome.disconnected)}`,
-      );
-      return;
-    }
-
-    // Stage 3b item 10: the `markdown` scenario answers EVERY request
-    // with the rich markdown reply — headings, list, code fence, table,
-    // math and a link — streamed in fragments. No tool call, so the
-    // rendering checks run with the dev gate closed.
-    if (options.scenario === 'markdown') {
-      const outcome = await streamFrames(response, buildMarkdownReplyFrames(), options.delayMs);
-      log(
-        `markdown stream finished: sent=${outcome.sent} disconnected=${String(outcome.disconnected)}`,
-      );
-      return;
-    }
-
-    // Fix B (stage 3e prep): the `overflow` scenario answers EVERY request
-    // with the worst-case wrapping content — no tool call, so the check
-    // runs with the dev gate closed.
-    if (options.scenario === 'overflow') {
-      const outcome = await streamFrames(response, buildOverflowReplyFrames(), options.delayMs);
-      log(
-        `overflow stream finished: sent=${outcome.sent} disconnected=${String(outcome.disconnected)}`,
-      );
-      return;
-    }
-
-    // Stage 3d item 7: the `loop-text` scenario answers EVERY request with
-    // the repeating text reply — no tool call at all, so the check runs with
-    // the dev gate closed (the production shape). The core's short-repeat
-    // detector aborts the stream mid-reply; with detection OFF the stream
-    // runs to completion. Every stream ENDS after its frames (the same rule
-    // the stop scenario follows).
-    if (options.scenario === 'loop-text') {
-      const outcome = await streamFrames(response, buildLoopTextFrames(), options.delayMs);
-      log(
-        `loop-text stream finished: sent=${outcome.sent} disconnected=${String(outcome.disconnected)}`,
-      );
+    // The "answer every request with these frames" scenarios (plain,
+    // markdown, overflow, loop-text) are a lookup table above.
+    const replyFrames = REPLY_SCENARIO_FRAMES[options.scenario];
+    if (replyFrames !== undefined) {
+      await streamScenarioFrames(response, log, options.scenario, replyFrames());
       return;
     }
 

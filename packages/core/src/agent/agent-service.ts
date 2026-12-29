@@ -505,6 +505,28 @@ export const DEFAULT_AGENT_SYSTEM_PROMPT = "You are Kleio, the user's main assis
  * `RunTurnOptions.instructions` accepts: `runTurn`'s `initialMessages` only
  * unshifts a system message when `instructions` is defined and non-empty.
  */
+/**
+ * Stage 3e item 6: the state note for the model request. Away and Read-only
+ * each add a short, plain-text system note to the request, placed AFTER the
+ * global and character prompts and BEFORE the recent messages (never at the
+ * very start, so it does not break prefix caching). The note is rebuilt from
+ * the CURRENT chat state on every request, is never stored in history and is
+ * never shown as if the user wrote it. `undefined` when nothing is on — the
+ * exact request shape before item 6.
+ */
+function chatStateNotesFor(state: { attendance: string; readOnly: boolean }): string[] {
+  const notes: string[] = [];
+  if (state.attendance === 'away') {
+    notes.push(
+      'The user is currently away. Commands that need approval will not run: they are queued for the user to review when they return.',
+    );
+  }
+  if (state.readOnly) {
+    notes.push('This chat is read-only. Tools that change anything will not run.');
+  }
+  return notes;
+}
+
 function globalSystemPromptFor(config: ConnectionConfig): string | undefined {
   if (config.systemPrompt === undefined) return DEFAULT_SYSTEM_PROMPT;
   if (config.systemPrompt.length === 0) return undefined;
@@ -1672,7 +1694,25 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     // FIRST, then the built-in agent layer. Sent as the first messages of
     // every request, before the conversation, so prefix caching works.
     // Character cards (stage 5) add on top; subagents inherit this.
-    systemLayers: systemPromptLayersFor(config),
+    //
+    // Stage 3e item 6: the chat's state note (away / read-only) rides AFTER
+    // those layers — never at the very start, so the cached prefix (global +
+    // agent) is untouched — and BEFORE the conversation. Rebuilt from the
+    // CURRENT state on every request; never stored in history.
+    //
+    // The away note keys off the attendance the TURN started with
+    // (`chat.turnAway`, captured before `send-message` flipped a stored-away
+    // chat back to present) — the same source the item-5 away queue reads, so
+    // the note and the queue never disagree. Read-only has no flip: it reads
+    // the stored state directly.
+    systemLayers: [
+      ...systemPromptLayersFor(config),
+      ...chatStateNotesFor({
+        attendance:
+          chat.turnAway === true ? 'away' : (chatStore?.getState(chatId).attendance ?? 'present'),
+        readOnly: chatStore?.getState(chatId).readOnly ?? false,
+      }),
+    ],
     // Stage 2b item 2: the tools are part of the turn — advertised in every
     // model request and run through the real registry in the tool phase.
     // The away flag is the chat's per-turn state, read by `toolsFor` above.

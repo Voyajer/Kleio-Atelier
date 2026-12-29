@@ -31,7 +31,9 @@ import type {
   SearchHit,
   StateResult,
 } from '@kleio/protocol';
+import { DEFAULT_SYSTEM_PROMPT } from '@kleio/protocol';
 import { titleSystemPrompt } from '@kleio/core';
+import { DEFAULT_AGENT_SYSTEM_PROMPT } from '@kleio/core';
 import type { Database } from '@kleio/core';
 import { z } from 'zod';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -2675,5 +2677,192 @@ describe('the away queue (stage 3e item 5, real database)', () => {
     const listed = await h.service.handle({ ...base, type: 'list-queued-approvals' });
     expect(listed.ok && 'queued' in listed && listed.queued).toHaveLength(0);
     h.db.close();
+  });
+});
+
+/**
+ * Stage 3e item 6, the REAL end-to-end proof over `node:sqlite` and temp
+ * files: away and read-only each add a short plain-text SYSTEM note to the
+ * model request, placed AFTER the global and agent prompt layers and BEFORE
+ * the conversation (never at the very start, so the cached prefix is
+ * untouched). The note is rebuilt from the current state on every request,
+ * is never stored in history and never shown as if the user wrote it.
+ */
+describe('the state note in the request (stage 3e item 6, real database)', () => {
+  /** Flip the stored state through the real command (the request path reads it back). */
+  async function setState(
+    service: AgentService,
+    state: { attendance: 'present' | 'away'; readOnly: boolean },
+  ): Promise<void> {
+    const result = await service.handle({
+      ...base,
+      type: 'set-chat-state',
+      state: {
+        attendance: state.attendance,
+        readOnly: state.readOnly,
+        careful: false,
+        memoryOff: false,
+      },
+    });
+    expect(result.ok).toBe(true);
+  }
+
+  /** The chat requests only (a title flow may add utility requests after a turn). */
+  function chatRequests(h: Harness): WireMessage[][] {
+    const client = h.client as FakeModel;
+    return client.requests
+      .filter(
+        (r) =>
+          !(
+            r.messages.length === 2 &&
+            r.messages[0]?.role === 'system' &&
+            r.messages[1]?.role === 'user' &&
+            r.tools === undefined
+          ),
+      )
+      .map((r) => r.messages);
+  }
+
+  it('a fresh chat sends the exact two-layer request (the shape before item 6)', async () => {
+    const h = harness({});
+    await connect(h);
+    await h.service.handle({ ...base, type: 'send-message', text: 'hi' });
+    const messages = chatRequests(h)[0] ?? [];
+    const systems = messages.filter((m) => m.role === 'system');
+    expect(systems).toHaveLength(2);
+    expect(systems[0]?.content).toBe(DEFAULT_SYSTEM_PROMPT);
+    expect(systems[1]?.content).toBe(DEFAULT_AGENT_SYSTEM_PROMPT);
+    const users = messages.filter((m) => m.role === 'user');
+    expect(users).toHaveLength(1);
+    expect(users[0]?.content).toBe('hi');
+    // The conversation follows the layers, not the other way around.
+    expect(messages.indexOf(users[0] as WireMessage)).toBeGreaterThan(
+      messages.indexOf(systems[1] as WireMessage),
+    );
+    h.db.close();
+  });
+
+  it('away rides the request AFTER the two prompt layers, BEFORE the conversation', async () => {
+    const h = harness({});
+    await connect(h);
+    // Away is set through the real command; the plain send that follows is the
+    // one that carries the note (the send ends away BEFORE the turn runs, so
+    // the note keys off the pre-flip capture — the same source the queue reads).
+    await h.service.handle({ ...base, type: 'send-message', text: '/away' });
+    await h.service.handle({ ...base, type: 'send-message', text: 'hi' });
+    const messages = chatRequests(h)[0] ?? [];
+    const systems = messages.filter((m) => m.role === 'system');
+    // The note is a system message: three system layers in total.
+    expect(systems).toHaveLength(3);
+    // The cached prefix is untouched: global at [0], agent at [1], verbatim.
+    expect(systems[0]?.content).toBe(DEFAULT_SYSTEM_PROMPT);
+    expect(systems[1]?.content).toBe(DEFAULT_AGENT_SYSTEM_PROMPT);
+    // The note sits after them, never at the very start.
+    expect(systems[2]?.content).toContain('The user is currently away');
+    // And before the conversation.
+    const lastSystem = messages.indexOf(systems[2] as WireMessage);
+    const firstUser = messages.findIndex((m) => m.role === 'user');
+    expect(firstUser).toBeGreaterThan(lastSystem);
+    h.db.close();
+  });
+
+  it('read-only rides the request as its own note', async () => {
+    const h = harness({});
+    await connect(h);
+    await setState(h.service, { attendance: 'present', readOnly: true });
+    await h.service.handle({ ...base, type: 'send-message', text: 'hi' });
+    const messages = chatRequests(h)[0] ?? [];
+    const systems = messages.filter((m) => m.role === 'system');
+    expect(systems).toHaveLength(3);
+    expect(systems[0]?.content).toBe(DEFAULT_SYSTEM_PROMPT);
+    expect(systems[1]?.content).toBe(DEFAULT_AGENT_SYSTEM_PROMPT);
+    expect(systems[2]?.content).toContain('This chat is read-only');
+    h.db.close();
+  });
+
+  it('both on: four layers, away note then read-only note, cache prefix untouched', async () => {
+    const h = harness({});
+    await connect(h);
+    await h.service.handle({ ...base, type: 'send-message', text: '/away' });
+    await setState(h.service, { attendance: 'away', readOnly: true });
+    await h.service.handle({ ...base, type: 'send-message', text: 'hi' });
+    const messages = chatRequests(h)[0] ?? [];
+    const systems = messages.filter((m) => m.role === 'system');
+    expect(systems).toHaveLength(4);
+    expect(systems[0]?.content).toBe(DEFAULT_SYSTEM_PROMPT);
+    expect(systems[1]?.content).toBe(DEFAULT_AGENT_SYSTEM_PROMPT);
+    expect(systems[2]?.content).toContain('The user is currently away');
+    expect(systems[3]?.content).toContain('This chat is read-only');
+    h.db.close();
+  });
+
+  it('changing state between turns changes ONLY the note', async () => {
+    const h = harness({});
+    await connect(h);
+    // Turn 1 and 2: read-only on (the note rides), the chat present.
+    await setState(h.service, { attendance: 'present', readOnly: true });
+    await h.service.handle({ ...base, type: 'send-message', text: 'first' });
+    await h.service.handle({ ...base, type: 'send-message', text: 'second' });
+    // Turn 3: read-only OFF, away ON — the state changed between the turns.
+    await setState(h.service, { attendance: 'present', readOnly: false });
+    await h.service.handle({ ...base, type: 'send-message', text: '/away' });
+    await h.service.handle({ ...base, type: 'send-message', text: 'third' });
+    const requests = chatRequests(h);
+    expect(requests.length).toBeGreaterThanOrEqual(3);
+    const before = requests[1] ?? [];
+    const after = requests[2] ?? [];
+    // The prompt layers are byte-identical across the two states...
+    expect(after[0]?.content).toBe(before[0]?.content);
+    expect(after[1]?.content).toBe(before[1]?.content);
+    // ...and the ONLY difference in the system layers is the note: the
+    // read-only note is gone, the away note is there.
+    const systemsBefore = before.filter((m) => m.role === 'system').map((m) => m.content);
+    const systemsAfter = after.filter((m) => m.role === 'system').map((m) => m.content);
+    expect(systemsBefore).toHaveLength(3);
+    expect(systemsAfter).toHaveLength(3);
+    expect(systemsBefore[2]).toContain('This chat is read-only');
+    expect(systemsAfter[2]).toContain('The user is currently away');
+    expect(systemsAfter[2]).not.toContain('This chat is read-only');
+    // The conversation grew normally (a second user turn), untouched by states.
+    expect(after.filter((m) => m.role === 'user').length).toBeGreaterThan(
+      before.filter((m) => m.role === 'user').length,
+    );
+    h.db.close();
+  });
+
+  it('the note is rebuilt from the CURRENT state every request, never stored', async () => {
+    const h = harness({});
+    await connect(h);
+    // Turn 1: read-only on — the note rides the request.
+    await setState(h.service, { attendance: 'present', readOnly: true });
+    await h.service.handle({ ...base, type: 'send-message', text: 'first' });
+    // Turn 2: read-only off — the request path rebuilds the note from the
+    // current state, so the second request carries NO note at all.
+    await setState(h.service, { attendance: 'present', readOnly: false });
+    await h.service.handle({ ...base, type: 'send-message', text: 'second' });
+    const requests = chatRequests(h);
+    const systemsOf = (i: number): string[] =>
+      (requests[i] ?? []).filter((m) => m.role === 'system').map((m) => String(m.content));
+    expect(systemsOf(0)).toHaveLength(3);
+    expect(systemsOf(1)).toHaveLength(2);
+    // Never stored as history and never shown as if the user wrote it: the
+    // get-state history holds only the real user and assistant messages.
+    const state = await h.service.handle({ ...base, type: 'get-state' });
+    const history = asHistory(state);
+    expect(history.some((m) => m.content.includes('This chat is read-only'))).toBe(false);
+    expect(history.filter((m) => m.role === 'user').map((m) => m.content)).toEqual([
+      'first',
+      'second',
+    ]);
+    h.db.close();
+  });
+
+  it('a service with NO database sends the two-layer request exactly as before', async () => {
+    const client = createFakeModel({ textChunks: ['ok'] });
+    const h = harness({ client });
+    await connect(h);
+    await h.service.handle({ ...base, type: 'send-message', text: 'hi' });
+    const messages = chatRequests(h)[0] ?? [];
+    expect(messages.filter((m) => m.role === 'system')).toHaveLength(2);
   });
 });
