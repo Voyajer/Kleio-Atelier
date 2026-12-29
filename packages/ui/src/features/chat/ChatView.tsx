@@ -8,7 +8,7 @@ import {
   type SetStateAction,
 } from 'react';
 
-import type { ConnectionConfig, SwipeGroup } from '@kleio/protocol';
+import type { ChatStateWire, ConnectionConfig, SwipeGroup } from '@kleio/protocol';
 
 import { capabilityBadges } from '../settings/SettingsForm.js';
 
@@ -193,6 +193,15 @@ export interface ChatViewProps {
    * the shell knows what to promote even if it tracks several.
    */
   onKeepChat?: (chatId: string) => void;
+  /**
+   * Stage 3e fix pass item 2: toggle the chat's state (away / read-only /
+   * careful) through the store's `setChatState` — the same command the slash
+   * commands use. The header chip renders from `state.chatState` and calls
+   * this with the new WHOLE state, so the core stays the single holder.
+   * Absent when the shell cannot toggle: the chip still shows the state,
+   * but its menu items do nothing (there is no path to change it).
+   */
+  onSetChatState?: (state: ChatStateWire) => void;
   /**
    * Stage 3c item 6: the no-vision prompt state. When the user has queued an
    * image but the current model has NO vision, the composer shows a clear
@@ -955,6 +964,132 @@ function UsageLine({ usage }: { usage: ChatStoreState['lastUsage'] }): React.Rea
 }
 
 /**
+ * Stage 3e fix pass (item 2): the header chip for the chat's state.
+ *
+ * The chip is a compact read-out of what is currently tightened for this chat
+ * — "Normal" when nothing is, otherwise the active states joined ("Away",
+ * "Read-only", "Away, read-only") — coloured when any state is on. Clicking
+ * it opens a small menu with the three toggles (away, read-only, careful),
+ * each of which sends the WHOLE new state through `onSetChatState` — the same
+ * `set-chat-state` command the `/away`, `/readonly` and `/careful` slash
+ * commands use, so there is exactly one path that changes the state.
+ *
+ * The chip works while a reply is running: it only sends a command and the
+ * core decides what the running turn does with it (item 1). Nothing here
+ * depends on the turn.
+ *
+ * `state` is the store's `chatState`, undefined until the core has answered
+ * `get-chat-state`. The chip still renders — it shows the default state — and
+ * the menu is inert (a toggle would need a state to build on that the core
+ * has not reported yet), which is the honest behaviour for a state the UI has
+ * not loaded.
+ */
+function ChatStateChip({
+  state,
+  onToggle,
+}: {
+  state: ChatStateWire | undefined;
+  onToggle: ((next: ChatStateWire) => void) | undefined;
+}): React.ReactNode {
+  const [open, setOpen] = useState(false);
+  const wrapRef = useRef<HTMLSpanElement | null>(null);
+
+  // Click outside the chip closes the menu (the same pattern the attachment
+  // lightbox uses: a listener on the window, removed on unmount).
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (event: MouseEvent): void => {
+      const node = wrapRef.current;
+      if (node !== null && event.target instanceof Node && !node.contains(event.target)) {
+        setOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onDown);
+    return () => window.removeEventListener('mousedown', onDown);
+  }, [open]);
+
+  if (state === undefined) {
+    // The core has not answered `get-chat-state` yet. The chip says so rather
+    // than guessing "Normal" — an unread state is not the default state.
+    return (
+      <span className="chat-state-chip chat-state-chip-unknown" data-testid="chat-state-chip">
+        Chat state: not loaded
+      </span>
+    );
+  }
+
+  // The menu offers the three states the user can toggle from here. `memoryOff`
+  // has no toggle yet (stage 4 — protocol comment on `chatStateSchema.memoryOff`),
+  // but when the core reports it on (a temporary chat's default) the chip still
+  // SHOWS it, so the read-out is never a lie about what is on.
+  const active: string[] = [];
+  if (state.attendance === 'away') active.push('Away');
+  if (state.readOnly) active.push('Read-only');
+  if (state.careful) active.push('Careful');
+  if (state.memoryOff) active.push('Memory off');
+  const on = active.length > 0;
+  const label = on ? active.join(', ') : 'Normal';
+
+  const toggle = (key: 'attendance' | 'readOnly' | 'careful'): void => {
+    setOpen(false);
+    if (onToggle === undefined) return;
+    onToggle({
+      ...state,
+      ...(key === 'attendance'
+        ? { attendance: state.attendance === 'away' ? 'present' : 'away' }
+        : { [key]: !state[key] }),
+    });
+  };
+
+  return (
+    <span className="chat-state-chip-wrap" ref={wrapRef}>
+      <button
+        type="button"
+        className={`chat-state-chip${on ? ' chat-state-chip-active' : ''}`}
+        data-testid="chat-state-chip"
+        title="This chat's state — click to change"
+        aria-expanded={open}
+        aria-haspopup="menu"
+        onClick={() => setOpen((value) => !value)}
+      >
+        {label}
+      </button>
+      {open && (
+        <span className="chat-state-menu" data-testid="chat-state-menu" role="menu">
+          <button
+            type="button"
+            role="menuitemcheckbox"
+            data-testid="chat-state-toggle-away"
+            aria-checked={state.attendance === 'away'}
+            onClick={() => toggle('attendance')}
+          >
+            {state.attendance === 'away' ? 'Back (present)' : 'Away'}
+          </button>
+          <button
+            type="button"
+            role="menuitemcheckbox"
+            data-testid="chat-state-toggle-read-only"
+            aria-checked={state.readOnly}
+            onClick={() => toggle('readOnly')}
+          >
+            Read-only
+          </button>
+          <button
+            type="button"
+            role="menuitemcheckbox"
+            data-testid="chat-state-toggle-careful"
+            aria-checked={state.careful}
+            onClick={() => toggle('careful')}
+          >
+            Careful
+          </button>
+        </span>
+      )}
+    </span>
+  );
+}
+
+/**
  * Stage 3b item 9: the one-line confirmation for an unknown `/…`. Extracted
  * from `ChatView` so the composer's keyboard handling stays out of the main
  * component's cognitive complexity budget.
@@ -1440,6 +1575,7 @@ export function ChatView({
   draftChatId,
   temporaryChatId,
   onKeepChat,
+  onSetChatState,
   noVisionPrompt,
   onSend,
   onRetry,
@@ -1758,6 +1894,12 @@ export function ChatView({
             Keep this chat
           </button>
         )}
+        {/* Stage 3e fix pass (item 2): the chat-state chip. A compact
+            read-out of what is tightened for this chat, with a menu that
+            toggles away / read-only / careful through the same
+            `set-chat-state` command the slash commands use. It renders and
+            works while a reply is running — it only sends a command. */}
+        <ChatStateChip state={state.chatState} onToggle={onSetChatState} />
         <span className={`status status-${state.status}`}>
           {state.status === 'streaming'
             ? 'Replying…'

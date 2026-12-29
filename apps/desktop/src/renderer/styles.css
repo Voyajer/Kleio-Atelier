@@ -701,6 +701,84 @@ button.chat-menu-button:hover {
 }
 
 /*
+ * Stage 3e fix pass (item 2): the chat-state chip in the chat header.
+ *
+ * The chip is a compact read-out of what is tightened for this chat —
+ * "Normal" when nothing is, the active states joined otherwise — and a click
+ * opens the small toggle menu. Three declarations are load-bearing:
+ *  - `position: relative` on the wrapper is what lets the absolutely-positioned
+ *    menu hang off the chip instead of flowing into the header row (a header
+ *    item that pushed the other buttons sideways would be the item-4 failure
+ *    mode);
+ *  - the menu is `position: absolute` with a high `z-index` so it paints over
+ *    the transcript rather than being clipped by it;
+ *  - the active chip carries the accent colour, the same signal the "Temporary"
+ *    label uses: something is on, and it is visible at a glance.
+ */
+.chat-state-chip-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.chat-state-chip {
+  font-size: 11px;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--panel-2);
+  color: var(--muted);
+  cursor: pointer;
+  white-space: nowrap;
+  /* The header is a flex row: the chip must not be squeezed out of view. */
+  flex-shrink: 0;
+}
+
+.chat-state-chip-active {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.chat-state-chip-unknown {
+  border-style: dashed;
+}
+
+.chat-state-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 132px;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel-2);
+  box-shadow: 0 4px 12px rgb(0 0 0 / 25%);
+}
+
+/* The plain rule FIRST, the `:hover` rule after — the order the cascade wants.
+   (The pre-existing `.chat-context-menu` pair above is in the WRONG order and
+   already pays a `noDescendingSpecificity` warning; a new rule in the same
+   shape would add a second one, so this one is ordered correctly.) */
+.chat-state-menu button {
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  text-align: left;
+  padding: 4px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.chat-state-menu button:hover {
+  background: var(--panel);
+}
+
+/*
  * One message bubble.
  *
  * `max-width: 80%` keeps it inside the container. `min-width: 0` matters more

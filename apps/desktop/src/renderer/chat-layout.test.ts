@@ -153,6 +153,13 @@ const CHAT_SELECTORS = [
   // state to style — but when it does render it must be styled like the other
   // secondary text rather than arriving unstyled.
   '.usage',
+  // Stage 3e fix pass (item 2): the chat-state chip in the header. The chip
+  // itself, the wrapper that anchors the menu, the active modifier and the menu
+  // are all classes `ChatView` emits, so all four need a rule.
+  '.chat-state-chip-wrap',
+  '.chat-state-chip',
+  '.chat-state-chip-active',
+  '.chat-state-menu',
   '.cursor',
 ];
 
@@ -374,6 +381,26 @@ describe('chat wrapping and scrolling (item 5)', () => {
     expect(has('.capability-badges', 'gap: 8px')).toBe(true);
     expect(has('.capability-badge', 'border-radius: 999px')).toBe(true);
     expect(has('.capability-badge', 'white-space: nowrap')).toBe(true);
+  });
+
+  /**
+   * Stage 3e fix pass (item 2): the chat-state chip in the chat header. The
+   * chip is a small header item and its menu is an overlay, so two
+   * declarations are load-bearing:
+   *  - the wrapper is `position: relative` so the absolutely-positioned menu
+   *    hangs off the chip instead of flowing into the header row (an item that
+   *    pushed the other header buttons sideways would be the item-4 failure
+   *    mode);
+   *  - the chip does not shrink: a header item squeezed out of view is the
+   *    same failure.
+   */
+  it('anchors the chat-state chip menu and keeps the chip in the header', () => {
+    expect(has('.chat-state-chip-wrap', 'position: relative')).toBe(true);
+    expect(has('.chat-state-menu', 'position: absolute')).toBe(true);
+    expect(has('.chat-state-chip', 'flex-shrink: 0')).toBe(true);
+    expect(has('.chat-state-chip', 'white-space: nowrap')).toBe(true);
+    // The menu is an overlay, so it must not become a second chat scroller.
+    expect(has('.chat-state-menu', 'max-height')).toBe(false);
   });
 
   /**

@@ -306,6 +306,13 @@ export function App({
               ? () => keepChat(state.temporaryChatId as string)
               : undefined
           }
+          // Stage 3e fix pass (item 2): the header chip's toggles. The chip
+          // sends the WHOLE new state through the store's `setChatState` — the
+          // same `set-chat-state` command the /away, /readonly and /careful
+          // slash commands use — so the core stays the single holder of the
+          // state and the chip updates from the result or the `chats-changed`
+          // event, never from a local guess.
+          onSetChatState={(next) => void store.setChatState(next)}
           // Stage 3e item 7 (real-window fix): the view no longer marks the
           // non-local warning "shown" on first render — the warning STAYS for
           // the chat (the old auto-mark made it live one painted frame, which

@@ -2,6 +2,7 @@ import {
   coreEventSchema,
   type ApplySettingsCommand,
   type ChatMessage,
+  type ChatStateWire,
   type Command,
   type CommandResult,
   type QueuedApproval,
@@ -14,6 +15,22 @@ import {
   type SwipeGroup,
   type TerminalInfoResult,
 } from '@kleio/protocol';
+
+/**
+ * Stage 3e fix pass (item 2): the default chat state the fake reports when a
+ * test did not script one. A chat with no stored row reads as this (the core's
+ * own rule — `chatStore.getState` returns the default), and it is what a fresh
+ * chat looks like: present, nothing tightened. `memoryOff` is false here even
+ * though a TEMPORARY chat defaults it to true: this default answers
+ * `get-chat-state` for the fake's one chat, and a test that needs the
+ * temporary default scripts `chatState`.
+ */
+const DEFAULT_CHAT_STATE: ChatStateWire = {
+  attendance: 'present',
+  readOnly: false,
+  careful: false,
+  memoryOff: false,
+};
 
 /**
  * An in-memory Connection for tests and for running the UI without the desktop
@@ -128,6 +145,15 @@ export interface FakeConnectionOptions {
    * drives the real core in `apps/desktop/src/core-host/db-history.test.ts`.
    */
   queuedApprovals?: QueuedApproval[];
+  /**
+   * Stage 3e fix pass (item 2): the state `get-chat-state` answers with, and
+   * the state `set-chat-state` starts from. Absent by default — the fake then
+   * answers with the default state (present, nothing on), which is what a chat
+   * with no stored row reads as in the real core. A test that needs a chat
+   * that is already away / read-only scripts it here; the header chip and the
+   * store then read it through the real command path.
+   */
+  chatState?: ChatStateWire;
 }
 
 export interface FakeConnection {
@@ -237,6 +263,11 @@ export function createFakeConnection(options: FakeConnectionOptions = {}): FakeC
   };
   let abortCurrent: (() => void) | null = null;
   let pending: Promise<void> = Promise.resolve();
+  // Stage 3e fix pass (item 2): the fake's one chat state. Mirrors the core's
+  // rule that the CORE is the single holder — the fake keeps what it was last
+  // told (`set-chat-state`), answers reads with it (`get-chat-state`), and the
+  // store updates only from those results and events, never from a guess.
+  let chatState: ChatStateWire = options.chatState ?? DEFAULT_CHAT_STATE;
 
   const emit = (event: CoreEvent): void => {
     for (const listener of listeners) listener(event);
@@ -690,6 +721,24 @@ export function createFakeConnection(options: FakeConnectionOptions = {}): FakeC
           // promotes the temporary chat into the database. The UI's job is
           // only to SEND it; the fake answers with the promoted chat id.
           return { ok: true, chatId: command.chatId };
+        }
+        case 'get-chat-state': {
+          // Stage 3e fix pass (item 2): the fake mirrors the core's command —
+          // the state lives in the core (here: the fake's one variable), so a
+          // read answers with what was last stored. A test that needs the
+          // real persistence drives the real core in
+          // `apps/desktop/src/core-host/db-chats.test.ts`.
+          return { ok: true, chatState };
+        }
+        case 'set-chat-state': {
+          // Stage 3e fix pass (item 2): the fake mirrors the core's command —
+          // it stores the WHOLE state it is given and answers with it as
+          // stored, exactly as the real `handleSetChatState` does (and without
+          // the `chats-changed` event: the fake has no chat list, and the
+          // store updates from this result). The UI's job is only to SEND it
+          // and render what comes back.
+          chatState = command.state;
+          return { ok: true, chatState };
         }
         default: {
           const delegated = terminalCommandResult(command) ?? rowCommandResult(command);

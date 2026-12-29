@@ -1,7 +1,14 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import type { ChatMessage, Command, CommandResult, CoreEvent, SwipeGroup } from '@kleio/protocol';
+import type {
+  ChatMessage,
+  ChatStateWire,
+  Command,
+  CommandResult,
+  CoreEvent,
+  SwipeGroup,
+} from '@kleio/protocol';
 
 import { ChatStore } from '../../state/chat-store.js';
 import { createFakeConnection } from '../../connection/fake-connection.js';
@@ -67,6 +74,13 @@ function renderChat(
     /** Stage 3e item 7: "Keep this chat" promotes the temporary chat. */
     onKeepChat?: (chatId: string) => void;
     /**
+     * Stage 3e fix pass (item 2): the header chip's toggles. Absent by
+     * default, exactly as in App.tsx: the chip renders the state but its menu
+     * items do nothing, so a test that wants the command sent passes a spy
+     * (or lets the store send it through the fake connection).
+     */
+    onSetChatState?: (state: ChatStateWire) => void;
+    /**
      * Stage 3c item 2: the attachment surface the shell would give the view.
      * Tests provide a fake bridge that resolves references without touching
      * the file system — the view's job here is only to SAVE through it and
@@ -103,6 +117,7 @@ function renderChat(
   const onAlwaysSegment = handlers.onAlwaysSegment;
   const onDismissQueued = handlers.onDismissQueued;
   const onKeepChat = handlers.onKeepChat;
+  const onSetChatState = handlers.onSetChatState;
   const view = render(
     <ChatView
       state={store.getState()}
@@ -131,6 +146,7 @@ function renderChat(
       onDismissTitleNotice={handlers.onDismissTitleNotice}
       onDismissQueued={onDismissQueued}
       onKeepChat={onKeepChat}
+      onSetChatState={onSetChatState}
       attachments={attachmentsLive}
     />,
   );
@@ -163,6 +179,7 @@ function renderChat(
         onDismissTitleNotice={handlers.onDismissTitleNotice}
         onDismissQueued={onDismissQueued}
         onKeepChat={onKeepChat}
+        onSetChatState={onSetChatState}
         attachments={attachmentsLive}
       />,
     ),
@@ -4271,5 +4288,218 @@ describe('ChatView: temporary chats (stage 3e item 7)', () => {
       store.setDraftChat('temp-1');
     });
     expect(screen.queryByTestId('temp-provider-warning-temp-1')).toBeNull();
+  });
+});
+
+/**
+ * Stage 3e fix pass (item 2): the header chip for the chat's state.
+ *
+ * The chip is the compact read-out of what is tightened for this chat —
+ * "Normal" when nothing is, the active states joined otherwise, coloured when
+ * any is on — and its menu is the second path (besides the slash commands) to
+ * the SAME `set-chat-state` command. Every assertion here goes through the
+ * real store and the fake connection, so what is proven is the wiring the
+ * shell uses: the chip renders from `state.chatState`, a menu item sends the
+ * WHOLE toggled state, and a `chats-changed` event with `reason: 'state'`
+ * (the slash-command path) updates the chip without a second read.
+ */
+describe('ChatView chat-state chip (stage 3e fix pass item 2)', () => {
+  afterEach(cleanup);
+
+  /** The state a chat with nothing tightened reads as, straight from the core. */
+  const DEFAULT_STATE: ChatStateWire = {
+    attendance: 'present',
+    readOnly: false,
+    careful: false,
+    memoryOff: false,
+  };
+
+  /** Load the chat so the chip has a state to render (the store's load path). */
+  async function loadStore(store: ChatStore): Promise<void> {
+    await act(async () => {
+      await store.load();
+    });
+  }
+
+  it('the chip reads "Normal" for a chat with nothing tightened', async () => {
+    const { store } = setup();
+    renderChat(store);
+    await loadStore(store);
+    expect(screen.getByTestId('chat-state-chip').textContent).toBe('Normal');
+    // Not the active class: nothing is on, so nothing is coloured.
+    expect(screen.getByTestId('chat-state-chip').className).not.toContain('chat-state-chip-active');
+  });
+
+  it('the chip says the state is not loaded before the core answered', () => {
+    const { store } = setup();
+    renderChat(store);
+    // Nothing sent yet: `chatState` is undefined, so the chip refuses to guess.
+    expect(screen.getByTestId('chat-state-chip').textContent).toBe('Chat state: not loaded');
+  });
+
+  it('the chip joins the active states and carries the active class', async () => {
+    const { store } = setup({
+      chatState: { attendance: 'away', readOnly: true, careful: false, memoryOff: false },
+    });
+    renderChat(store);
+    await loadStore(store);
+    const chip = screen.getByTestId('chat-state-chip');
+    expect(chip.textContent).toBe('Away, Read-only');
+    expect(chip.className).toContain('chat-state-chip-active');
+  });
+
+  it('careful alone reads "Careful" and is coloured', async () => {
+    const { store } = setup({
+      chatState: { attendance: 'present', readOnly: false, careful: true, memoryOff: false },
+    });
+    renderChat(store);
+    await loadStore(store);
+    const chip = screen.getByTestId('chat-state-chip');
+    expect(chip.textContent).toBe('Careful');
+    expect(chip.className).toContain('chat-state-chip-active');
+  });
+
+  it('no menu before the chip is clicked', async () => {
+    const { store } = setup();
+    renderChat(store);
+    await loadStore(store);
+    expect(screen.queryByTestId('chat-state-menu')).toBeNull();
+    fireEvent.click(screen.getByTestId('chat-state-chip'));
+    expect(screen.getByTestId('chat-state-menu')).toBeTruthy();
+    // The three toggles the spec names, each a checkable item.
+    expect(screen.getByTestId('chat-state-toggle-away')).toBeTruthy();
+    expect(screen.getByTestId('chat-state-toggle-read-only')).toBeTruthy();
+    expect(screen.getByTestId('chat-state-toggle-careful')).toBeTruthy();
+  });
+
+  it('a menu item sends the WHOLE toggled state through set-chat-state', async () => {
+    const { store, connection } = setup();
+    // The shell's own wiring (App.tsx): the chip's toggle goes to the store,
+    // which sends `set-chat-state` on the wire.
+    renderChat(store, { onSetChatState: (next) => void store.setChatState(next) });
+    await loadStore(store);
+    fireEvent.click(screen.getByTestId('chat-state-chip'));
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('chat-state-toggle-careful'));
+    });
+    // The whole state travelled, not a patch: the core stays the single holder.
+    const sent = connection.sent.find((command) => command.type === 'set-chat-state');
+    if (sent?.type !== 'set-chat-state') throw new Error('no set-chat-state command was sent');
+    expect(sent.chatId).toBe('chat-1');
+    expect(sent.state).toEqual({ ...DEFAULT_STATE, careful: true });
+  });
+
+  it('toggling away flips attendance and keeps the other fields', async () => {
+    const { store } = setup({
+      chatState: { attendance: 'present', readOnly: true, careful: false, memoryOff: false },
+    });
+    const onSetChatState = vi.fn();
+    renderChat(store, { onSetChatState });
+    await loadStore(store);
+    fireEvent.click(screen.getByTestId('chat-state-chip'));
+    fireEvent.click(screen.getByTestId('chat-state-toggle-away'));
+    expect(onSetChatState).toHaveBeenCalledExactlyOnceWith({
+      attendance: 'away',
+      readOnly: true,
+      careful: false,
+      memoryOff: false,
+    });
+  });
+
+  it('a toggled chip updates from the stored state the core answers with', async () => {
+    const { store } = setup();
+    renderChat(store, { onSetChatState: (next) => void store.setChatState(next) });
+    await loadStore(store);
+    fireEvent.click(screen.getByTestId('chat-state-chip'));
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('chat-state-toggle-read-only'));
+    });
+    expect(screen.getByTestId('chat-state-chip').textContent).toBe('Read-only');
+    expect(screen.getByTestId('chat-state-chip').className).toContain('chat-state-chip-active');
+  });
+
+  it('a chat-state event from the core updates the chip without a second read', async () => {
+    // The slash path: the core changes the state and announces it with
+    // `chats-changed` / `reason: 'state'` (agent-service emits it after
+    // `set-chat-state`). The store patches `chatState` from the event's chat
+    // entry, so the chip follows WITHOUT a read — this is the proof that the
+    // header and the slash commands agree on one state.
+    const listeners = new Set<(event: CoreEvent) => void>();
+    const connection = {
+      ready: true,
+      async send(): Promise<CommandResult> {
+        return { ok: true, chatState: DEFAULT_STATE };
+      },
+      onEvent(listener: (event: CoreEvent) => void): () => void {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    };
+    const stateStore = new ChatStore(connection, { agentId: 'main', chatId: 'chat-1' });
+    stateStore.attach();
+    renderChat(stateStore);
+
+    await act(async () => {
+      for (const listener of listeners) {
+        listener({
+          type: 'chats-changed',
+          agentId: 'main',
+          chatId: 'chat-1',
+          seq: 1,
+          reason: 'state',
+          changedChatId: 'chat-1',
+          chats: [
+            {
+              id: 'chat-1',
+              title: 'Chat',
+              titleSource: 'auto',
+              section: 'active',
+              pinned: false,
+              running: false,
+              waiting: false,
+              unread: 0,
+              createdAt: 0,
+              updatedAt: 0,
+              state: { attendance: 'away', readOnly: false, careful: false, memoryOff: false },
+            },
+          ],
+        } satisfies CoreEvent);
+      }
+    });
+
+    expect(screen.getByTestId('chat-state-chip').textContent).toBe('Away');
+    expect(screen.getByTestId('chat-state-chip').className).toContain('chat-state-chip-active');
+  });
+
+  it('the chip works while a reply is running (it only sends a command)', async () => {
+    const { store, connection } = setup({ chunkDelayMs: 50, replyChunks: ['one', 'two'] });
+    const onSetChatState = vi.fn();
+    renderChat(store, { onSetChatState });
+    await loadStore(store);
+    await act(async () => {
+      await store.send('hi');
+    });
+    // A reply is in flight: the chip is still interactive.
+    expect(store.getState().running).toBe(true);
+    fireEvent.click(screen.getByTestId('chat-state-chip'));
+    fireEvent.click(screen.getByTestId('chat-state-toggle-careful'));
+    expect(onSetChatState).toHaveBeenCalledExactlyOnceWith({
+      ...DEFAULT_STATE,
+      careful: true,
+    });
+    // Nothing about the running turn changed.
+    expect(connection.sent.some((command) => command.type === 'stop')).toBe(false);
+  });
+
+  it('the chip is inert without a shell toggle path (no crash, no command)', async () => {
+    const { store, connection } = setup();
+    renderChat(store);
+    await loadStore(store);
+    fireEvent.click(screen.getByTestId('chat-state-chip'));
+    // The menu still opens (the state is shown), but clicking a toggle does
+    // nothing: there is no `onSetChatState`, so no command is invented.
+    fireEvent.click(screen.getByTestId('chat-state-toggle-careful'));
+    expect(connection.sent.some((command) => command.type === 'set-chat-state')).toBe(false);
+    expect(screen.getByTestId('chat-state-chip').textContent).toBe('Normal');
   });
 });
