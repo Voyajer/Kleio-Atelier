@@ -1258,14 +1258,17 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     // registry. When true, every mutating tool call is refused without asking
     // ("Not run: this chat is read-only."). The state is read HERE (at registry
     // creation) so the refusal is immediate and never creates an approval.
+    // Stage 3e item 4: careful mode — Always rules are ignored, every call asks.
     const chatStateData = chatStore?.getState(chatId);
     const isReadOnly = chatStateData?.readOnly === true;
+    const isCareful = chatStateData?.careful === true;
     chat.tools = createToolRegistry({
       tools: definitions,
       approvals,
       chatId,
       agentId,
       ...(isReadOnly ? { readOnly: true } : {}),
+      ...(isCareful ? { careful: true } : {}),
     });
     return chat.tools;
   };

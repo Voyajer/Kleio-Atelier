@@ -935,3 +935,109 @@ describe('read-only refusal (stage 3e item 3)', () => {
     expect(result.output).toBe('Not run: this chat is read-only.');
   });
 });
+
+describe('careful mode (stage 3e item 4)', () => {
+  /** A terminal tool with the per-action approval table (list/read do not ask). */
+  function terminalTool(): ToolDefinition {
+    return defineTool({
+      name: 'terminal',
+      description: 'Terminal tool for testing',
+      input: terminalInputSchema,
+      approval: 'always',
+      approvalFor(input) {
+        // list and read do not ask (the per-action table).
+        return input.action !== 'list' && input.action !== 'read';
+      },
+      async run(input) {
+        return `ran ${input.action}`;
+      },
+    });
+  }
+
+  it('careful mode: every call asks, including list (which normally does not)', async () => {
+    const { registry, approvals } = setup([terminalTool()], { careful: true });
+    // In careful mode, even list (which normally does not ask) asks.
+    const running = registry.run(
+      call('terminal', '{"action":"list"}'),
+      new AbortController().signal,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    // An approval was requested (careful mode forces every call to ask).
+    expect(approvals.pending().length).toBe(1);
+    const request = approvals.pending()[0];
+    // The approval box says why.
+    expect(request?.summary).toContain('Careful mode: every call asks');
+    approvals.answer(request?.requestId ?? 'missing', 'user', 'approve');
+    await running;
+  });
+
+  it('careful mode: an Always rule that would cover the command does not skip the request', async () => {
+    // A tool with a rule check that would return 'always' (covered).
+    const tool = defineTool({
+      name: 'covered',
+      description: 'A tool that is always covered by a rule',
+      input: z.object({ command: z.string() }),
+      approval: 'always',
+      ruleCheck() {
+        return { outcome: 'always' as const, note: 'Covered by rule-1' };
+      },
+      async run(input) {
+        return input.command;
+      },
+    });
+    const { registry, approvals } = setup([tool], { careful: true });
+    // In careful mode, even a covered call asks (Always rules are ignored).
+    const running = registry.run(call('covered', '{"command":"ls"}'), new AbortController().signal);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(approvals.pending().length).toBe(1);
+    approvals.answer(approvals.pending()[0]?.requestId ?? 'missing', 'user', 'approve');
+    await running;
+  });
+
+  it('careful mode: a Never rule still blocks (it beats everything)', async () => {
+    // A tool with a rule check that returns 'blocked' (Never rule).
+    const tool = defineTool({
+      name: 'blocked',
+      description: 'A tool that is blocked by a Never rule',
+      input: z.object({ command: z.string() }),
+      approval: 'always',
+      ruleCheck() {
+        return { outcome: 'blocked' as const, note: 'Blocked by Never rule', words: ['rm'] };
+      },
+      async run(input) {
+        return input.command;
+      },
+    });
+    const { registry, approvals } = setup([tool], { careful: true });
+    // The Never rule blocks BEFORE the approval flow, even in careful mode.
+    const result = await registry.run(
+      call('blocked', '{"command":"rm -rf /"}'),
+      new AbortController().signal,
+    );
+    expect(result.status).toBe('denied');
+    expect(result.output).toContain("blocked by the user's Never rule");
+    // No approval was created (the Never rule blocked it first).
+    expect(approvals.pending().length).toBe(0);
+  });
+
+  it('careful mode with read-only also on: mutating calls are refused without asking, reads ask', async () => {
+    const { registry, approvals } = setup([terminalTool()], { readOnly: true, careful: true });
+    // A mutating call (run) is refused without asking (read-only wins).
+    const mutatingResult = await registry.run(
+      call('terminal', '{"action":"run","command":"ls"}'),
+      new AbortController().signal,
+    );
+    expect(mutatingResult.status).toBe('not-run');
+    expect(mutatingResult.output).toBe('Not run: this chat is read-only.');
+    expect(approvals.pending().length).toBe(0);
+    // A non-mutating call (list) asks (careful mode forces every call to ask).
+    const running = registry.run(
+      call('terminal', '{"action":"list"}'),
+      new AbortController().signal,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(approvals.pending().length).toBe(1);
+    approvals.answer(approvals.pending()[0]?.requestId ?? 'missing', 'user', 'approve');
+    await running;
+  });
+});

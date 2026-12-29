@@ -373,6 +373,14 @@ export interface ToolRegistryOptions {
    * (undefined) or false means the chat is not read-only.
    */
   readOnly?: boolean;
+  /**
+   * Stage 3e item 4: when true, the chat is in careful mode. Always rules are
+   * IGNORED (Never rules still block); every tool call asks for approval,
+   * including the ones the action table normally lets through (list, read).
+   * The approval box says why ("Careful mode: every call asks"). Absent
+   * (undefined) or false means the chat is not in careful mode.
+   */
+  careful?: boolean;
 }
 
 /**
@@ -684,14 +692,21 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
       log(`tools.run: ${call.name} blocked by a Never rule`);
       return { earlyReturn: blocked };
     }
-    const coveredByRule = covered?.outcome === 'always';
+    // Stage 3e item 4: careful mode ignores Always rules (Never rules still
+    // block, handled above). Every call asks, including the ones the action
+    // table normally lets through (list, read).
+    const coveredByRule = options.careful === true ? false : covered?.outcome === 'always';
     // Stage 2g item 9: the per-action approval policy. `approvalFor` (when
     // the tool has one) answers whether THIS action asks; without it the
     // tool-level `approval` field decides, exactly as before.
+    // Stage 3e item 4: in careful mode, every call asks regardless of the
+    // action table (list/read normally do not ask, but careful mode does).
     const asksForThisCall =
-      tool.approvalFor !== undefined
-        ? tool.approvalFor(validatedData)
-        : (tool.approval ?? 'always') === 'always';
+      options.careful === true
+        ? true
+        : tool.approvalFor !== undefined
+          ? tool.approvalFor(validatedData)
+          : (tool.approval ?? 'always') === 'always';
     if (!asksForThisCall || coveredByRule) {
       return { covered, coveredByRule };
     }
@@ -741,11 +756,16 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
     // suggestion row when it is.
     const segments = tool.segments?.(validatedData);
     log(`tools.run: ${call.name} requesting approval`);
+    // Stage 3e item 4: in careful mode, the approval box says why.
+    const summary =
+      options.careful === true
+        ? `Careful mode: every call asks. ${approval.summary}`
+        : approval.summary;
     const settled = options.approvals.request({
       chatId: options.chatId,
       agentId: options.agentId,
       tool: tool.name,
-      summary: approval.summary,
+      summary,
       exactAction: approval.exactAction,
       // Stage 2g item 8: the agent's reason rides ONLY when the tool's
       // approvalText carried one (the model supplied it). The registry
