@@ -233,6 +233,34 @@ interface ChatState {
    * through `send-message`.
    */
   turnAway?: boolean;
+  /**
+   * Stage 3e item 8 (real-window fix): the chat state the CURRENT turn started
+   * with. Set per turn by `runChat` (the same capture as `turnAway`) and
+   * cleared when the turn ends, so a state toggle between turns is visible to
+   * the tool phase without defeating the away queue: the registry reads
+   * read-only / careful from HERE (the turn's own state), never from the
+   * live chat state, and away stays keyed off `turnAway`. Undefined for turns
+   * that did not go through `send-message` (swipe regenerate, retry): those
+   * keep reading the live state, exactly as before.
+   */
+  turnState?: { readOnly: boolean; careful: boolean };
+  /**
+   * Stage 3e item 8 (real-window fix): the attendance the CURRENT turn started
+   * with, in REGISTRY terms — `true` when the turn began with the chat away.
+   * The away queue reads this instead of `chat.turnAway`, because a real user
+   * message flips the stored attendance back to present BEFORE the turn runs
+   * (item 2) — the registry must still see the turn's OWN away state or the
+   * call asks instead of queueing (the real-window 3e-away failure).
+   */
+  turnRegistryAway?: boolean;
+  /**
+   * Stage 3e item 8 (real-window fix): the read-only / careful flags the
+   * memoised `chat.tools` registry was built with. `toolsFor` rebuilds the
+   * registry when the live state no longer matches, so a state toggled
+   * between turns takes effect on the next turn without invalidating the
+   * away queue (which stays per-turn via `turnAway`).
+   */
+  toolsState?: { readOnly: boolean; careful: boolean; away: boolean };
 }
 
 export interface AgentServiceOptions {
@@ -1329,7 +1357,37 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
    */
   const toolsFor = (chatId: string): ToolRegistry => {
     const chat = chatState(chatId);
-    if (chat.tools !== null) return chat.tools;
+    // Stage 3e item 8 (real-window fix): a turn's registry is built with the
+    // state the TURN started with, so a state toggled between turns is seen on
+    // the next turn. The memo is only reused when the chat's current flags
+    // still match the memoised ones — a toggle invalidates the memo and the
+    // next turn builds a registry with the new state. (Away stays per-turn via
+    // `chat.turnAway`, independent of the memo.)
+    const liveState = temporaryChats.has(chatId) ? tempState(chatId) : chatStore?.getState(chatId);
+    // Stage 3e item 8 (real-window fix): the flags a RUNNING turn sees are the
+    // ones `runChat` captured for that turn (`chat.turnState` /
+    // `chat.turnRegistryAway`), NOT the live state — `send-message` flips a
+    // stored-away chat back to present BEFORE the turn runs, so the live
+    // attendance is already 'present' by the time the registry is built. The
+    // captured state is the truth for this turn; the live state is the truth
+    // only outside a turn.
+    const inTurn = chat.turnState !== undefined;
+    const liveReadOnly = inTurn ? chat.turnState?.readOnly === true : liveState?.readOnly === true;
+    const liveCareful = inTurn ? chat.turnState?.careful === true : liveState?.careful === true;
+    // Stage 3e item 8 (real-window fix): the away flag is part of the memo
+    // identity too — a turn that starts away must get an away registry even
+    // when the read-only / careful flags are unchanged (the real-window
+    // 3e-away failure: the memo from the chat's FIRST turn was reused, so the
+    // away chat's second turn asked instead of queueing).
+    const liveAway = inTurn ? chat.turnRegistryAway === true : liveState?.attendance === 'away';
+    if (
+      chat.tools !== null &&
+      chat.toolsState?.readOnly === liveReadOnly &&
+      chat.toolsState?.careful === liveCareful &&
+      chat.toolsState?.away === liveAway
+    ) {
+      return chat.tools;
+    }
     const definitions: ToolDefinition[] = [
       ...(isDevToolsEnabled(options.env) ? [echoToolDefinition()] : []),
       ...(options.tools ?? []),
@@ -1431,14 +1489,25 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     const chatStateData = temporaryChats.has(chatId)
       ? tempState(chatId)
       : chatStore?.getState(chatId);
-    const isReadOnly = chatStateData?.readOnly === true;
-    const isCareful = chatStateData?.careful === true;
+    // Stage 3e item 8 (real-window fix): a turn reads the state it STARTED
+    // with (`chat.turnState`), not the live state — the flags the turn's own
+    // model request was built under are the flags its tool phase enforces.
+    // A toggle between turns is seen on the NEXT turn; a toggle DURING a turn
+    // never changes the running turn's behaviour (the same rule away follows).
+    // Undefined (no turn, or a non-send-message turn): the live state, as before.
+    const isReadOnly = chat.turnState?.readOnly ?? chatStateData?.readOnly === true;
+    const isCareful = chat.turnState?.careful ?? chatStateData?.careful === true;
     // Stage 3e item 5: the away queue keys off the attendance as it was when
     // the TURN STARTED, not the current one. `send-message` flips an away chat
     // back to present BEFORE the turn runs (item 2), so a registry built from
     // the flipped state would ask normally and hang on an absent user. The
     // flag is set per turn by `runChat` and cleared when the turn ends.
-    const isAway = chat.turnAway === true || chatStateData?.attendance === 'away';
+    // Stage 3e item 8 (real-window fix): the away flag reads the turn's OWN
+    // attendance (`chat.turnRegistryAway`), which `runChat` captures BEFORE
+    // item 2's send-ends-away flip. `chat.turnAway` stays as the state-note
+    // source; the registry must not read the post-flip live state or a real
+    // user message in an away chat would ask instead of queue.
+    const isAway = chat.turnRegistryAway === true || chatStateData?.attendance === 'away';
     // Stage 3e item 7: the queue this chat's calls land in — the in-memory
     // one for a temporary chat, the DB one for everyone else. A temporary
     // chat gets a queue even without a database (the fail-closed rule is
@@ -1452,6 +1521,7 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       ...(isReadOnly ? { readOnly: true } : {}),
       ...(isCareful ? { careful: true } : {}),
       ...(isAway ? { away: true } : {}),
+      // (the memo flags are recorded below, after the queue wiring)
       // The away queue store: it emits the `approval-queued` event through the
       // chat's one sink and returns the stored request id, so a queued call
       // never waits on the approval flow at all.
@@ -1508,6 +1578,9 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
           }
         : {}),
     });
+    // Stage 3e item 8 (real-window fix): record the flags this memo was built
+    // with, so `toolsFor` can tell whether the live state still matches.
+    chat.toolsState = { readOnly: isReadOnly, careful: isCareful, away: isAway };
     return chat.tools;
   };
 
@@ -2054,6 +2127,7 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     text: string,
     attachments: AttachmentRef[] = [],
     turnStartAttendance: boolean = false,
+    turnStartFlags?: { readOnly: boolean; careful: boolean },
   ): Promise<CommandResult> => {
     const chat = chatState(chatId);
     if (chat.controller) {
@@ -2113,6 +2187,26 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     // what the registry (built by `toolsFor`) sees; a turn that did not go
     // through `send-message` (swipe regenerate) leaves it absent.
     chat.turnAway = turnStartAttendance;
+    // Stage 3e item 8 (real-window fix): capture the chat state the turn starts
+    // with — the same capture point as `turnAway`. The tool registry reads it
+    // (see `toolsFor`), so a state toggled DURING the turn never changes the
+    // running turn's read-only / careful behaviour, and a toggle between turns
+    // is visible on the next one.
+    const startState = temporaryChats.has(chatId) ? tempState(chatId) : chatStore?.getState(chatId);
+    // Stage 3e item 8 (real-window fix): the flags the caller captured BEFORE
+    // the turn's own pre-steps (send-message captures them before the away
+    // flip; the other callers pass none, so the live state is used). The
+    // registry reads these, so a state toggled DURING the turn never changes
+    // the running turn's read-only / careful behaviour.
+    chat.turnState = turnStartFlags ?? {
+      readOnly: startState?.readOnly === true,
+      careful: startState?.careful === true,
+    };
+    // Stage 3e item 8 (real-window fix): the registry's away flag keys off the
+    // attendance the TURN started with (`turnStartAttendance`), not the live
+    // state — a real user message already flipped a stored-away chat back to
+    // present, and the turn must still queue its calls.
+    chat.turnRegistryAway = turnStartAttendance;
     // Stage 3a item 2: one turn id per turn, stamped on every message row the
     // turn writes (the user message, the assistant reply, the tool phase).
     // Generated here — the one place that knows a turn started — so the DB
@@ -2137,8 +2231,11 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     } finally {
       // The per-turn flag is cleared when the turn ends: a later turn re-reads
       // the stored state, and a mid-turn `/away` toggle never queues calls of
-      // a turn that started present.
+      // a turn that started present. The same for the turn's state snapshot
+      // (stage 3e item 8): a later turn re-reads the stored state.
       chat.turnAway = undefined;
+      chat.turnState = undefined;
+      chat.turnRegistryAway = undefined;
     }
 
     return { ok: true };
@@ -2240,6 +2337,26 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     return typeof id === 'string' ? id : undefined;
   };
 
+  /**
+   * The closing events of a slash-command reply that is NOT a stored note: the
+   * assistant message, then the two events that end the UI's turn. The UI's
+   * send() sets `running: true` (status 'connecting') before a command reaches
+   * the core, and clears it ONLY on `turn-finished` (or `status: idle`); a
+   * command that answered with `message-completed` alone would leave the UI
+   * stuck mid-turn, so every subsequent submit would be dropped. The
+   * 'reply' case below emits the same pair explicitly; this helper is the one
+   * place the non-note cases share it.
+   */
+  const emitSlashReply = (chatId: string, text: string): void => {
+    const messageId = `slash-${chatId}-${Date.now()}`;
+    emitFor(chatId, {
+      type: 'message-completed',
+      message: { id: messageId, role: 'assistant', content: text },
+    });
+    emitFor(chatId, { type: 'turn-finished', messageId, reason: 'done' });
+    emitFor(chatId, { type: 'status', status: 'idle' });
+  };
+
   /** Carry out one resolved slash-command result. */
   const applySlashResult = (chatId: string, result: SlashCommandResult): CommandResult => {
     const slashMessageId = (): string => `slash-${chatId}-${Date.now()}`;
@@ -2294,22 +2411,11 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         const next = { ...config, model: result.model };
         applyConfig(next);
         options.onConfigChange?.(next);
-        emitFor(chatId, {
-          type: 'message-completed',
-          message: {
-            id: slashMessageId(),
-            role: 'assistant',
-            content: `Model switched to ${result.model}.`,
-          },
-        });
+        emitSlashReply(chatId, `Model switched to ${result.model}.`);
         return { ok: true };
       }
       case 'show-context': {
-        const text = contextUsageText(options.database, chatId);
-        emitFor(chatId, {
-          type: 'message-completed',
-          message: { id: slashMessageId(), role: 'assistant', content: text },
-        });
+        emitSlashReply(chatId, contextUsageText(options.database, chatId));
         return { ok: true };
       }
       case 'toggle-away':
@@ -2345,10 +2451,7 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
             : result.kind === 'toggle-read-only'
               ? `Read-only mode ${next.readOnly ? 'on' : 'off'}.`
               : `Careful mode ${next.careful ? 'on' : 'off'}.`;
-        emitFor(chatId, {
-          type: 'message-completed',
-          message: { id: slashMessageId(), role: 'assistant', content: text },
-        });
+        emitSlashReply(chatId, text);
         return { ok: true };
       }
       case 'show-model': {
@@ -2361,10 +2464,7 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
           model.length > 0
             ? `Current model: ${config.provider.name} — ${model}`
             : 'No model chosen yet. Use /model <model-name> to pick one.';
-        emitFor(chatId, {
-          type: 'message-completed',
-          message: { id: slashMessageId(), role: 'assistant', content: text },
-        });
+        emitSlashReply(chatId, text);
         return { ok: true };
       }
     }
@@ -3341,32 +3441,12 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
           };
         }
         if (dispatch.kind === 'handled') {
-          // Stage 3e item 2: sending a message in an away chat returns it to
-          // present (the chip updates and a short notice says so). The state
-          // flip happens BEFORE the command runs, so a `/away` sent from an
-          // away chat still toggles (it is the user acting, not a message).
-          //
-          // Stage 3e item 7: a temporary chat flips its IN-MEMORY state — no
-          // row is created. The notice is the same either way.
-          const isTemp = temporaryChats.has(chatId);
-          const current = isTemp ? tempState(chatId) : chatStore?.getState(chatId);
-          if (current?.attendance === 'away') {
-            const next = { ...current, attendance: 'present' as const };
-            if (isTemp) {
-              setTempState(chatId, next);
-            } else {
-              chatStore?.setState(chatId, next);
-              emitChatsChanged(chatId, 'state');
-            }
-            emitFor(chatId, {
-              type: 'message-completed',
-              message: {
-                id: `away-ended-${chatId}-${Date.now()}`,
-                role: 'local_note',
-                content: 'Away mode ended: you sent a message.',
-              },
-            });
-          }
+          // Stage 3e item 2: a slash command does NOT end away — it is the user
+          // acting (the same reasoning as `/away` itself), not a message. Only a
+          // REAL user message flips attendance back to present (below); a
+          // command that silently ended away would lose the flag the user just
+          // set (the real-window 3e-state failure: /readonly after /away ended
+          // away and the note never appeared).
           return handleSlashText(chatId, cmd.text);
         }
         if (dispatch.kind === 'unknown') {
@@ -3383,6 +3463,13 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         const isTemp = temporaryChats.has(chatId);
         const currentState = isTemp ? tempState(chatId) : chatStore?.getState(chatId);
         const wasAway = currentState?.attendance === 'away';
+        // Stage 3e item 8 (real-window fix): capture the chat state the turn
+        // starts with, BEFORE the away flip below — the turn's tool registry
+        // must enforce the state the user set, not a post-flip read.
+        const turnStartFlags = {
+          readOnly: currentState?.readOnly === true,
+          careful: currentState?.careful === true,
+        };
         if (wasAway) {
           const next = { ...currentState, attendance: 'present' as const };
           if (isTemp) {
@@ -3400,7 +3487,7 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
             },
           });
         }
-        return runChat(chatId, cmd.text, cmd.attachments ?? [], wasAway);
+        return runChat(chatId, cmd.text, cmd.attachments ?? [], wasAway, turnStartFlags);
       },
 
       stop: async () => {

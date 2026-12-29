@@ -3868,6 +3868,28 @@ describe('slash commands handled by the core (stage 3b item 9)', () => {
       db.close();
     });
 
+    it('a toggle closes the turn: message-completed AND turn-finished AND status idle', async () => {
+      // The UI's send() sets running:true before a command reaches the core and
+      // clears it ONLY on turn-finished (or status idle). A toggle that answered
+      // with message-completed alone left the UI stuck mid-turn, so every
+      // later submit was dropped (the real-window 3e-state failure).
+      const { service, events, db } = dbSetup();
+      await service.handle({ ...base, chatId: 'chat-1', type: 'send-message', text: '/careful' });
+      expect(events.some((e) => e.type === 'turn-finished' && e.reason === 'done')).toBe(true);
+      expect(events.some((e) => e.type === 'status' && e.status === 'idle')).toBe(true);
+      const completed = events.filter((e) => e.type === 'message-completed');
+      expect(JSON.stringify(completed)).toContain('Careful mode on');
+      db.close();
+    });
+
+    it('show-model closes the turn the same way (no stuck running flag)', async () => {
+      const { service, events, db } = dbSetup();
+      await service.handle({ ...base, chatId: 'chat-1', type: 'send-message', text: '/model' });
+      expect(events.some((e) => e.type === 'turn-finished' && e.reason === 'done')).toBe(true);
+      expect(events.some((e) => e.type === 'status' && e.status === 'idle')).toBe(true);
+      db.close();
+    });
+
     it('a user message ends away: the notice and the stored flip', async () => {
       const { service, events, db, client } = dbSetup();
       await service.handle({ ...base, chatId: 'chat-1', type: 'send-message', text: '/away' });

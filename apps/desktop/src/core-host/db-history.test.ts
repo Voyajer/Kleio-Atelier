@@ -2613,6 +2613,27 @@ describe('the away queue (stage 3e item 5, real database)', () => {
     h.db.close();
   });
 
+  it('a slash command does NOT end away: the flag survives the command', async () => {
+    // A command is the user acting, not a message: /readonly after /away must
+    // not flip attendance back to present (the real-window 3e-state failure —
+    // the away flag was silently lost and the "back" note never appeared).
+    const h = awayHarness({ client: createFakeModel({ steps: [{ textChunks: ['ok'] }] }) });
+    await connect(h);
+    await setAway(h);
+    await h.service.handle({ ...base, type: 'send-message', text: '/readonly' });
+    const row = h.db
+      .prepare('SELECT attendance, read_only FROM chats WHERE id = ?')
+      .get('chat-1') as { attendance: string; read_only: number };
+    expect(row['attendance']).toBe('away');
+    expect(row['read_only']).toBe(1);
+    // No away-ended note was emitted: the command did not end away.
+    const notes = h.events.filter(
+      (event) => event.type === 'message-completed' && event.message.role === 'local_note',
+    );
+    expect(JSON.stringify(notes)).not.toContain('Away mode ended');
+    h.db.close();
+  });
+
   it('dismiss-queued-approval drops the entry; an unknown id is an error', async () => {
     const h = awayHarness({
       client: createFakeModel({
