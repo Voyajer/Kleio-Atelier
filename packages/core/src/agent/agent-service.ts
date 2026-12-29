@@ -73,7 +73,11 @@ import {
   setMarkdownToggle,
   switchSwipeCandidate,
 } from '../store/chat-history.js';
-import { createDbChatStore, type DbChatStore } from '../store/db-chats.js';
+import {
+  createDbChatStore,
+  type ChatState as DbChatState,
+  type DbChatStore,
+} from '../store/db-chats.js';
 import type { Database } from '../store/database.js';
 import {
   branchChatFromMessageId,
@@ -2020,6 +2024,35 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         });
         return { ok: true };
       }
+      case 'toggle-away':
+      case 'toggle-read-only':
+      case 'toggle-careful': {
+        // Stage 3e item 2: the slash command toggles the chat's stored state.
+        // The handler only signalled the request; the agent-service flips the
+        // stored column, emits the change (the header chip rides the
+        // chats-changed event), and reports the new state as the reply.
+        if (chatStore === undefined) return noDatabaseResult();
+        const current = chatStore.getState(chatId);
+        const next: DbChatState =
+          result.kind === 'toggle-away'
+            ? { ...current, attendance: current.attendance === 'away' ? 'present' : 'away' }
+            : result.kind === 'toggle-read-only'
+              ? { ...current, readOnly: !current.readOnly }
+              : { ...current, careful: !current.careful };
+        chatStore.setState(chatId, next);
+        emitChatsChanged(chatId, 'state');
+        const text =
+          result.kind === 'toggle-away'
+            ? `Away mode ${next.attendance === 'away' ? 'on' : 'off'}.`
+            : result.kind === 'toggle-read-only'
+              ? `Read-only mode ${next.readOnly ? 'on' : 'off'}.`
+              : `Careful mode ${next.careful ? 'on' : 'off'}.`;
+        emitFor(chatId, {
+          type: 'message-completed',
+          message: { id: slashMessageId(), role: 'assistant', content: text },
+        });
+        return { ok: true };
+      }
       case 'show-model': {
         // Fix pass item 8: `/model` with no name SHOWS the model currently in
         // use — provider name + model id — read from the LIVE config (the same
@@ -2867,11 +2900,43 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
           };
         }
         if (dispatch.kind === 'handled') {
+          // Stage 3e item 2: sending a message in an away chat returns it to
+          // present (the chip updates and a short notice says so). The state
+          // flip happens BEFORE the command runs, so a `/away` sent from an
+          // away chat still toggles (it is the user acting, not a message).
+          if (chatStore !== undefined && chatStore.getState(chatId).attendance === 'away') {
+            const next = { ...chatStore.getState(chatId), attendance: 'present' as const };
+            chatStore.setState(chatId, next);
+            emitChatsChanged(chatId, 'state');
+            emitFor(chatId, {
+              type: 'message-completed',
+              message: {
+                id: `away-ended-${chatId}-${Date.now()}`,
+                role: 'local_note',
+                content: 'Away mode ended: you sent a message.',
+              },
+            });
+          }
           return handleSlashText(chatId, cmd.text);
         }
         if (dispatch.kind === 'unknown') {
           // The UI must confirm before an unknown `/…` is sent as text.
           return { ok: false, code: 'bad-request', message: '__UNKNOWN_SLASH_COMMAND__' };
+        }
+        // Stage 3e item 2: a real user message ends away (the chip updates and
+        // a short notice says so) BEFORE the turn runs.
+        if (chatStore !== undefined && chatStore.getState(chatId).attendance === 'away') {
+          const next = { ...chatStore.getState(chatId), attendance: 'present' as const };
+          chatStore.setState(chatId, next);
+          emitChatsChanged(chatId, 'state');
+          emitFor(chatId, {
+            type: 'message-completed',
+            message: {
+              id: `away-ended-${chatId}-${Date.now()}`,
+              role: 'local_note',
+              content: 'Away mode ended: you sent a message.',
+            },
+          });
         }
         return runChat(chatId, cmd.text, cmd.attachments ?? []);
       },

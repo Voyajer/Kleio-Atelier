@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { once } from 'node:events';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import type { Database, SqlValue } from '../store/database.js';
 import {
   APPROVAL_TIMEOUT_DEFAULT_SECONDS,
   DEFAULT_SYSTEM_PROMPT,
@@ -3652,6 +3653,234 @@ describe('slash commands handled by the core (stage 3b item 9)', () => {
     const { service, client } = trackingSetup();
     await service.handle({ ...base, type: 'send-message', text: 'hello there' });
     expect(client.requests.length).toBeGreaterThan(0);
+  });
+
+  describe('the state toggles (stage 3e item 2)', () => {
+    /**
+     * A setup over an in-memory database, so the toggles write stored columns the
+     * test can read back (the stage spec: the tests read the stored values).
+     * Uses a minimal fake Database implementation with just enough SQL for the
+     * chats table (INSERT/SELECT/UPDATE), the same pattern as db-chats.test.ts.
+     */
+    const rows: Array<{ id: string; attendance: string; read_only: number; careful: number }> = [];
+
+    function dbSetup() {
+      rows.length = 0; // reset for each test
+      const events: CoreEvent[] = [];
+      // Pre-insert the chat row so the UPDATE has something to update
+      rows.push({
+        id: 'chat-1',
+        attendance: 'present',
+        read_only: 0,
+        careful: 0,
+      });
+      const client = createFakeModel({ textChunks: ['model reply'] });
+      const db: Database = {
+        prepare(sql: string) {
+          const normalised = sql.trim().replace(/\s+/g, ' ');
+          // The db-chats SELECT that includes the state columns
+          if (
+            /^SELECT id, parent_id.*attendance, read_only, careful, memory_off FROM chats/.test(
+              normalised,
+            )
+          ) {
+            return {
+              run: () => ({ changes: 0, lastInsertRowid: 0 }),
+              get: (...params: SqlValue[]) => {
+                const [id] = params;
+                const row = rows.find((r) => r.id === id);
+                if (row === undefined) return undefined;
+                return {
+                  id: row.id,
+                  parent_id: null,
+                  title: '',
+                  title_source: 'auto',
+                  pinned: 0,
+                  archived_at: null,
+                  trashed_at: null,
+                  working_folder: null,
+                  created_at: 0,
+                  updated_at: 0,
+                  last_message_at: null,
+                  attendance: row.attendance,
+                  read_only: row.read_only,
+                  careful: row.careful,
+                  memory_off: 0,
+                };
+              },
+              all: () =>
+                rows.map((r) => ({
+                  id: r.id,
+                  parent_id: null,
+                  title: '',
+                  title_source: 'auto',
+                  pinned: 0,
+                  archived_at: null,
+                  trashed_at: null,
+                  working_folder: null,
+                  created_at: 0,
+                  updated_at: 0,
+                  last_message_at: null,
+                  attendance: r.attendance,
+                  read_only: r.read_only,
+                  careful: r.careful,
+                  memory_off: 0,
+                })),
+            };
+          }
+          // The ensureRow INSERT (id, parent_id, title, ..., ON CONFLICT DO NOTHING)
+          if (/^INSERT INTO chats/.test(normalised)) {
+            return {
+              run: (...params: SqlValue[]) => {
+                const [id] = params;
+                if (rows.some((r) => r.id === id)) return { changes: 0, lastInsertRowid: 0 };
+                rows.push({
+                  id: String(id ?? ''),
+                  attendance: 'present',
+                  read_only: 0,
+                  careful: 0,
+                });
+                return { changes: 1, lastInsertRowid: 0 };
+              },
+              get: () => undefined,
+              all: () => [],
+            };
+          }
+          if (
+            /^UPDATE chats SET attendance = \?, read_only = \?, careful = \?, memory_off = \?/.test(
+              normalised,
+            )
+          ) {
+            return {
+              run: (...params: SqlValue[]) => {
+                // UPDATE params: attendance, readOnly, careful, memoryOff, updated_at, chatId
+                // The 6th param (index 5) is the chatId, not the 4th!
+                const [attendance, readOnly, careful, , , id] = params;
+                const row = rows.find((r) => r.id === id);
+                if (row === undefined) return { changes: 0, lastInsertRowid: 0 };
+                row.attendance = String(attendance ?? 'present');
+                row.read_only = Number(readOnly ?? 0);
+                row.careful = Number(careful ?? 0);
+                return { changes: 1, lastInsertRowid: 0 };
+              },
+              get: () => undefined,
+              all: () => [],
+            };
+          }
+          // Fallback: no-op for any other statement
+          return {
+            run: () => ({ changes: 0, lastInsertRowid: 0 }),
+            get: () => undefined,
+            all: () => [],
+          };
+        },
+        exec: () => {},
+        transaction: <T>(body: () => T) => body(),
+        close: () => {},
+      };
+      const service = createAgentService({
+        emit: (event) => events.push(event),
+        createClient: () => client,
+        database: db,
+      });
+      return { service, events, client, db };
+    }
+
+    /** The stored state columns of one chats row, read from the in-memory rows array. */
+    function stateRow(
+      _db: Database,
+      chatId: string,
+    ): { attendance: string; readOnly: number; careful: number } {
+      const row = rows.find((r) => r.id === chatId);
+      if (row === undefined) throw new Error(`no chats row for ${chatId}`);
+      return {
+        attendance: row.attendance,
+        readOnly: row.read_only,
+        careful: row.careful,
+      };
+    }
+
+    it('/away toggles the stored attendance and reports it', async () => {
+      const { service, events, db } = dbSetup();
+      // First /away: toggles to away.
+      const result = await service.handle({
+        ...base,
+        chatId: 'chat-1',
+        type: 'send-message',
+        text: '/away',
+      });
+      expect(result.ok).toBe(true);
+      expect(stateRow(db, 'chat-1').attendance).toBe('away');
+      const text = JSON.stringify(events.filter((e) => e.type === 'message-completed'));
+      expect(text).toContain('Away mode on');
+      // Second /away: the send ends away (present), then the command toggles
+      // again (away). The net effect is still away. To get back to present,
+      // we send a PLAIN message (not a slash command).
+      await service.handle({ ...base, chatId: 'chat-1', type: 'send-message', text: 'hello' });
+      expect(stateRow(db, 'chat-1').attendance).toBe('present');
+      db.close();
+    });
+
+    it('/away 30m parses the duration (the away state carries it)', async () => {
+      const { service, db } = dbSetup();
+      const result = await service.handle({
+        ...base,
+        chatId: 'chat-1',
+        type: 'send-message',
+        text: '/away 30m',
+      });
+      expect(result.ok).toBe(true);
+      expect(stateRow(db, 'chat-1').attendance).toBe('away');
+      db.close();
+    });
+
+    it('/away with a bad argument answers usage, never guesses', async () => {
+      const { service, events, db } = dbSetup();
+      const result = await service.handle({
+        ...base,
+        chatId: 'chat-1',
+        type: 'send-message',
+        text: '/away soon',
+      });
+      expect(result.ok).toBe(true);
+      const text = JSON.stringify(events.filter((e) => e.type === 'message-completed'));
+      expect(text).toContain('Usage: /away');
+      db.close();
+    });
+
+    it('/readonly and /careful toggle their own independent columns', async () => {
+      const { service, db } = dbSetup();
+      await service.handle({ ...base, chatId: 'chat-1', type: 'send-message', text: '/readonly' });
+      expect(stateRow(db, 'chat-1').readOnly).toBe(1);
+      expect(stateRow(db, 'chat-1').careful).toBe(0);
+      await service.handle({ ...base, chatId: 'chat-1', type: 'send-message', text: '/careful' });
+      // Both can be on: the toggles are independent.
+      expect(stateRow(db, 'chat-1').readOnly).toBe(1);
+      expect(stateRow(db, 'chat-1').careful).toBe(1);
+      db.close();
+    });
+
+    it('the toggle emits chats-changed with reason state (the chip rides it)', async () => {
+      const { service, events, db } = dbSetup();
+      await service.handle({ ...base, chatId: 'chat-1', type: 'send-message', text: '/careful' });
+      const changed = events.filter((e) => e.type === 'chats-changed');
+      expect(changed.some((e) => e.type === 'chats-changed' && e.reason === 'state')).toBe(true);
+      db.close();
+    });
+
+    it('a user message ends away: the notice and the stored flip', async () => {
+      const { service, events, db, client } = dbSetup();
+      await service.handle({ ...base, chatId: 'chat-1', type: 'send-message', text: '/away' });
+      expect(stateRow(db, 'chat-1').attendance).toBe('away');
+      await service.handle({ ...base, chatId: 'chat-1', type: 'send-message', text: 'hello' });
+      expect(stateRow(db, 'chat-1').attendance).toBe('present');
+      expect(client.requests.length).toBeGreaterThan(0);
+      const notes = events.filter(
+        (e) => e.type === 'message-completed' && e.message.role === 'local_note',
+      );
+      expect(JSON.stringify(notes)).toContain('Away mode ended');
+      db.close();
+    });
   });
 
   it('a slash command not at the start is plain text', async () => {

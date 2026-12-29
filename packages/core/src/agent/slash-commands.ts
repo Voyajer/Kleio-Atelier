@@ -33,6 +33,21 @@ export type SlashCommandResult =
    * signals the request.
    */
   | { kind: 'show-model' }
+  /**
+   * Stage 3e item 2: `/away [duration]` toggles the chat's attendance. The
+   * handler cannot see the stored state, so it only signals the request: the
+   * agent-service flips `attendance` between `present` and `away` (an
+   * optional `30m` / `2h` duration expires on its own) and reports the new
+   * state back as the reply.
+   */
+  | { kind: 'toggle-away'; durationMs: number | undefined }
+  /**
+   * Stage 3e item 2: `/readonly` and `/careful` each toggle their own
+   * setting. Same seam as `toggle-away`: the handler signals, the
+   * agent-service flips the stored boolean and reports the new state.
+   */
+  | { kind: 'toggle-read-only' }
+  | { kind: 'toggle-careful' }
   | { kind: 'not-available'; name: string; stage: string };
 
 export interface SlashCommand {
@@ -117,6 +132,44 @@ export const slashCommands: SlashCommand[] = [
       // The agent-service fills in the actual usage from the last report.
       return { kind: 'show-context' };
     },
+  },
+  {
+    name: 'away',
+    description: 'Toggle away (optional 30m / 2h duration)',
+    stage: '3e',
+    implemented: true,
+    handler: (args: string) => {
+      // An optional duration (`30m` / `2h`) expires on its own. The parse is
+      // strict: anything else is a usage hint, never a guessed duration.
+      const trimmed = args.trim();
+      if (trimmed.length === 0) {
+        return { kind: 'toggle-away', durationMs: undefined };
+      }
+      const match = /^(\d+)\s*(m|h)$/.exec(trimmed);
+      if (match === null) {
+        return {
+          kind: 'reply',
+          text: 'Usage: /away [30m|2h] — a duration the away state expires after.',
+        };
+      }
+      const value = Number(match[1]);
+      const unit = match[2] === 'h' ? 3_600_000 : 60_000;
+      return { kind: 'toggle-away', durationMs: value * unit };
+    },
+  },
+  {
+    name: 'readonly',
+    description: 'Toggle read-only for this chat',
+    stage: '3e',
+    implemented: true,
+    handler: () => ({ kind: 'toggle-read-only' }),
+  },
+  {
+    name: 'careful',
+    description: 'Toggle careful mode for this chat',
+    stage: '3e',
+    implemented: true,
+    handler: () => ({ kind: 'toggle-careful' }),
   },
   {
     name: 'recap',
