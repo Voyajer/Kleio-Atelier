@@ -2,6 +2,7 @@ import { z } from 'zod';
 
 import type { Approvals } from '../approvals/approvals.js';
 import { untrustedEnvelope } from './envelope.js';
+import { isMutatingAction } from './chat-state.js';
 
 /**
  * The tool system (STAGE-2.md 2b item 1; DESIGN.md §6).
@@ -349,7 +350,6 @@ export interface ToolRegistry {
    */
   run(call: ToolCall, signal: AbortSignal): Promise<ToolCallResult>;
 }
-
 export interface ToolRegistryOptions {
   /** The tools this registry may run. Fixed per chat in stage 2b. */
   tools: ToolDefinition[];
@@ -365,6 +365,14 @@ export interface ToolRegistryOptions {
   maxOutputChars?: number;
   /** Where every step is logged (item 1 step 6). Defaults to a no-op. */
   log?: (line: string) => void;
+  /**
+   * Stage 3e item 3: when true, the chat is read-only and every mutating
+   * tool call is refused without asking ("Not run: this chat is read-only.").
+   * The per-action table (chat-state.ts) classifies each action; the refusal
+   * happens BEFORE the approval flow — no approval request is created. Absent
+   * (undefined) or false means the chat is not read-only.
+   */
+  readOnly?: boolean;
 }
 
 /**
@@ -594,6 +602,23 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
           status: 'invalid-arguments',
           output: invalidArgumentsText(tool, parsedArgs.value, issues),
         };
+      }
+
+      // Stage 3e item 3: read-only refusal. When the chat is read-only and the
+      // action is mutating (per the per-action table in chat-state.ts), the call
+      // is refused WITHOUT asking — no approval request is created, nothing runs,
+      // and the model gets the result like any other refusal. The check happens
+      // BEFORE the approval flow so a read-only chat never queues an approval.
+      if (options.readOnly === true) {
+        const inputRecord = validated.data as Record<string, unknown>;
+        if (isMutatingAction(call.name, inputRecord)) {
+          log(`tools.run: ${call.name} not run — chat is read-only`);
+          return {
+            ...base,
+            status: 'not-run',
+            output: 'Not run: this chat is read-only.',
+          };
+        }
       }
 
       // (2) Approval — the REAL registry, waited on through the stop signal.

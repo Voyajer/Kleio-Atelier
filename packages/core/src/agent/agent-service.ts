@@ -1254,11 +1254,18 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       });
       definitions.push(fileTools.read, fileTools.edit);
     }
+    // Stage 3e item 3: read the chat's read-only state and pass it to the
+    // registry. When true, every mutating tool call is refused without asking
+    // ("Not run: this chat is read-only."). The state is read HERE (at registry
+    // creation) so the refusal is immediate and never creates an approval.
+    const chatStateData = chatStore?.getState(chatId);
+    const isReadOnly = chatStateData?.readOnly === true;
     chat.tools = createToolRegistry({
       tools: definitions,
       approvals,
       chatId,
       agentId,
+      ...(isReadOnly ? { readOnly: true } : {}),
     });
     return chat.tools;
   };

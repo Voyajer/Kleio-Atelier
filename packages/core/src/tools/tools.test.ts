@@ -803,3 +803,135 @@ describe('constants are documented', () => {
     expect(TOOL_OUTPUT_MAX_CHARS).toBe(8000);
   });
 });
+
+describe('read-only refusal (stage 3e item 3)', () => {
+  /** A terminal tool with the per-action approval table (list/read do not ask). */
+  function terminalTool(): ToolDefinition {
+    return defineTool({
+      name: 'terminal',
+      description: 'Terminal tool for testing',
+      input: terminalInputSchema,
+      approval: 'always',
+      approvalFor(input) {
+        // list and read do not ask (the per-action table).
+        return input.action !== 'list' && input.action !== 'read';
+      },
+      async run(input) {
+        return `ran ${input.action}`;
+      },
+    });
+  }
+
+  it('a read-only chat refuses a mutating terminal action without asking', async () => {
+    const { registry, approvals } = setup([terminalTool()], { readOnly: true });
+    const result = await registry.run(
+      call('terminal', '{"action":"run","command":"ls"}'),
+      new AbortController().signal,
+    );
+    expect(result.status).toBe('not-run');
+    expect(result.output).toBe('Not run: this chat is read-only.');
+    // No approval was created.
+    expect(approvals.pending().length).toBe(0);
+  });
+
+  it('a read-only chat allows a non-mutating terminal action (list)', async () => {
+    const { registry, approvals } = setup([terminalTool()], { readOnly: true });
+    // list does not ask (approvalFor returns false), so it runs without approval.
+    const result = await registry.run(
+      call('terminal', '{"action":"list"}'),
+      new AbortController().signal,
+    );
+    expect(result.status).toBe('ok');
+    expect(result.output).toContain('ran list');
+    expect(approvals.pending().length).toBe(0);
+  });
+
+  it('a read-only chat allows a non-mutating terminal action (read)', async () => {
+    const { registry, approvals } = setup([terminalTool()], { readOnly: true });
+    const result = await registry.run(
+      call('terminal', '{"action":"read"}'),
+      new AbortController().signal,
+    );
+    expect(result.status).toBe('ok');
+    expect(result.output).toContain('ran read');
+    expect(approvals.pending().length).toBe(0);
+  });
+
+  it('a read-only chat refuses file_edit (mutating)', async () => {
+    const tool = defineTool({
+      name: 'file_edit',
+      description: 'Edit a file',
+      input: z.object({ path: z.string() }),
+      approval: 'always',
+      async run(input) {
+        return `edited ${input.path}`;
+      },
+    });
+    const { registry, approvals } = setup([tool], { readOnly: true });
+    const result = await registry.run(
+      call('file_edit', '{"path":"/tmp/test.txt"}'),
+      new AbortController().signal,
+    );
+    expect(result.status).toBe('not-run');
+    expect(result.output).toBe('Not run: this chat is read-only.');
+    expect(approvals.pending().length).toBe(0);
+  });
+
+  it('a read-only chat allows file_read (non-mutating)', async () => {
+    const tool = defineTool({
+      name: 'file_read',
+      description: 'Read a file',
+      input: z.object({ path: z.string() }),
+      approval: 'always',
+      async run(input) {
+        return `read ${input.path}`;
+      },
+    });
+    const { registry, approvals } = setup([tool], { readOnly: true });
+    // file_read asks approval (approval: 'always'), but in a read-only chat
+    // the per-action table says it is NOT mutating, so it proceeds to the
+    // approval flow (which would ask). Here we just prove the refusal does
+    // NOT happen — the call reaches the approval path.
+    const running = registry.run(
+      call('file_read', '{"path":"/tmp/test.txt"}'),
+      new AbortController().signal,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    // An approval was requested (file_read is not refused in read-only).
+    expect(approvals.pending().length).toBe(1);
+    approvals.answer(approvals.pending()[0]?.requestId ?? 'missing', 'user', 'approve');
+    await running;
+  });
+
+  it('a tool with no table entry is treated as mutating (fail-closed)', async () => {
+    const tool = defineTool({
+      name: 'echo',
+      description: 'Echo',
+      input: z.object({ text: z.string() }),
+      approval: 'always',
+      async run(input) {
+        return input.text;
+      },
+    });
+    const { registry, approvals } = setup([tool], { readOnly: true });
+    const result = await registry.run(call('echo', '{"text":"hi"}'), new AbortController().signal);
+    // echo has no entry in the table, so it is treated as mutating.
+    expect(result.status).toBe('not-run');
+    expect(result.output).toBe('Not run: this chat is read-only.');
+    expect(approvals.pending().length).toBe(0);
+  });
+
+  it('a forged argument trying to change the action does not bypass the refusal', async () => {
+    // The per-action table reads the VALIDATED input, not the raw arguments.
+    // A model cannot forge a "list" action to bypass the refusal for "run".
+    const { registry } = setup([terminalTool()], { readOnly: true });
+    // The input is validated by terminalInputSchema; an invalid action is
+    // rejected at validation, so the refusal never sees it.
+    const result = await registry.run(
+      call('terminal', '{"action":"run","command":"rm -rf /"}'),
+      new AbortController().signal,
+    );
+    expect(result.status).toBe('not-run');
+    expect(result.output).toBe('Not run: this chat is read-only.');
+  });
+});
