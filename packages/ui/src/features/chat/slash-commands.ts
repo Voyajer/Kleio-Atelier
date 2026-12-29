@@ -48,6 +48,9 @@ export const slashCommands: readonly SlashCommandUi[] = [
   { name: 'remove', description: 'Remove an agent from the chat', implemented: false },
   { name: 'tasks', description: 'Show or manage tasks', implemented: false },
   { name: 'timers', description: 'Show or manage timers', implemented: false },
+  { name: 'away', description: 'Toggle away (optional 30m / 2h duration)', implemented: true },
+  { name: 'readonly', description: 'Toggle read-only for this chat', implemented: true },
+  { name: 'careful', description: 'Toggle careful mode for this chat', implemented: true },
 ];
 
 /**
