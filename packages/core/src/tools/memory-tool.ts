@@ -125,7 +125,11 @@ export function createMemoryTool(options: MemoryToolOptions): ToolDefinition {
             exactAction: `${input.subject}: ${input.content}`,
           };
         case 'update': {
-          const existing = memories.update(input.id, {});
+          // Stage 4a bug fix 3: the approval box is BUILT from a READ only —
+          // the old code called update(id, {}), which rewrote the row (a new
+          // updated_at) BEFORE the user answered. get() is the read; update
+          // only ever runs from run(), after the approval.
+          const existing = memories.get(input.id);
           const oldText =
             existing !== undefined ? `${existing.subject}: ${existing.content}` : '(unknown)';
           const newText = `${input.subject ?? existing?.subject ?? ''}: ${input.content ?? existing?.content ?? ''}`;
@@ -134,8 +138,15 @@ export function createMemoryTool(options: MemoryToolOptions): ToolDefinition {
             exactAction: `Old: ${oldText}\nNew: ${newText}`,
           };
         }
-        case 'delete':
-          return { summary: 'memory: delete', exactAction: input.id };
+        case 'delete': {
+          // Stage 4a bug fix 4: the box shows WHAT is deleted — the subject
+          // and the content — not the bare id. An unknown id falls back to
+          // the id itself (the honest "not found" the run reports).
+          const existing = memories.get(input.id);
+          const exactAction =
+            existing !== undefined ? `${existing.subject}: ${existing.content}` : input.id;
+          return { summary: 'memory: delete', exactAction };
+        }
         default:
           return { summary: 'memory: unknown', exactAction: '' };
       }
