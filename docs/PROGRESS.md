@@ -213,8 +213,10 @@ real-window transcript-order check, and the stage-2e report), and again on 2026-
 explicit "commit to github" request (`git push origin main`, `132ba45..3d0343e`: the whole stage-3a
 line — items 1–11, the four item-10 bug fixes and the stage-3a report), and again on 2026-12-28 on
 the user's explicit "push to github" request (`git push origin main`, `44ca277..b549b2c`: the whole
-stage-3d line — items 1–8, decision 047 and the stage-3d report). Future pushes still require
-an explicit instruction.
+stage-3d line — items 1–8, decision 047 and the stage-3d report), and again on 2026-12-30 on
+the user's explicit "Push to github" request (`git push origin main`, `cf34438..92d9e3c`: the
+whole stage-4a line — items 0–7, the real-window 4/4 PASS and the stage-4a report). Future pushes
+still require an explicit instruction.
 
 ## Plan (stage 1)
 
