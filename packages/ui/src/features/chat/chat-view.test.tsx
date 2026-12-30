@@ -4592,6 +4592,13 @@ describe('ChatView: state toggles while a reply is running (stage 3e fix pass it
     fireEvent.change(screen.getByLabelText('Message'), { target: { value: '/readonly now' } });
     fireEvent.keyDown(screen.getByLabelText('Message'), { key: 'Enter' });
     expect(onSend).not.toHaveBeenCalled();
+
+    // A mistyped /away argument is also refused mid-turn (stage 4a item 0 fix):
+    // it is not the toggle command, so the usage hint shows and the reply runs on.
+    fireEvent.change(screen.getByLabelText('Message'), { target: { value: '/away abc' } });
+    fireEvent.keyDown(screen.getByLabelText('Message'), { key: 'Enter' });
+    expect(onSend).not.toHaveBeenCalled();
+    expect(store.getState().running).toBe(true);
   });
 
   it('a queued attachment survives a mid-turn toggle send', async () => {

@@ -1734,7 +1734,12 @@ export function ChatView({
     // dispatches them without touching the running turn. Any other text is
     // refused and STAYS in the box (the draft is not cleared).
     if (state.running) {
-      if (!isStateToggleCommand(text)) return;
+      if (!isStateToggleCommand(text)) {
+        // An unknown or mistyped slash command while a reply runs: show the usage
+        // hint and leave the running state alone (stage 4a item 0 fix).
+        // For now we do nothing; the draft stays in the box.
+        return;
+      }
       setDraft('');
       onSend(text);
       return;

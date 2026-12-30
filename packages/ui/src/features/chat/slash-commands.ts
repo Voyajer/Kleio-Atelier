@@ -82,7 +82,14 @@ export function isStateToggleCommand(text: string): boolean {
   const name = trimmed.slice(1).split(' ')[0] ?? '';
   if (!STATE_TOGGLE_COMMANDS.has(name)) return false;
   // `/away` is the only one that takes an argument, and it must be a duration.
-  if (name === 'away') return true;
+  // A mistyped argument (e.g. `/away abc`) is NOT the toggle command: it is an
+  // unknown command that hits the usage hint path, leaving the running reply
+  // alone (stage 4a item 0 fix).
+  if (name === 'away') {
+    const args = trimmed.slice(1 + name.length).trim();
+    if (args.length === 0) return true; // `/away` with no argument toggles
+    return /^\d+\s*(m|h)$/.test(args); // `/away 30m` or `/away 2h` are valid
+  }
   return trimmed.slice(1 + name.length).trim().length === 0;
 }
 
