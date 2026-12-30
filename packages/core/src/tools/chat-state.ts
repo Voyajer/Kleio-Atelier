@@ -65,6 +65,18 @@ export function classifyAction(
     return { mutating: false };
   }
 
+  if (toolName === 'memory') {
+    // Stage 4a bug fix 5: search only observes — a read-only chat must not
+    // refuse it. Save, update and delete write, so they stay mutating.
+    const action = input['action'];
+    if (action === 'search') return { mutating: false };
+    if (action === 'save' || action === 'update' || action === 'delete') {
+      return { mutating: true };
+    }
+    // An unknown or missing action: fail-closed, treat as mutating.
+    return { mutating: true };
+  }
+
   // No entry: the caller treats undefined as mutating (fail-closed).
   return undefined;
 }

@@ -67,6 +67,45 @@ describe('tools/chat-state: the per-action table (stage 3e item 3)', () => {
     });
   });
 
+  describe('memory tool (stage 4a bug fix 5)', () => {
+    it('search is NOT mutating (it only observes)', () => {
+      expect(classifyAction('memory', { action: 'search', query: 'dark mode' })).toEqual({
+        mutating: false,
+      });
+    });
+
+    it('save is mutating', () => {
+      expect(classifyAction('memory', { action: 'save', content: 'x', subject: 'y' })).toEqual({
+        mutating: true,
+      });
+    });
+
+    it('update is mutating', () => {
+      expect(classifyAction('memory', { action: 'update', id: 'mem-1' })).toEqual({
+        mutating: true,
+      });
+    });
+
+    it('delete is mutating', () => {
+      expect(classifyAction('memory', { action: 'delete', id: 'mem-1' })).toEqual({
+        mutating: true,
+      });
+    });
+
+    it('an unknown action is treated as mutating (fail-closed)', () => {
+      expect(classifyAction('memory', { action: 'purge', id: 'mem-1' })).toEqual({
+        mutating: true,
+      });
+    });
+
+    it('a missing action field is treated as mutating (fail-closed)', () => {
+      // The table answers mutating for a missing action: the caller never
+      // sees a "not mutating" answer for an input it cannot classify.
+      expect(classifyAction('memory', {})).toEqual({ mutating: true });
+      expect(isMutatingAction('memory', {})).toBe(true);
+    });
+  });
+
   describe('tools with no table entry', () => {
     it('an unknown tool is treated as mutating (fail-closed)', () => {
       expect(classifyAction('echo', { text: 'hello' })).toBeUndefined();

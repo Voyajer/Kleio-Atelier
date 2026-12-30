@@ -15,8 +15,10 @@ import {
 import { NOTE_MARKER_LINE, noteMessageBody, stripNoteMarker } from './note-marker.js';
 import { isUntrustedEnvelope, untrustedEnvelope } from './envelope.js';
 import { createTerminalTool, terminalInputSchema } from './terminal-tool.js';
+import { createMemoryTool } from './memory-tool.js';
 import { createTerminalManager, type TerminalManager } from '../terminal/manager.js';
 import type { PtyHost } from '../terminal/pty-host.js';
+import type { DbMemoriesStore } from '../index.js';
 
 /** A registry with the real approvals path wired, as production does. */
 function setup(
@@ -901,6 +903,62 @@ describe('read-only refusal (stage 3e item 3)', () => {
     expect(approvals.pending().length).toBe(1);
     approvals.answer(approvals.pending()[0]?.requestId ?? 'missing', 'user', 'approve');
     await running;
+  });
+
+  it('a read-only chat allows a memory search (non-mutating, stage 4a bug fix 5)', async () => {
+    // Search is not mutating: a read-only chat must NOT refuse it. The memory
+    // tool asks approval for search by default (approval: 'always'), so the
+    // call reaches the approval flow instead of being refused — the same
+    // proof shape as file_read above.
+    const store: DbMemoriesStore = {
+      search: () => [],
+      save: () => {
+        throw new Error('save must not run');
+      },
+      update: () => undefined,
+      delete: () => false,
+      get: () => undefined,
+      listCore: () => [],
+      list: () => [],
+    };
+    const tool = createMemoryTool({ memories: store, agentId: 'main' });
+    const { registry, approvals } = setup([tool], { readOnly: true });
+    const running = registry.run(
+      call('memory', '{"action":"search","query":"dark mode"}'),
+      new AbortController().signal,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    // Search asks by default (approval: 'always' and approvalFor returns
+    // false only for search... it returns false for search, so NO approval
+    // is requested — the call runs straight through. Either way the refusal
+    // does NOT happen: the result is a real tool result, not "read-only".
+    const result = await running;
+    expect(result.status).not.toBe('not-run');
+    expect(result.output).not.toBe('Not run: this chat is read-only.');
+    expect(approvals.pending().length).toBe(0);
+  });
+
+  it('a read-only chat refuses a memory save (mutating, stage 4a bug fix 5)', async () => {
+    const store: DbMemoriesStore = {
+      search: () => [],
+      save: () => {
+        throw new Error('save must not run in a read-only chat');
+      },
+      update: () => undefined,
+      delete: () => false,
+      get: () => undefined,
+      listCore: () => [],
+      list: () => [],
+    };
+    const tool = createMemoryTool({ memories: store, agentId: 'main' });
+    const { registry, approvals } = setup([tool], { readOnly: true });
+    const result = await registry.run(
+      call('memory', '{"action":"save","content":"x","subject":"y"}'),
+      new AbortController().signal,
+    );
+    expect(result.status).toBe('not-run');
+    expect(result.output).toBe('Not run: this chat is read-only.');
+    expect(approvals.pending().length).toBe(0);
   });
 
   it('a tool with no table entry is treated as mutating (fail-closed)', async () => {
