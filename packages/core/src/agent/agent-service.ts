@@ -2727,7 +2727,8 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       }
       case 'toggle-away':
       case 'toggle-read-only':
-      case 'toggle-careful': {
+      case 'toggle-careful':
+      case 'toggle-memory-off': {
         // Stage 3e item 2: the slash command toggles the chat's stored state.
         // The handler only signalled the request; the agent-service flips the
         // stored column, emits the change (the header chip rides the
@@ -2750,7 +2751,9 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
             ? { ...current, attendance: current.attendance === 'away' ? 'present' : 'away' }
             : result.kind === 'toggle-read-only'
               ? { ...current, readOnly: !current.readOnly }
-              : { ...current, careful: !current.careful };
+              : result.kind === 'toggle-careful'
+                ? { ...current, careful: !current.careful }
+                : { ...current, memoryOff: !current.memoryOff };
         const awayUntil =
           turningAwayOn && durationMs !== undefined ? now() + durationMs : undefined;
         if (isTemp) {
@@ -2771,7 +2774,9 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
             ? awayText(next.attendance, awayUntil)
             : result.kind === 'toggle-read-only'
               ? `Read-only mode ${next.readOnly ? 'on' : 'off'}.`
-              : `Careful mode ${next.careful ? 'on' : 'off'}.`;
+              : result.kind === 'toggle-careful'
+                ? `Careful mode ${next.careful ? 'on' : 'off'}.`
+                : `Memory ${next.memoryOff ? 'off' : 'on'}.`;
         // Stage 3e fix pass item 1: when a toggle arrives during a running turn,
         // suppress the turn-closing events so the running reply is not wrongly ended.
         const chat = chatState(chatId);

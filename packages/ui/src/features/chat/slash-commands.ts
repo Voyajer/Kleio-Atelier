@@ -51,6 +51,7 @@ export const slashCommands: readonly SlashCommandUi[] = [
   { name: 'away', description: 'Toggle away (optional 30m / 2h duration)', implemented: true },
   { name: 'readonly', description: 'Toggle read-only for this chat', implemented: true },
   { name: 'careful', description: 'Toggle careful mode for this chat', implemented: true },
+  { name: 'nomemory', description: 'Toggle memory-off for this chat', implemented: true },
 ];
 
 /**
@@ -74,7 +75,7 @@ export function knownSlashCommand(text: string): boolean {
  * after `/readonly` or `/careful` makes it a different command, and plain
  * text is never a toggle.
  */
-const STATE_TOGGLE_COMMANDS = new Set(['away', 'readonly', 'careful']);
+const STATE_TOGGLE_COMMANDS = new Set(['away', 'readonly', 'careful', 'nomemory']);
 
 export function isStateToggleCommand(text: string): boolean {
   const trimmed = text.trim();

@@ -48,6 +48,12 @@ export type SlashCommandResult =
    */
   | { kind: 'toggle-read-only' }
   | { kind: 'toggle-careful' }
+  /**
+   * Stage 4a item 4: `/nomemory` toggles the chat's memory-off state. Same
+   * seam as the other toggles: the handler signals, the agent-service flips
+   * the stored boolean and reports the new state.
+   */
+  | { kind: 'toggle-memory-off' }
   | { kind: 'not-available'; name: string; stage: string };
 
 export interface SlashCommand {
@@ -170,6 +176,13 @@ export const slashCommands: SlashCommand[] = [
     stage: '3e',
     implemented: true,
     handler: () => ({ kind: 'toggle-careful' }),
+  },
+  {
+    name: 'nomemory',
+    description: 'Toggle memory-off for this chat',
+    stage: '4a',
+    implemented: true,
+    handler: () => ({ kind: 'toggle-memory-off' }),
   },
   {
     name: 'recap',
