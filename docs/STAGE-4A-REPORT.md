@@ -169,9 +169,9 @@ green at `730716e`: typecheck clean, lint 0 errors (pre-existing warnings only),
 
 - This report + the `docs/PROGRESS.md` stage-4a entry and status paragraph.
 
-### Stage-4a bug fix pass (commits `33f4ac1`, `5d27ed1`, `745545f`, `28d6349`, `54e9fed`, this)
+### Stage-4a bug fix pass (commits `33f4ac1`, `5d27ed1`, `745545f`, `28d6349`, `54e9fed`, `c507d4f`, this)
 
-The 4a review found seven bugs; each was fixed test-first (a failing test, then the fix) and
+The 4a review found eight bugs; each was fixed test-first (a failing test, then the fix) and
 committed on its own:
 
 1. **Agent-scope memory with no agent id** (`33f4ac1`): a save with the default (agent) scope
@@ -195,11 +195,19 @@ committed on its own:
 6. **The tool description did not guide the model** (`54e9fed`): it now says to save only facts
    that matter in a later chat (never the current task's details) and to search first and update
    instead of adding a near-duplicate.
-7. **The recall check only proved the tool was advertised** (this commit): the fake server now
+7. **The recall check only proved the tool was advertised** (`c507d4f`): the fake server now
    saves the memory with `core: true` and logs full request content; the driver's
    `4a-memory-recall` reads the NEW chat's request block and requires the `memory` tool AND the
    core facts layer carrying the saved content, with the old chat's requests proven NOT to
    carry it. `STAGE-4A-REPORT.md`'s recall description is corrected accordingly.
+8. **FTS5 triggers used the wrong form** (`c507d4f`): migration 12 created `memory_search` as a
+   plain FTS5 table, but its delete and update triggers used the `INSERT ... VALUES ('delete', ...)`
+   form, which only works for external-content or contentless tables. This caused "SQL logic error"
+   on edit and delete operations. Migration 13 replaces those triggers with the correct plain-table
+   form: `DELETE FROM memory_search WHERE rowid = old.rowid`, then INSERT the new row. It also
+   rebuilds the index from the memories table. Real-DB tests cover editing content, editing subject,
+   marking core, making global, and deleting — each verifies the search index is updated correctly
+   (new words found, old words gone).
 
 ## Commit table
 
@@ -216,12 +224,12 @@ committed on its own:
 
 ## Test results (honest)
 
-`pnpm check` at `730716e` (the last code commit, before this docs commit):
+`pnpm check` at `c507d4f` (the last code commit, before this docs commit):
 
 - **typecheck:** PASS (`tsc -b && tsc -p tsconfig.tools.json`, clean).
 - **lint:** PASS (`biome check .`, 0 errors — the pre-existing complexity warnings and infos are
-  unchanged; the count went 146 warnings / 291 infos, identical to the clean-tree baseline).
-- **tests:** PASS — **2450 tests / 96 files**, no failures, no skipped tests.
+  unchanged; the count went 146 warnings / 292 infos, identical to the clean-tree baseline).
+- **tests:** PASS — **2482 tests / 98 files**, no failures, no skipped tests.
 
 The real-window run itself: **4/4 checks PASS in `all` mode** (the run log ends
 `=== summary: 4/4 PASS ===`, exit 0). The memory-off check's PASS assertion includes the sqlite
@@ -245,12 +253,12 @@ row (`memory_off=1`) AND the last request's tools list without `memory`.
 
 ## What could NOT be verified / known gaps
 
-1. **The FTS5 search path has no real-database test.** The store's `search` runs FTS5 MATCH;
-   the unit fakes do not model the index, and the real-window checks do not exercise the Memory
-   page's search box (they list and save). The search command and UI are wired and unit-tested
-   (the snippet rendering, the `search-memories` round trip), but a real FTS5 hit has not been
-   observed end to end — flagged honestly here; the real-window `4a-memory-page` check lists,
-   it does not search.
+1. **The FTS5 search path now has real-database tests** (bug fix 8, `c507d4f`): the store's
+   `search` runs FTS5 MATCH, and migration 13 fixed the triggers that kept the index in step.
+   Real-DB tests in `db-memories.test.ts` now cover editing content, editing subject, marking
+   core, making global, and deleting — each verifies the search index is updated correctly
+   (new words found, old words gone). The real-window checks still do not exercise the Memory
+   page's search box (they list and save), but the FTS5 path is proven at the database level.
 2. **The memory page's save path** (the page's own Save button) is unit-tested (`MemoryPage.test.tsx`)
    but not run in the real window; the window saves through the model tool instead (the ask-and-
    approve path the item-2 spec describes).
