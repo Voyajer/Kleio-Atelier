@@ -9,7 +9,9 @@ import type {
   ConnectionConfig,
   ConnectionState,
   CoreEvent,
+  ErrorEvent,
   MessageCompletedEvent,
+  TurnFinishedEvent,
   SearchHit,
   SwipeGroup,
   TerminalClosedEvent,
@@ -918,6 +920,74 @@ export class ChatStore {
     for (const listener of this.listeners) listener(this.state);
   }
 
+  /**
+   * Apply a `turn-finished` event. Usage is recorded for the finished message
+   * when the server reported any. A turn with no usage records nothing — absent
+   * stays absent, never zero (DESIGN.md §4). Rendered by ChatView's usage line,
+   * which shows only what was reported (stage 1.6 item 8).
+   *
+   * A `usage` object with NEITHER counter is treated as no report at all, so the
+   * view renders nothing rather than an empty line: an empty `usage: {}` from a
+   * server means "I have nothing to say", which is the same as the field being
+   * absent.
+   *
+   * Stage 3D item 5: the notice is stored when the turn ended for a reason the
+   * user must understand (loop detection, invalid-arguments brake).
+   */
+  private applyTurnFinished(event: TurnFinishedEvent): void {
+    const reported = readUsage(event.usage);
+    this.set({
+      running: false,
+      status: event.reason === 'stopped' ? 'stopped' : 'idle',
+      ...(reported ? { lastUsage: { messageId: event.messageId, ...reported } } : {}),
+      ...(event.notice ? { turnNotice: event.notice } : {}),
+    });
+  }
+
+  /**
+   * Stage 4 follow-up item 3: apply a `connection-changed` event — the core's
+   * background probe of the saved config landed (startup, or after a model
+   * change). Swap in the whole state: the badges, the model list and the probe
+   * line all read from it, and the probe status stays honest (the state IS the
+   * last probe). An unreachable server shows here as unreachable, never as a
+   * crash.
+   */
+  private applyConnectionChanged(state: ConnectionState): void {
+    this.set({
+      connectionState: state,
+      models: state.models,
+      probeStatus: state.reachable ? 'reachable' : 'unreachable',
+    });
+  }
+
+  /**
+   * Apply an `error` event (stage 1.6 item 6). Two things, both deliberate:
+   *  1. the GLOBAL banner, as before — the user sees what went wrong;
+   *  2. the failed marker on the user message this turn belongs to, so
+   *     the message stays visible, marked, with a Retry button on it.
+   * The marker is set ONLY while a turn is in flight: an error from a
+   * connection probe (test-connection, list-models) raises the same event
+   * type with no turn behind it, and must not mark an unrelated message.
+   * The event carries no message id, so the marker goes on the LAST user
+   * message: a turn is always about the most recent one, and the store
+   * refuses a second turn while one is running.
+   */
+  private applyErrorEvent(event: ErrorEvent): void {
+    const failedMessages = this.state.running
+      ? this.markLastUserFailed(event.code, event.message, event.retryable)
+      : this.state.messages;
+    this.set({
+      error: { code: event.code, message: event.message, retryable: event.retryable },
+      running: false,
+      messages: failedMessages,
+      // Stage 2e item 4: a failed turn drops the streaming partial, so the
+      // transcript is rebuilt from the KEPT messages (failedMessages), not
+      // the old list — rebuilding from the old list would leave the dropped
+      // streaming partial in the transcript.
+      transcript: this.rebuildTranscriptFrom(this.state.toolCalls, failedMessages),
+    });
+  }
+
   private applyEvent(event: CoreEvent): void {
     switch (event.type) {
       case 'text-delta':
@@ -932,28 +1002,9 @@ export class ChatStore {
         this.finishMessage(event);
         break;
 
-      case 'turn-finished': {
-        // Usage is recorded for the finished message when the server reported
-        // any. A turn with no usage records nothing — absent stays absent,
-        // never zero (DESIGN.md §4). Rendered by ChatView's usage line, which
-        // shows only what was reported (stage 1.6 item 8).
-        //
-        // A `usage` object with NEITHER counter is treated as no report at all,
-        // so the view renders nothing rather than an empty line: an empty
-        // `usage: {}` from a server means "I have nothing to say", which is the
-        // same as the field being absent.
-        //
-        // Stage 3D item 5: the notice is stored when the turn ended for a reason
-        // the user must understand (loop detection, invalid-arguments brake).
-        const reported = readUsage(event.usage);
-        this.set({
-          running: false,
-          status: event.reason === 'stopped' ? 'stopped' : 'idle',
-          ...(reported ? { lastUsage: { messageId: event.messageId, ...reported } } : {}),
-          ...(event.notice ? { turnNotice: event.notice } : {}),
-        });
+      case 'turn-finished':
+        this.applyTurnFinished(event);
         break;
-      }
 
       case 'status':
         this.set({
@@ -962,32 +1013,13 @@ export class ChatStore {
         });
         break;
 
-      case 'error': {
-        // Two things, both deliberate (stage 1.6 item 6):
-        //  1. the GLOBAL banner, as before — the user sees what went wrong;
-        //  2. the failed marker on the user message this turn belongs to, so
-        //     the message stays visible, marked, with a Retry button on it.
-        // The marker is set ONLY while a turn is in flight: an error from a
-        // connection probe (test-connection, list-models) raises the same event
-        // type with no turn behind it, and must not mark an unrelated message.
-        // The event carries no message id, so the marker goes on the LAST user
-        // message: a turn is always about the most recent one, and the store
-        // refuses a second turn while one is running.
-        const failedMessages = this.state.running
-          ? this.markLastUserFailed(event.code, event.message, event.retryable)
-          : this.state.messages;
-        this.set({
-          error: { code: event.code, message: event.message, retryable: event.retryable },
-          running: false,
-          messages: failedMessages,
-          // Stage 2e item 4: a failed turn drops the streaming partial, so the
-          // transcript is rebuilt from the KEPT messages (failedMessages), not
-          // the old list — rebuilding from the old list would leave the dropped
-          // streaming partial in the transcript.
-          transcript: this.rebuildTranscriptFrom(this.state.toolCalls, failedMessages),
-        });
+      case 'connection-changed':
+        this.applyConnectionChanged(event.state);
         break;
-      }
+
+      case 'error':
+        this.applyErrorEvent(event);
+        break;
 
       case 'settings-load-failed':
         // The persisted settings file could not be read. The core is running
@@ -2379,6 +2411,12 @@ export class ChatStore {
       // Stage 3e item 5: the away queue rides its own command — the chat's
       // stored rows ARE the source, so the list is re-read on load.
       void this.loadQueuedApprovals();
+      // Stage 4 follow-up item 3: probe the saved connection now, so the
+      // capability badges fill on window open instead of staying "unknown"
+      // until Settings is opened. Fire-and-forget: the window is never
+      // delayed by it, and a probe of an unreachable server only sets
+      // probeStatus — it never breaks the load.
+      this.probeSaved();
     } else if (!result.ok) {
       this.recordFailure(result);
     }
@@ -2403,6 +2441,23 @@ export class ChatStore {
       this.recordFailure(result);
     }
     return result;
+  }
+
+  /**
+   * Stage 4 follow-up item 3: probe the SAVED connection without a draft, so
+   * the badges (vision / audio) and the model list fill on window open and
+   * after switching chats — not only when Settings is opened. The result
+   * arrives through the command result AND (when the core probes in the
+   * background) through the `connection-changed` event; both paths swap the
+   * same state in, so neither can clobber the other.
+   *
+   * Never awaited by the caller: a probe that fails leaves `probeStatus` at
+   * 'unreachable' and the window keeps working (the item's rule — an
+   * unreachable server must not break startup).
+   */
+  probeSaved(): void {
+    this.set({ probeStatus: 'checking' });
+    void this.testConnection();
   }
 
   /**
@@ -3145,6 +3200,10 @@ export class ChatStore {
       void this.loadChatState();
       // Stage 3e item 5: the opened chat's queue replaces the visible one.
       void this.loadQueuedApprovals();
+      // Stage 4 follow-up item 3: the opened chat's connection state replaces
+      // the visible one, so probe the saved config again — the badges must
+      // describe the model in use, not the previous chat's last probe.
+      this.probeSaved();
     }
     return result;
   }

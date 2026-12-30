@@ -397,11 +397,10 @@ describe('SettingsForm', () => {
     expect(screen.queryByText("qwen3 (not in the server's list)")).toBeNull();
   });
 
-  it('probes the saved connection when the form opens', () => {
-    const onProbeSaved = vi.fn();
-    render(<SettingsForm {...baseProps} onProbeSaved={onProbeSaved} />);
-    expect(onProbeSaved).toHaveBeenCalledTimes(1);
-  });
+  // Stage 4 follow-up item 3: the store probes the saved connection on load
+  // and on chat open (and the core probes in the background at startup), so
+  // the form no longer probes on mount — the old `onProbeSaved` prop and its
+  // test are gone with it. The store-side coverage lives in chat-store.test.ts.
 
   it('saves a typed config without blank fields', () => {
     const onSave = vi.fn();

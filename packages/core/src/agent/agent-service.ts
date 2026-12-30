@@ -2102,6 +2102,16 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
   };
 
   /**
+   * Stage 4 follow-up item 3: the supersession guard for background probes.
+   * One epoch per chat: a queued background probe publishes its result only
+   * while the epoch still matches the one it was queued with. An awaited
+   * probe of the saved config (a Save, or a "test the saved settings" probe)
+   * bumps the epoch, so a background probe still in flight drops its (older)
+   * result instead of clobbering the fresh state.
+   */
+  const backgroundProbeEpoch = new Map<string, number>();
+
+  /**
    * Run one probe and describe it. Pure with respect to service state: it neither
    * applies `cfg` nor writes `state`, so probing a draft cannot change what chat
    * uses (stage 1.6 item 1). `publish` decides whether the result becomes the
@@ -2113,9 +2123,18 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     cfg: ConnectionConfig,
     publish: boolean,
     key?: string,
+    quiet: boolean = false,
   ): Promise<ConnectionState> => {
     const controller = new AbortController();
     const askedFor = cfg.provider.baseUrl;
+    // Stage 4 follow-up item 3: an AWAITED probe of the saved config owns the
+    // state from now on — any background probe still in flight for this chat
+    // is superseded and its (older) result must never clobber this one. The
+    // epoch bump is the guard; a draft probe (publish=false) invalidates
+    // nothing, because it publishes nothing either.
+    if (publish) {
+      backgroundProbeEpoch.set(chatId, (backgroundProbeEpoch.get(chatId) ?? 0) + 1);
+    }
     try {
       const client = clientFor(cfg, key);
       const models = await client.listModels(controller.signal);
@@ -2147,17 +2166,32 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         detectedCapabilities,
       );
       if (publish) state = next;
+      // Stage 4 follow-up item 3: an awaited probe of the SAVED config
+      // announces its result through the event channel too — a Save's probe
+      // has no other way to reach an open window (the settings form learns
+      // through its own draft probe, but a Save elsewhere must still update
+      // the badges). The background probe announces its own (quiet) result.
+      if (publish) emitFor(chatId, { type: 'connection-changed', state: next });
       return next;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       const next = failedState(error, message);
       if (publish) state = next;
-      emitFor(chatId, {
-        type: 'error',
-        code: error instanceof ModelError ? error.kind : 'unknown',
-        message,
-        retryable: error instanceof ModelError ? error.retryable : false,
-      });
+      // Stage 4 follow-up item 3: a QUIET probe (the background one) never
+      // raises an error event — an unreachable server must not break startup
+      // or raise a banner; the state's own `error` field is the only trace.
+      // An awaited probe keeps raising the error event, as before.
+      if (!quiet) {
+        emitFor(chatId, {
+          type: 'error',
+          code: error instanceof ModelError ? error.kind : 'unknown',
+          message,
+          retryable: error instanceof ModelError ? error.retryable : false,
+        });
+      }
+      // The quiet background probe still announces its (failed) state, so the
+      // window learns the server is unreachable without a banner.
+      if (quiet) emitFor(chatId, { type: 'connection-changed', state: next });
       return next;
     }
   };
@@ -2168,6 +2202,50 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
    */
   const probe = async (chatId: string, cfg: ConnectionConfig): Promise<ConnectionState> =>
     runProbe(chatId, cfg, true);
+
+  /**
+   * Stage 4 follow-up item 3: the BACKGROUND probe of the saved config.
+   *
+   * At startup (after `apply-settings`) and after a model change (`/model`),
+   * the core probes the saved config WITHOUT a command result carrying the
+   * answer — the window may not even be open yet — and announces the outcome
+   * as a `connection-changed` event when it lands. This is what fills the
+   * Vision/Audio badges on a fresh start instead of leaving them "unknown":
+   * the probe was the only source of `detectedCapabilities`, and before this
+   * item the first probe only ran when the user opened Settings.
+   *
+   * Rules, stated plainly:
+   * - Fire and forget: the promise is never awaited by the caller, so the
+   *   window is never delayed (the item's "without delaying the window").
+   * - An unreachable server NEVER raises an error event and never breaks
+   *   startup: the state's own `error` field is the only trace, and the probe
+   *   catches every failure itself (the `runProbe` catch path) — no emit here.
+   * - Superseded probes publish nothing: a `set-connection` or a
+   *   `test-connection` that ran while this one was in flight owns the state
+   *   from now on, so this result is dropped (the epoch guard below).
+   * - One probe per chat at a time: a second request while one is in flight
+   *   replaces the pending one (the epoch guard makes the older one drop).
+   */
+  const queueBackgroundProbe = (chatId: string): void => {
+    const epoch = (backgroundProbeEpoch.get(chatId) ?? 0) + 1;
+    backgroundProbeEpoch.set(chatId, epoch);
+    const cfg = config;
+    void (async () => {
+      try {
+        // `quiet` keeps the failure path silent (no error event); the epoch
+        // guard inside runProbe's publish path is NOT used here (publish=false,
+        // the state is written below), so the guard is checked here instead.
+        const next = await runProbe(chatId, cfg, false, undefined, true);
+        // A probe that ran while this one was in flight owns the state now.
+        if (backgroundProbeEpoch.get(chatId) !== epoch) return;
+        state = next;
+        emitFor(chatId, { type: 'connection-changed', state: next });
+      } catch {
+        // runProbe never throws (it catches internally), but a future change
+        // must not crash the service on this path either.
+      }
+    })();
+  };
 
   /**
    * One assistant turn, already appended to the history, that FAILED (stage 1.6
@@ -2836,6 +2914,11 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         const next = { ...config, model: result.model };
         applyConfig(next);
         options.onConfigChange?.(next);
+        // Stage 4 follow-up item 3: the model changed — probe the new model's
+        // abilities in the background so the badges follow the model. The
+        // probe is fire-and-forget (the reply below does not wait for it) and
+        // an unreachable server raises no error event.
+        queueBackgroundProbe(chatId);
         emitSlashReply(chatId, `Model switched to ${result.model}.`);
         return { ok: true };
       }
@@ -3001,7 +3084,14 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
    */
   const testConnection = async (chatId: string, draft: unknown): Promise<CommandResult> => {
     if (draft === undefined) {
-      const nextState = await probe(chatId, config);
+      // Stage 4 follow-up item 3: a probe of the SAVED config with no draft is
+      // the BACKGROUND probe's command shape (the store's `probeSaved()` on
+      // window open and chat switch sends exactly this). It runs QUIET: an
+      // unreachable server must not raise an error event (the red banner) —
+      // the state's own `error` field is the only trace, and the window
+      // keeps working. The awaited result still carries the failed state, so
+      // the caller learns the server is unreachable without a banner.
+      const nextState = await runProbe(chatId, config, true, undefined, true);
       return { ok: true, config, state: nextState };
     }
     const parsed = connectionConfigSchema.safeParse(draft);
@@ -3786,7 +3876,14 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       'apply-settings': async (cmd: Command) => {
         if (cmd.type !== 'apply-settings')
           return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
-        return applySettings(chatId, cmd.result);
+        const applied = applySettings(chatId, cmd.result);
+        // Stage 4 follow-up item 3: the saved config just arrived — probe it
+        // in the background so the model's abilities (vision / audio) are
+        // known when the window opens, without delaying startup. Only when a
+        // config was actually applied (a load problem keeps the defaults, and
+        // probing them says nothing about the saved model).
+        if (!('settingsProblem' in cmd.result)) queueBackgroundProbe(chatId);
+        return applied;
       },
       'apply-rules': async (cmd: Command) => {
         if (cmd.type !== 'apply-rules')

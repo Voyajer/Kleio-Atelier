@@ -405,6 +405,30 @@ describe('connection config', () => {
     expect('detectedCapabilities' in parsed).toBe(false);
   });
 
+  it('carries the whole connection state on the connection-changed event (item 3)', () => {
+    const parsed = coreEventSchema.parse({
+      agentId: 'main',
+      chatId: 'main',
+      seq: 0,
+      type: 'connection-changed',
+      state: { reachable: true, models: ['qwen3'], detectedCapabilities: { vision: true } },
+    });
+    if (parsed.type !== 'connection-changed') throw new Error('expected a connection-changed');
+    expect(parsed.state.detectedCapabilities).toEqual({ vision: true });
+  });
+
+  it('the connection-changed event rejects a state that is not a connection state', () => {
+    expect(() =>
+      coreEventSchema.parse({
+        agentId: 'main',
+        chatId: 'main',
+        seq: 0,
+        type: 'connection-changed',
+        state: { reachable: 'yes', models: [] },
+      }),
+    ).toThrow();
+  });
+
   it('keeps the detected capabilities through a state result (no stripping)', () => {
     const parsed = commandResultSchema.parse({
       ok: true,

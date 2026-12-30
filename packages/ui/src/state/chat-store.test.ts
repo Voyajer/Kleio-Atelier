@@ -100,8 +100,10 @@ describe('ChatStore', () => {
     await store.load();
     const state = store.getState();
     expect(state.config?.provider.baseUrl).toBe('http://localhost:8888/v1');
-    // get-state reports the last probe, which has not run yet, so models start empty.
-    expect(state.models).toEqual([]);
+    // Stage 4 follow-up item 3: load() now probes the saved connection, so the
+    // model list is filled from the probe (the fake answers with its scripted
+    // list) instead of staying empty until the user opens Settings.
+    expect(state.models).toEqual(['qwen3', 'llama']);
 
     const listed = await store.listModels();
     expect(listed).toEqual(['qwen3', 'llama']);
@@ -442,6 +444,112 @@ describe('ChatStore testConnection', () => {
 
     // Silently probing with the stored credential beats persisting a key.
     expect(calls).toEqual([]);
+  });
+});
+
+/**
+ * Stage 4 follow-up item 3: the saved model's abilities are probed in the
+ * background (the core probes at startup and after a model change; the store
+ * probes on load and on chat open), and the outcome travels as a
+ * `connection-changed` event. The store must apply it — the badges, the model
+ * list and the probe line all read from it.
+ */
+describe('ChatStore background connection probe (stage 4 item 3)', () => {
+  it('applies a connection-changed event: state, models and probe status', () => {
+    const { connection, store } = setup();
+    store.attach();
+
+    connection.announceConnectionChanged(ids.chatId, {
+      reachable: true,
+      models: ['qwen3'],
+      detectedCapabilities: { vision: true },
+    });
+
+    const state = store.getState();
+    expect(state.connectionState?.detectedCapabilities).toEqual({ vision: true });
+    expect(state.models).toEqual(['qwen3']);
+    expect(state.probeStatus).toBe('reachable');
+  });
+
+  it('an unreachable announcement marks the probe unreachable, never a crash', () => {
+    const { connection, store } = setup();
+    store.attach();
+
+    connection.announceConnectionChanged(ids.chatId, {
+      reachable: false,
+      models: [],
+      error: 'connection refused',
+    });
+
+    const state = store.getState();
+    expect(state.probeStatus).toBe('unreachable');
+    expect(state.connectionState?.error).toBe('connection refused');
+    // The store keeps working: no error banner was raised by the probe.
+    expect(state.error).toBeUndefined();
+  });
+
+  it('load() probes the saved connection so the badges fill on window open', async () => {
+    const { connection, store } = setup({ detectedCapabilities: { vision: true } });
+
+    await store.load();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const sent = connection.sent.at(-1);
+    expect(sent?.type).toBe('test-connection');
+    // The probe carries NO draft: it is the saved config being probed.
+    expect(sent && 'config' in sent ? sent.config : undefined).toBeUndefined();
+    expect(store.getState().probeStatus).toBe('reachable');
+    // The probe's result is applied: the badges and the model list fill.
+    expect(store.getState().connectionState?.detectedCapabilities).toEqual({ vision: true });
+    expect(store.getState().models).toEqual(['fake-model']);
+  });
+
+  it('openChat() probes the saved connection again for the new chat', async () => {
+    // A connection that answers `open-chat` like the real core does (the fake
+    // connection has no chat store), so the store's openChat path runs and
+    // its probe is observable.
+    const sent: Command[] = [];
+    const connection = {
+      ready: true,
+      sent,
+      send: async (command: Command): Promise<CommandResult> => {
+        sent.push(command);
+        if (command.type === 'open-chat') {
+          return {
+            ok: true,
+            chatId: command.chatId,
+            history: [],
+            running: false,
+            config: {
+              provider: {
+                id: 'p',
+                name: 'p',
+                type: 'openai-compatible',
+                baseUrl: 'http://x/v1',
+              },
+              model: 'm',
+            },
+            state: { reachable: true, models: ['m'] },
+          };
+        }
+        if (command.type === 'test-connection') {
+          return { ok: true, config: undefined, state: { reachable: true, models: ['m'] } };
+        }
+        return { ok: true };
+      },
+      onEvent: (): (() => void) => () => undefined,
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, { agentId: 'main', chatId: 'chat-1' });
+    store.attach();
+
+    await store.openChat('chat-2');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const probe = sent.find((command) => command.type === 'test-connection');
+    expect(probe).toBeDefined();
+    expect(store.getState().probeStatus).toBe('reachable');
   });
 });
 

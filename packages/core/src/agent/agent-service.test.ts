@@ -454,7 +454,45 @@ describe('agent service', () => {
     });
     expect(asSettings(result).state.reachable).toBe(false);
     expect(asSettings(result).state.error).toBe('down');
+    // The Save's OWN probe is awaited and publishes: it still raises the
+    // error event, as before (stage 4 follow-up item 3 made only the
+    // no-draft saved probe quiet).
     expect(events.some((event) => event.type === 'error')).toBe(true);
+  });
+
+  it('a no-draft saved probe is QUIET: unreachable raises NO error event', async () => {
+    // Stage 4 follow-up item 3: the store's background `probeSaved()` sends
+    // `test-connection` with no draft on window open and chat switch. An
+    // unreachable server must not raise an error event (the red banner) —
+    // the state's own `error` field is the only trace, and the window keeps
+    // working.
+    const events: CoreEvent[] = [];
+    const service = createAgentService({
+      emit: (event) => events.push(event),
+      createClient: () =>
+        createFakeModel({
+          failWith: new ModelError('server-unreachable', 'down', true),
+        }),
+    });
+
+    await service.handle({
+      ...base,
+      type: 'set-connection',
+      config: {
+        provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://x/v1' },
+        model: 'm',
+      },
+    });
+    events.length = 0;
+
+    const result = await service.handle({ ...base, type: 'test-connection' });
+
+    // The result still carries the failed state honestly...
+    expect(result.ok).toBe(true);
+    expect(asSettings(result).state.reachable).toBe(false);
+    expect(asSettings(result).state.error).toBe('down');
+    // ...but no error event is raised: the window must not break on it.
+    expect(events.some((event) => event.type === 'error')).toBe(false);
   });
 
   it('keeps per-chat history separate', async () => {
@@ -1164,6 +1202,129 @@ describe('test-connection probes the draft', () => {
 
     expect(probed).toEqual(['http://saved/v1']);
     expect(asSettings(result).state.reachable).toBe(true);
+  });
+});
+
+/**
+ * Stage 4 follow-up item 3: the saved model's abilities are probed in the
+ * BACKGROUND at startup (after `apply-settings`) and after a model change
+ * (`/model`), and the outcome travels as a `connection-changed` event. The
+ * window is never delayed by it, and an unreachable server never raises an
+ * error event (the item's rule).
+ */
+describe('background probe of the saved config (stage 4 item 3)', () => {
+  const SAVED: ConnectionConfig = {
+    provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://saved/v1' },
+    model: 'saved-model',
+  };
+
+  /** Drain the microtask queue so a fire-and-forget probe can land. */
+  async function settle(): Promise<void> {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+
+  it('apply-settings probes the saved config and announces the result', async () => {
+    const events: CoreEvent[] = [];
+    const client = createFakeModel({ models: ['saved-model'], capabilities: { vision: true } });
+    const service = createAgentService({
+      emit: (event) => events.push(event),
+      createClient: () => client,
+    });
+    await service.handle({
+      ...base,
+      type: 'apply-settings',
+      result: { settings: toPersistedConfig(SAVED) },
+    });
+    await settle();
+    const announced = events.find((event) => event.type === 'connection-changed');
+    expect(announced).toBeDefined();
+    if (announced?.type !== 'connection-changed') throw new Error('expected the announcement');
+    expect(announced.state.reachable).toBe(true);
+    expect(announced.state.detectedCapabilities).toEqual({ vision: true });
+    // The state is really the service's current state now (get-state reads it).
+    const state = asState(await service.handle({ ...base, type: 'get-state' })).state;
+    expect(state.reachable).toBe(true);
+    expect(state.detectedCapabilities).toEqual({ vision: true });
+  });
+
+  it('an unreachable server raises NO error event and never breaks startup', async () => {
+    const events: CoreEvent[] = [];
+    const client = createFakeModel({
+      failWith: new ModelError('server-unreachable', 'Cannot reach the server', true),
+    });
+    const service = createAgentService({
+      emit: (event) => events.push(event),
+      createClient: () => client,
+    });
+    const applied = await service.handle({
+      ...base,
+      type: 'apply-settings',
+      result: { settings: toPersistedConfig(SAVED) },
+    });
+    expect(applied.ok).toBe(true);
+    await settle();
+    // The rule, stated plainly: no error event, no banner, no crash.
+    expect(events.filter((event) => event.type === 'error')).toHaveLength(0);
+    const announced = events.find((event) => event.type === 'connection-changed');
+    expect(announced).toBeDefined();
+    if (announced?.type !== 'connection-changed') throw new Error('expected the announcement');
+    expect(announced.state.reachable).toBe(false);
+    expect(announced.state.error).toBe('Cannot reach the server');
+  });
+
+  it('a Save during the background probe supersedes it: the older result never lands', async () => {
+    const events: CoreEvent[] = [];
+    const client = createFakeModel({ models: ['saved-model'], capabilities: { vision: true } });
+    const service = createAgentService({
+      emit: (event) => events.push(event),
+      createClient: () => client,
+    });
+    await service.handle({
+      ...base,
+      type: 'apply-settings',
+      result: { settings: toPersistedConfig(SAVED) },
+    });
+    // A save lands WHILE the background probe is in flight (the fake's probes
+    // resolve on the microtask queue, so the save's awaited probe wins the
+    // epoch guard: the queued background result must be dropped).
+    const saved = await service.handle({
+      ...base,
+      type: 'set-connection',
+      config: { ...SAVED, model: 'new-model' },
+    });
+    expect(saved.ok).toBe(true);
+    await settle();
+    // Exactly ONE announcement: the save's own probe result. The background
+    // probe's (older) result never reaches the event channel.
+    const announced = events.filter((event) => event.type === 'connection-changed');
+    expect(announced).toHaveLength(1);
+    const state = asState(await service.handle({ ...base, type: 'get-state' })).state;
+    expect(state.reachable).toBe(true);
+  });
+
+  it('/model switches the model and re-probes the new model in the background', async () => {
+    const events: CoreEvent[] = [];
+    const client = createFakeModel({ textChunks: ['ok'], capabilities: { audioInput: true } });
+    const service = createAgentService({
+      emit: (event) => events.push(event),
+      createClient: () => client,
+    });
+    await service.handle({
+      ...base,
+      type: 'apply-settings',
+      result: { settings: toPersistedConfig(SAVED) },
+    });
+    await settle();
+    events.length = 0;
+    const switched = await service.handle({ ...base, type: 'send-message', text: '/model next' });
+    expect(switched.ok).toBe(true);
+    await settle();
+    const config = asConfig(await service.handle({ ...base, type: 'get-connection' }));
+    expect(config?.model).toBe('next');
+    const announced = events.find((event) => event.type === 'connection-changed');
+    expect(announced).toBeDefined();
+    if (announced?.type !== 'connection-changed') throw new Error('expected the announcement');
+    expect(announced.state.detectedCapabilities).toEqual({ audioInput: true });
   });
 });
 

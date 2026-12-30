@@ -47,14 +47,12 @@ export interface SettingsFormProps {
    */
   probeStatus: 'unchecked' | 'checking' | 'reachable' | 'unreachable';
   /**
-   * Called when the form opens so the caller can probe the SAVED connection
-   * automatically (pre-Part-2a fix). Called on mount only — typing in the form
-   * must never trigger a probe of its own.
-   */
-  onProbeSaved?: () => void;
-  /**
    * Whether an API key is currently stored in the system keyring. The UI never
    * receives the key itself, only this boolean (DESIGN.md section 4).
+   *
+   * Stage 4 follow-up item 3: the store probes the saved connection on load
+   * and on chat open (and the core probes in the background at startup), so
+   * the form no longer probes on mount — the old `onProbeSaved` prop is gone.
    */
   hasApiKey: boolean;
   /** True when the storage backend is not a real keyring (basic_text). */
@@ -1472,7 +1470,6 @@ export function SettingsForm({
   connectionState,
   contextSizeDetectionFailed,
   probeStatus,
-  onProbeSaved,
   hasApiKey,
   warning,
   onSave,
@@ -1633,16 +1630,11 @@ export function SettingsForm({
   // ever. The field holds ONLY what the user typed, and the detected value is
   // shown beside it (below) through `effectiveContextSize`.
 
-  // Pre-Part-2a fix: probe the SAVED connection automatically whenever the
-  // settings open. Held in a ref so the mount effect fires exactly once and
-  // never re-fires when the caller passes a new callback identity, while
-  // still calling the LATEST callback — the probe belongs to "the form
-  // opened", not to every render.
-  const probeSavedRef = useRef(onProbeSaved);
-  probeSavedRef.current = onProbeSaved;
-  useEffect(() => {
-    probeSavedRef.current?.();
-  }, []);
+  // Stage 4 follow-up item 3: the store probes the saved connection on load
+  // and on chat open, and the core probes in the background at startup, so
+  // the form no longer re-probes on mount (it would only duplicate the
+  // store's probe). The old mount effect and its `onProbeSaved` prop are
+  // gone with it.
 
   const set = (field: keyof Draft, value: string): void => {
     // Typing a new address retires any earlier probe result: it described the

@@ -3,7 +3,7 @@ import './zod-env.js';
 import { z } from 'zod';
 
 import { chatInfoSchema, queuedApprovalSchema, type ChatInfo } from './commands.js';
-import { settingsLoadProblemSchema } from './connection.js';
+import { connectionStateSchema, settingsLoadProblemSchema } from './connection.js';
 import { agentIdSchema, chatIdSchema, messageIdSchema } from './ids.js';
 import { attachmentRefSchema, roleSchema } from './messages.js';
 
@@ -618,6 +618,25 @@ export const chatsChangedEventSchema = eventBaseSchema.extend({
   ]),
 });
 
+/**
+ * Stage 4 follow-up item 3: the CONNECTION STATE changed without a command
+ * result carrying it — the background probe of the saved config (at startup and
+ * after a model change) finished, or a chat's probe was superseded. The core
+ * publishes this on the chat's sink so the open window learns the model's
+ * abilities (vision / audio detection, reachability) WITHOUT the UI having to
+ * poll or re-open settings.
+ *
+ * The payload is the full connection state (the same shape `get-connection` and
+ * the settings result carry), so the store swaps it in wholesale — one
+ * authoritative value, no diffing. A background probe that FAILED raises no
+ * error event and no banner: an unreachable server must never break startup
+ * (the item's rule), so the state's own `error` field is the only trace.
+ */
+export const connectionChangedEventSchema = eventBaseSchema.extend({
+  type: z.literal('connection-changed'),
+  state: connectionStateSchema,
+});
+
 export const coreEventSchema = z.discriminatedUnion('type', [
   textDeltaEventSchema,
   reasoningDeltaEventSchema,
@@ -640,6 +659,7 @@ export const coreEventSchema = z.discriminatedUnion('type', [
   terminalSudoPromptEventSchema,
   workingFolderChangedEventSchema,
   chatsChangedEventSchema,
+  connectionChangedEventSchema,
 ]);
 
 export type CoreEvent = z.infer<typeof coreEventSchema>;
@@ -663,4 +683,5 @@ export type TerminalClosedEvent = z.infer<typeof terminalClosedEventSchema>;
 export type TerminalSudoPromptEvent = z.infer<typeof terminalSudoPromptEventSchema>;
 export type WorkingFolderChangedEvent = z.infer<typeof workingFolderChangedEventSchema>;
 export type ChatsChangedEvent = z.infer<typeof chatsChangedEventSchema>;
+export type ConnectionChangedEvent = z.infer<typeof connectionChangedEventSchema>;
 export type ChatInfoEvent = ChatInfo;

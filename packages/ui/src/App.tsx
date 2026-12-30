@@ -448,9 +448,9 @@ export function App({
           connectionState={state.connectionState}
           contextSizeDetectionFailed={state.connectionState?.contextSizeDetectionFailed}
           probeStatus={state.probeStatus}
-          // Pre-Part-2a fix: probing the SAVED connection whenever the settings
-          // open. The form calls this on mount; typing never triggers it.
-          onProbeSaved={() => void store.testConnection()}
+          // Stage 4 follow-up item 3: the store probes the saved connection on
+          // load and on chat open (and the core probes in the background at
+          // startup), so the form no longer re-probes when it opens.
           hasApiKey={hasApiKey}
           warning={secretWarning}
           onSave={saveConfig}

@@ -455,6 +455,11 @@ describe('runTurn event sequence (characterisation)', () => {
         // by the reason and the chat the change is about (the list itself is
         // derived state, not the event's identity).
         return `chats-changed:${event.reason}:${event.changedChatId ?? '-'}@${event.seq}`;
+      case 'connection-changed':
+        // Stage 4 follow-up item 3: the background probe of the saved config
+        // landed. Fingerprinted by reachability (the only field that decides
+        // what the UI shows for a probe outcome).
+        return `connection-changed:${String(event.state.reachable)}@${event.seq}`;
       default: {
         // Exhaustive today; a new event type must be described here, not skipped.
         const never: never = event;

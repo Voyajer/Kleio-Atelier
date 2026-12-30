@@ -181,12 +181,21 @@ export interface FakeConnection {
   /** Stage 2c item 4: replace the fake's terminal registry for a chat. */
   setTerminals(chatId: string, terminals: FakeTerminal[]): void;
   /**
-   * Stage 2c item 6 (decision 018): emit `working-folder-changed` — the event
-   * a real core emits after a successful `set-working-folder`. The UI's job
-   * is only to render what the core reports, so a test that needs the store
-   * to show a folder drives this.
-   */
+   /** Stage 2c item 6 (decision 018): emit `working-folder-changed` — the event
+    * a real core emits after a successful `set-working-folder`. The UI's job
+    * is only to render what the core reports, so a test that needs the store
+    * to show a folder drives this.
+    */
   announceWorkingFolderChanged(chatId: string, workingFolder: string): void;
+  /**
+   * Stage 4 follow-up item 3: emit `connection-changed` — the event a real
+   * core emits when its BACKGROUND probe of the saved config lands (startup,
+   * or after a model change). The UI's job is only to render what the core
+   * reports, so a test that needs the store to show a probe result drives
+   * this. The fake also keeps the announced state as its own, so a later
+   * get-connection / get-state answers with it.
+   */
+  announceConnectionChanged(chatId: string, state: ConnectionState): void;
 }
 
 const DEFAULT_CONFIG: ConnectionConfig = {
@@ -809,6 +818,18 @@ export function createFakeConnection(options: FakeConnectionOptions = {}): FakeC
     announceWorkingFolderChanged(chatId: string, workingFolder: string): void {
       currentChatId = chatId;
       emitFor({ type: 'working-folder-changed', workingFolder });
+    },
+
+    /**
+     * Stage 4 follow-up item 3: emit `connection-changed` — the event a real
+     * core emits when its background probe of the saved config lands. The fake
+     * keeps the announced state as its own, so a later get-connection /
+     * get-state answers with it (the same truth the core publishes).
+     */
+    announceConnectionChanged(chatId: string, announced: ConnectionState): void {
+      currentChatId = chatId;
+      state = announced;
+      emitFor({ type: 'connection-changed', state: announced });
     },
 
     async settled(): Promise<void> {
