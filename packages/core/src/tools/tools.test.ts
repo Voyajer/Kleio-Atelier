@@ -16,9 +16,12 @@ import { NOTE_MARKER_LINE, noteMessageBody, stripNoteMarker } from './note-marke
 import { isUntrustedEnvelope, untrustedEnvelope } from './envelope.js';
 import { createTerminalTool, terminalInputSchema } from './terminal-tool.js';
 import { createMemoryTool } from './memory-tool.js';
+import { createFileTools } from './file-tools.js';
+import { createFileState } from './file-state.js';
+import type { FsHost, FsReadBytes, FsReadText, FsResult, FsStat } from './fs-host.js';
 import { createTerminalManager, type TerminalManager } from '../terminal/manager.js';
 import type { PtyHost } from '../terminal/pty-host.js';
-import type { DbMemoriesStore } from '../index.js';
+import type { DbMemoriesStore, Memory } from '../index.js';
 
 /** A registry with the real approvals path wired, as production does. */
 function setup(
@@ -532,6 +535,11 @@ describe('registry advertisement (DESIGN.md §5: tools wired into the model requ
   // and NO "$schema" key. The regression this pins: the discriminated union
   // through z.toJSONSchema produced a top-level oneOf with neither, and the
   // real model sent {} every time.
+  //
+  // The set covers EVERY production tool (stage-4 follow-up): memory,
+  // terminal, file_read, file_edit. A missing tool fails the name check —
+  // a new production tool that forgets its flat advertised schema cannot
+  // slip through this test unnoticed.
   it('every advertised schema is a flat object: type, properties, required, no $schema (decision 026a)', () => {
     const { registry } = setup([
       echoTool(),
@@ -540,8 +548,14 @@ describe('registry advertisement (DESIGN.md §5: tools wired into the model requ
         schedule: () => ({ cancel: () => undefined }),
         defaultCwd: '/tmp',
       }),
+      createMemoryTool({ memories: emptyMemoryStore(), agentId: 'main' }),
+      ...createFakeFileTools(),
     ]);
     const advertised = registry.advertised();
+    // Every production tool is advertised — a missing one fails here, not
+    // silently passes the loop below.
+    const names = advertised.map((tool) => tool.name).sort();
+    expect(names).toEqual(['echo', 'file_edit', 'file_read', 'memory', 'terminal']);
     expect(advertised.length).toBeGreaterThanOrEqual(2);
     for (const tool of advertised) {
       const parameters = tool.parameters;
@@ -563,11 +577,11 @@ describe('registry advertisement (DESIGN.md §5: tools wired into the model requ
     }
     // The terminal tool specifically: the action enum is visible at the top.
     const terminal = advertised.find((tool) => tool.name === 'terminal');
-    const props = terminal?.parameters.properties as Record<
+    const terminalProps = terminal?.parameters.properties as Record<
       string,
       { enum?: string[]; description?: string }
     >;
-    expect(props?.action?.enum).toEqual([
+    expect(terminalProps?.action?.enum).toEqual([
       'open',
       'run',
       'read',
@@ -576,8 +590,103 @@ describe('registry advertisement (DESIGN.md §5: tools wired into the model requ
       'close',
       'list',
     ]);
+    // The memory tool specifically: the action enum is visible at the top
+    // (the live bug: the union advertisement made the model send {}).
+    const memory = advertised.find((tool) => tool.name === 'memory');
+    const memoryProps = memory?.parameters.properties as Record<
+      string,
+      { enum?: string[]; description?: string }
+    >;
+    expect(memoryProps?.action?.enum).toEqual(['search', 'save', 'update', 'delete']);
+    // The flat schema never advertises agent_id (the tool ignores it), and
+    // only `action` is required — every other field is optional.
+    expect(memoryProps?.agent_id, 'memory must not advertise agent_id').toBeUndefined();
+    expect(memory?.parameters.required).toEqual(['action']);
   });
 });
+
+/** An empty memories store: the advertisement test never reads or writes. */
+function emptyMemoryStore(): DbMemoriesStore {
+  const row: Memory = {
+    id: 'mem-1',
+    content: 'unused',
+    subject: 'unused',
+    scope: 'agent',
+    agent_id: 'main',
+    core: false,
+    source_chat_id: undefined,
+    created_at: 1,
+    updated_at: 1,
+  };
+  return {
+    search: () => [],
+    save: () => row,
+    update: () => row,
+    delete: () => false,
+    get: () => undefined,
+    listCore: () => [],
+    list: () => [],
+  };
+}
+
+/** The production file tools over a minimal in-memory fs host. */
+function createFakeFileTools(): ToolDefinition[] {
+  const files = new Map<string, { content: string; mtimeMs: number }>([
+    ['/tmp/kleio-advertisement-test/sample.txt', { content: 'hello', mtimeMs: 1_000_000 }],
+  ]);
+  const fail = (
+    reason: 'not-found' | 'binary' | 'too-large' | 'not-a-directory' | 'io',
+  ): FsResult<never> => ({
+    ok: false,
+    reason,
+    message: 'the advertisement test must never touch the real filesystem',
+  });
+  const host: FsHost = {
+    realpath(path) {
+      return files.has(path) ? { ok: true, value: path } : fail('not-found');
+    },
+    stat(path): FsResult<FsStat> {
+      const file = files.get(path);
+      if (file === undefined) return fail('not-found');
+      return { ok: true, value: { size: file.content.length, mtimeMs: file.mtimeMs, mode: 0o644 } };
+    },
+    statDir(): FsResult<FsStat> {
+      return fail('not-found');
+    },
+    readText(path): FsResult<FsReadText> {
+      const file = files.get(path);
+      if (file === undefined) return fail('not-found');
+      return {
+        ok: true,
+        value: { text: file.content, truncated: false, totalBytes: file.content.length },
+      };
+    },
+    readBytes(path): FsResult<FsReadBytes> {
+      const file = files.get(path);
+      if (file === undefined) return fail('not-found');
+      const bytes = new TextEncoder().encode(file.content);
+      return { ok: true, value: { bytes, totalBytes: bytes.length } };
+    },
+    hashText(path): FsResult<string> {
+      return files.has(path) ? { ok: true, value: 'unused' } : fail('not-found');
+    },
+    backupFile(path): FsResult<string> {
+      return files.has(path)
+        ? { ok: true, value: '/tmp/kleio-advertisement-test/backup' }
+        : fail('not-found');
+    },
+    writeTempThenRename(): FsResult<void> {
+      return fail('io');
+    },
+  };
+  const tools = createFileTools({
+    fs: host,
+    backupsDir: '/tmp/kleio-advertisement-test',
+    state: createFileState(),
+    getWorkingFolder: () => '/tmp/kleio-advertisement-test',
+  });
+  return [tools.read, tools.edit];
+}
 
 /**
  * A minimal in-test terminal manager so the advertisement test can build the

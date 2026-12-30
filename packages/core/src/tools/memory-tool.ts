@@ -51,7 +51,10 @@ const memorySaveInputSchema = z.object({
   content: z.string().min(1, 'Content is required'),
   subject: z.string().min(1, 'Subject is required'),
   scope: z.enum(['global', 'agent']).optional(),
-  agent_id: z.string().optional(),
+  // `agent_id` is NOT accepted on a save: the model never supplies it and
+  // the save always scopes with the injected agent id (the flat advertised
+  // schema does not advertise it either). Zod strips unknown keys by
+  // default, so a model that sends it anyway is IGNORED, never refused.
   core: z.boolean().optional(),
 });
 
@@ -79,6 +82,59 @@ export const memoryInputSchema = z.discriminatedUnion('action', [
 
 export type MemoryInput = z.infer<typeof memoryInputSchema>;
 
+/**
+ * The advertised schema: one FLAT object schema, exactly like the terminal
+ * tool's (decision 026(a)) — `action` as an enum at the top, every other
+ * field OPTIONAL with a short description saying which action needs it.
+ * The live bug this fixes: advertising the discriminated union produced a
+ * top-level `oneOf` the model's tool grammar could not use, and the real
+ * model called `memory` with `{}` every time. Validation stays the strict
+ * `memoryInputSchema` union above.
+ *
+ * `agent_id` is deliberately NOT advertised: the save branch IGNORES a
+ * model-supplied agent id (it is not in the save schema; zod strips the
+ * unknown key, and the save always scopes with the injected agent id), so a
+ * model cannot place a memory in another agent's space by guessing.
+ */
+export const memoryAdvertisedSchema = z.object({
+  action: z
+    .enum(['search', 'save', 'update', 'delete'])
+    .describe(
+      'The action to perform. search: find memories by keyword (runs without asking). ' +
+        'save: store a new memory. update: change an existing memory. delete: remove a memory.',
+    ),
+  query: z.string().optional().describe('The search text. REQUIRED for search.'),
+  subject: z.string().optional().describe('Short label for the memory. REQUIRED for save.'),
+  content: z
+    .string()
+    .optional()
+    .describe('The memory text to store. REQUIRED for save; the new text for update.'),
+  id: z.string().optional().describe('The memory id. REQUIRED for update and delete.'),
+  scope: z
+    .enum(['global', 'agent'])
+    .optional()
+    .describe(
+      'Filter by scope for search, or the scope to save with (default "agent"). Optional everywhere.',
+    ),
+  core: z
+    .boolean()
+    .optional()
+    .describe(
+      'Mark the memory as core (always loaded into later chats). Optional, save/update only.',
+    ),
+  limit: z
+    .number()
+    .int()
+    .min(1)
+    .max(50)
+    .optional()
+    .describe('Maximum results for search (1-50). Optional, search only.'),
+  // NOTE: no `justification` here, unlike the terminal's flat schema — the
+  // memory tool's validation union does not accept one and its approvalText
+  // never surfaces it, so advertising it would be a description that lies
+  // (decision 026(b): descriptions match validation EXACTLY).
+});
+
 export function createMemoryTool(options: MemoryToolOptions): ToolDefinition {
   const { memories, agentId } = options;
 
@@ -90,7 +146,7 @@ export function createMemoryTool(options: MemoryToolOptions): ToolDefinition {
       'Save only facts that will still matter in a later chat, never details of the current task; ' +
       'search first and update an existing memory instead of adding a near-duplicate.',
     input: memoryInputSchema,
-    advertisedSchema: memoryInputSchema,
+    advertisedSchema: memoryAdvertisedSchema,
     actionUsage: [
       {
         action: 'search',
@@ -182,6 +238,10 @@ export function createMemoryTool(options: MemoryToolOptions): ToolDefinition {
         }
         case 'save': {
           try {
+            // The model NEVER supplies the agent id: it is not advertised,
+            // and a save that carries one is IGNORED (this branch drops it —
+            // the store's `input.agentId` default then applies), so a model
+            // cannot scope a memory into another agent's space by guessing.
             const saved = memories.save({
               content: input.content,
               subject: input.subject,
