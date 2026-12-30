@@ -2139,6 +2139,9 @@ export function createFakeToolsServer(options: Options) {
     // so a second run of the check is answered identically.
     if (options.scenario === 'memory-save') {
       if (toolResultCount === 0 && freshTurn) {
+        // Stage 4a bug fix 7: the saved memory is marked CORE, so the
+        // recall check can prove the NEW chat's request carries the core
+        // fact content (the core facts layer), not just the tool.
         await streamScenarioFrames(
           response,
           log,
@@ -2150,6 +2153,7 @@ export function createFakeToolsServer(options: Options) {
               action: 'save',
               content: 'The user prefers the reply language English.',
               subject: 'language',
+              core: true,
             }),
           ),
         );

@@ -3640,8 +3640,10 @@ green at `730716e`: typecheck clean, lint 0 errors (pre-existing warnings unchan
    scenario (first fresh turn asks the memory tool to save; every request logs its advertised tools)
    - driver `apps/desktop/scripts/verify-4a-memory-window.mjs` — **4/4 PASS**: `4a-memory-save`
      (the banner carries the exact save text, Approve runs it, the sqlite row lands with the source
-     chat), `4a-memory-recall` (a new chat's request advertises `memory` — read from the server's own
-     log), `4a-memory-off` (chip "Memory off", sqlite `memory_off=1`, the next request carries no
+     chat), `4a-memory-recall` (a new chat's request carries BOTH the `memory` tool AND the saved
+     CORE memory's content in the core facts layer — read from the server's own log; the tool
+     being advertised alone proved nothing about recall, fixed in the stage-4a bug fix pass),
+     `4a-memory-off` (chip "Memory off", sqlite `memory_off=1`, the next request carries no
      memory tool), `4a-memory-page` (the row lists with subject, content, scope, source chat).
      6 PNGs in `docs/screenshots/stage-4a/`. The run found the NULL-schema product bug (`730716e`)
      and fixed the driver's memory-off send sequence (the open slash menu consumed the Enter — the

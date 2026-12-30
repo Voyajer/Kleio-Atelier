@@ -16,9 +16,12 @@
  *   approving runs it and the memory lands in the sqlite file (one row,
  *   the source chat recorded); the Memory page shows it.
  * - 4a-memory-recall: a NEW chat (the "+ New" button) sends a message; the
- *   fake server logs the advertised tools of every request — the request
- *   carries `memory` (the tool is advertised in a memory-on chat) and the
- *   server log proves it.
+ *   request the fake server logs must carry BOTH the `memory` tool AND
+ *   the saved CORE memory's content — the core facts layer ("Notes about
+ *   the user … - language: The user prefers the reply language English.")
+ *   rides the new chat's request because the memory was saved with
+ *   core: true (stage 4a bug fix 7: the tool being advertised alone is
+ *   not recall).
  * - 4a-memory-off: `/nomemory` in the composer toggles memory off — the
  *   chip shows "Memory off", the sqlite row carries memory_off=1, and the
  *   NEXT request's log line carries NO `memory` tool (the tool is removed,
@@ -463,6 +466,10 @@ async function startFakeServer(port, scenario, serverArgs = [], logPath) {
     scenario,
     '--delay',
     '40',
+    // Stage 4a bug fix 7: log the FULL request content, not the truncated
+    // 200-char form — the core facts layer is a system message the recall
+    // check must read from the log.
+    '--full-log-content',
     ...serverArgs,
   ];
   const server = spawnTracked('node', args, process.env, `fake-server:${scenario}`, logPath);
@@ -782,10 +789,13 @@ async function checkMemorySave(ctx) {
     note: 'PASS requires: the approval banner carries "language: <content>", Approve runs the save, and the sqlite file holds exactly one memory row with the source chat recorded.',
   });
 }
-
 /**
- * Check 4a-memory-recall: a NEW chat's request carries the `memory` tool —
- * the server log proves it (the `tools=[...]` line of every request).
+ * Check 4a-memory-recall (stage 4a bug fix 7): a NEW chat's request must
+ * carry BOTH the `memory` tool AND the saved CORE memory's content — the
+ * core facts layer ("Notes about the user … - language: <content>") is
+ * proof the memory itself was recalled into the new chat, not merely that
+ * the tool was advertised. The fake server logs every request's message
+ * history (full content), so both proofs are read from its own log.
  */
 async function checkMemoryRecall(ctx) {
   const { send, baseUrl } = ctx;
@@ -801,33 +811,58 @@ async function checkMemoryRecall(ctx) {
   await waitFor(send, (s) => !s.hasStop && s.status === 'Ready', 30000);
 
   // A NEW chat through the "+ New" button, then a message: the request of
-  // the new chat must advertise the memory tool.
+  // the new chat must carry the memory tool AND the core fact content.
   await rawClick(send, 'button.chats-new-button', '+ New');
   await sleep(400);
   await sendAndWait(send, 'hello there');
   await waitFor(send, (s) => !s.hasStop && s.status === 'Ready', 30000);
   await sleep(400);
 
-  // The server log: every request line carries the advertised tools; the
-  // new chat's request must include `memory`.
+  // The server log: split into request blocks by the "chat request #N:"
+  // line (each block starts a new request; the message lines of that
+  // request follow it). The NEW chat's request is the block that carries
+  // its user message ("hello there").
   const log = readFileSync(join(ctx.base, 'server.log'), 'utf-8');
-  const toolLines = log
-    .split('\n')
-    .filter((line) => line.includes('scenario=memory-save'))
-    .map((line) => {
-      const match = line.match(/tools=\[([^\]]*)\]/);
-      return match === null ? '' : (match[1] ?? '');
-    })
-    .filter((tools) => tools.length > 0);
-  const anyRequestCarriesMemory = toolLines.some((tools) => tools.split(',').includes('memory'));
+  const lines = log.split('\n');
+  const blocks = [];
+  for (const line of lines) {
+    if (/chat request #\d+:/.test(line)) blocks.push([line]);
+    else if (blocks.length > 0) blocks[blocks.length - 1].push(line);
+  }
+  const newChatBlock = blocks.find((block) => block.some((line) => line.includes('"hello there"')));
+  const blockText = newChatBlock === undefined ? [] : newChatBlock;
+  // Proof 1: the request advertises the memory tool.
+  const toolLine = blockText.find((line) => line.includes('tools=[')) ?? '';
+  const toolMatch = toolLine.match(/tools=\[([^\]]*)\]/);
+  const carriesMemoryTool = toolMatch?.[1]?.split(',').includes('memory') === true;
+  // Proof 2: the request body carries the core facts layer with the saved
+  // content — the core facts ride AFTER the system prompts as one system
+  // message, so its content appears verbatim in a logged message line.
+  const carriesCoreContent = blockText.some((line) =>
+    line.includes(`- ${SAVED_SUBJECT}: ${SAVED_CONTENT}`),
+  );
+  // And the honest negative: the OLD chat's requests (before the save)
+  // carry no core layer — the fact was saved in the first chat, so only
+  // the NEW chat can carry it.
+  const oldChatBlocks = blocks.filter(
+    (block) => !block.some((line) => line.includes('"hello there"')),
+  );
+  const oldChatCarriesContent = oldChatBlocks.some((block) =>
+    block.some((line) => line.includes(`- ${SAVED_SUBJECT}: ${SAVED_CONTENT}`)),
+  );
   const shot = await screenshot(send, 'memory-recall');
 
-  const passed = anyRequestCarriesMemory;
+  const passed =
+    newChatBlock !== undefined && carriesMemoryTool && carriesCoreContent && !oldChatCarriesContent;
   record('4a-memory-recall', passed ? 'PASS' : 'FAIL', {
-    requestToolLines: toolLines,
-    anyRequestCarriesMemory,
+    newChatRequestFound: newChatBlock !== undefined,
+    carriesMemoryTool,
+    carriesCoreContent,
+    oldChatCarriesContent,
+    toolLine,
+    coreLines: blockText.filter((line) => line.includes(`- ${SAVED_SUBJECT}:`)),
     screenshots: [shot],
-    note: "PASS requires: at least one chat request (the new chat included) advertises the `memory` tool — read from the fake server's own log of the request body it received.",
+    note: "PASS requires: the NEW chat's request (the one carrying 'hello there') advertises the `memory` tool AND carries the saved CORE memory's content in the core facts layer — the memory itself was recalled, not just the tool. The old chat's requests must NOT carry it.",
   });
 }
 

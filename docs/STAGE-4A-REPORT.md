@@ -130,9 +130,15 @@ green at `730716e`: typecheck clean, lint 0 errors (pre-existing warnings only),
      reply language English."), Approve runs the save, and the sqlite file holds exactly one
      memory row with the source chat recorded. (Shots: `kleio-4a-memory-save-asked.png`,
      `kleio-4a-memory-save-after.png`.)
-  2. **4a-memory-recall** — a NEW chat's request advertises the `memory` tool (read from the
-     fake server's own log of the request body it received: every request of the recall chat
-     carries `memory,terminal,file_read,file_edit`). (Shot: `kleio-4a-memory-recall.png`.)
+  2. **4a-memory-recall** — a NEW chat's request carries BOTH the `memory` tool AND the saved
+     CORE memory's content: the fake server logs every request's message history (full content
+     since the stage-4a fix pass), and the check reads the NEW chat's request block (the one
+     carrying "hello there") and requires the `memory` tool in `tools=[...]` AND the core facts
+     layer line "- language: The user prefers the reply language English." in the request body.
+     The old chat's requests must NOT carry the layer (the fact was saved in the first chat, so
+     only the new chat recalls it). This is the STRONGER proof the stage-4a bug fix pass
+     required: the tool being advertised alone (the original check) proved nothing about recall.
+     (Shot: `kleio-4a-memory-recall.png`.)
   3. **4a-memory-off** — `/nomemory` through the composer (the 3e-proven send sequence: type,
      verify the composer, Enter, wait for the slash menu to close, click Send, wait for the
      composer cleared), the chip reads "Memory off", the sqlite row carries `memory_off=1`, and
@@ -162,6 +168,38 @@ green at `730716e`: typecheck clean, lint 0 errors (pre-existing warnings only),
 ### Item 7 — Documentation (this commit)
 
 - This report + the `docs/PROGRESS.md` stage-4a entry and status paragraph.
+
+### Stage-4a bug fix pass (commits `33f4ac1`, `5d27ed1`, `745545f`, `28d6349`, `54e9fed`, this)
+
+The 4a review found seven bugs; each was fixed test-first (a failing test, then the fix) and
+committed on its own:
+
+1. **Agent-scope memory with no agent id** (`33f4ac1`): a save with the default (agent) scope
+   stored `NULL` agent id, so `listCore` never returned it. `save()` now stores the agent id
+   (the store's own default plus the caller's), the service passes its agent id, and migration 11
+   gives existing agent-scope rows with no agent id "main". Real-DB tests
+   (`apps/desktop/src/core-host/db-memories.test.ts`) prove the row, `listCore`, and the
+   backfill migration.
+2. **Search matched only the exact phrase** (`5d27ed1`): migration 12 rebuilds `memory_search`
+   as a plain FTS5 table over content + subject; `search()` builds a quoted-word OR expression
+   (any order, syntax-safe), ranks with bm25, and the snippet marks the matched word. Real-DB
+   tests pin word order, ranking, subject-only hits, special characters and the snippet.
+3. **The update approval text WROTE before approval** (`745545f`): `approvalText` called
+   `memories.update(id, {})` — a write gated by the very approval it was building. It now reads
+   with `get()`; `update` only runs from `run()`. A recording-store test proves no write.
+4. **The delete approval box showed only the id** (`745545f`): it now shows `subject: content`
+   (unknown id falls back to the id).
+5. **Read-only refused memory search** (`28d6349`): `chat-state.ts` gained the memory entry —
+   search is not mutating, save/update/delete are, unknown/missing fail closed. A read-only
+   chat now runs a search and refuses a save; both are tested.
+6. **The tool description did not guide the model** (`54e9fed`): it now says to save only facts
+   that matter in a later chat (never the current task's details) and to search first and update
+   instead of adding a near-duplicate.
+7. **The recall check only proved the tool was advertised** (this commit): the fake server now
+   saves the memory with `core: true` and logs full request content; the driver's
+   `4a-memory-recall` reads the NEW chat's request block and requires the `memory` tool AND the
+   core facts layer carrying the saved content, with the old chat's requests proven NOT to
+   carry it. `STAGE-4A-REPORT.md`'s recall description is corrected accordingly.
 
 ## Commit table
 
