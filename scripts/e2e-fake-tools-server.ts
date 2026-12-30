@@ -245,7 +245,16 @@ export type Scenario =
   // mid-turn-tightening check toggles read-only WHILE that first ask is
   // pending: the banner stays up (the toggle does not end the running
   // reply) and the driver then proves the tightened state is stored.
-  | 'mid-ask';
+  | 'mid-ask'
+  // Stage 3e fix pass item 8: the FIRST fresh turn asks `terminal open`
+  // (the approval banner holds the turn open — the composer-types-`/readonly`
+  // window), the SECOND step of the SAME turn asks `terminal run` of the
+  // chat's open terminal. A read-only toggle made WHILE the first ask is
+  // pending applies to this second call: the registry refuses it without
+  // asking ("Not run: this chat is read-only."), the loop continues and the
+  // turn ends with a plain reply. Every step is decided from the request's
+  // own history, so a second run of the check is answered identically.
+  | 'mid-two-asks';
 
 /** The knobs, all settable from the command line or the environment. */
 interface Options {
@@ -439,6 +448,9 @@ const SCENARIOS: Scenario[] = [
   'term-after-plain',
   // Stage 3e fix pass item 1: first turn asks `terminal open`, later turns plain.
   'mid-ask',
+  // Stage 3e fix pass item 8: first turn asks `terminal open`, then the SAME
+  // turn asks `terminal run` (the second call the read-only refusal must hit).
+  'mid-two-asks',
 ];
 const ROUTE_MODES: RouteMode[] = ['both', 'v1', 'root'];
 
@@ -2093,6 +2105,21 @@ export function createFakeToolsServer(options: Options) {
       return;
     }
 
+    // Stage 3e fix pass item 8: the `mid-two-asks` scenario — the FIRST fresh
+    // turn asks `terminal open` (the approval banner holds the turn open: the
+    // window in which the driver types `/readonly` into the composer), the
+    // SECOND step of the SAME turn asks `terminal run` of the open terminal,
+    // and the THIRD step answers with a plain text reply. The read-only toggle
+    // made while the first ask is pending applies to this second call: the
+    // registry refuses it without asking ("Not run: this chat is read-only."),
+    // the loop continues and the turn ends with the plain reply. Every step is
+    // decided from the request's own history (the tool-result count), so a
+    // second run of the check is answered identically.
+    if (options.scenario === 'mid-two-asks') {
+      await streamMidTwoAsksStep(response, log, options, toolResultCount);
+      return;
+    }
+
     // The STAGE 2C scenarios: decided from the request's own history
     // (the tool-result count + the terminal id the last result carried),
     // stateless like the 2b scenarios. Every step's stream ENDS after
@@ -2146,6 +2173,54 @@ export function createFakeToolsServer(options: Options) {
       toolResultCount,
       freshTurn,
     });
+  };
+
+  /**
+   * Stream ONE step of the `mid-two-asks` scenario and log the outcome
+   * (extracted so `dispatchScenario` stays within the complexity budget).
+   * Decided from the request's own history (the tool-result count): step 0
+   * asks `terminal open` (the banner the driver toggles in), step 1 asks
+   * `terminal run` (the call the tightened state must refuse), step 2 the
+   * plain reply that ends the turn.
+   */
+  const streamMidTwoAsksStep = async (
+    response: ServerResponse,
+    log: (line: string) => void,
+    scenarioOptions: Options,
+    toolResults: number,
+  ): Promise<void> => {
+    if (toolResults === 0) {
+      await streamScenarioFrames(
+        response,
+        log,
+        'mid-two-asks terminal open ask',
+        buildToolCallFramesFor(
+          'call-e2e-term-open',
+          'terminal',
+          JSON.stringify({ action: 'open' }),
+        ),
+      );
+      return;
+    }
+    if (toolResults === 1) {
+      await streamScenarioFrames(
+        response,
+        log,
+        'mid-two-asks terminal run ask',
+        buildToolCallFramesFor(
+          'call-e2e-term-run',
+          'terminal',
+          JSON.stringify({ action: 'run', terminalId: 'term-1', command: scenarioOptions.command }),
+        ),
+      );
+      return;
+    }
+    await streamScenarioFrames(
+      response,
+      log,
+      'mid-two-asks plain reply',
+      buildToolFollowUpFrames('Plain reply. '),
+    );
   };
 
   /**

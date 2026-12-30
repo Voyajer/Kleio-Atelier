@@ -156,17 +156,25 @@ interface, in-memory approvals audit, temp attachment folder, excluded from sear
 and the state-blind tools memo (`9cd0926`), plus the non-local temp warning being removed after one
 painted frame (`bf1997c`). Decisions 048–051 record the stage-3e design decisions.
 
-**Stage 3e fix pass** (7 items, `c05387d` → `a18b744`) closed the four deviations the original
-report listed: a state toggle applies from the next tool call of a running reply (`91a318e`,
+**Stage 3e fix pass** (8 items, `c05387d` → the item-8 commit) closed the four deviations the
+original report listed: a state toggle applies from the next tool call of a running reply (`91a318e`,
 real-window `3e-midturn` PASS); the header chip shows the chat state and toggles it (`c1558e8`,
 real-window `3e-chip` PASS); an away with a duration expires on its own — schema v8 `away_until`,
 injected scheduler, startup sweep (`68ad6fc`, real-window `3e-away` PASS); keep-chat carries the
 queued approvals into the database (`a843033`); tool row order after a refused send is tested
-(`c05387d`, real-window `3e-roworder` PASS); and the driver's `all` mode runs all eight checks
-(`a18b744` — the silent death was the `close`-event wait in `spawnTracked`, fixed by waiting on
-`exit`; ports are hashed by check name now). Real window: **8/8 PASS in `all` mode** (log
-`/tmp/3e-all-run14.log`), 14 PNGs in `docs/screenshots/stage-3e/`. `pnpm check` green: 2395
-tests / 95 files at `a18b744`.
+(`c05387d`, real-window `3e-roworder` PASS); the driver's `all` mode runs all checks (`a18b744` —
+the silent death was the `close`-event wait in `spawnTracked`, fixed by waiting on `exit`; ports are
+hashed by check name now); and the three state commands (`/away`, `/readonly`, `/careful`) can be
+typed into the composer DURING a running reply (item 8: `submit` in `ChatView.tsx` and `send` in
+`chat-store.ts` let exactly those three through the running guard — the core dispatches them before
+its own guard and suppresses the turn-closing events, so the running reply is untouched; any other
+text still does not send and stays in the box; `isStateToggleCommand` in
+`packages/ui/src/features/chat/slash-commands.ts` is the one definition both surfaces read).
+Proof: 4 chat-store + 4 chat-view tests + the `mid-two-asks` fake-server scenario test;
+real-window check `3e-midturncomposer` PASS (the command lands mid-banner, the reply keeps running,
+the NEXT tool call of that reply is refused "Not run: this chat is read-only.", the db row carries
+`read_only=1`). Real window: **9/9 PASS in `all` mode**, 17 PNGs in `docs/screenshots/stage-3e/`.
+`pnpm check` green at the item-8 commit (see the commit message for the count).
 
 Part 3e is COMPLETE (item 9 is this docs commit). Keep this file
 updated after every working step so work can resume after a context condense. Rule reminder: read
@@ -3535,21 +3543,21 @@ None. Stage 2e fix pass is complete.
 7. **Temporary chats** (`9cdd35f`, `bf1997c`): `create-chat` can ask for `temporary` — in-memory store behind the same interface (history + state + in-memory approvals audit), temp attachment folder wiped on close/exit, excluded from search/backups/titles, `memory_off` implied, "Temporary" label + Keep button, keep-chat promotion into the database — the plain `snapshot()` copy PLUS the queued approvals (fix pass item 4, `a843033`: the queue rows are written into the approvals table on promotion), rules from it save normally, disappears on close/restart/crash by design. Non-local provider warning once per chat — the store's `tempWarningShown` + `markTempWarningShown` are the hiding mechanism; nothing sets it automatically (fix `bf1997c` — the view used to auto-mark on first render and the warning vanished after ONE painted frame; unit tests passed only because `renderChat` never passed the prop). Proof: `protocol.test.ts` (4) + `temp-chats.test.ts` "temporary chats (stage 3e item 7, real database)" (9: full conversation + tool call + away approval leaves NO db rows, keep-chat promotes, **keep-chat carries the queued approvals** (`a843033`), closing wipes, kill-the-app leaves nothing, promoted chat survives restart) + chat-store (5) + chats-panel (3).
 8. **Real-window verification** (`cdc41c0`, `9cd0926`, `bf1997c`, `89d2b57`; fix pass item 6 `a18b744`): driver `apps/desktop/scripts/verify-3e-window.mjs` — raw CDP only, fake tools server only, temp dirs per check. **8/8 PASS in `all` mode**: `3e-state` (three commands toggle, read-only+careful together, sqlite row carries all three, kill+relaunch keeps read-only+careful, user message ends away), `3e-readonly` (mutating `terminal run` refused as a tool result, no approval banner), `3e-careful` (ask with the note, approve proceeds), `3e-away` (queued result at once, queue list with Dismiss, survives restart, rule-from-queue → retry), `3e-temp` (label + Keep, warning names "Unsloth Studio" and STAYS, no db rows, Keep promotes — row written), `3e-midturn` (`91a318e`: chip toggle mid-turn applies from the next tool call — banner stays up, Stop present, db `read_only=1`), `3e-chip` (`c1558e8`: joined label "Away, Read-only", menu toggles), `3e-roworder` (`c05387d`: tool row survives a refused image send, order unchanged, no-vision prompt visible). 14 PNGs in `docs/screenshots/stage-3e/`. **The `all`-mode harness bug is FIXED** (`a18b744`: `spawnTracked` waited on `close` — stdio EOF — which never fired when a detached child left a grandchild holding the pipe; now waits on `exit`, and ports are hashed by check name).
 
-### The fix pass (7 items, `c05387d` → `a18b744`)
+### The fix pass (8 items, `c05387d` → the item-8 commit)
 
 1. **A state toggle applies from the next tool call of a running reply** (`91a318e`): the tools memo rebuilds when the live flags change mid-turn, so a toggle made while a reply is running is enforced from the next tool call. Proof: 356-line `agent-service.test.ts` block + fake-model mid-turn support; real-window `3e-midturn` PASS.
 2. **A header chip shows the chat state and toggles it** (`c1558e8`): "Normal" when nothing is on, the active states joined otherwise ("Away, Read-only"), coloured, menu toggles via `set-chat-state`; renders from the store's `chatState` so it agrees with the slash commands. Proof: 11 chat-view tests; real-window `3e-chip` PASS.
 3. **An away with a duration expires on its own** (`68ad6fc`): schema v8 `chats.away_until` (survives a restart), one timer per chat through an injected scheduler, startup sweep for lapsed aways, expiry flips to present with a local note. Proof: 7 store + 7 service (fake clock) + 2 restart tests; real-window `3e-away` PASS.
 4. **keep-chat carries the queued approvals into the database** (`a843033`): promotion writes the in-memory queue rows into the approvals table. Proof: `temp-chats.test.ts` "keep-chat carries the queued approvals" (real database).
 5. **Tool row order after a refused send** (`c05387d`): a tool-using reply followed by a refused image send leaves the tool row above the reply, not duplicated or lost. Proof: 2 chat-store tests; real-window `3e-roworder` PASS.
-6. **The `all` mode of the driver runs all checks** (`a18b744`): `exit`-instead-of-`close` wait in `spawnTracked`, hashed ports, 3 new checks (`3e-midturn`, `3e-chip`, `3e-roworder`) + the `mid-ask` fake-server scenario. Proof: `all` mode 8/8 PASS (log `/tmp/3e-all-run14.log`).
-7. **Docs** (this commit): `docs/STAGE-3E-REPORT.md` + this entry.
-8. **Documentation**: `docs/STAGE-3E-REPORT.md` + this entry (this commit); decisions 048–051 in `docs/decisions/`.
+6. **The `all` mode of the driver runs all checks** (`a18b744`): `exit`-instead-of-`close` wait in `spawnTracked`, hashed ports, 3 new checks (`3e-midturn`, `3e-chip`, `3e-roworder`) + the `mid-ask` fake-server scenario. Proof: `all` mode 8/8 PASS at the time (log `/tmp/3e-all-run14.log`).
+7. **Docs** (`511cbe7`): `docs/STAGE-3E-REPORT.md` + this entry.
+8. **The three state commands run from the composer while a reply runs** (this commit): `submit` in `ChatView.tsx` and `send` in `chat-store.ts` let exactly `/away [duration]`, `/readonly` and `/careful` through the running guard — the core dispatches them before its own guard and suppresses the turn-closing events, so the running reply is untouched (no stop, no user bubble, queued attachments untouched); any other text still does not send and stays in the box. `isStateToggleCommand` in `packages/ui/src/features/chat/slash-commands.ts` is the one definition both surfaces read. Proof: 4 chat-store + 4 chat-view tests + the `mid-two-asks` fake-server scenario test; real-window `3e-midturncomposer` PASS. Harness fix found while writing it: the driver typed into a bare `textarea` (the approval banner's note field matched first) — every composer typing/read now targets `[data-testid="composer"]`, and the refused-line expansion targets `.tool-call-not-run`.
 
 ### What was verified
 
-- **Test counts progressed across the item commits to 2395 tests / 95 files** (`pnpm check` green at `a18b744`, the last code commit); the docs commit re-runs the full check before committing.
-- **Real window:** all 8 checks PASS end to end in `all` mode (exit 0), observed in the built app with the fake tools server; screenshots in `docs/screenshots/stage-3e/`.
+- **Test counts progressed across the item commits to 2404 tests / 95 files** (`pnpm check` green at the fix-pass item-8 commit, the last code commit); the docs commit re-runs the full check before committing.
+- **Real window:** all 9 checks PASS end to end in `all` mode (exit 0), observed in the built app with the fake tools server; screenshots in `docs/screenshots/stage-3e/`.
 - **Safety rules:** temp data folders everywhere (`mkdtemp` per check); fake server only — no real model server contacted; no real user settings/database touched; nothing pushed.
 
 ### What could NOT be verified / what still does not match part 3e

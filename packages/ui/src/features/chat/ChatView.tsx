@@ -17,7 +17,11 @@ import { ApprovalBanner } from './ApprovalBanner.js';
 import { MarkdownRenderer, hasMarkdown } from './MarkdownRenderer.js';
 import { QueuedApprovals } from './QueuedApprovals.js';
 import type { SlashCommandUi } from './slash-commands.js';
-import { knownSlashCommand, matchingSlashCommands } from './slash-commands.js';
+import {
+  isStateToggleCommand,
+  knownSlashCommand,
+  matchingSlashCommands,
+} from './slash-commands.js';
 import { ToolCallLine } from './ToolCallLine.js';
 
 /**
@@ -1723,7 +1727,18 @@ export function ChatView({
     // store refuses a blank message with no attachments, so nothing blank is
     // ever stored or sent.
     const hasAttachments = (attachments?.pending.length ?? 0) > 0;
-    if ((text.length === 0 && !hasAttachments) || state.running) return;
+    if (text.length === 0 && !hasAttachments) return;
+    // Stage 3e fix pass (item 8): while a reply is running, exactly the three
+    // chat-state toggles (`/away`, `/readonly`, `/careful`, `/away` may carry
+    // a duration) still run — they are commands, not messages, and the store
+    // dispatches them without touching the running turn. Any other text is
+    // refused and STAYS in the box (the draft is not cleared).
+    if (state.running) {
+      if (!isStateToggleCommand(text)) return;
+      setDraft('');
+      onSend(text);
+      return;
+    }
     // An unknown `/…` is sent as normal text only after a one-line
     // confirmation (the spec, stage 3b item 9).
     if (text.startsWith('/') && !knownSlashCommand(text)) {

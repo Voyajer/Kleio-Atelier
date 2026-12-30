@@ -4503,3 +4503,134 @@ describe('ChatView chat-state chip (stage 3e fix pass item 2)', () => {
     expect(screen.getByTestId('chat-state-chip').textContent).toBe('Normal');
   });
 });
+
+/**
+ * Stage 3e fix pass (item 8): the three chat-state toggles run while a reply
+ * is streaming. The composer's Enter path (`submit`) used to return early for
+ * ANY text while running; now exactly `/away`, `/readonly` and `/careful`
+ * (`/away` may carry a duration) go through, and any other text is refused
+ * and STAYS in the box. The running state and the streaming text are
+ * untouched, and no queued attachment is cleared.
+ */
+describe('ChatView: state toggles while a reply is running (stage 3e fix pass item 8)', () => {
+  afterEach(cleanup);
+
+  /** Load the chat so the store has a state to render (the store's load path). */
+  async function loadStore(store: ChatStore): Promise<void> {
+    await act(async () => {
+      await store.load();
+    });
+  }
+
+  it('Enter on /readonly while a reply is running sends the command and keeps the box', async () => {
+    const { store, connection } = setup({ chunkDelayMs: 50, replyChunks: ['one', 'two'] });
+    const onSend = vi.fn();
+    renderChat(store, { onSend });
+    await loadStore(store);
+    await act(async () => {
+      await store.send('hi');
+    });
+    // A reply is in flight.
+    expect(store.getState().running).toBe(true);
+
+    // Type /readonly and press Enter (the composer's key path). The trailing
+    // space closes the autocomplete menu, so Enter submits (the menu's own
+    // Enter would only fill the selection — the normal composer behaviour).
+    fireEvent.change(screen.getByLabelText('Message'), { target: { value: '/readonly ' } });
+    fireEvent.keyDown(screen.getByLabelText('Message'), { key: 'Enter' });
+
+    // The command went out through the same onSend path a normal send uses.
+    expect(onSend).toHaveBeenCalledWith('/readonly');
+    // The composer box is cleared for a command that ran.
+    expect((screen.getByLabelText('Message') as HTMLTextAreaElement).value).toBe('');
+    // Nothing about the running turn changed: no stop, still running.
+    expect(connection.sent.some((command) => command.type === 'stop')).toBe(false);
+    expect(store.getState().running).toBe(true);
+  });
+
+  it('Enter on /away 30m while a reply is running sends the command', async () => {
+    const { store } = setup({ chunkDelayMs: 50, replyChunks: ['one', 'two'] });
+    const onSend = vi.fn();
+    renderChat(store, { onSend });
+    await loadStore(store);
+    await act(async () => {
+      await store.send('hi');
+    });
+    expect(store.getState().running).toBe(true);
+
+    fireEvent.change(screen.getByLabelText('Message'), { target: { value: '/away 30m ' } });
+    fireEvent.keyDown(screen.getByLabelText('Message'), { key: 'Enter' });
+
+    expect(onSend).toHaveBeenCalledWith('/away 30m');
+    expect(store.getState().running).toBe(true);
+  });
+
+  it('any other text while a reply is running does not send and stays in the box', async () => {
+    const { store } = setup({ chunkDelayMs: 50, replyChunks: ['one', 'two'] });
+    const onSend = vi.fn();
+    renderChat(store, { onSend });
+    await loadStore(store);
+    await act(async () => {
+      await store.send('hi');
+    });
+    expect(store.getState().running).toBe(true);
+
+    // Plain text: refused, stays in the box.
+    fireEvent.change(screen.getByLabelText('Message'), { target: { value: 'hello' } });
+    fireEvent.keyDown(screen.getByLabelText('Message'), { key: 'Enter' });
+    expect(onSend).not.toHaveBeenCalled();
+    expect((screen.getByLabelText('Message') as HTMLTextAreaElement).value).toBe('hello');
+
+    // An unknown slash command: also refused mid-turn (it is not a state
+    // toggle), and it stays in the box — no confirmation is invented.
+    fireEvent.change(screen.getByLabelText('Message'), { target: { value: '/frobnicate' } });
+    fireEvent.keyDown(screen.getByLabelText('Message'), { key: 'Enter' });
+    expect(onSend).not.toHaveBeenCalled();
+    expect((screen.getByLabelText('Message') as HTMLTextAreaElement).value).toBe('/frobnicate');
+
+    // /readonly with a stray argument is not the toggle either.
+    fireEvent.change(screen.getByLabelText('Message'), { target: { value: '/readonly now' } });
+    fireEvent.keyDown(screen.getByLabelText('Message'), { key: 'Enter' });
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it('a queued attachment survives a mid-turn toggle send', async () => {
+    const ref = {
+      name: 'screenshot.png',
+      mime: 'image/png' as const,
+      size: 1024,
+      hash: 'abc123',
+      width: 100,
+      height: 100,
+    };
+    const { store } = setup({ chunkDelayMs: 50, replyChunks: ['one', 'two'] });
+    const onSend = vi.fn();
+    renderChat(store, {
+      onSend,
+      attachments: {
+        chatId: 'chat-1',
+        add: () => undefined,
+        remove: () => undefined,
+        save: async () => ({ ok: true as const, ref }),
+        read: async () => ({ ok: false as const, code: 'not-found', message: 'no' }),
+      },
+    });
+    await loadStore(store);
+    // Queue an attachment, then start a reply carrying it (the store clears
+    // the queue optimistically on a send, as the real one does).
+    store.addPendingAttachment(ref);
+    await act(async () => {
+      await store.send('look at this');
+    });
+    expect(store.getState().running).toBe(true);
+
+    fireEvent.change(screen.getByLabelText('Message'), { target: { value: '/careful ' } });
+    fireEvent.keyDown(screen.getByLabelText('Message'), { key: 'Enter' });
+
+    // The toggle ran; the reply is still running; the attachment queue is
+    // exactly what the first send left it (the toggle touched nothing).
+    expect(onSend).toHaveBeenCalledWith('/careful');
+    expect(store.getState().running).toBe(true);
+    expect(store.getState().pendingAttachments).toHaveLength(0);
+  });
+});

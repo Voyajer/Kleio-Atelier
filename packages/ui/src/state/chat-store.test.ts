@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type {
   ChatInfo,
   ChatMessage,
+  ChatStateWire,
   Command,
   CommandResult,
   CoreEvent,
@@ -4393,5 +4394,210 @@ describe('ChatStore: tool row order after refused send (stage 3e fix pass item 5
       kind: 'tool-call',
       call: { callId: 'tool-1' },
     });
+  });
+});
+
+describe('ChatStore: state toggles while a reply is running (stage 3e fix pass item 8)', () => {
+  /**
+   * A connection that keeps a reply in flight (a long chunk delay) and answers
+   * a mid-turn toggle the way the REAL core does: the toggle's own note is
+   * stored and emitted as a `message-completed` local_note, the state change
+   * rides a `chats-changed` event with `reason: 'state'`, and NO turn-closing
+   * events are emitted (the running turn stays open). A second plain message
+   * while running is refused, exactly as the core refuses it.
+   */
+  function setupHangingReply() {
+    const listeners = new Set<(event: CoreEvent) => void>();
+    let seq = 0;
+    let chatState: ChatStateWire = {
+      attendance: 'present',
+      readOnly: false,
+      careful: false,
+      memoryOff: false,
+    };
+    const connection = {
+      ready: true,
+      sent: [] as Command[],
+      send: async (command: Command): Promise<CommandResult> => {
+        connection.sent.push(command);
+        if (command.type === 'send-message') {
+          const text = command.text.trim();
+          // The three state toggles: the core handles them mid-turn and never
+          // sends them to the model. Mirror its events (note + state change,
+          // no turn-closing events).
+          if (
+            text === '/readonly' ||
+            text === '/careful' ||
+            text === '/away' ||
+            text.startsWith('/away ')
+          ) {
+            const next =
+              text === '/readonly'
+                ? { ...chatState, readOnly: !chatState.readOnly }
+                : text === '/careful'
+                  ? { ...chatState, careful: !chatState.careful }
+                  : {
+                      ...chatState,
+                      attendance:
+                        chatState.attendance === 'away' ? ('present' as const) : ('away' as const),
+                    };
+            chatState = next;
+            const note =
+              text === '/readonly'
+                ? `Read-only mode ${next.readOnly ? 'on' : 'off'}.`
+                : text === '/careful'
+                  ? `Careful mode ${next.careful ? 'on' : 'off'}.`
+                  : next.attendance === 'away'
+                    ? 'Away mode on.'
+                    : 'Away mode off.';
+            for (const listener of listeners) {
+              listener({
+                type: 'message-completed',
+                agentId: 'main',
+                chatId: 'chat-1',
+                seq: seq++,
+                message: { id: `slash-${seq}`, role: 'local_note', content: note },
+              });
+              listener({
+                type: 'chats-changed',
+                agentId: 'main',
+                chatId: 'chat-1',
+                seq: seq++,
+                reason: 'state',
+                changedChatId: 'chat-1',
+                chats: [
+                  {
+                    id: 'chat-1',
+                    title: 'Chat',
+                    titleSource: 'auto',
+                    section: 'active',
+                    pinned: false,
+                    running: true,
+                    waiting: false,
+                    unread: 0,
+                    createdAt: 0,
+                    updatedAt: 0,
+                    state: chatState,
+                  },
+                ],
+              });
+            }
+            return { ok: true };
+          }
+          // A second plain message while a reply is running: refused, like the core.
+          const plainSends = connection.sent.filter(
+            (c) => c.type === 'send-message' && !c.text.trim().startsWith('/'),
+          );
+          if (plainSends.length > 1) {
+            return { ok: false, code: 'bad-request', message: 'A reply is already running.' };
+          }
+          // The first plain message starts a long reply (never finished here).
+          return { ok: true };
+        }
+        return { ok: true };
+      },
+      onEvent: (listener: (event: CoreEvent) => void): (() => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, ids);
+    store.attach();
+    return { store, connection };
+  }
+
+  it('a state toggle runs while a reply is streaming and does not end it', async () => {
+    const { store, connection } = setupHangingReply();
+
+    // The first message starts a reply. The fake emits no closing events, so
+    // the store stays `running` — the reply is "in flight" for this test.
+    await store.send('hi');
+    expect(store.getState().running).toBe(true);
+
+    // The toggle runs even while the reply is streaming.
+    const result = await store.send('/readonly');
+    expect(result.ok).toBe(true);
+
+    // The command went out as a send-message with the toggle text (the same
+    // path a toggle typed between turns uses) — never as a stop.
+    const toggles = connection.sent.filter(
+      (c) => c.type === 'send-message' && c.text.trim() === '/readonly',
+    );
+    expect(toggles).toHaveLength(1);
+    expect(connection.sent.some((c) => c.type === 'stop')).toBe(false);
+
+    // The store is STILL running: the toggle did not end the reply.
+    expect(store.getState().running).toBe(true);
+
+    // The toggle's note shows in the transcript (the core stored it).
+    const note = store
+      .getState()
+      .transcript.find((entry) => entry.kind === 'message' && entry.message.role === 'local_note');
+    expect(note?.kind === 'message' ? note.message.content : '').toBe('Read-only mode on.');
+
+    // The chip state rode the chats-changed event.
+    expect(store.getState().chatState?.readOnly).toBe(true);
+  });
+
+  it('an away toggle with a duration runs mid-turn', async () => {
+    const { store, connection } = setupHangingReply();
+    await store.send('hi');
+    expect(store.getState().running).toBe(true);
+
+    const result = await store.send('/away 30m');
+    expect(result.ok).toBe(true);
+    expect(store.getState().running).toBe(true);
+    expect(store.getState().chatState?.attendance).toBe('away');
+    const toggles = connection.sent.filter(
+      (c) => c.type === 'send-message' && c.text.trim() === '/away 30m',
+    );
+    expect(toggles).toHaveLength(1);
+  });
+
+  it('any other text still does not send while a reply is running', async () => {
+    const { store, connection } = setupHangingReply();
+    await store.send('hi');
+    expect(store.getState().running).toBe(true);
+
+    // Plain text is refused (the store's busy guard), and nothing new was sent.
+    const before = connection.sent.length;
+    const result = await store.send('another message');
+    expect(result.ok).toBe(false);
+    expect(connection.sent.length).toBe(before);
+
+    // An unknown slash command is not a state toggle either: refused.
+    const unknown = await store.send('/help');
+    expect(unknown.ok).toBe(false);
+    expect(connection.sent.length).toBe(before);
+  });
+
+  it('a queued attachment is untouched by a mid-turn toggle', async () => {
+    const ref = {
+      name: 'screenshot.png',
+      mime: 'image/png' as const,
+      size: 1024,
+      hash: 'abc123',
+      width: 100,
+      height: 100,
+    };
+    const { store, connection } = setupHangingReply();
+    // The attachment is queued and the reply starts WITH it in flight (the
+    // first send carries the reference out, exactly as a real send does).
+    store.addPendingAttachment(ref);
+    await store.send('look at this');
+    expect(store.getState().running).toBe(true);
+
+    // The mid-turn toggle: it must not touch the queue or the running turn.
+    await store.send('/careful');
+
+    // The reply is still running and the toggle went out as a command with NO
+    // attachments (a command is never a message).
+    expect(store.getState().running).toBe(true);
+    const sent = connection.sent.find(
+      (c) => c.type === 'send-message' && c.text.trim() === '/careful',
+    );
+    expect(sent?.type === 'send-message' ? sent.attachments : undefined).toBeUndefined();
   });
 });

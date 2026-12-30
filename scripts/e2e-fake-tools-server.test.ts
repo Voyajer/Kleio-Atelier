@@ -1964,6 +1964,128 @@ describe('the mid-ask scenario (stage 3e fix pass item 1)', () => {
   });
 });
 
+describe('the mid-two-asks scenario (stage 3e fix pass item 8)', () => {
+  /** A tool result message carrying the given tool output content. */
+  function toolResult(callId: string, toolName: string, content: string): Record<string, unknown> {
+    return { role: 'tool', tool_call_id: callId, name: toolName, content };
+  }
+
+  /** The tool-call deltas of a stream, with their fragmented args joined. */
+  function askedCalls(payloads: string[]): Array<{ name?: string; args: string }> {
+    const argsByIndex = new Map<number, string>();
+    const names = new Map<number, string>();
+    for (const chunk of jsonPayloads(payloads)) {
+      const choices = (chunk.choices ?? []) as Array<{
+        delta?: {
+          tool_calls?: Array<{ index?: number; function?: { name?: string; arguments?: string } }>;
+        };
+      }>;
+      for (const choice of choices) {
+        for (const call of choice.delta?.tool_calls ?? []) {
+          const index = call.index ?? 0;
+          argsByIndex.set(index, (argsByIndex.get(index) ?? '') + (call.function?.arguments ?? ''));
+          if (call.function?.name !== undefined) names.set(index, call.function.name);
+        }
+      }
+    }
+    return [...argsByIndex.entries()].map(([index, args]) => ({
+      name: names.get(index),
+      args,
+    }));
+  }
+
+  it('the first step asks terminal open, the second asks terminal run, the third answers plain', async () => {
+    const baseUrl = await start({ scenario: 'mid-two-asks' });
+
+    // Step 0: a fresh turn asks `terminal open` — the ask that holds the
+    // approval banner open (the window in which the driver types `/readonly`).
+    const first = await ssePayloads(baseUrl, {
+      messages: [
+        { role: 'system', content: 'You are Kleio, a coding agent.' },
+        { role: 'user', content: 'open a terminal' },
+      ],
+    });
+    const firstCalls = askedCalls(first);
+    expect(firstCalls.some((call) => call.name === 'terminal')).toBe(true);
+    expect(firstCalls.some((call) => call.args.includes('"open"'))).toBe(true);
+
+    // Step 1: the loop came back with the open's result — the SAME turn now
+    // asks `terminal run` of the open terminal (the call the read-only
+    // toggle made mid-banner must refuse).
+    const second = await ssePayloads(baseUrl, {
+      messages: [
+        { role: 'system', content: 'You are Kleio, a coding agent.' },
+        { role: 'user', content: 'open a terminal' },
+        {
+          role: 'assistant',
+          content: '',
+          tool_calls: [
+            {
+              id: 'call-e2e-term-open',
+              type: 'function',
+              function: { name: 'terminal', arguments: JSON.stringify({ action: 'open' }) },
+            },
+          ],
+        },
+        toolResult('call-e2e-term-open', 'terminal', 'Terminal: term-1 opened (cwd: /work).'),
+      ],
+    });
+    const secondCalls = askedCalls(second);
+    expect(secondCalls.some((call) => call.name === 'terminal')).toBe(true);
+    expect(secondCalls.some((call) => call.args.includes('"run"'))).toBe(true);
+    expect(secondCalls.some((call) => call.args.includes('term-1'))).toBe(true);
+
+    // Step 2: the loop came back with the run's result (the refusal) — the
+    // turn ends with a plain text reply, so the check can assert the turn
+    // completed after the refusal.
+    const third = await ssePayloads(baseUrl, {
+      messages: [
+        { role: 'system', content: 'You are Kleio, a coding agent.' },
+        { role: 'user', content: 'open a terminal' },
+        {
+          role: 'assistant',
+          content: '',
+          tool_calls: [
+            {
+              id: 'call-e2e-term-open',
+              type: 'function',
+              function: { name: 'terminal', arguments: JSON.stringify({ action: 'open' }) },
+            },
+          ],
+        },
+        toolResult('call-e2e-term-open', 'terminal', 'Terminal: term-1 opened (cwd: /work).'),
+        {
+          role: 'assistant',
+          content: '',
+          tool_calls: [
+            {
+              id: 'call-e2e-term-run',
+              type: 'function',
+              function: {
+                name: 'terminal',
+                arguments: JSON.stringify({
+                  action: 'run',
+                  terminalId: 'term-1',
+                  command: 'echo hi',
+                }),
+              },
+            },
+          ],
+        },
+        toolResult('call-e2e-term-run', 'terminal', 'Not run: this chat is read-only.'),
+      ],
+    });
+    expect(third.some((payload) => payload.includes('tool_calls'))).toBe(false);
+    const text = jsonPayloads(third)
+      .flatMap((chunk) => {
+        const choices = (chunk.choices ?? []) as Array<{ delta?: { content?: string } }>;
+        return choices.map((choice) => choice.delta?.content ?? '');
+      })
+      .join('');
+    expect(text).toContain('Plain reply. ');
+  });
+});
+
 describe('the markdown scenario (stage 3b item 10)', () => {
   it('a chat-shaped request gets the rich markdown reply — no tool call', async () => {
     const baseUrl = await start({ scenario: 'markdown' });

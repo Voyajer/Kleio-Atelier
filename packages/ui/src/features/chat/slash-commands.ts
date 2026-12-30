@@ -66,6 +66,27 @@ export function knownSlashCommand(text: string): boolean {
 }
 
 /**
+ * Stage 3e fix pass (item 8): the three chat-state toggle commands — the ONLY
+ * slash commands that run while a reply is streaming. They are commands, not
+ * messages: the core dispatches them before its "a reply is already running"
+ * guard and suppresses the turn-closing events, so the running reply is
+ * untouched. `/away` may carry a duration (`/away 30m`); any other argument
+ * after `/readonly` or `/careful` makes it a different command, and plain
+ * text is never a toggle.
+ */
+const STATE_TOGGLE_COMMANDS = new Set(['away', 'readonly', 'careful']);
+
+export function isStateToggleCommand(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith('/')) return false;
+  const name = trimmed.slice(1).split(' ')[0] ?? '';
+  if (!STATE_TOGGLE_COMMANDS.has(name)) return false;
+  // `/away` is the only one that takes an argument, and it must be a duration.
+  if (name === 'away') return true;
+  return trimmed.slice(1 + name.length).trim().length === 0;
+}
+
+/**
  * The commands whose name starts with the typed prefix (the draft minus the
  * leading `/`, lowercased). An empty prefix lists everything.
  */

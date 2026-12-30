@@ -17,6 +17,7 @@ import type {
 } from '@kleio/protocol';
 
 import type { Connection } from '../connection/connection.js';
+import { isStateToggleCommand } from '../features/chat/slash-commands.js';
 import {
   applyTerminalClosed,
   applyTerminalCreated,
@@ -1757,6 +1758,17 @@ export class ChatStore {
     if (trimmed.length === 0 && attachments.length === 0) {
       return { ok: false, code: 'bad-request', message: 'Message must not be empty' };
     }
+    // Stage 3e fix pass (item 8): the three chat-state toggles are commands,
+    // not messages — they run even while a reply is streaming. The core
+    // dispatches them BEFORE its "a reply is already running" guard and
+    // suppresses the turn-closing events, so the running reply is untouched:
+    // no stop, no user message, no optimistic bubble, attachments untouched.
+    // (The helper lives in features/chat/slash-commands.ts — one definition
+    // shared with the view's submit guard.) Any other text still hits the
+    // busy guard below.
+    if (this.state.running && isStateToggleCommand(trimmed)) {
+      return this.sendStateToggle(trimmed);
+    }
     if (this.state.running) {
       return { ok: false, code: 'bad-request', message: 'A reply is already running.' };
     }
@@ -3248,6 +3260,31 @@ export class ChatStore {
     }
     if ('chatState' in result) {
       this.set({ chatState: result.chatState });
+    }
+    return result;
+  }
+
+  /**
+   * Stage 3e fix pass (item 8): run a chat-state toggle command while a reply
+   * is running. The command text goes through the SAME `send-message` path a
+   * toggle typed between turns uses (the core dispatches it and never sends it
+   * to the model), so the behaviour is identical mid-turn and between turns.
+   *
+   * Nothing about the running turn is touched: no stop command, no optimistic
+   * user message, no `running`/`status` change, no attachment change. The
+   * store's state only moves when the core's events arrive (the toggle note
+   * and the `chats-changed` state event) — exactly as for a toggle typed while
+   * idle. A failed result is surfaced as a failure, like every other command.
+   */
+  private async sendStateToggle(text: string): Promise<CommandResult> {
+    const result = await this.connection.send({
+      type: 'send-message',
+      agentId: this.agentId,
+      chatId: this.chatId,
+      text,
+    });
+    if (!result.ok) {
+      this.recordFailure(result);
     }
     return result;
   }

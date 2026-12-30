@@ -35,13 +35,23 @@
  *   the next tool call of that reply (decision 048 §1). The `mid-ask`
  *   scenario's first turn asks `terminal open` — the approval banner holds
  *   the turn open, a genuine mid-turn window. The driver toggles read-only
- *   ON through the HEADER CHIP while the banner is up (the composer cannot
- *   send while a reply runs), proves the toggle does NOT end the running
- *   reply (Stop button and banner still present), and reads the stored
- *   read_only flag from the sqlite file.
+ *   ON through the HEADER CHIP while the banner is up, proves the toggle does
+ *   NOT end the running reply (Stop button and banner still present), and
+ *   reads the stored read_only flag from the sqlite file. (Since fix-pass
+ *   item 8 the composer can ALSO send the three commands mid-turn — the
+ *   `3e-midturncomposer` check below proves that path end to end.)
  * - 3e-chip (item 2): the header chip shows the chat's state ("Normal" on a
  *   fresh chat) and its menu toggles away / read-only / careful; the chip
  *   text, the active class and the stored row are all checked.
+ * - 3e-midturncomposer (item 8): `/readonly` is typed INTO THE COMPOSER while
+ *   a reply is running (the `mid-two-asks` scenario's first turn asks
+ *   `terminal open`; the approval banner holds the turn open). PASS requires:
+ *   the composer SUBMITS the command mid-turn (the fix — the other two
+ *   commands and any other text still do not send), the running reply is NOT
+ *   ended (Stop + banner still up), the NEXT tool call of that reply is
+ *   REFUSED ("Not run: this chat is read-only." on the tool line, no second
+ *   approval banner), the stored row carries read_only=1, and the turn ends
+ *   with the plain reply.
  * - 3e-roworder (item 5): after a reply that used a tool, a refused send (an
  *   image with Vision off — the fake server reports NO vision) leaves the
  *   tool row in the transcript, above that reply: the tool line count and
@@ -51,7 +61,7 @@
  * turn 1 `terminal open`, turn 2 `terminal run`, ASKED — the driver denies;
  * the scenario is stateless, so every ask is re-scripted from the request's
  * own history). One process per check in a fresh temp folder, exactly as the
- * fixb driver. Screenshots go to `KLEIO_FIXB_SHOT_DIR` (default
+ * fixb driver. Screenshots go to `KLEIO_3E_SHOT_DIR` (default
  * docs/screenshots/stage-3e) and the server log is copied into the shot dir
  * before the temp folder is removed.
  *
@@ -92,6 +102,10 @@ const ALL_CHECKS = [
   // next tool call) and item 2 (the header chip shows and toggles the state).
   '3e-midturn',
   '3e-chip',
+  // Stage 3e fix pass item 8: `/readonly` typed into the composer DURING a
+  // running reply runs (the fix), and the NEXT tool call of that reply is
+  // refused by the tightened state.
+  '3e-midturncomposer',
   // Stage 3e fix pass item 5: after a reply that used a tool, a refused send
   // (image with Vision off) leaves the tool row above that reply.
   '3e-roworder',
@@ -244,11 +258,11 @@ const STATE_EXPRESSION = `JSON.stringify({
     },
   ),
   composerCleared: (function () {
-    var t = document.querySelector('textarea');
+    var t = document.querySelector('[data-testid="composer"]');
     return t === null || t.value.trim() === '';
   })(),
   slashMenuOpen: !!document.querySelector('.slash-menu'),
-  composerFocused: document.activeElement === document.querySelector('textarea'),
+  composerFocused: document.activeElement === document.querySelector('[data-testid="composer"]'),
   rows: Array.prototype.map.call(document.querySelectorAll('.message-row'), function (row) {
     var bubble = row.querySelector('.message');
     return {
@@ -798,7 +812,7 @@ async function waitForNote(send, needle, { timeoutMs = 10000 } = {}) {
 }
 
 async function sendCommandAndWait(send, text, { timeoutMs = 10000 } = {}) {
-  await typeInto(send, 'textarea', null, text);
+  await typeInto(send, '[data-testid="composer"]', null, text);
   // Prove the typing landed: the composer must hold exactly the command. A
   // hang inside typeInto (a dead socket, a frozen renderer) is diagnosed here
   // with the composer's real value, not guessed from a later screenshot.
@@ -859,7 +873,7 @@ async function sendCommandAndWait(send, text, { timeoutMs = 10000 } = {}) {
  * the turn to reach a terminal state (no Stop button, status back to Ready).
  */
 async function sendAndWait(send, text, { timeoutMs = 40000 } = {}) {
-  await typeInto(send, 'textarea', null, text);
+  await typeInto(send, '[data-testid="composer"]', null, text);
   await pressEnter(send);
 
   let current = await state(send);
@@ -894,10 +908,13 @@ async function waitFor(send, predicate, timeoutMs = 30000) {
 /**
  * The composer's CURRENT value, read straight from the DOM (not through the
  * state snapshot): the proof a command was typed is that the text landed, and
- * a hang inside typeInto is diagnosed by what the composer holds.
+ * a hang inside typeInto is diagnosed by what the composer holds. The
+ * composer carries `[data-testid="composer"]` — the approval banner's note
+ * field is also a textarea, so the bare tag selector would read (and type
+ * into) the wrong field while a banner is up.
  */
 async function composerValue(send) {
-  return evaluate(send, `(document.querySelector('textarea') || {}).value ?? null`);
+  return evaluate(send, `(document.querySelector('[data-testid="composer"]') || {}).value ?? null`);
 }
 
 /**
@@ -1282,7 +1299,7 @@ async function checkCareful(ctx) {
   // NOT sendAndWait: in careful mode the turn WAITS for the approval, so
   // waiting for the turn to end would block the whole check. Type + Enter,
   // then wait for the banner itself.
-  await typeInto(send, 'textarea', null, 'open a terminal');
+  await typeInto(send, '[data-testid="composer"]', null, 'open a terminal');
   await pressEnter(send);
   const banner = await waitFor(send, (s) => s.hasApprovalBanner, 40000);
   const saysWhy =
@@ -1485,11 +1502,12 @@ async function checkTemp(ctx) {
  * 048 §1). The `mid-ask` scenario's first turn asks `terminal open`, whose
  * approval banner holds the turn open — a genuine mid-turn window. While the
  * banner is up, the driver toggles read-only ON through the header chip (the
- * composer cannot send while a reply runs — the chip only sends a command,
- * which is exactly the path item 1 fixed). PASS requires: the toggle lands
- * while the turn is still running (Stop button present, banner up), the
- * toggle does NOT end the running reply (the banner is still up after the
- * toggle), and the stored state carries read_only=1.
+ * chip only sends a command, which is exactly the path item 1 fixed). PASS
+ * requires: the toggle lands while the turn is still running (Stop button
+ * present, banner up), the toggle does NOT end the running reply (the banner
+ * is still up after the toggle), and the stored state carries read_only=1.
+ * (The COMPOSER path for the same toggles is `3e-midturncomposer` below —
+ * since fix-pass item 8 the composer can also send them mid-turn.)
  */
 async function checkMidTurn(ctx) {
   const { send, baseUrl } = ctx;
@@ -1497,14 +1515,15 @@ async function checkMidTurn(ctx) {
 
   // The FIRST fresh turn asks `terminal open`: the approval banner holds the
   // turn open. NOT sendAndWait — the turn never ends while the banner is up.
-  await typeInto(send, 'textarea', null, 'open a terminal');
+  await typeInto(send, '[data-testid="composer"]', null, 'open a terminal');
   await pressEnter(send);
   const banner = await waitFor(send, (s) => s.hasApprovalBanner, 40000);
   const shotBanner = await screenshot(send, 'midturn-banner');
 
-  // The toggle lands WHILE the reply is running: the chip is the one toggle
-  // surface that works mid-turn (the composer's send is blocked while a
-  // reply runs — that is the bug item 1 fixed on the CORE side).
+  // The toggle lands WHILE the reply is running: the chip sends the command
+  // directly, which is the path item 1 fixed on the CORE side. (Since
+  // fix-pass item 8 the composer can ALSO send the three commands mid-turn —
+  // that path is the 3e-midturncomposer check.)
   await rawClick(send, '.chat-state-chip');
   await waitFor(send, (s) => s.chipMenuOpen, 5000);
   await rawClick(send, '.chat-state-menu button', 'Read-only');
@@ -1562,7 +1581,7 @@ async function checkMidTurn(ctx) {
     chatRowAfterToggle: row,
     storedReadOnly,
     screenshots: [shotBanner, shotToggled],
-    note: 'PASS requires: while a reply is running (its approval banner up), the header chip toggles read-only ON, the toggle does NOT end the running reply (Stop button and banner still present after the toggle), and the stored chat row carries read_only=1. The composer cannot send while a reply runs, so the chip is the mid-turn toggle surface — the same set-chat-state command the slash commands use.',
+    note: 'PASS requires: while a reply is running (its approval banner up), the header chip toggles read-only ON, the toggle does NOT end the running reply (Stop button and banner still present after the toggle), and the stored chat row carries read_only=1. The chip sends the set-chat-state command directly — the same command the slash commands use. Since fix-pass item 8 the composer can ALSO send the three commands mid-turn (the 3e-midturncomposer check proves that path).',
   });
 }
 
@@ -1651,6 +1670,124 @@ async function checkChip(ctx) {
 }
 
 /**
+ * Check 3e-midturncomposer (stage 3e fix pass item 8): `/readonly` is typed
+ * INTO THE COMPOSER while a reply is running — the fix that closed the gap
+ * where the three state commands could not be sent mid-turn. The
+ * `mid-two-asks` scenario's first turn asks `terminal open`; the approval
+ * banner holds the turn open (a genuine mid-turn window). The driver types
+ * `/readonly ` into the textarea and presses Enter: PASS requires the
+ * composer SUBMITS the command (the chat-state note appears), the running
+ * reply is NOT ended (Stop button and banner still up), the NEXT tool call of
+ * that reply is REFUSED — "Not run: this chat is read-only." on the tool
+ * line with NO second approval banner — the stored row carries read_only=1,
+ * and the turn still ends with the plain reply (the refusal did not kill it).
+ */
+async function checkMidTurnComposer(ctx) {
+  const { send, baseUrl } = ctx;
+  await configureFakeServer(send, baseUrl);
+
+  // The FIRST fresh turn asks `terminal open`: the approval banner holds the
+  // turn open. NOT sendAndWait — the turn never ends while the banner is up.
+  await typeInto(send, '[data-testid="composer"]', null, 'open a terminal');
+  await pressEnter(send);
+  const banner = await waitFor(send, (s) => s.hasApprovalBanner, 40000);
+  const shotBanner = await screenshot(send, 'midturncomposer-banner');
+
+  // THE FIX UNDER TEST: `/readonly` is typed into the COMPOSER while the reply
+  // runs. The composer is `[data-testid="composer"]` — the approval banner's
+  // note field is ALSO a textarea and sits EARLIER in the DOM, so a bare
+  // `textarea` selector would type the command into the note field instead
+  // (the failure the first run of this check hit: the command rode the
+  // approval note to the model). A trailing space keeps the slash menu from
+  // eating the Enter (the menu only fills a bare `/word`; with the space the
+  // menu is gone and Enter submits — the same rule the chat-view tests use).
+  await typeInto(send, '[data-testid="composer"]', null, '/readonly ');
+  await pressEnter(send);
+
+  // The composer submitted the command: the core's note lands in the
+  // transcript, and the running reply is STILL running — Stop button present,
+  // approval banner STILL up. A toggle that ended the running reply would have
+  // removed both (the pre-fix behaviour: `submit` returned early when running).
+  const afterToggle = await waitFor(
+    send,
+    (s) =>
+      s.rows.some((row) => row.text.includes('Read-only mode on.')) &&
+      s.hasStop &&
+      s.hasApprovalBanner,
+    15000,
+  );
+  const shotTyped = await screenshot(send, 'midturncomposer-typed');
+
+  // Approve the first ask: the loop continues to the SECOND call of the SAME
+  // reply, which the tightened state must refuse without asking.
+  await rawClick(send, '.approval-banner button', 'Approve');
+
+  // The refusal: a not-run tool line carrying the read-only text, and NO
+  // second approval banner (the refusal never asks). The refused line is the
+  // SECOND tool line (the first is the approved open), so the click targets
+  // the not-run line by class — a bare `.tool-call .tool-call-toggle` would
+  // expand the FIRST (approved) line and read its output instead.
+  const refusal = await waitFor(
+    send,
+    (s) => s.toolLines.some((line) => line.status === 'not-run'),
+    40000,
+  );
+  const noSecondBanner = !refusal.hasApprovalBanner;
+  await rawClick(send, '.tool-call-not-run .tool-call-toggle', null);
+  await sleep(300);
+  const expanded = await state(send);
+  const refusedText = expanded.toolOutputs.find((text) => text.includes('read-only')) ?? null;
+  const shotRefused = await screenshot(send, 'midturncomposer-refused');
+
+  // The stored state: read the chat's row straight from the sqlite file.
+  const chatId = await evaluate(
+    send,
+    `(function(){ var row = document.querySelector('.chats-tree-node[data-chat-id]'); return row ? row.getAttribute('data-chat-id') : null; })()`,
+  );
+  const dbPath = join(ctx.data, 'kleio.db');
+  let row = null;
+  try {
+    const db = new DatabaseSync(dbPath);
+    try {
+      const read = db.prepare('SELECT attendance, read_only, careful FROM chats WHERE id = ?');
+      row = chatId === null ? null : read.get(chatId);
+    } finally {
+      db.close();
+    }
+  } catch {
+    /* the DB file may not exist yet — the row check is then skipped */
+  }
+
+  // The turn still ends with the plain reply (the refusal did not kill it).
+  const settled = await waitFor(send, (s) => !s.hasStop && s.status === 'Ready', 40000);
+
+  const commandSubmitted = afterToggle.rows.some((row) => row.text.includes('Read-only mode on.'));
+  const replyStillRunning = afterToggle.hasStop && afterToggle.hasApprovalBanner;
+  const storedReadOnly = row !== null && row['read_only'] === 1;
+  const turnCompleted = !settled.hasStop && settled.status === 'Ready';
+  const passed =
+    commandSubmitted &&
+    replyStillRunning &&
+    refusedText !== null &&
+    noSecondBanner &&
+    storedReadOnly &&
+    turnCompleted;
+  record('3e-midturncomposer', passed ? 'PASS' : 'FAIL', {
+    bannerWhileRunning: banner.hasApprovalBanner,
+    commandSubmittedMidTurn: commandSubmitted,
+    replyStillRunningAfterToggle: replyStillRunning,
+    refusalText: refusedText,
+    noSecondApprovalBanner: noSecondBanner,
+    chatId,
+    chatRowAfterToggle: row,
+    storedReadOnly,
+    turnCompleted,
+    screenshots: [shotBanner, shotTyped, shotRefused],
+    note: 'PASS requires: while a reply is running (its approval banner up), `/readonly ` typed into the composer + Enter SUBMITS the command (the note appears), the toggle does NOT end the running reply (Stop button and banner still present), the NEXT tool call of that reply is refused with "Not run: this chat is read-only." and NO second approval banner is created, the stored chat row carries read_only=1, and the turn still ends with the plain reply. This is the composer-path proof of fix-pass item 8 (the chip path is 3e-midturn).',
+  });
+}
+
+/**
  * Check 3e-roworder (stage 3e fix pass item 5): after a reply that used a
  * tool, a refused send (an image with Vision off) must leave the tool row
  * above that reply. The `mid-ask` scenario's first turn asks `terminal open`
@@ -1668,7 +1805,7 @@ async function checkRowOrder(ctx) {
 
   // The FIRST fresh turn asks `terminal open`: a tool call with a real
   // approval. The driver DENIES it so the turn completes with a tool line.
-  await typeInto(send, 'textarea', null, 'open a terminal');
+  await typeInto(send, '[data-testid="composer"]', null, 'open a terminal');
   await pressEnter(send);
   const banner = await waitFor(send, (s) => s.hasApprovalBanner, 40000);
   await rawClick(send, '.approval-banner button', 'Deny');
@@ -1700,7 +1837,7 @@ async function checkRowOrder(ctx) {
 
   // Send the image: the core refuses it (no vision) — the store removes the
   // optimistic bubble, keeps the tool row, and shows the no-vision prompt.
-  await typeInto(send, 'textarea', null, 'look at this image');
+  await typeInto(send, '[data-testid="composer"]', null, 'look at this image');
   await pressEnter(send);
   const refused = await waitFor(send, (s) => s.noVisionPrompt !== null, 15000);
   const shot = await screenshot(send, 'roworder-after-refusal');
@@ -1773,6 +1910,10 @@ const CHECKS = {
   '3e-chip': {
     scenario: 'plain',
     drive: checkChip,
+  },
+  '3e-midturncomposer': {
+    scenario: 'mid-two-asks',
+    drive: checkMidTurnComposer,
   },
   '3e-roworder': {
     scenario: 'mid-ask',
