@@ -68,13 +68,6 @@ export interface MemoryHit {
  */
 export const DEFAULT_AGENT_ID = 'main';
 
-/** Escape a user query into a safe FTS5 MATCH expression. */
-function sanitiseQuery(query: string): string {
-  const trimmed = query.trim();
-  if (trimmed.length === 0) return '';
-  return `"${trimmed.replace(/"/g, '""')}"`;
-}
-
 /** The memories store over a migrated database. */
 export interface DbMemoriesStore {
   /** Search memories by content. Empty results are honest, never errors. */
@@ -168,14 +161,50 @@ function rowToMemory(row: Record<string, unknown>): Memory {
   };
 }
 
+/**
+ * Split a query into its words (whitespace runs are the separators). Stage
+ * 4a bug fix 2: the query is searched WORD BY WORD, in any order — the old
+ * whole-phrase search matched nothing when the words were not consecutive.
+ */
+function queryWords(query: string): string[] {
+  return query
+    .trim()
+    .split(/\s+/)
+    .filter((word) => word.length > 0);
+}
+
+/**
+ * Build the FTS5 MATCH expression for one query: every word as a quoted
+ * phrase token joined with OR (stage 4a bug fix 2). Quoting makes the tokens
+ * safe: an FTS5 special character (`NEAR(`, `col:`, a stray `*`, an unclosed
+ * quote) is searched as TEXT, never as a query expression, and can never
+ * throw. Empty input is the empty expression (matches nothing).
+ */
+function buildWordQuery(query: string): string {
+  const words = queryWords(query);
+  return words.map((word) => `"${word.replace(/"/g, '""')}"`).join(' OR ');
+}
+
+/**
+ * Mark the first occurrence of ANY query word in the content with `[` `]`
+ * markers (stage 4a bug fix 2: the snippet marks the MATCHED WORD, not the
+ * whole phrase — a word hit in a different order still shows where it is).
+ */
 function markSnippet(content: string, query: string): string {
-  const trimmed = query.trim();
-  if (trimmed.length === 0) return content;
+  const words = queryWords(query);
+  if (words.length === 0) return content;
   const lower = content.toLowerCase();
-  const qLower = trimmed.toLowerCase();
-  const idx = lower.indexOf(qLower);
-  if (idx === -1) return content;
-  return `${content.slice(0, idx)}[${content.slice(idx, idx + trimmed.length)}]${content.slice(idx + trimmed.length)}`;
+  let best = -1;
+  let bestWord = '';
+  for (const word of words) {
+    const idx = lower.indexOf(word.toLowerCase());
+    if (idx >= 0 && (best === -1 || idx < best)) {
+      best = idx;
+      bestWord = word;
+    }
+  }
+  if (best === -1) return content;
+  return `${content.slice(0, best)}[${content.slice(best, best + bestWord.length)}]${content.slice(best + bestWord.length)}`;
 }
 
 /** The error a save that would break the core cap throws (stage 4a item 3). */
@@ -211,15 +240,20 @@ export function createDbMemoriesStore(
   defaultAgentId: string = DEFAULT_AGENT_ID,
 ): DbMemoriesStore {
   function search(query: string, options?: MemorySearchOptions): MemoryHit[] {
-    const phrase = sanitiseQuery(query);
-    if (phrase.length === 0) return [];
+    // Stage 4a bug fix 2: the query is matched word by word (any order, the
+    // subject too — the index covers content + subject since migration 12),
+    // and the BEST match is ranked first (bm25, which weights a row by how
+    // often its indexed words occur). The expression is built from quoted
+    // word tokens so FTS5 syntax can never turn a user's text into a query.
+    const expression = buildWordQuery(query);
+    if (expression.length === 0) return [];
     const limit = options?.limit ?? 20;
     let sql = `SELECT m.rowid AS rowid, m.id, m.content, m.subject, m.scope,
                       m.agent_id, m.core, m.source_chat_id, m.created_at, m.updated_at
                  FROM memory_search
                  JOIN memories m ON m.rowid = memory_search.rowid
                 WHERE memory_search MATCH ?`;
-    const params: unknown[] = [phrase];
+    const params: unknown[] = [expression];
     if (options?.scope !== undefined) {
       sql += ` AND m.scope = ?`;
       params.push(options.scope);
@@ -231,6 +265,7 @@ export function createDbMemoriesStore(
     if (options?.core_only === true) {
       sql += ` AND m.core = 1`;
     }
+    sql += ` ORDER BY bm25(memory_search)`;
     sql += ` LIMIT ?`;
     params.push(limit);
     const rows = db.prepare(sql).all(...(params as (string | number | null)[]));

@@ -15,7 +15,7 @@
 import type { Database } from './database.js';
 
 /** The schema version this build of Kleio writes. Bump it with a new migration. */
-export const SCHEMA_VERSION = 11;
+export const SCHEMA_VERSION = 12;
 
 /**
  * Why opening a database failed. The codes are distinct on purpose: a
@@ -404,8 +404,47 @@ export const MIGRATIONS: Migration[] = [
       `);
     },
   },
+  {
+    version: 12,
+    up(db) {
+      // Stage 4a bug fix 2: search matches words in any order and searches the
+      // SUBJECT too. The index is rebuilt as a plain (non-external-content)
+      // FTS5 table over content + subject, so a subject-only hit is findable;
+      // the triggers are rebuilt to write both columns and to stay correct on
+      // a subject edit. The old content-only external-content table is
+      // dropped with its triggers.
+      db.exec(`
+        DROP TRIGGER IF EXISTS memories_ai;
+        DROP TRIGGER IF EXISTS memories_ad;
+        DROP TRIGGER IF EXISTS memories_au;
+        DROP TRIGGER IF EXISTS memories_as;
+        DROP TABLE IF EXISTS memory_search;
+        CREATE VIRTUAL TABLE memory_search USING fts5(
+          content,
+          subject
+        );
+        CREATE TRIGGER memories_ai AFTER INSERT ON memories BEGIN
+          INSERT INTO memory_search (rowid, content, subject) VALUES (new.rowid, new.content, new.subject);
+        END;
+        CREATE TRIGGER memories_ad AFTER DELETE ON memories BEGIN
+          INSERT INTO memory_search (memory_search, rowid, content, subject)
+            VALUES ('delete', old.rowid, old.content, old.subject);
+        END;
+        CREATE TRIGGER memories_au AFTER UPDATE OF content, subject ON memories BEGIN
+          INSERT INTO memory_search (memory_search, rowid, content, subject)
+            VALUES ('delete', old.rowid, old.content, old.subject);
+          INSERT INTO memory_search (rowid, content, subject) VALUES (new.rowid, new.content, new.subject);
+        END;
+      `);
+      // Rebuild the index from the current rows (the store writes the index
+      // through these triggers, never directly — same contract as migration 9).
+      db.exec(`
+        INSERT INTO memory_search (rowid, content, subject)
+          SELECT rowid, content, subject FROM memories;
+      `);
+    },
+  },
 ];
-
 /**
  * Read `PRAGMA user_version`. A pragma statement returns no result row in a
  * real driver, so the version is read through a small table the runner keeps

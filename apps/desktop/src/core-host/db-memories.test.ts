@@ -2,13 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import {
-  createDbMemoriesStore,
-  migrate,
-  MIGRATIONS,
-  SCHEMA_VERSION,
-  type Database,
-} from '@kleio/core';
+import { createDbMemoriesStore, migrate, MIGRATIONS, type Database } from '@kleio/core';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { backupDatabase, createNodeSqliteDatabase } from './node-sqlite-host.js';
@@ -138,19 +132,22 @@ describe('the memories store over a real database (stage 4a bug fix 1)', () => {
 describe('the agent-id backfill migration (stage 4a bug fix 1)', () => {
   it('gives existing agent-scope rows with no agent id the id "main"', () => {
     // The database is built by running the REAL migration list up to version
-    // 10 (the version before the backfill), then the pre-fix rows the bug left
-    // behind are inserted, then migrate() runs the real pending migrations —
-    // including the backfill (version SCHEMA_VERSION) — over them. No schema
-    // is hand-created: every table comes from MIGRATIONS itself.
+    // 11 (the version right after the backfill, before the index rebuild),
+    // then the pre-fix rows the bug left behind are inserted, then migrate()
+    // runs the real pending migrations — migration 11's UPDATE is re-applied
+    // over them. No schema is hand-created: every table comes from MIGRATIONS
+    // itself.
     const dir = tempDir();
     const path = join(dir, 'kleio.db');
     const db = createNodeSqliteDatabase(path);
     try {
-      const preBackfill = MIGRATIONS.filter((migration) => migration.version < SCHEMA_VERSION);
-      expect(preBackfill.length).toBeGreaterThan(0);
-      expect(preBackfill.some((migration) => migration.version === 10)).toBe(true);
+      // Version 11 is the backfill; everything up to AND including it runs
+      // first, then the rows, then migrate() re-runs the pending 12.
+      const throughBackfill = MIGRATIONS.filter((migration) => migration.version <= 11);
+      expect(throughBackfill.length).toBeGreaterThan(0);
+      expect(throughBackfill.some((migration) => migration.version === 11)).toBe(true);
       db.transaction(() => {
-        for (const migration of preBackfill) migration.up(db);
+        for (const migration of throughBackfill) migration.up(db);
         // The meta table must exist before the version is written (the real
         // runner creates it the same way).
         db.exec(
@@ -159,14 +156,24 @@ describe('the agent-id backfill migration (stage 4a bug fix 1)', () => {
         db.prepare(
           `INSERT INTO schema_meta (key, value) VALUES ('user_version', ?)
            ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-        ).run(SCHEMA_VERSION - 1);
+        ).run(11);
       });
 
       // The pre-fix rows: agent scope with no agent id (the bug), a global row
       // (stays NULL), and an agent-scope row that already carries an id (kept).
+      // They land AFTER migration 11 already ran, so the backfill UPDATE has
+      // to catch them — the same rows a pre-fix database would carry.
       insertRaw(db, { id: 'm-orphan', agent_id: null, scope: 'agent' });
       insertRaw(db, { id: 'm-global', agent_id: null, scope: 'global' });
       insertRaw(db, { id: 'm-kept', agent_id: 'worker-1', scope: 'agent' });
+
+      // Reset the version so migrate() runs the PENDING migrations (12) and,
+      // crucially, migration 11's own UPDATE is re-applied over the seeded
+      // rows: the honest shape of a pre-fix database being migrated.
+      db.prepare(
+        `INSERT INTO schema_meta (key, value) VALUES ('user_version', ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      ).run(10);
 
       const result = migrate(db, {
         databasePath: path,
