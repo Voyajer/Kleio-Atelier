@@ -101,6 +101,7 @@ import {
   truncateAfterMessageId,
 } from '../store/message-operations.js';
 import { createDbSearchStore, type DbSearchStore } from '../store/db-search.js';
+import { createDbMemoriesStore, type DbMemoriesStore } from '../store/db-memories.js';
 import {
   preserveReasoningFor,
   resolveCapabilities,
@@ -135,6 +136,7 @@ import { createFileState } from '../tools/file-state.js';
 import { createFileTools } from '../tools/file-tools.js';
 import type { FsHost } from '../tools/fs-host.js';
 import { createTerminalTool } from '../tools/terminal-tool.js';
+import { createMemoryTool } from '../tools/memory-tool.js';
 import { createChatEventSinkRegistry, type EventSeqSink } from './event-seq.js';
 import {
   DEFAULT_LOOP_DETECTION_CONFIG,
@@ -480,6 +482,12 @@ export interface AgentServiceOptions {
    * before the registry reads it.
    */
   onToolCallAboutToRun?: (chatId: string, toolName: string) => void | Promise<void>;
+  /**
+   * Stage 4a item 2: memory settings. The "Save memories without asking"
+   * option (off by default). When true, saves skip the approval ask.
+   * Absent means the default (ask).
+   */
+  memorySettings?: { saveWithoutAsking?: boolean };
 }
 
 export interface AgentService {
@@ -755,6 +763,10 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
   // refuses readably and no request is ever queued.
   const approvalQueue: DbApprovalQueue | undefined =
     options.database !== undefined ? createDbApprovalQueue(options.database) : undefined;
+  // Stage 4a item 3: the memories store (FTS5 search + core facts). Same
+  // fail-closed shape: without a database the memory tool refuses readably.
+  const memoriesStore: DbMemoriesStore | undefined =
+    options.database !== undefined ? createDbMemoriesStore(options.database) : undefined;
   /**
    * Stage 3e item 7: the set of temporary chat ids. A temporary chat lives
    * in memory only — no row, no messages, no approvals, no audit rows. The
@@ -1586,6 +1598,23 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       ...(isDevToolsEnabled(options.env) ? [echoToolDefinition()] : []),
       ...(options.tools ?? []),
     ];
+    // Stage 4a item 2: the memory tool, when a database is present. The tool
+    // is registered here (the production path) so it travels the REAL
+    // registry/approvals path: search runs without asking, save/update/delete
+    // ask by default. The memories store is injected; without a database the
+    // tool is simply not advertised (the same fail-closed shape as the terminal
+    // and file tools).
+    if (memoriesStore !== undefined) {
+      definitions.push(
+        createMemoryTool({
+          memories: memoriesStore,
+          agentId,
+          // The "Save memories without asking" setting (stage 4a item 2).
+          // Off by default; when on, saves skip the approval ask.
+          skipApprovalForSave: options.memorySettings?.saveWithoutAsking === true,
+        }),
+      );
+    }
     // The terminal tool (stage 2c item 2) is registered in the PRODUCTION
     // path only when the host supplied a PTY host and a data dir — the same
     // condition the manager itself is built under (decision 011). Without
