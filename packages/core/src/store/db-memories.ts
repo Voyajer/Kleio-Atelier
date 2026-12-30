@@ -58,6 +58,16 @@ export interface MemoryHit {
   snippet: string;
 }
 
+/**
+ * Stage 4a bug fix 1: the agent id a save with the default (agent) scope gets
+ * when the caller passes none. Every path that creates an agent-scope memory
+ * must store the agent id — a row with the default scope and no agent id is
+ * invisible to `listCore`, so a memory saved from the Memory page would never
+ * ride the next chat. The fallback is the service's own agent id ("main" in
+ * production); the backfill migration gives existing rows that one too.
+ */
+export const DEFAULT_AGENT_ID = 'main';
+
 /** Escape a user query into a safe FTS5 MATCH expression. */
 function sanitiseQuery(query: string): string {
   const trimmed = query.trim();
@@ -69,7 +79,13 @@ function sanitiseQuery(query: string): string {
 export interface DbMemoriesStore {
   /** Search memories by content. Empty results are honest, never errors. */
   search(query: string, options?: MemorySearchOptions): MemoryHit[];
-  /** Save one memory. Returns the stored row. */
+  /**
+   * Save one memory. Returns the stored row.
+   *
+   * `agentId` is the STORE'S OWN agent id (the service's agent id, "main" in
+   * production): an agent-scope save with no `agent_id` argument gets it, so a
+   * default-scope memory never lands without an agent id (stage 4a bug fix 1).
+   */
   save(input: {
     content: string;
     subject: string;
@@ -77,6 +93,7 @@ export interface DbMemoriesStore {
     agent_id?: string;
     core?: boolean;
     source_chat_id?: string;
+    agentId?: string;
   }): Memory;
   /** Update one memory. Returns the updated row, or undefined if not found. */
   update(
@@ -181,8 +198,18 @@ function coreChars(db: Database): number {
   return total;
 }
 
-/** Create the memories store. */
-export function createDbMemoriesStore(db: Database): DbMemoriesStore {
+/**
+ * Create the memories store.
+ *
+ * `defaultAgentId` (stage 4a bug fix 1) is the store's own agent id: an
+ * agent-scope save with no agent id gets it, so every agent-scope memory
+ * carries one. The service passes its agent id; the store's own default is
+ * "main".
+ */
+export function createDbMemoriesStore(
+  db: Database,
+  defaultAgentId: string = DEFAULT_AGENT_ID,
+): DbMemoriesStore {
   function search(query: string, options?: MemorySearchOptions): MemoryHit[] {
     const phrase = sanitiseQuery(query);
     if (phrase.length === 0) return [];
@@ -225,6 +252,7 @@ export function createDbMemoriesStore(db: Database): DbMemoriesStore {
     agent_id?: string;
     core?: boolean;
     source_chat_id?: string;
+    agentId?: string;
   }): Memory {
     // The cap (stage 4a item 3): a core save that would push the core set
     // past 2000 chars is refused BEFORE the row is written. The check reads
@@ -242,6 +270,13 @@ export function createDbMemoriesStore(db: Database): DbMemoriesStore {
     const id = newUuidv7();
     const scope = input.scope ?? 'agent';
     const core = input.core ?? false;
+    // Stage 4a bug fix 1: an agent-scope memory MUST carry the agent id —
+    // listCore (global core + the agent's own core) can never return a row
+    // whose scope is agent and whose agent_id is NULL. The agent_id argument
+    // wins; otherwise the store's own default (the service's agent id) is
+    // stored, so a default-scope save never lands without one.
+    const agentId =
+      input.agent_id ?? (scope === 'agent' ? (input.agentId ?? defaultAgentId) : undefined);
     const now = Date.now();
     db.prepare(
       `INSERT INTO memories (id, content, subject, scope, agent_id, core, source_chat_id, created_at, updated_at)
@@ -251,7 +286,7 @@ export function createDbMemoriesStore(db: Database): DbMemoriesStore {
       input.content,
       input.subject,
       scope,
-      input.agent_id ?? null,
+      agentId ?? null,
       core ? 1 : 0,
       input.source_chat_id ?? null,
       now,
@@ -262,7 +297,7 @@ export function createDbMemoriesStore(db: Database): DbMemoriesStore {
       content: input.content,
       subject: input.subject,
       scope,
-      agent_id: input.agent_id,
+      agent_id: agentId,
       core,
       source_chat_id: input.source_chat_id,
       created_at: now,

@@ -176,6 +176,9 @@ export function createMemoryTool(options: MemoryToolOptions): ToolDefinition {
               agent_id: input.scope === 'agent' ? agentId : undefined,
               core: input.core,
               source_chat_id: ctx.chatId,
+              // Stage 4a bug fix 1: the store needs the agent id for any
+              // agent-scope save that did not carry one.
+              agentId,
             });
             return JSON.stringify({
               id: saved.id,

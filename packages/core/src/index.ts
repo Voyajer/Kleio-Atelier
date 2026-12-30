@@ -306,6 +306,16 @@ export {
   type DbChatStoreOptions,
 } from './store/db-chats.js';
 export {
+  createDbMemoriesStore,
+  DEFAULT_AGENT_ID,
+  MemoryCapError,
+  CORE_FACTS_CHAR_CAP,
+  type DbMemoriesStore,
+  type Memory,
+  type MemoryHit,
+  type MemorySearchOptions,
+} from './store/db-memories.js';
+export {
   createDbSearchStore,
   sanitiseQuery,
   type DbSearchStore,

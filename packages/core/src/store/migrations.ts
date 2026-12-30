@@ -15,7 +15,7 @@
 import type { Database } from './database.js';
 
 /** The schema version this build of Kleio writes. Bump it with a new migration. */
-export const SCHEMA_VERSION = 10;
+export const SCHEMA_VERSION = 11;
 
 /**
  * Why opening a database failed. The codes are distinct on purpose: a
@@ -385,6 +385,22 @@ export const MIGRATIONS: Migration[] = [
       // distinct states (a chat that started with memory off keeps NULL).
       db.exec(`
         ALTER TABLE chats ADD COLUMN core_fact_ids TEXT;
+      `);
+    },
+  },
+  {
+    version: 11,
+    up(db) {
+      // Stage 4a bug fix 1: an agent-scope memory MUST carry the agent id —
+      // a row with scope 'agent' and no agent id is invisible to listCore
+      // (global core + the agent's own core), so a memory saved through the
+      // Memory page (which passed no agent id) never rode the next chat. The
+      // store now defaults the agent id on save; this gives the EXISTING
+      // rows the same id ("main" — the service's agent id in production).
+      // Rows that already carry an id keep it; global rows stay NULL. The
+      // UPDATE is idempotent, so a re-run is a no-op.
+      db.exec(`
+        UPDATE memories SET agent_id = 'main' WHERE scope = 'agent' AND agent_id IS NULL;
       `);
     },
   },

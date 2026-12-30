@@ -822,8 +822,10 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     options.database !== undefined ? createDbApprovalQueue(options.database) : undefined;
   // Stage 4a item 3: the memories store (FTS5 search + core facts). Same
   // fail-closed shape: without a database the memory tool refuses readably.
+  // Stage 4a bug fix 1: the service's own agent id is the store's default —
+  // an agent-scope save that carries no agent id gets THIS one, never NULL.
   const memoriesStore: DbMemoriesStore | undefined =
-    options.database !== undefined ? createDbMemoriesStore(options.database) : undefined;
+    options.database !== undefined ? createDbMemoriesStore(options.database, agentId) : undefined;
   /**
    * Stage 3e item 7: the set of temporary chat ids. A temporary chat lives
    * in memory only — no row, no messages, no approvals, no audit rows. The
@@ -3299,6 +3301,10 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         agent_id: command.agent_id,
         core: command.core,
         source_chat_id: command.chatId,
+        // Stage 4a bug fix 1: the Memory page saves with no agent id and the
+        // default (agent) scope; the store needs the service's own agent id so
+        // the row can ever reach listCore for this agent.
+        agentId,
       });
       return { ok: true, memory: saved };
     } catch (error) {

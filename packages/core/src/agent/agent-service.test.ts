@@ -5138,6 +5138,39 @@ describe('memory page commands (stage 4a item 5)', () => {
     expect(memory?.source_chat_id).toBe('chat-1');
   });
 
+  it('save-memory with the default scope stores the agent id (stage 4a bug fix 1)', async () => {
+    // The Memory page saves with NO agent id and the default scope (agent).
+    // The row MUST carry the agent id or listCore never returns it for the
+    // agent that saved it — the store-level default is proven over a real
+    // database in apps/desktop/src/core-host/db-memories.test.ts.
+    const { service } = memoryDbSetup();
+    const saved = asMemory(
+      await service.handle({
+        ...base,
+        type: 'save-memory',
+        content: 'works at Acme',
+        subject: 'job',
+      }),
+    );
+    expect(saved.scope).toBe('agent');
+    expect(typeof saved.agent_id).toBe('string');
+    expect((saved.agent_id as string).length).toBeGreaterThan(0);
+  });
+
+  it('save-memory with an explicit scope=agent and no id still stores an agent id', async () => {
+    const { service } = memoryDbSetup();
+    const saved = asMemory(
+      await service.handle({
+        ...base,
+        type: 'save-memory',
+        content: 'works at Acme',
+        subject: 'job',
+        scope: 'agent',
+      }),
+    );
+    expect(saved.agent_id).toBe('main');
+  });
+
   it('edit-memory changes content and subject, and refuses an unknown id', async () => {
     const { service } = memoryDbSetup();
     const saved = asMemory(
