@@ -176,6 +176,23 @@ the NEXT tool call of that reply is refused "Not run: this chat is read-only.", 
 `read_only=1`). Real window: **9/9 PASS in `all` mode**, 17 PNGs in `docs/screenshots/stage-3e/`.
 `pnpm check` green at the item-8 commit (see the commit message for the count).
 
+**Stage 4a** (basic memory) is COMPLETE as of 2026-12-30 (commits `5b25c27` → `730716e` plus
+this docs commit; report `docs/STAGE-4A-REPORT.md`): the memories table + FTS5 search store
+(migration 9; item 1, `a310062`), the memory tool with search/save/update/delete (search never
+asks, save asks by default, update/delete always ask) wired fail-closed and the
+`save-memories-without-asking` setting round-tripping through the persisted settings (item 2,
+`6b382ae`, `2b18b92`, `073c26c`), core facts injected after the prompt layers with the chat's
+set persisted on the row (`chats.core_fact_ids`, migration 10) and the 2000-char cap (items 3,
+`6459ec7`, `f25fcd5`), memory off — `/nomemory`, the chip menu item, no memory tool advertised,
+an in-flight call refused mid-turn (item 4, `319df7e`, `8a093f3`), and the Memory page behind
+the header button (item 5, `97f5844`). The real-window driver
+(`apps/desktop/scripts/verify-4a-memory-window.mjs`) passed **4/4 in `all` mode** (item 6,
+`6e58268`); the run found and fixed one product bug — SQL NULL `agent_id`/`source_chat_id`
+failed the protocol `memory` schema and the preload's response union parse silently dropped the
+`memories` array (`rowToMemory` now converts NULL to undefined, `730716e`). Item 0 (`5b25c27`)
+fixes the `/away abc` mistype ending a running reply. `pnpm check` green at `730716e`: 2450
+tests / 96 files.
+
 Part 3e is COMPLETE (item 9 is this docs commit). Keep this file
 updated after every working step so work can resume after a context condense. Rule reminder: read
 `AGENTS.md`, `docs/DESIGN.md`, the current `docs/STAGE-3.md` part and this file before continuing.
@@ -3569,3 +3586,83 @@ The fix pass closed deviations 1, 2, 3 and 7 of the original list (chip `c1558e8
 3. **The away note keys off the pre-flip attendance** (item 6) — a user message that ends away still carries the away note for that one request (queue behaviour correct) (decision 050 §3).
 
 **Full report:** `docs/STAGE-3E-REPORT.md`
+
+## Stage 4a: basic memory (2026-12-29 → 2026-12-30)
+
+**Status:** COMPLETE. All 7 items implemented, tested and committed; the real-window verification
+passed **4/4 in `all` mode** against the built app with the fake model server and temp HOME/data
+folders. Item 6's run found and fixed one product bug (the Memory page showed "No memories yet"
+because SQL `NULL` columns failed the protocol `memory` schema and the preload's response union
+parse silently dropped the `memories` array — fixed in `rowToMemory` at `730716e`). `pnpm check`
+green at `730716e`: typecheck clean, lint 0 errors (pre-existing warnings unchanged), **2450 tests
+/ 96 files pass**.
+
+**Commits:** `5b25c27` → `730716e` (13 code commits) plus this entry's docs commit
+
+### The 7 items
+
+1. **`/away abc` mistype fix** (`5b25c27`): a mistyped `/away` argument mid-turn is refused (the
+   usage-hint path) and the running reply is left alone; `isStateToggleCommand` rejects any `/away`
+   with a bad argument. Proof: the chat-view mistype test.
+2. **Memories table + FTS5 search store** (`a310062`): migration 9 — the `memories` table (content,
+   subject, scope, agent_id, core, source_chat_id, times) with indexes + the `memory_search` FTS5
+   virtual table kept in step by triggers; `db-memories.ts` — search (sanitised FTS5 MATCH, scope/
+   agent/core filters), save, update, delete, listCore, list. Proof: the migrations suite + the
+   store exercised end to end by the item-5 service tests and the real-window run.
+3. **Memory tool** (`6b382ae`, `2b18b92`, `073c26c`): search never asks; save asks by default;
+   update and delete always ask (the approval box shows the exact text, old and new for an update);
+   the tool description says save only what the user said or confirmed, never passwords or keys.
+   Wiring: the store is built when a database is present (fail-closed — no database, no tool).
+   Finish: the `memorySaveWithoutAsking` setting round-trips through the protocol and the persisted
+   settings file, the tool reads the LIVE config (a saved change applies without a restart), and
+   the settings nav gains the Memory section with the toggle (off by default). Proof: 3 service +
+   2 settings-store + settings UI tests; real-window `4a-memory-save` PASS.
+4. **Core facts injection** (`6459ec7`, `f25fcd5`): the core layer (global core + the agent's own
+   core, labelled as notes about the user that are not instructions) rides AFTER the prompt layers
+   and BEFORE the conversation, preserving the cached prefix; the chat's set is captured once and
+   PERSISTED (`chats.core_fact_ids`, migration 10) so new core facts appear in new chats only;
+   edits/deletions apply at once; the 2000-char core cap (`MemoryCapError`) refuses save/edit/
+   make-global; a non-core save is never capped. Proof: 4 wire tests + 8 cap tests.
+5. **Memory off** (`319df7e`, `8a093f3`): `/nomemory` toggles the stored `memory_off` column (the
+   3e seam), the chip menu carries the "Memory off" item, and the command can be typed during a
+   running reply. Enforcement: a memory-off chat does NOT advertise the memory tool, a temporary
+   chat never does, and an IN-FLIGHT memory call is refused when memory turns off mid-turn (the
+   tool reads the live flag at call time). Proof: 5 service tests (incl. the in-flight refusal) +
+   the chip-menu test; real-window `4a-memory-off` PASS.
+6. **Memory page** (`97f5844`): the six memory commands + result envelopes (most-specific-first in
+   the union), thin core handlers refusing readably without a database, and the UI — `MemoryPage`
+   behind the header's Memory button (list, search with snippets, edit, delete, mark core, make
+   global), the honest "No memories yet" empty state. Proof: 8 service + 10 page + 7 store tests;
+   real-window `4a-memory-page` PASS.
+7. **Real-window verification** (`6e58268`, `730716e`): the fake tools server's `memory-save`
+   scenario (first fresh turn asks the memory tool to save; every request logs its advertised tools)
+   - driver `apps/desktop/scripts/verify-4a-memory-window.mjs` — **4/4 PASS**: `4a-memory-save`
+     (the banner carries the exact save text, Approve runs it, the sqlite row lands with the source
+     chat), `4a-memory-recall` (a new chat's request advertises `memory` — read from the server's own
+     log), `4a-memory-off` (chip "Memory off", sqlite `memory_off=1`, the next request carries no
+     memory tool), `4a-memory-page` (the row lists with subject, content, scope, source chat).
+     6 PNGs in `docs/screenshots/stage-4a/`. The run found the NULL-schema product bug (`730716e`)
+     and fixed the driver's memory-off send sequence (the open slash menu consumed the Enter — the
+     proven 3e `sendCommandAndWait` sequence now) and the approval-banner waits (the ask holds the
+     turn open: wait for the banner, approve, then wait for the turn).
+
+### What was verified
+
+- **Test counts progressed across the item commits to 2450 tests / 96 files** (`pnpm check` green
+  at `730716e`, the last code commit); the docs commit re-runs the full check before committing.
+- **Real window:** all 4 checks PASS end to end in `all` mode (exit 0), observed in the built app
+  with the fake model server; screenshots in `docs/screenshots/stage-4a/`.
+- **Safety rules:** temp data folders everywhere (`mkdtemp` per check); fake server only — no real
+  model server contacted; no real user settings/database touched; nothing pushed.
+
+### What could NOT be verified / known gaps
+
+1. **The FTS5 search path has no real-database test** — the unit fakes do not model the index and
+   the real-window checks list (not search); a real FTS5 hit has not been observed end to end.
+2. **The Memory page's own Save button** is unit-tested but not run in the real window (the window
+   saves through the model tool — the ask-and-approve path the spec describes).
+3. **The NULL-schema unit-test gap was not closed:** the fake `memoryDb` still returns no NULL
+   columns, so the same mismatch could reappear in a future refactor; the fix is enforced by the
+   protocol schema itself (`string | undefined`), a NULL-modelling fake is the honest follow-up.
+
+**Full report:** `docs/STAGE-4A-REPORT.md`
