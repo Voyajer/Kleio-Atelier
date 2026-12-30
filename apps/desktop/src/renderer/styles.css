@@ -2084,6 +2084,181 @@ button.danger {
 }
 
 /*
+ * Stage 4 follow-up item 2: the Memory side panel — a column beside the chat,
+ * toggled by the header's Memory button (the same pattern the terminal
+ * workspace uses). Layout contract, same house pattern as `.terminal-view`:
+ *  - it is a flex child of `.app-main-row` with a fixed width share;
+ *  - `.memory-page` is the column: header and search pinned, the list fills
+ *    the rest (`flex: 1` + `min-height: 0`) and SCROLLS on its own;
+ *  - nothing overflows the row (`min-width: 0`).
+ *
+ * The house pattern keeps every button rule a compound selector
+ * (`.memory-page-header button`), so the specificity order never descends
+ * past the generic `button` rules at the top of the file.
+ */
+.memory-page {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  max-width: 360px;
+  border-left: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.memory-page-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+  flex-shrink: 0;
+}
+
+.memory-page-header h2 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.memory-page-header button {
+  background: none;
+  border: none;
+  color: var(--muted);
+  font-size: 16px;
+  line-height: 1;
+  padding: 0 4px;
+  cursor: pointer;
+}
+
+.memory-search {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  min-width: 0;
+  flex-shrink: 0;
+}
+
+.memory-search input {
+  flex: 1;
+  min-width: 0;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  padding: 4px 8px;
+}
+
+.memory-search button {
+  flex-shrink: 0;
+  font-size: 12px;
+  padding: 4px 10px;
+}
+
+/* The list fills the panel and scrolls on its own (the page itself never
+   scrolls — the panel is pinned to the row's height). */
+.memory-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.memory-empty {
+  color: var(--muted);
+  font-size: 13px;
+  margin: 8px 0;
+}
+
+.memory-item {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.memory-subject {
+  font-weight: 600;
+  font-size: 13px;
+}
+
+.memory-content {
+  font-size: 13px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.memory-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.memory-scope {
+  text-transform: lowercase;
+}
+
+.memory-core {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.memory-source {
+  color: var(--muted);
+}
+
+.memory-item .memory-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.memory-item .memory-actions button {
+  font-size: 11px;
+  padding: 2px 8px;
+}
+
+.memory-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.memory-edit input,
+.memory-edit textarea {
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  padding: 4px 8px;
+}
+
+.memory-edit button {
+  align-self: flex-start;
+  font-size: 12px;
+  padding: 4px 10px;
+}
+
+/*
  * Stage 3b items 6, 7: the per-message action bar (Edit / Delete / Regenerate /
  * Branch) and its inline edit form and confirmation. Small, quiet buttons under
  * the bubble; the confirmation is an inline alertdialog so the user keeps their

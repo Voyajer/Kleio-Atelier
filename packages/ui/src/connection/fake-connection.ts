@@ -5,6 +5,7 @@ import {
   type ChatStateWire,
   type Command,
   type CommandResult,
+  type Memory,
   type QueuedApproval,
   type ConnectionConfig,
   type ConnectionState,
@@ -145,6 +146,13 @@ export interface FakeConnectionOptions {
    * drives the real core in `apps/desktop/src/core-host/db-history.test.ts`.
    */
   queuedApprovals?: QueuedApproval[];
+  /**
+   * Stage 4a item 5: the memories `list-memories` answers with. Absent by
+   * default — an empty list is the honest "no memories yet", the same rule as
+   * `list-models` and `terminal-list`. A test that needs the real store drives
+   * the real core in `apps/desktop/src/core-host/db-memories.test.ts`.
+   */
+  memories?: Memory[];
   /**
    * Stage 3e fix pass (item 2): the state `get-chat-state` answers with, and
    * the state `set-chat-state` starts from. Absent by default — the fake then
@@ -696,6 +704,14 @@ export function createFakeConnection(options: FakeConnectionOptions = {}): FakeC
           // empty list); a test that needs the real queue drives the real
           // core in `apps/desktop/src/core-host/db-history.test.ts`.
           return { ok: true, queued: options.queuedApprovals ?? [] };
+        }
+        case 'list-memories': {
+          // Stage 4a item 5: the fake mirrors the core's command — the UI's
+          // job is only to SEND it and render what comes back. The fake
+          // answers with the scripted `memories` (default: the honest empty
+          // list); a test that needs the real store drives the real core in
+          // `apps/desktop/src/core-host/db-memories.test.ts`.
+          return { ok: true, memories: options.memories ?? [] };
         }
         case 'dismiss-queued-approval': {
           // Stage 3e item 5: the fake mirrors the core's command — the row

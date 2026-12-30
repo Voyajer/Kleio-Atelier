@@ -97,8 +97,9 @@ export function App({
 }: AppProps): React.ReactNode {
   const [state, setState] = useState<ChatStoreState>(() => store.getState());
   const [settingsOpen, setSettingsOpen] = useState(false);
-  // Stage 4a item 5: the Memory page opens over the chat (the same overlay
-  // pattern Settings uses). The list is loaded when it opens.
+  // Stage 4 follow-up item 2: the Memory page is a SIDE PANEL beside the
+  // chat, toggled by the header's Memory button — the same pattern the
+  // terminal workspace uses. The list is loaded when it opens.
   const [memoryOpen, setMemoryOpen] = useState(false);
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [hasApiKey, setHasApiKey] = useState(false);
@@ -403,11 +404,12 @@ export function App({
           onRetry={() => void store.retry()}
           onStop={() => void store.stop()}
           onOpenSettings={() => setSettingsOpen(true)}
-          // Stage 4a item 5: the Memory page (list, search, edit, delete,
-          // mark core, make global). The list loads when the page opens.
+          // Stage 4 follow-up item 2: the Memory button TOGGLES the side
+          // panel (the same behaviour the Terminal button has). The list
+          // loads when it opens.
           onOpenMemory={() => {
             void store.loadMemories();
-            setMemoryOpen(true);
+            setMemoryOpen((open) => !open);
           }}
           onOpenTerminal={() => setTerminalOpen((open) => !open)}
           onAnswerApproval={(requestId, decision, note) =>
@@ -422,19 +424,22 @@ export function App({
         {terminalOpen && (
           <TerminalView store={store} state={state} theme={state.config?.terminalTheme} />
         )}
+        {/* Stage 4 follow-up item 2: the Memory side panel — a panel beside
+            the chat, toggled by the header's Memory button (the same pattern
+            the terminal workspace uses). It scrolls on its own. */}
+        {memoryOpen && (
+          <MemoryPage
+            memories={state.memories}
+            hits={state.memoryHits.length > 0 ? state.memoryHits : undefined}
+            onSearch={(query) => void store.searchMemories(query)}
+            onEdit={(id, input) => void store.editMemory(id, input)}
+            onDelete={(id) => void store.deleteMemory(id)}
+            onMarkCore={(id, core) => void store.markMemoryCore(id, core)}
+            onMakeGlobal={(id) => void store.makeMemoryGlobal(id)}
+            onClose={() => setMemoryOpen(false)}
+          />
+        )}
       </div>
-      {memoryOpen && (
-        <MemoryPage
-          memories={state.memories}
-          hits={state.memoryHits.length > 0 ? state.memoryHits : undefined}
-          onSearch={(query) => void store.searchMemories(query)}
-          onEdit={(id, input) => void store.editMemory(id, input)}
-          onDelete={(id) => void store.deleteMemory(id)}
-          onMarkCore={(id, core) => void store.markMemoryCore(id, core)}
-          onMakeGlobal={(id) => void store.makeMemoryGlobal(id)}
-          onClose={() => setMemoryOpen(false)}
-        />
-      )}
       {settingsOpen && (
         <SettingsForm
           config={state.config}
