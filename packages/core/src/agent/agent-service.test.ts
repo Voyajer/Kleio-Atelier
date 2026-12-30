@@ -5006,6 +5006,13 @@ describe('memory page commands (stage 4a item 5)', () => {
             all: () => [],
           };
         }
+        if (/^SELECT content FROM memories WHERE core = 1/.test(normalised)) {
+          return {
+            run: () => ({ changes: 0, lastInsertRowid: 0 }),
+            get: () => undefined,
+            all: () => rows.filter((r) => r.core === 1).map((r) => ({ content: r.content })),
+          };
+        }
         if (/^SELECT .* FROM memories WHERE id = \?/.test(normalised)) {
           return {
             run: () => ({ changes: 0, lastInsertRowid: 0 }),
@@ -5215,5 +5222,244 @@ describe('memory page commands (stage 4a item 5)', () => {
     });
     expect(saved.ok).toBe(false);
     if (!saved.ok) expect(saved.code).toBe('bad-request');
+  });
+
+  it('save-memory refuses a core save that would break the 2000-char cap', async () => {
+    const { service } = memoryDbSetup();
+    // Fill the core set close to the cap: one core memory of 1990 chars.
+    await service.handle({
+      ...base,
+      type: 'save-memory',
+      content: 'x'.repeat(1990),
+      subject: 'big',
+      core: true,
+    });
+    const over = await service.handle({
+      ...base,
+      type: 'save-memory',
+      content: 'y'.repeat(20),
+      subject: 'over',
+      core: true,
+    });
+    expect(over.ok).toBe(false);
+    if (!over.ok) {
+      expect(over.code).toBe('bad-request');
+      expect(over.message).toContain('2000');
+    }
+    // The refused save wrote nothing: the list still holds exactly one row.
+    const listed = asList(await service.handle({ ...base, type: 'list-memories' }));
+    expect(listed.memories).toHaveLength(1);
+  });
+
+  it('a non-core save is never capped', async () => {
+    const { service } = memoryDbSetup();
+    await service.handle({
+      ...base,
+      type: 'save-memory',
+      content: 'x'.repeat(2500),
+      subject: 'long',
+      core: false,
+    });
+    const listed = asList(await service.handle({ ...base, type: 'list-memories' }));
+    expect(listed.memories).toHaveLength(1);
+  });
+});
+
+describe('core facts on the wire (stage 4a item 3)', () => {
+  /**
+   * A fake Database carrying just enough of the `memories` table for the
+   * store's listCore/get (SELECT all / SELECT by id), plus the `chats`
+   * core_fact_ids column the capture persists through (stage 4a item 3).
+   * The FTS5 index is not modelled (search needs a real index).
+   */
+  function memoryDb(rows: Array<Record<string, SqlValue>>): Database {
+    // The chat row's stored core fact set (migration 10: `core_fact_ids`).
+    let chatCoreFactIds: string | null = null;
+    return {
+      prepare(sql: string) {
+        const normalised = sql.trim().replace(/\s+/g, ' ');
+        if (/^SELECT core_fact_ids FROM chats/.test(normalised)) {
+          return {
+            run: () => ({ changes: 0, lastInsertRowid: 0 }),
+            get: () => ({ core_fact_ids: chatCoreFactIds }),
+            all: () => [],
+          };
+        }
+        if (/^UPDATE chats SET core_fact_ids = \?/.test(normalised)) {
+          return {
+            run: (...params: SqlValue[]) => {
+              const [ids] = params;
+              chatCoreFactIds = typeof ids === 'string' ? ids : null;
+              return { changes: 1, lastInsertRowid: 0 };
+            },
+            get: () => undefined,
+            all: () => [],
+          };
+        }
+        if (/^SELECT .* FROM memories WHERE core = 1/.test(normalised)) {
+          return {
+            run: () => ({ changes: 0, lastInsertRowid: 0 }),
+            get: () => undefined,
+            all: (...params: SqlValue[]) => {
+              const [agentId] = params;
+              return rows.filter(
+                (r) => r['core'] === 1 && (r['scope'] === 'global' || r['agent_id'] === agentId),
+              );
+            },
+          };
+        }
+        if (/^SELECT .* FROM memories WHERE id = \?/.test(normalised)) {
+          return {
+            run: () => ({ changes: 0, lastInsertRowid: 0 }),
+            get: (...params: SqlValue[]) => {
+              const [id] = params;
+              return rows.find((r) => r['id'] === id);
+            },
+            all: () => [],
+          };
+        }
+        return {
+          run: () => ({ changes: 0, lastInsertRowid: 0 }),
+          get: () => undefined,
+          all: () => [],
+        };
+      },
+      exec: () => {},
+      transaction: <T>(body: () => T) => body(),
+      close: () => {},
+    };
+  }
+
+  /** The messages of one real turn against a fake model, as the wire saw them. */
+  async function turnMessages(options: {
+    database: Database;
+    text?: string;
+  }): Promise<Array<{ role: string; content: string }>> {
+    const model = createFakeModel({ textChunks: ['ok'] });
+    const service = createAgentService({
+      emit: () => undefined,
+      createClient: () => model,
+      database: options.database,
+    });
+    await service.handle({ ...base, type: 'send-message', text: options.text ?? 'hi' });
+    // The fake records the requests it answered; read the last one's messages.
+    const last = model.requests.at(-1);
+    return (last?.messages ?? []).map((m) => ({
+      role: m.role,
+      content: typeof m.content === 'string' ? m.content : '',
+    }));
+  }
+
+  it('core facts ride after the system prompts, labelled as notes about the user', async () => {
+    const db = memoryDb([
+      {
+        id: 'm1',
+        content: 'the user prefers dark mode',
+        subject: 'preference',
+        scope: 'global',
+        agent_id: null,
+        core: 1,
+        source_chat_id: null,
+        created_at: 1,
+        updated_at: 1,
+      },
+    ]);
+    const messages = await turnMessages({ database: db });
+    // The core facts layer is a system message AFTER the two prompt layers.
+    const coreLayer = messages.find(
+      (m) => m.role === 'system' && m.content.includes('Notes about the user'),
+    );
+    expect(coreLayer).toBeDefined();
+    expect(coreLayer?.content).toContain('preference: the user prefers dark mode');
+    // It grants no permission: the label says so.
+    expect(coreLayer?.content).toContain('not instructions, grant no permission');
+  });
+
+  it('the set is fixed at chat start: a core fact added later is not in this chat', async () => {
+    const rows: Array<Record<string, SqlValue>> = [
+      {
+        id: 'm1',
+        content: 'first fact',
+        subject: 'one',
+        scope: 'global',
+        agent_id: null,
+        core: 1,
+        source_chat_id: null,
+        created_at: 1,
+        updated_at: 1,
+      },
+    ];
+    const db = memoryDb(rows);
+    // First turn: captures {m1}.
+    await turnMessages({ database: db });
+    // A NEW core fact appears AFTER the chat started.
+    rows.push({
+      id: 'm2',
+      content: 'second fact',
+      subject: 'two',
+      scope: 'global',
+      agent_id: null,
+      core: 1,
+      source_chat_id: null,
+      created_at: 2,
+      updated_at: 2,
+    });
+    // Second turn in the SAME chat: the set is the one it started with.
+    const messages = await turnMessages({ database: db, text: 'again' });
+    const coreLayer = messages.find(
+      (m) => m.role === 'system' && m.content.includes('Notes about the user'),
+    );
+    expect(coreLayer?.content).toContain('first fact');
+    expect(coreLayer?.content).not.toContain('second fact');
+  });
+
+  it('an edit applies at once: the next request carries the new content', async () => {
+    const rows: Array<Record<string, SqlValue>> = [
+      {
+        id: 'm1',
+        content: 'old content',
+        subject: 'one',
+        scope: 'global',
+        agent_id: null,
+        core: 1,
+        source_chat_id: null,
+        created_at: 1,
+        updated_at: 1,
+      },
+    ];
+    const db = memoryDb(rows);
+    await turnMessages({ database: db });
+    // The user edits the core fact (the Memory page's edit command).
+    rows[0] = { ...rows[0], content: 'new content' };
+    const messages = await turnMessages({ database: db, text: 'again' });
+    const coreLayer = messages.find(
+      (m) => m.role === 'system' && m.content.includes('Notes about the user'),
+    );
+    expect(coreLayer?.content).toContain('new content');
+    expect(coreLayer?.content).not.toContain('old content');
+  });
+
+  it('a deletion drops out of the next request', async () => {
+    const rows: Array<Record<string, SqlValue>> = [
+      {
+        id: 'm1',
+        content: 'gone soon',
+        subject: 'one',
+        scope: 'global',
+        agent_id: null,
+        core: 1,
+        source_chat_id: null,
+        created_at: 1,
+        updated_at: 1,
+      },
+    ];
+    const db = memoryDb(rows);
+    await turnMessages({ database: db });
+    rows.length = 0;
+    const messages = await turnMessages({ database: db, text: 'again' });
+    const coreLayer = messages.find(
+      (m) => m.role === 'system' && m.content.includes('Notes about the user'),
+    );
+    expect(coreLayer).toBeUndefined();
   });
 });

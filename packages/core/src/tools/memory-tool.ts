@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-import type { DbMemoriesStore } from '../store/db-memories.js';
+import { MemoryCapError, type DbMemoriesStore } from '../store/db-memories.js';
 import { defineTool, type ToolDefinition, type ToolRunResult } from './tools.js';
 
 /**
@@ -24,6 +24,13 @@ export interface MemoryToolOptions {
   agentId: string;
   /** Whether to skip approval for saves (the "Save memories without asking" setting). */
   skipApprovalForSave?: boolean;
+  /**
+   * Stage 4a item 4: true when the chat's memory is off AT CALL TIME. The
+   * tool refuses every action then (the refusal is the honest "memory off"
+   * message, never a write) — a mid-turn `/nomemory` applies from the next
+   * call, and an in-flight call that already started is refused too.
+   */
+  memoryOff?: () => boolean;
 }
 
 const memorySearchInputSchema = z.object({
@@ -129,6 +136,11 @@ export function createMemoryTool(options: MemoryToolOptions): ToolDefinition {
       }
     },
     async run(input: MemoryInput, ctx): Promise<ToolRunResult> {
+      // Stage 4a item 4: memory-off refuses every action at call time (the
+      // refusal is the honest "memory off" message, never a write).
+      if (options.memoryOff?.() === true) {
+        return JSON.stringify({ error: 'Memory is off for this chat.' });
+      }
       switch (input.action) {
         case 'search': {
           const hits = memories.search(input.query, {
@@ -151,18 +163,28 @@ export function createMemoryTool(options: MemoryToolOptions): ToolDefinition {
           });
         }
         case 'save': {
-          const saved = memories.save({
-            content: input.content,
-            subject: input.subject,
-            scope: input.scope ?? 'agent',
-            agent_id: input.scope === 'agent' ? agentId : undefined,
-            core: input.core,
-            source_chat_id: ctx.chatId,
-          });
-          return JSON.stringify({
-            id: saved.id,
-            message: 'Memory saved.',
-          });
+          try {
+            const saved = memories.save({
+              content: input.content,
+              subject: input.subject,
+              scope: input.scope ?? 'agent',
+              agent_id: input.scope === 'agent' ? agentId : undefined,
+              core: input.core,
+              source_chat_id: ctx.chatId,
+            });
+            return JSON.stringify({
+              id: saved.id,
+              message: 'Memory saved.',
+            });
+          } catch (error) {
+            // The core cap (stage 4a item 3): a save that would push the core
+            // set past 2000 chars is refused with a readable error — the tool
+            // result carries it like any other refusal.
+            if (error instanceof MemoryCapError) {
+              return JSON.stringify({ error: error.message });
+            }
+            throw error;
+          }
         }
         case 'update': {
           const updated = memories.update(input.id, {

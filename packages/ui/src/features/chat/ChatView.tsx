@@ -1025,10 +1025,11 @@ function ChatStateChip({
     );
   }
 
-  // The menu offers the three states the user can toggle from here. `memoryOff`
-  // has no toggle yet (stage 4 — protocol comment on `chatStateSchema.memoryOff`),
-  // but when the core reports it on (a temporary chat's default) the chip still
-  // SHOWS it, so the read-out is never a lie about what is on.
+  // The menu offers the four states the user can toggle from here (stage 4a
+  // item 4: memory off joins away, read-only and careful). A temporary chat's
+  // memoryOff is forced on by the core (the state only tightens), so the chip
+  // SHOWS it and the toggle exists like every other — the core decides what a
+  // temporary chat does with it.
   const active: string[] = [];
   if (state.attendance === 'away') active.push('Away');
   if (state.readOnly) active.push('Read-only');
@@ -1037,7 +1038,7 @@ function ChatStateChip({
   const on = active.length > 0;
   const label = on ? active.join(', ') : 'Normal';
 
-  const toggle = (key: 'attendance' | 'readOnly' | 'careful'): void => {
+  const toggle = (key: 'attendance' | 'readOnly' | 'careful' | 'memoryOff'): void => {
     setOpen(false);
     if (onToggle === undefined) return;
     onToggle({
@@ -1089,6 +1090,15 @@ function ChatStateChip({
             onClick={() => toggle('careful')}
           >
             Careful
+          </button>
+          <button
+            type="button"
+            role="menuitemcheckbox"
+            data-testid="chat-state-toggle-memory-off"
+            aria-checked={state.memoryOff}
+            onClick={() => toggle('memoryOff')}
+          >
+            Memory off
           </button>
         </span>
       )}

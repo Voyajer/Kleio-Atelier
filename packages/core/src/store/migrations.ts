@@ -15,7 +15,7 @@
 import type { Database } from './database.js';
 
 /** The schema version this build of Kleio writes. Bump it with a new migration. */
-export const SCHEMA_VERSION = 9;
+export const SCHEMA_VERSION = 10;
 
 /**
  * Why opening a database failed. The codes are distinct on purpose: a
@@ -371,6 +371,20 @@ export const MIGRATIONS: Migration[] = [
             VALUES ('delete', old.rowid, old.content);
           INSERT INTO memory_search (rowid, content) VALUES (new.rowid, new.content);
         END;
+      `);
+    },
+  },
+  {
+    version: 10,
+    up(db) {
+      // Stage 4a item 3: the core fact set is fixed at chat start
+      // (prompt-cache stability — "new ones only in new chats"). The set must
+      // survive a restart, so the chat's captured core fact IDS are stored on
+      // the chat row as a JSON array. NULL means "not captured yet"; an
+      // empty array ("[]") means "captured with no core facts" — the two are
+      // distinct states (a chat that started with memory off keeps NULL).
+      db.exec(`
+        ALTER TABLE chats ADD COLUMN core_fact_ids TEXT;
       `);
     },
   },

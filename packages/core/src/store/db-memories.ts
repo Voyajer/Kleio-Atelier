@@ -1,6 +1,15 @@
 import { newUuidv7 } from './ids.js';
 
 /**
+ * Stage 4a item 3: the total characters the CORE memories' content may add
+ * up to. A save that would push the core set past this cap is refused with a
+ * readable error (the spec: "2000-char total cap (a save beyond returns
+ * error)"). Non-core saves are never capped — only the core set rides every
+ * request, so only it is bounded.
+ */
+export const CORE_FACTS_CHAR_CAP = 2000;
+
+/**
  * Stage 4a item 1: the memories store.
  *
  * Memories are the user's facts that persist across chats. Each one carries
@@ -82,6 +91,8 @@ export interface DbMemoriesStore {
   ): Memory | undefined;
   /** Delete one memory. Returns true if deleted, false if not found. */
   delete(id: string): boolean;
+  /** One memory by id, or undefined when it is gone. */
+  get(id: string): Memory | undefined;
   /** List core memories for an agent (global core + agent's own core). */
   listCore(agentId: string): Memory[];
   /** List all memories (for the Memory page). */
@@ -138,6 +149,26 @@ function markSnippet(content: string, query: string): string {
   return `${content.slice(0, idx)}[${content.slice(idx, idx + trimmed.length)}]${content.slice(idx + trimmed.length)}`;
 }
 
+/** The error a save that would break the core cap throws (stage 4a item 3). */
+export class MemoryCapError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'MemoryCapError';
+  }
+}
+
+/** The total content characters of the core memories (the cap's unit). */
+function coreChars(db: Database): number {
+  const rows = db.prepare(`SELECT content FROM memories WHERE core = 1`).all() as Array<{
+    content: unknown;
+  }>;
+  let total = 0;
+  for (const row of rows) {
+    if (typeof row.content === 'string') total += row.content.length;
+  }
+  return total;
+}
+
 /** Create the memories store. */
 export function createDbMemoriesStore(db: Database): DbMemoriesStore {
   function search(query: string, options?: MemorySearchOptions): MemoryHit[] {
@@ -183,6 +214,19 @@ export function createDbMemoriesStore(db: Database): DbMemoriesStore {
     core?: boolean;
     source_chat_id?: string;
   }): Memory {
+    // The cap (stage 4a item 3): a core save that would push the core set
+    // past 2000 chars is refused BEFORE the row is written. The check reads
+    // the current core content from the same store, so the cap is the
+    // store's own rule, not a caller's.
+    if (input.core === true) {
+      const current = coreChars(db);
+      if (current + input.content.length > CORE_FACTS_CHAR_CAP) {
+        throw new MemoryCapError(
+          `Core memories are capped at ${CORE_FACTS_CHAR_CAP} characters in total ` +
+            `(currently ${current}); this one would exceed the cap.`,
+        );
+      }
+    }
     const id = newUuidv7();
     const scope = input.scope ?? 'agent';
     const core = input.core ?? false;
@@ -224,14 +268,32 @@ export function createDbMemoriesStore(db: Database): DbMemoriesStore {
       core?: boolean;
     },
   ): Memory | undefined {
-    const existing = db
+    // The cap (stage 4a item 3) covers the core set as a whole: an edit that
+    // would push the core content past 2000 chars is refused too (a core
+    // edit, or a core save whose new content would overflow). The check reads
+    // the CURRENT core content minus this row's own contribution.
+    const existingRow = db
       .prepare(
         `SELECT id, content, subject, scope, agent_id, core, source_chat_id, created_at, updated_at
            FROM memories WHERE id = ?`,
       )
       .get(id);
-    if (existing === undefined) return undefined;
-    const current = rowToMemory(existing);
+    if (existingRow === undefined) return undefined;
+    const current = rowToMemory(existingRow);
+    // The cap check (stage 4a item 3): an edit that would make the row core
+    // (or grow a core row's content) past the 2000-char total is refused.
+    const becomesCore = input.core === true;
+    const wasCore = current.core;
+    if (becomesCore || (wasCore && input.content !== undefined)) {
+      const others = coreChars(db) - (wasCore ? current.content.length : 0);
+      const nextLength = input.content ?? current.content;
+      if (others + nextLength.length > CORE_FACTS_CHAR_CAP) {
+        throw new MemoryCapError(
+          `Core memories are capped at ${CORE_FACTS_CHAR_CAP} characters in total ` +
+            `(currently ${others}); this edit would exceed the cap.`,
+        );
+      }
+    }
     const updated: Memory = {
       ...current,
       content: input.content ?? current.content,
@@ -261,6 +323,17 @@ export function createDbMemoriesStore(db: Database): DbMemoriesStore {
     return result.changes > 0;
   }
 
+  function get(id: string): Memory | undefined {
+    const row = db
+      .prepare(
+        `SELECT id, content, subject, scope, agent_id, core, source_chat_id, created_at, updated_at
+           FROM memories WHERE id = ?`,
+      )
+      .get(id);
+    if (row === undefined) return undefined;
+    return rowToMemory(row);
+  }
+
   function listCore(agentId: string): Memory[] {
     const rows = db
       .prepare(
@@ -284,5 +357,5 @@ export function createDbMemoriesStore(db: Database): DbMemoriesStore {
     return rows.map(rowToMemory);
   }
 
-  return { search, save, update, delete: deleteMemory, listCore, list };
+  return { search, save, update, delete: deleteMemory, get, listCore, list };
 }
