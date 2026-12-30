@@ -5265,71 +5265,127 @@ describe('memory page commands (stage 4a item 5)', () => {
   });
 });
 
-describe('core facts on the wire (stage 4a item 3)', () => {
-  /**
-   * A fake Database carrying just enough of the `memories` table for the
-   * store's listCore/get (SELECT all / SELECT by id), plus the `chats`
-   * core_fact_ids column the capture persists through (stage 4a item 3).
-   * The FTS5 index is not modelled (search needs a real index).
-   */
-  function memoryDb(rows: Array<Record<string, SqlValue>>): Database {
-    // The chat row's stored core fact set (migration 10: `core_fact_ids`).
-    let chatCoreFactIds: string | null = null;
-    return {
-      prepare(sql: string) {
-        const normalised = sql.trim().replace(/\s+/g, ' ');
-        if (/^SELECT core_fact_ids FROM chats/.test(normalised)) {
-          return {
-            run: () => ({ changes: 0, lastInsertRowid: 0 }),
-            get: () => ({ core_fact_ids: chatCoreFactIds }),
-            all: () => [],
-          };
-        }
-        if (/^UPDATE chats SET core_fact_ids = \?/.test(normalised)) {
-          return {
-            run: (...params: SqlValue[]) => {
-              const [ids] = params;
-              chatCoreFactIds = typeof ids === 'string' ? ids : null;
-              return { changes: 1, lastInsertRowid: 0 };
-            },
-            get: () => undefined,
-            all: () => [],
-          };
-        }
-        if (/^SELECT .* FROM memories WHERE core = 1/.test(normalised)) {
-          return {
-            run: () => ({ changes: 0, lastInsertRowid: 0 }),
-            get: () => undefined,
-            all: (...params: SqlValue[]) => {
-              const [agentId] = params;
-              return rows.filter(
-                (r) => r['core'] === 1 && (r['scope'] === 'global' || r['agent_id'] === agentId),
-              );
-            },
-          };
-        }
-        if (/^SELECT .* FROM memories WHERE id = \?/.test(normalised)) {
-          return {
-            run: () => ({ changes: 0, lastInsertRowid: 0 }),
-            get: (...params: SqlValue[]) => {
-              const [id] = params;
-              return rows.find((r) => r['id'] === id);
-            },
-            all: () => [],
-          };
-        }
+/**
+ * A fake Database carrying just enough of the `memories` table for the
+ * store's listCore/get (SELECT all / SELECT by id), plus the `chats`
+ * core_fact_ids column the capture persists through (stage 4a item 3) and
+ * the memory-off column (stage 4a item 4). The FTS5 index is not modelled
+ * (search needs a real index). Module level: the item 3 and item 4 suites
+ * both use it.
+ */
+function memoryDb(
+  rows: Array<Record<string, SqlValue>>,
+  options: { memoryOff?: boolean } = {},
+): Database & { setMemoryOff: (value: boolean) => void } {
+  // The chat row's stored core fact set (migration 10: `core_fact_ids`).
+  let chatCoreFactIds: string | null = null;
+  // The chat's stored memory-off flag (the `memory_off` column; the toggle
+  // writes it, `chatStore.getState` reads it). The test seam (stage 4a item
+  // 4) flips it mid-turn to prove an in-flight call sees the new flag.
+  let memoryOff = options.memoryOff ?? false;
+  const db: Database & { setMemoryOff: (value: boolean) => void } = {
+    setMemoryOff: (value: boolean): void => {
+      memoryOff = value;
+    },
+    prepare(sql: string) {
+      const normalised = sql.trim().replace(/\s+/g, ' ');
+      if (/^SELECT core_fact_ids FROM chats/.test(normalised)) {
         return {
           run: () => ({ changes: 0, lastInsertRowid: 0 }),
+          get: () => ({ core_fact_ids: chatCoreFactIds }),
+          all: () => [],
+        };
+      }
+      if (/^UPDATE chats SET core_fact_ids = \?/.test(normalised)) {
+        return {
+          run: (...params: SqlValue[]) => {
+            const [ids] = params;
+            chatCoreFactIds = typeof ids === 'string' ? ids : null;
+            return { changes: 1, lastInsertRowid: 0 };
+          },
           get: () => undefined,
           all: () => [],
         };
-      },
-      exec: () => {},
-      transaction: <T>(body: () => T) => body(),
-      close: () => {},
-    };
-  }
+      }
+      if (
+        /^UPDATE chats SET attendance = \?, read_only = \?, careful = \?, memory_off = \?/.test(
+          normalised,
+        )
+      ) {
+        return {
+          run: (...params: SqlValue[]) => {
+            const [, , , memoryOffValue] = params;
+            memoryOff = memoryOffValue === 1 || memoryOffValue === '1';
+            return { changes: 1, lastInsertRowid: 0 };
+          },
+          get: () => undefined,
+          all: () => [],
+        };
+      }
+      if (
+        /^SELECT id, parent_id, title, title_source, pinned, archived_at, trashed_at,/.test(
+          normalised,
+        )
+      ) {
+        return {
+          run: () => ({ changes: 0, lastInsertRowid: 0 }),
+          get: () => ({
+            id: 'chat-1',
+            parent_id: null,
+            title: '',
+            title_source: 'auto',
+            pinned: 0,
+            archived_at: null,
+            trashed_at: null,
+            working_folder: null,
+            created_at: 0,
+            updated_at: 0,
+            last_message_at: null,
+            attendance: 'present',
+            read_only: 0,
+            careful: 0,
+            memory_off: memoryOff ? 1 : 0,
+            away_until: null,
+          }),
+          all: () => [],
+        };
+      }
+      if (/^SELECT .* FROM memories WHERE core = 1/.test(normalised)) {
+        return {
+          run: () => ({ changes: 0, lastInsertRowid: 0 }),
+          get: () => undefined,
+          all: (...params: SqlValue[]) => {
+            const [agentId] = params;
+            return rows.filter(
+              (r) => r['core'] === 1 && (r['scope'] === 'global' || r['agent_id'] === agentId),
+            );
+          },
+        };
+      }
+      if (/^SELECT .* FROM memories WHERE id = \?/.test(normalised)) {
+        return {
+          run: () => ({ changes: 0, lastInsertRowid: 0 }),
+          get: (...params: SqlValue[]) => {
+            const [id] = params;
+            return rows.find((r) => r['id'] === id);
+          },
+          all: () => [],
+        };
+      }
+      return {
+        run: () => ({ changes: 0, lastInsertRowid: 0 }),
+        get: () => undefined,
+        all: () => [],
+      };
+    },
+    exec: () => {},
+    transaction: <T>(body: () => T) => body(),
+    close: () => {},
+  };
+  return db;
+}
 
+describe('core facts on the wire (stage 4a item 3)', () => {
   /** The messages of one real turn against a fake model, as the wire saw them. */
   async function turnMessages(options: {
     database: Database;
@@ -5461,5 +5517,141 @@ describe('core facts on the wire (stage 4a item 3)', () => {
       (m) => m.role === 'system' && m.content.includes('Notes about the user'),
     );
     expect(coreLayer).toBeUndefined();
+  });
+});
+
+describe('memory off (stage 4a item 4)', () => {
+  /**
+   * The memory-off chat: the tool is NOT advertised, and an in-flight call
+   * that started before the toggle is refused at call time with the honest
+   * "Memory is off" message — never a write. These tests run the REAL
+   * registry/approvals path over a database-carrying fake (the memory tool
+   * needs `memoriesStore`, which needs a database).
+   */
+  /** Wait until a pending approval exists (the request registers during the turn). */
+  async function waitForPending(service: ReturnType<typeof createAgentService>) {
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      const [request] = service.pendingApprovals();
+      if (request !== undefined) return request;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    throw new Error('no approval request became pending');
+  }
+
+  /** The tool names one recorded request advertised. */
+  function advertisedNames(model: ReturnType<typeof createFakeModel>): string[] {
+    const last = model.requests.at(-1);
+    return (last?.tools ?? []).map((tool) => tool.name);
+  }
+
+  it('a memory-off chat does not advertise the memory tool', async () => {
+    const model = createFakeModel({ textChunks: ['ok'] });
+    const service = createAgentService({
+      emit: () => undefined,
+      createClient: () => model,
+      database: memoryDb([], { memoryOff: true }),
+    });
+    await service.handle({ ...base, type: 'send-message', text: 'hi' });
+    expect(advertisedNames(model)).not.toContain('memory');
+  });
+
+  it('a chat with memory on advertises the memory tool', async () => {
+    const model = createFakeModel({ textChunks: ['ok'] });
+    const service = createAgentService({
+      emit: () => undefined,
+      createClient: () => model,
+      database: memoryDb([]),
+    });
+    await service.handle({ ...base, type: 'send-message', text: 'hi' });
+    expect(advertisedNames(model)).toContain('memory');
+  });
+
+  it('a temporary chat never advertises the memory tool (memory is off by construction)', async () => {
+    const model = createFakeModel({ textChunks: ['ok'] });
+    const service = createAgentService({
+      emit: () => undefined,
+      createClient: () => model,
+      database: memoryDb([]),
+    });
+    await service.handle({ ...base, type: 'create-chat', newChatId: 'temp-1', temporary: true });
+    await service.handle({ ...base, chatId: 'temp-1', type: 'send-message', text: 'hi' });
+    expect(advertisedNames(model)).not.toContain('memory');
+  });
+
+  it('an in-flight memory call is refused when memory turns off mid-turn', async () => {
+    const model = createFakeModel({
+      steps: [
+        {
+          toolCalls: [
+            {
+              id: 'call-1',
+              name: 'memory',
+              arguments:
+                '{"action":"save","content":"the user prefers dark mode","subject":"preference"}',
+            },
+          ],
+        },
+        { textChunks: ['saved.'] },
+      ],
+    });
+    // The memory call asks for approval (the stage default). While the
+    // approval is pending the user turns memory OFF — the in-flight call
+    // must then be REFUSED at call time (the tool reads the live flag in
+    // `run()`, so the answer arrives after the flip and the save never
+    // happens). The seam flips the stored column when the approval is
+    // answered; the registry runs the tool after that.
+    const db = memoryDb([]);
+    const service = createAgentService({
+      emit: () => undefined,
+      createClient: () => model,
+      database: db,
+    });
+    const running = service.handle({ ...base, type: 'send-message', text: 'remember this' });
+    const request = await waitForPending(service);
+    db.setMemoryOff(true);
+    const answered = await service.handle({
+      ...base,
+      type: 'answer-approval',
+      requestId: request.requestId,
+      decision: 'approve',
+    });
+    expect(answered.ok).toBe(true);
+    await running;
+    // The save never happened: no memory row exists (the call was refused).
+    const listed = await service.handle({ ...base, type: 'list-memories' });
+    if ('memories' in listed && listed.ok === true) {
+      expect(listed.memories).toHaveLength(0);
+    }
+  });
+
+  it('a memory-off chat stores no memory through the tool', async () => {
+    const model = createFakeModel({
+      steps: [
+        {
+          toolCalls: [
+            {
+              id: 'call-1',
+              name: 'memory',
+              arguments:
+                '{"action":"save","content":"the user prefers dark mode","subject":"preference"}',
+            },
+          ],
+        },
+        { textChunks: ['saved.'] },
+      ],
+    });
+    const service = createAgentService({
+      emit: () => undefined,
+      createClient: () => model,
+      database: memoryDb([], { memoryOff: true }),
+    });
+    // The tool is not advertised, so the model cannot even ask for it; this
+    // proves the gate holds end to end (the request carries no memory tool).
+    await service.handle({ ...base, type: 'send-message', text: 'remember this' });
+    expect(advertisedNames(model)).not.toContain('memory');
+    const listed = await service.handle({ ...base, type: 'list-memories' });
+    if ('memories' in listed && listed.ok === true) {
+      expect(listed.memories).toHaveLength(0);
+    }
   });
 });

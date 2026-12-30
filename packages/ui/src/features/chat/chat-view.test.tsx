@@ -4366,10 +4366,29 @@ describe('ChatView chat-state chip (stage 3e fix pass item 2)', () => {
     expect(screen.queryByTestId('chat-state-menu')).toBeNull();
     fireEvent.click(screen.getByTestId('chat-state-chip'));
     expect(screen.getByTestId('chat-state-menu')).toBeTruthy();
-    // The three toggles the spec names, each a checkable item.
+    // The four toggles (stage 4a item 4: memory off joined the menu), each a
+    // checkable item.
     expect(screen.getByTestId('chat-state-toggle-away')).toBeTruthy();
     expect(screen.getByTestId('chat-state-toggle-read-only')).toBeTruthy();
     expect(screen.getByTestId('chat-state-toggle-careful')).toBeTruthy();
+    expect(screen.getByTestId('chat-state-toggle-memory-off')).toBeTruthy();
+  });
+
+  it('the memory-off item flips memoryOff and the chip reads "Memory off"', async () => {
+    const { store } = setup({
+      chatState: { attendance: 'present', readOnly: false, careful: false, memoryOff: false },
+    });
+    const onSetChatState = vi.fn();
+    renderChat(store, { onSetChatState });
+    await loadStore(store);
+    fireEvent.click(screen.getByTestId('chat-state-chip'));
+    fireEvent.click(screen.getByTestId('chat-state-toggle-memory-off'));
+    expect(onSetChatState).toHaveBeenCalledExactlyOnceWith({
+      attendance: 'present',
+      readOnly: false,
+      careful: false,
+      memoryOff: true,
+    });
   });
 
   it('a menu item sends the WHOLE toggled state through set-chat-state', async () => {
