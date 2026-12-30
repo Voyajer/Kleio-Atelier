@@ -12,6 +12,7 @@ import {
   searchHitSchema,
   swipeGroupSchema,
 } from './commands.js';
+import { memoryHitSchema, memorySchema } from './memory.js';
 import { coreEventSchema } from './events.js';
 import { chatMessageSchema } from './messages.js';
 
@@ -112,6 +113,38 @@ export const terminalReadResultSchema = z.object({
 export const listRulesResultSchema = z.object({
   ok: z.literal(true),
   rules: z.array(ruleSchema),
+});
+
+/**
+ * Stage 4a item 5: the answer to `list-memories` — every memory, newest first.
+ * An empty array is the honest "no memories yet" (the same "empty is not an
+ * error" rule as `list-rules`). The `memories` key discriminates it from
+ * `okResult` (the bugfix-5 lesson: most-specific-first).
+ */
+export const listMemoriesResultSchema = z.object({
+  ok: z.literal(true),
+  memories: z.array(memorySchema),
+});
+
+/**
+ * Stage 4a item 5: the answer to `search-memories` — the hits in rank order.
+ * An empty array is the honest "nothing found". The `memoryHits` key
+ * discriminates it from `okResult` and `searchResultSchema` (both carry
+ * `hits`-like keys the union would otherwise squeeze).
+ */
+export const searchMemoriesResultSchema = z.object({
+  ok: z.literal(true),
+  memoryHits: z.array(memoryHitSchema),
+});
+
+/**
+ * Stage 4a item 5: the answer to `save-memory`, `edit-memory` and
+ * `make-memory-global` — the stored row after the operation, so the caller
+ * shows it without a second read.
+ */
+export const memoryResultSchema = z.object({
+  ok: z.literal(true),
+  memory: memorySchema,
 });
 
 /**
@@ -325,8 +358,13 @@ export const commandResultSchema = z.union([
   terminalListResultSchema,
   terminalReadResultSchema,
   // Stage 2d item 2: the rules result carries a `rules` key that `okResult`
-  // would strip, so it must precede it too.
+  // would strip, so it must precede it too. Stage 4a item 5: the memory
+  // results carry discriminating keys (`memories` / `memoryHits` / `memory`)
+  // for the same reason.
   listRulesResultSchema,
+  listMemoriesResultSchema,
+  searchMemoriesResultSchema,
+  memoryResultSchema,
   modelsResultSchema,
   okResultSchema,
   failureResultSchema,
@@ -341,6 +379,9 @@ export type TerminalInfoResult = z.infer<typeof terminalInfoSchema>;
 export type TerminalListResult = z.infer<typeof terminalListResultSchema>;
 export type TerminalReadResult = z.infer<typeof terminalReadResultSchema>;
 export type ListRulesResult = z.infer<typeof listRulesResultSchema>;
+export type ListMemoriesResult = z.infer<typeof listMemoriesResultSchema>;
+export type SearchMemoriesResult = z.infer<typeof searchMemoriesResultSchema>;
+export type MemoryResult = z.infer<typeof memoryResultSchema>;
 export type ChatListResult = z.infer<typeof chatListResultSchema>;
 export type CreateChatResult = z.infer<typeof createChatResultSchema>;
 export type KeepChatResult = z.infer<typeof keepChatResultSchema>;

@@ -3,6 +3,8 @@ import type {
   ChatMessage,
   ChatStateWire,
   CommandResult,
+  Memory,
+  MemoryHit,
   QueuedApproval,
   ConnectionConfig,
   ConnectionState,
@@ -675,6 +677,14 @@ export interface ChatStoreState {
    * the honest "not loaded yet" state, never a guessed default.
    */
   chatState: ChatStateWire | undefined;
+  /**
+   * Stage 4a item 5: the memories the Memory page shows — the full list from
+   * `list-memories`, or the hits from `search-memories`. Empty until the page
+   * loads them; the core is the single holder, so every mutation is a command.
+   */
+  memories: Memory[];
+  /** Stage 4a item 5: the last memory search's hits, with snippets. */
+  memoryHits: MemoryHit[];
 }
 
 /**
@@ -787,6 +797,9 @@ export class ChatStore {
     // honest "unknown" state, never a guessed default. The first `get-state`
     // or `chats-changed` event fills it.
     chatState: undefined,
+    // Stage 4a item 5: no memories loaded yet; the Memory page loads them.
+    memories: [],
+    memoryHits: [],
   };
 
   private readonly listeners = new Set<(state: ChatStoreState) => void>();
@@ -2759,6 +2772,150 @@ export class ChatStore {
       return result;
     }
     if (!result.ok) {
+      this.recordFailure(result);
+    }
+    return result;
+  }
+
+  /**
+   * Stage 4a item 5: load the memories for the Memory page. The core is the
+   * single holder; an empty list is the honest "no memories yet".
+   */
+  async loadMemories(): Promise<CommandResult> {
+    const result = await this.connection.send({
+      type: 'list-memories',
+      agentId: this.agentId,
+      chatId: this.chatId,
+    });
+    if (result.ok && 'memories' in result) {
+      this.set({ memories: result.memories });
+      return result;
+    }
+    if (!result.ok) {
+      this.recordFailure(result);
+    }
+    return result;
+  }
+
+  /**
+   * Stage 4a item 5: search the memories. The hits (with snippets) swap into
+   * `memoryHits`; an empty result is the honest "nothing found".
+   */
+  async searchMemories(
+    query: string,
+    options: { scope?: 'global' | 'agent'; core_only?: boolean; limit?: number } = {},
+  ): Promise<CommandResult> {
+    const result = await this.connection.send({
+      type: 'search-memories',
+      agentId: this.agentId,
+      chatId: this.chatId,
+      query,
+      ...(options.scope !== undefined ? { scope: options.scope } : {}),
+      ...(options.core_only !== undefined ? { core_only: options.core_only } : {}),
+      ...(options.limit !== undefined ? { limit: options.limit } : {}),
+    });
+    if (result.ok && 'memoryHits' in result) {
+      this.set({ memoryHits: result.memoryHits });
+      return result;
+    }
+    if (!result.ok) {
+      this.recordFailure(result);
+    }
+    return result;
+  }
+
+  /**
+   * Stage 4a item 5: save one memory from the Memory page. The result carries
+   * the stored row; the page then reloads the full list so every view shows
+   * the same thing the core holds.
+   */
+  async saveMemory(input: {
+    content: string;
+    subject: string;
+    scope?: 'global' | 'agent';
+    core?: boolean;
+  }): Promise<CommandResult> {
+    const result = await this.connection.send({
+      type: 'save-memory',
+      agentId: this.agentId,
+      chatId: this.chatId,
+      content: input.content,
+      subject: input.subject,
+      ...(input.scope !== undefined ? { scope: input.scope } : {}),
+      ...(input.core !== undefined ? { core: input.core } : {}),
+    });
+    if (result.ok) {
+      await this.loadMemories();
+    } else {
+      this.recordFailure(result);
+    }
+    return result;
+  }
+
+  /**
+   * Stage 4a item 5: edit one memory. Content and/or subject. The page reloads
+   * the full list after a successful edit.
+   */
+  async editMemory(
+    id: string,
+    input: { content?: string; subject?: string; core?: boolean },
+  ): Promise<CommandResult> {
+    const result = await this.connection.send({
+      type: 'edit-memory',
+      agentId: this.agentId,
+      chatId: this.chatId,
+      id,
+      ...(input.content !== undefined ? { content: input.content } : {}),
+      ...(input.subject !== undefined ? { subject: input.subject } : {}),
+      ...(input.core !== undefined ? { core: input.core } : {}),
+    });
+    if (result.ok) {
+      await this.loadMemories();
+    } else {
+      this.recordFailure(result);
+    }
+    return result;
+  }
+
+  /**
+   * Stage 4a item 5: delete one memory. The page reloads the full list after.
+   */
+  async deleteMemory(id: string): Promise<CommandResult> {
+    const result = await this.connection.send({
+      type: 'delete-memory',
+      agentId: this.agentId,
+      chatId: this.chatId,
+      id,
+    });
+    if (result.ok) {
+      await this.loadMemories();
+    } else {
+      this.recordFailure(result);
+    }
+    return result;
+  }
+
+  /**
+   * Stage 4a item 5: mark one memory core (or unmark it). Rides the edit
+   * command — the core flag is an editable field like content and subject.
+   */
+  async markMemoryCore(id: string, core: boolean): Promise<CommandResult> {
+    return this.editMemory(id, { core });
+  }
+
+  /**
+   * Stage 4a item 5: promote one memory to global scope.
+   */
+  async makeMemoryGlobal(id: string): Promise<CommandResult> {
+    const result = await this.connection.send({
+      type: 'make-memory-global',
+      agentId: this.agentId,
+      chatId: this.chatId,
+      id,
+    });
+    if (result.ok) {
+      await this.loadMemories();
+    } else {
       this.recordFailure(result);
     }
     return result;

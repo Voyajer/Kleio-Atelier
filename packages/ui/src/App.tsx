@@ -4,6 +4,7 @@ import type { ConnectionConfig } from '@kleio/protocol';
 
 import { ChatsPanel } from './features/chat/ChatsPanel.js';
 import { ChatView } from './features/chat/ChatView.js';
+import { MemoryPage } from './features/memory/MemoryPage.js';
 import { SettingsForm } from './features/settings/SettingsForm.js';
 import { readSecretBackend, secretBackendWarning } from './features/settings/secret-backend.js';
 import { TerminalView } from './features/terminal/TerminalView.js';
@@ -96,6 +97,9 @@ export function App({
 }: AppProps): React.ReactNode {
   const [state, setState] = useState<ChatStoreState>(() => store.getState());
   const [settingsOpen, setSettingsOpen] = useState(false);
+  // Stage 4a item 5: the Memory page opens over the chat (the same overlay
+  // pattern Settings uses). The list is loaded when it opens.
+  const [memoryOpen, setMemoryOpen] = useState(false);
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [hasApiKey, setHasApiKey] = useState(false);
   const [secretWarning, setSecretWarning] = useState<string | undefined>(undefined);
@@ -399,6 +403,12 @@ export function App({
           onRetry={() => void store.retry()}
           onStop={() => void store.stop()}
           onOpenSettings={() => setSettingsOpen(true)}
+          // Stage 4a item 5: the Memory page (list, search, edit, delete,
+          // mark core, make global). The list loads when the page opens.
+          onOpenMemory={() => {
+            void store.loadMemories();
+            setMemoryOpen(true);
+          }}
           onOpenTerminal={() => setTerminalOpen((open) => !open)}
           onAnswerApproval={(requestId, decision, note) =>
             void store.answerApproval(requestId, decision, note)
@@ -413,6 +423,18 @@ export function App({
           <TerminalView store={store} state={state} theme={state.config?.terminalTheme} />
         )}
       </div>
+      {memoryOpen && (
+        <MemoryPage
+          memories={state.memories}
+          hits={state.memoryHits.length > 0 ? state.memoryHits : undefined}
+          onSearch={(query) => void store.searchMemories(query)}
+          onEdit={(id, input) => void store.editMemory(id, input)}
+          onDelete={(id) => void store.deleteMemory(id)}
+          onMarkCore={(id, core) => void store.markMemoryCore(id, core)}
+          onMakeGlobal={(id) => void store.makeMemoryGlobal(id)}
+          onClose={() => setMemoryOpen(false)}
+        />
+      )}
       {settingsOpen && (
         <SettingsForm
           config={state.config}

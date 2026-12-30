@@ -1062,6 +1062,80 @@ export const setMarkdownToggleCommandSchema = commandBaseSchema.extend({
 
 export type SetMarkdownToggleCommand = z.infer<typeof setMarkdownToggleCommandSchema>;
 
+/**
+ * Stage 4a item 5: the Memory page commands. The core is the single holder of
+ * the memories (the `memories` table, migration 9); the UI lists, searches,
+ * edits, deletes, marks core and promotes to global through these commands.
+ * The wire shapes (`memorySchema`, `memorySearchOptionsSchema`) live in
+ * `./memory.ts` and are imported by rpc.ts for the result envelopes.
+ */
+export const listMemoriesCommandSchema = commandBaseSchema.extend({
+  type: z.literal('list-memories'),
+});
+
+export const searchMemoriesCommandSchema = commandBaseSchema.extend({
+  type: z.literal('search-memories'),
+  /** The search text. FTS5 MATCH over the memories index. */
+  query: z.string().min(1),
+  /** Filter by scope, or omit for both. */
+  scope: z.enum(['global', 'agent']).optional(),
+  /** When scope is 'agent', filter to this agent id. */
+  agent_id: z.string().min(1).optional(),
+  /** Core memories only. */
+  core_only: z.boolean().optional(),
+  /** At most this many hits. */
+  limit: z.number().int().min(1).max(50).optional(),
+});
+
+export const saveMemoryCommandSchema = commandBaseSchema.extend({
+  type: z.literal('save-memory'),
+  /** What is remembered. */
+  content: z.string().min(1),
+  /** The label. */
+  subject: z.string().min(1),
+  /** 'global' or 'agent' (default 'agent'). */
+  scope: z.enum(['global', 'agent']).optional(),
+  /** The agent id when scope is 'agent'. */
+  agent_id: z.string().min(1).optional(),
+  /** True to mark the memory core. */
+  core: z.boolean().optional(),
+});
+
+export const editMemoryCommandSchema = commandBaseSchema.extend({
+  type: z.literal('edit-memory'),
+  /** The memory id. */
+  id: z.string().min(1),
+  /** New content, or omit to leave unchanged. */
+  content: z.string().optional(),
+  /** New subject, or omit to leave unchanged. */
+  subject: z.string().optional(),
+  /** New scope, or omit to leave unchanged. */
+  scope: z.enum(['global', 'agent']).optional(),
+  /** New agent id (null clears it), or omit to leave unchanged. */
+  agent_id: z.string().min(1).nullable().optional(),
+  /** New core flag, or omit to leave unchanged. */
+  core: z.boolean().optional(),
+});
+
+export const deleteMemoryCommandSchema = commandBaseSchema.extend({
+  type: z.literal('delete-memory'),
+  /** The memory id. */
+  id: z.string().min(1),
+});
+
+export const makeMemoryGlobalCommandSchema = commandBaseSchema.extend({
+  type: z.literal('make-memory-global'),
+  /** The memory id. */
+  id: z.string().min(1),
+});
+
+export type ListMemoriesCommand = z.infer<typeof listMemoriesCommandSchema>;
+export type SearchMemoriesCommand = z.infer<typeof searchMemoriesCommandSchema>;
+export type SaveMemoryCommand = z.infer<typeof saveMemoryCommandSchema>;
+export type EditMemoryCommand = z.infer<typeof editMemoryCommandSchema>;
+export type DeleteMemoryCommand = z.infer<typeof deleteMemoryCommandSchema>;
+export type MakeMemoryGlobalCommand = z.infer<typeof makeMemoryGlobalCommandSchema>;
+
 export const commandSchema = z.discriminatedUnion('type', [
   sendMessageCommandSchema,
   listChatsCommandSchema,
@@ -1103,6 +1177,13 @@ export const commandSchema = z.discriminatedUnion('type', [
   editRuleCommandSchema,
   deleteRuleCommandSchema,
   listRulesCommandSchema,
+  // Stage 4a item 5: the Memory page commands.
+  listMemoriesCommandSchema,
+  searchMemoriesCommandSchema,
+  saveMemoryCommandSchema,
+  editMemoryCommandSchema,
+  deleteMemoryCommandSchema,
+  makeMemoryGlobalCommandSchema,
   editMessageCommandSchema,
   deleteMessageCommandSchema,
   deleteFromHereCommandSchema,

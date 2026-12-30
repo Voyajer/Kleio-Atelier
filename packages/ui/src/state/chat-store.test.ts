@@ -7,6 +7,7 @@ import type {
   Command,
   CommandResult,
   CoreEvent,
+  Memory,
   SwipeGroup,
 } from '@kleio/protocol';
 
@@ -4599,5 +4600,137 @@ describe('ChatStore: state toggles while a reply is running (stage 3e fix pass i
       (c) => c.type === 'send-message' && c.text.trim() === '/careful',
     );
     expect(sent?.type === 'send-message' ? sent.attachments : undefined).toBeUndefined();
+  });
+});
+
+describe('ChatStore memory page (stage 4a item 5)', () => {
+  const memoryRow = (over: Partial<Memory> = {}): Memory => ({
+    id: 'mem-1',
+    content: 'the user prefers dark mode',
+    subject: 'preference',
+    scope: 'agent',
+    agent_id: 'main',
+    core: false,
+    source_chat_id: 'chat-1',
+    created_at: 1,
+    updated_at: 1,
+    ...over,
+  });
+
+  function setupMemory() {
+    const listeners = new Set<(event: CoreEvent) => void>();
+    const commandsSent: Command[] = [];
+    const connection = {
+      ready: true,
+      sent: [] as Command[],
+      send: async (command: Command): Promise<CommandResult> => {
+        commandsSent.push(command);
+        if (command.type === 'list-memories') {
+          return { ok: true, memories: [memoryRow()] };
+        }
+        if (command.type === 'search-memories') {
+          return { ok: true, memoryHits: [{ memory: memoryRow(), snippet: 'the [user] prefers' }] };
+        }
+        if (command.type === 'save-memory' || command.type === 'edit-memory') {
+          return { ok: true, memory: memoryRow() };
+        }
+        return { ok: true };
+      },
+      onEvent: (listener: (event: CoreEvent) => void): (() => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, { agentId: 'main', chatId: 'chat-1' });
+    store.attach();
+    return { store, commandsSent };
+  }
+
+  it('loadMemories sends list-memories and fills state.memories', async () => {
+    const { store, commandsSent } = setupMemory();
+    await store.loadMemories();
+
+    const command = commandsSent.at(0);
+    expect(command?.type).toBe('list-memories');
+    expect(store.getState().memories).toHaveLength(1);
+    expect(store.getState().memories[0]?.content).toBe('the user prefers dark mode');
+  });
+
+  it('searchMemories sends search-memories and fills state.memoryHits', async () => {
+    const { store, commandsSent } = setupMemory();
+    await store.searchMemories('dark mode');
+
+    const command = commandsSent.at(0);
+    expect(command?.type).toBe('search-memories');
+    if (command?.type === 'search-memories') {
+      expect(command.query).toBe('dark mode');
+    }
+    expect(store.getState().memoryHits).toHaveLength(1);
+    expect(store.getState().memoryHits[0]?.snippet).toBe('the [user] prefers');
+  });
+
+  it('saveMemory sends save-memory and reloads the list', async () => {
+    const { store, commandsSent } = setupMemory();
+    await store.saveMemory({ content: 'works at Acme', subject: 'job' });
+
+    const saved = commandsSent.find((c) => c.type === 'save-memory');
+    expect(saved?.type).toBe('save-memory');
+    if (saved?.type === 'save-memory') {
+      expect(saved.content).toBe('works at Acme');
+      expect(saved.subject).toBe('job');
+    }
+    // The list reloaded after the save (the core is the single holder).
+    const listed = commandsSent.filter((c) => c.type === 'list-memories');
+    expect(listed.length).toBeGreaterThan(0);
+    expect(store.getState().memories).toHaveLength(1);
+  });
+
+  it('editMemory sends edit-memory with the id and the new fields', async () => {
+    const { store, commandsSent } = setupMemory();
+    await store.editMemory('mem-1', { content: 'new content', subject: 'new subject' });
+
+    const edited = commandsSent.find((c) => c.type === 'edit-memory');
+    expect(edited?.type).toBe('edit-memory');
+    if (edited?.type === 'edit-memory') {
+      expect(edited.id).toBe('mem-1');
+      expect(edited.content).toBe('new content');
+      expect(edited.subject).toBe('new subject');
+    }
+  });
+
+  it('deleteMemory sends delete-memory and reloads the list', async () => {
+    const { store, commandsSent } = setupMemory();
+    await store.deleteMemory('mem-1');
+
+    const deleted = commandsSent.find((c) => c.type === 'delete-memory');
+    expect(deleted?.type).toBe('delete-memory');
+    if (deleted?.type === 'delete-memory') {
+      expect(deleted.id).toBe('mem-1');
+    }
+    expect(commandsSent.filter((c) => c.type === 'list-memories').length).toBeGreaterThan(0);
+  });
+
+  it('markMemoryCore rides the edit command with the core flag', async () => {
+    const { store, commandsSent } = setupMemory();
+    await store.markMemoryCore('mem-1', true);
+
+    const edited = commandsSent.find((c) => c.type === 'edit-memory');
+    expect(edited?.type).toBe('edit-memory');
+    if (edited?.type === 'edit-memory') {
+      expect(edited.core).toBe(true);
+    }
+  });
+
+  it('makeMemoryGlobal sends make-memory-global with the id', async () => {
+    const { store, commandsSent } = setupMemory();
+    await store.makeMemoryGlobal('mem-1');
+
+    const promoted = commandsSent.find((c) => c.type === 'make-memory-global');
+    expect(promoted?.type).toBe('make-memory-global');
+    if (promoted?.type === 'make-memory-global') {
+      expect(promoted.id).toBe('mem-1');
+    }
   });
 });

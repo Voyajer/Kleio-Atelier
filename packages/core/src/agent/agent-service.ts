@@ -22,6 +22,12 @@ import {
   type EditRuleCommand,
   type DeleteRuleCommand,
   type ListRulesCommand,
+  type ListMemoriesCommand,
+  type SearchMemoriesCommand,
+  type SaveMemoryCommand,
+  type EditMemoryCommand,
+  type DeleteMemoryCommand,
+  type MakeMemoryGlobalCommand,
   type EditMessageCommand,
   type DeleteMessageCommand,
   type DeleteFromHereCommand,
@@ -3154,6 +3160,71 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     return { ok: true, rules };
   };
 
+  // Stage 4a item 5: the Memory page commands. The store is the single
+  // holder; the commands are thin adapters over it. Without a database
+  // they fail honestly (the same fail-closed shape as the rules commands).
+  const handleListMemories = (_command: ListMemoriesCommand): CommandResult => {
+    if (memoriesStore === undefined) return noDatabaseResult();
+    return { ok: true, memories: memoriesStore.list() };
+  };
+
+  const handleSearchMemories = (command: SearchMemoriesCommand): CommandResult => {
+    if (memoriesStore === undefined) return noDatabaseResult();
+    const hits = memoriesStore.search(command.query, {
+      scope: command.scope,
+      agent_id: command.agent_id,
+      core_only: command.core_only,
+      limit: command.limit,
+    });
+    return { ok: true, memoryHits: hits };
+  };
+
+  const handleSaveMemory = (command: SaveMemoryCommand): CommandResult => {
+    if (memoriesStore === undefined) return noDatabaseResult();
+    const saved = memoriesStore.save({
+      content: command.content,
+      subject: command.subject,
+      scope: command.scope,
+      agent_id: command.agent_id,
+      core: command.core,
+      source_chat_id: command.chatId,
+    });
+    return { ok: true, memory: saved };
+  };
+
+  const handleEditMemory = (command: EditMemoryCommand): CommandResult => {
+    if (memoriesStore === undefined) return noDatabaseResult();
+    const updated = memoriesStore.update(command.id, {
+      content: command.content,
+      subject: command.subject,
+      scope: command.scope,
+      agent_id: command.agent_id,
+      core: command.core,
+    });
+    if (updated === undefined) {
+      return { ok: false, code: 'invalid-command', message: `Memory ${command.id} not found.` };
+    }
+    return { ok: true, memory: updated };
+  };
+
+  const handleDeleteMemory = (command: DeleteMemoryCommand): CommandResult => {
+    if (memoriesStore === undefined) return noDatabaseResult();
+    const deleted = memoriesStore.delete(command.id);
+    if (!deleted) {
+      return { ok: false, code: 'invalid-command', message: `Memory ${command.id} not found.` };
+    }
+    return { ok: true };
+  };
+
+  const handleMakeMemoryGlobal = (command: MakeMemoryGlobalCommand): CommandResult => {
+    if (memoriesStore === undefined) return noDatabaseResult();
+    const updated = memoriesStore.update(command.id, { scope: 'global', agent_id: null });
+    if (updated === undefined) {
+      return { ok: false, code: 'invalid-command', message: `Memory ${command.id} not found.` };
+    }
+    return { ok: true, memory: updated };
+  };
+
   // ---- Stage 3a item 5 (decision 034): chat management ----
 
   /** The refusal every chat command gives when the host supplied no database. */
@@ -3638,6 +3709,37 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         if (cmd.type !== 'list-rules')
           return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
         return handleListRules(cmd);
+      },
+      // Stage 4a item 5: the Memory page commands.
+      'list-memories': async (cmd: Command) => {
+        if (cmd.type !== 'list-memories')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        return handleListMemories(cmd);
+      },
+      'search-memories': async (cmd: Command) => {
+        if (cmd.type !== 'search-memories')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        return handleSearchMemories(cmd);
+      },
+      'save-memory': async (cmd: Command) => {
+        if (cmd.type !== 'save-memory')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        return handleSaveMemory(cmd);
+      },
+      'edit-memory': async (cmd: Command) => {
+        if (cmd.type !== 'edit-memory')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        return handleEditMemory(cmd);
+      },
+      'delete-memory': async (cmd: Command) => {
+        if (cmd.type !== 'delete-memory')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        return handleDeleteMemory(cmd);
+      },
+      'make-memory-global': async (cmd: Command) => {
+        if (cmd.type !== 'make-memory-global')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        return handleMakeMemoryGlobal(cmd);
       },
       'list-chats': async (cmd: Command) => {
         if (cmd.type !== 'list-chats')

@@ -93,6 +93,9 @@ function renderPanel(
     turnNotice: undefined,
     // Stage 3e fix pass (item 2): the chat's state is not loaded in this test.
     chatState: undefined,
+    // Stage 4a item 5: no memories loaded in this test.
+    memories: [],
+    memoryHits: [],
   };
   const view = render(
     <ChatsPanel

@@ -4945,3 +4945,275 @@ describe('slash commands handled by the core (stage 3b item 9)', () => {
     });
   });
 });
+
+describe('memory page commands (stage 4a item 5)', () => {
+  /**
+   * The memory commands over a database. The fake Database carries just
+   * enough of the `memories` table for the store (INSERT / SELECT all /
+   * SELECT by id / UPDATE / DELETE); the FTS5 index is not modelled here
+   * (search needs a real index — the real FTS5 is exercised in the
+   * node-sqlite host test and the real-window check). The commands are the
+   * thin adapters the Memory page calls; without a database they refuse
+   * readably (the same fail-closed shape as the rules commands).
+   */
+  interface MemoryRow {
+    id: string;
+    content: string;
+    subject: string;
+    scope: string;
+    agent_id: string | null;
+    core: number;
+    source_chat_id: string | null;
+    created_at: number;
+    updated_at: number;
+    [key: string]: SqlValue;
+  }
+
+  function memoryDbSetup() {
+    const rows: MemoryRow[] = [];
+    const db: Database = {
+      prepare(sql: string) {
+        const normalised = sql.trim().replace(/\s+/g, ' ');
+        if (/^INSERT INTO memories/.test(normalised)) {
+          return {
+            run: (...params: SqlValue[]) => {
+              const [
+                id,
+                content,
+                subject,
+                scope,
+                agentId,
+                core,
+                sourceChatId,
+                createdAt,
+                updatedAt,
+              ] = params;
+              rows.push({
+                id: String(id ?? ''),
+                content: String(content ?? ''),
+                subject: String(subject ?? ''),
+                scope: String(scope ?? 'agent'),
+                agent_id: agentId === null || agentId === undefined ? null : String(agentId),
+                core: core === 1 ? 1 : 0,
+                source_chat_id:
+                  sourceChatId === null || sourceChatId === undefined ? null : String(sourceChatId),
+                created_at: typeof createdAt === 'number' ? createdAt : 0,
+                updated_at: typeof updatedAt === 'number' ? updatedAt : 0,
+              });
+              return { changes: 1, lastInsertRowid: 0 };
+            },
+            get: () => undefined,
+            all: () => [],
+          };
+        }
+        if (/^SELECT .* FROM memories WHERE id = \?/.test(normalised)) {
+          return {
+            run: () => ({ changes: 0, lastInsertRowid: 0 }),
+            get: (...params: SqlValue[]) => {
+              const [id] = params;
+              return rows.find((r) => r.id === id);
+            },
+            all: () => [],
+          };
+        }
+        if (/^UPDATE memories SET/.test(normalised)) {
+          return {
+            run: (...params: SqlValue[]) => {
+              const [content, subject, scope, agentId, core, updatedAt, id] = params;
+              const row = rows.find((r) => r.id === id);
+              if (row === undefined) return { changes: 0, lastInsertRowid: 0 };
+              row.content = String(content ?? row.content);
+              row.subject = String(subject ?? row.subject);
+              row.scope = String(scope ?? row.scope);
+              row.agent_id = agentId === null || agentId === undefined ? null : String(agentId);
+              row.core = core === 1 ? 1 : 0;
+              row.updated_at = typeof updatedAt === 'number' ? updatedAt : row.updated_at;
+              return { changes: 1, lastInsertRowid: 0 };
+            },
+            get: () => undefined,
+            all: () => [],
+          };
+        }
+        if (/^DELETE FROM memories/.test(normalised)) {
+          return {
+            run: (...params: SqlValue[]) => {
+              const [id] = params;
+              const index = rows.findIndex((r) => r.id === id);
+              if (index === -1) return { changes: 0, lastInsertRowid: 0 };
+              rows.splice(index, 1);
+              return { changes: 1, lastInsertRowid: 0 };
+            },
+            get: () => undefined,
+            all: () => [],
+          };
+        }
+        // The list query (ORDER BY updated_at DESC) and the core list
+        // (WHERE core = 1 AND ...). Both answer from the same rows.
+        if (/^SELECT .* FROM memories/.test(normalised)) {
+          return {
+            run: () => ({ changes: 0, lastInsertRowid: 0 }),
+            get: () => undefined,
+            all: (...params: SqlValue[]) => {
+              if (normalised.includes('WHERE core = 1')) {
+                const [agentId] = params;
+                return rows.filter(
+                  (r) => r.core === 1 && (r.scope === 'global' || r.agent_id === agentId),
+                );
+              }
+              return rows;
+            },
+          };
+        }
+        return {
+          run: () => ({ changes: 0, lastInsertRowid: 0 }),
+          get: () => undefined,
+          all: () => [],
+        };
+      },
+      exec: () => {},
+      transaction: <T>(body: () => T) => body(),
+      close: () => {},
+    };
+    const service = createAgentService({
+      emit: () => {},
+      createClient: () => createFakeModel({ textChunks: ['ok'] }),
+      database: db,
+    });
+    return { service, rows };
+  }
+
+  /** The memory the save/edit/promote result carries (the `memory` key). */
+  function asMemory(result: unknown): Record<string, unknown> {
+    if (typeof result !== 'object' || result === null || !('ok' in result) || result.ok !== true) {
+      throw new Error(`expected an ok result, got ${JSON.stringify(result)}`);
+    }
+    if (!('memory' in result)) {
+      throw new Error(`expected a memory result, got ${JSON.stringify(result)}`);
+    }
+    return (result as { memory: Record<string, unknown> }).memory;
+  }
+
+  function asList(result: unknown): { ok: true; memories: Array<Record<string, unknown>> } {
+    if (typeof result !== 'object' || result === null || !('ok' in result) || result.ok !== true) {
+      throw new Error(`expected an ok result, got ${JSON.stringify(result)}`);
+    }
+    return result as { ok: true; memories: Array<Record<string, unknown>> };
+  }
+
+  it('list-memories answers with the stored memories, newest first', async () => {
+    const { service } = memoryDbSetup();
+    await service.handle({
+      ...base,
+      type: 'save-memory',
+      content: 'the user prefers dark mode',
+      subject: 'preference',
+    });
+    const listed = asList(await service.handle({ ...base, type: 'list-memories' }));
+    expect(listed.memories).toHaveLength(1);
+    expect(listed.memories[0]?.content).toBe('the user prefers dark mode');
+    expect(listed.memories[0]?.subject).toBe('preference');
+    expect(listed.memories[0]?.scope).toBe('agent');
+  });
+
+  it('save-memory records the source chat and the defaults', async () => {
+    const { service } = memoryDbSetup();
+    await service.handle({
+      ...base,
+      type: 'save-memory',
+      content: 'works at Acme',
+      subject: 'job',
+      scope: 'global',
+    });
+    const listed = asList(await service.handle({ ...base, type: 'list-memories' }));
+    const memory = listed.memories[0];
+    expect(memory?.scope).toBe('global');
+    expect(memory?.core).toBe(false);
+    expect(memory?.source_chat_id).toBe('chat-1');
+  });
+
+  it('edit-memory changes content and subject, and refuses an unknown id', async () => {
+    const { service } = memoryDbSetup();
+    const saved = asMemory(
+      await service.handle({
+        ...base,
+        type: 'save-memory',
+        content: 'old content',
+        subject: 'old subject',
+      }),
+    );
+    const id = String(saved.id);
+    const edited = asMemory(
+      await service.handle({
+        ...base,
+        type: 'edit-memory',
+        id,
+        content: 'new content',
+        subject: 'new subject',
+      }),
+    );
+    expect(edited.content).toBe('new content');
+    expect(edited.subject).toBe('new subject');
+    const missing = await service.handle({
+      ...base,
+      type: 'edit-memory',
+      id: 'nope',
+      content: 'x',
+    });
+    expect(missing.ok).toBe(false);
+    if (!missing.ok) expect(missing.code).toBe('invalid-command');
+  });
+
+  it('delete-memory removes the row and refuses an unknown id', async () => {
+    const { service } = memoryDbSetup();
+    const saved = asMemory(
+      await service.handle({
+        ...base,
+        type: 'save-memory',
+        content: 'to delete',
+        subject: 'temp',
+      }),
+    );
+    const id = String(saved.id);
+    const deleted = await service.handle({ ...base, type: 'delete-memory', id });
+    expect(deleted.ok).toBe(true);
+    const listed = asList(await service.handle({ ...base, type: 'list-memories' }));
+    expect(listed.memories).toHaveLength(0);
+    const missing = await service.handle({ ...base, type: 'delete-memory', id: 'nope' });
+    expect(missing.ok).toBe(false);
+  });
+
+  it('make-memory-global promotes the row and clears the agent id', async () => {
+    const { service } = memoryDbSetup();
+    const saved = asMemory(
+      await service.handle({
+        ...base,
+        type: 'save-memory',
+        content: 'agent-scoped fact',
+        subject: 'scoped',
+        scope: 'agent',
+      }),
+    );
+    const id = String(saved.id);
+    const promoted = asMemory(await service.handle({ ...base, type: 'make-memory-global', id }));
+    expect(promoted.scope).toBe('global');
+    expect(promoted.agent_id).toBeUndefined();
+  });
+
+  it('the memory commands refuse readably when the host has no database', async () => {
+    const service = createAgentService({
+      emit: () => {},
+      createClient: () => createFakeModel({ textChunks: ['ok'] }),
+    });
+    const listed = await service.handle({ ...base, type: 'list-memories' });
+    expect(listed.ok).toBe(false);
+    if (!listed.ok) expect(listed.code).toBe('bad-request');
+    const saved = await service.handle({
+      ...base,
+      type: 'save-memory',
+      content: 'x',
+      subject: 'y',
+    });
+    expect(saved.ok).toBe(false);
+    if (!saved.ok) expect(saved.code).toBe('bad-request');
+  });
+});
