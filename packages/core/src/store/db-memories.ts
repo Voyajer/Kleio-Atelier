@@ -1,0 +1,288 @@
+import { newUuidv7 } from './ids.js';
+
+/**
+ * Stage 4a item 1: the memories store.
+ *
+ * Memories are the user's facts that persist across chats. Each one carries
+ * content (what is remembered), subject (a label), scope (global or agent),
+ * optional agent_id (when scope is agent), a core flag (a small set of core
+ * facts rides every request), source_chat_id (where it came from), and
+ * created/updated timestamps.
+ *
+ * The FTS5 index (`memory_search`) is kept in step with the `memories` table
+ * by database triggers (migration 9) — this module never writes to it. It only
+ * READS: a query runs MATCH over the index and joins the hits back to the
+ * memories rows.
+ */
+
+import type { Database } from './database.js';
+
+/** One memory row as stored. */
+export interface Memory {
+  id: string;
+  content: string;
+  subject: string;
+  scope: 'global' | 'agent';
+  agent_id: string | undefined;
+  core: boolean;
+  source_chat_id: string | undefined;
+  created_at: number;
+  updated_at: number;
+}
+
+/** Options for one memory search. */
+export interface MemorySearchOptions {
+  /** Filter by scope: 'global' shows global memories, 'agent' shows agent-scoped. */
+  scope?: 'global' | 'agent';
+  /** When scope is 'agent', filter to a specific agent. */
+  agent_id?: string;
+  /** Include core memories only. */
+  core_only?: boolean;
+  /** How many results to return at most. */
+  limit?: number;
+}
+
+/** One search hit: the memory and its content. */
+export interface MemoryHit {
+  memory: Memory;
+  /** The content with the query wrapped in markers. */
+  snippet: string;
+}
+
+/** Escape a user query into a safe FTS5 MATCH expression. */
+function sanitiseQuery(query: string): string {
+  const trimmed = query.trim();
+  if (trimmed.length === 0) return '';
+  return `"${trimmed.replace(/"/g, '""')}"`;
+}
+
+/** The memories store over a migrated database. */
+export interface DbMemoriesStore {
+  /** Search memories by content. Empty results are honest, never errors. */
+  search(query: string, options?: MemorySearchOptions): MemoryHit[];
+  /** Save one memory. Returns the stored row. */
+  save(input: {
+    content: string;
+    subject: string;
+    scope?: 'global' | 'agent';
+    agent_id?: string;
+    core?: boolean;
+    source_chat_id?: string;
+  }): Memory;
+  /** Update one memory. Returns the updated row, or undefined if not found. */
+  update(
+    id: string,
+    input: {
+      content?: string;
+      subject?: string;
+      scope?: 'global' | 'agent';
+      agent_id?: string | null;
+      core?: boolean;
+    },
+  ): Memory | undefined;
+  /** Delete one memory. Returns true if deleted, false if not found. */
+  delete(id: string): boolean;
+  /** List core memories for an agent (global core + agent's own core). */
+  listCore(agentId: string): Memory[];
+  /** List all memories (for the Memory page). */
+  list(): Memory[];
+}
+
+function rowToMemory(row: Record<string, unknown>): Memory {
+  const id = row.id;
+  const content = row.content;
+  const subject = row.subject;
+  const scope = row.scope;
+  const agent_id = row.agent_id;
+  const core = row.core;
+  const source_chat_id = row.source_chat_id;
+  const created_at = row.created_at;
+  const updated_at = row.updated_at;
+  if (typeof id !== 'string') throw new Error('memory row missing id');
+  if (typeof content !== 'string') throw new Error('memory row missing content');
+  if (typeof subject !== 'string') throw new Error('memory row missing subject');
+  if (scope !== 'global' && scope !== 'agent') throw new Error('memory row bad scope');
+  if (typeof agent_id !== 'string' && agent_id !== null && agent_id !== undefined) {
+    throw new Error('memory row bad agent_id');
+  }
+  if (typeof core !== 'number') throw new Error('memory row bad core');
+  if (
+    typeof source_chat_id !== 'string' &&
+    source_chat_id !== null &&
+    source_chat_id !== undefined
+  ) {
+    throw new Error('memory row bad source_chat_id');
+  }
+  if (typeof created_at !== 'number') throw new Error('memory row bad created_at');
+  if (typeof updated_at !== 'number') throw new Error('memory row bad updated_at');
+  return {
+    id,
+    content,
+    subject,
+    scope,
+    agent_id: agent_id as string | undefined,
+    core: core === 1,
+    source_chat_id: source_chat_id as string | undefined,
+    created_at,
+    updated_at,
+  };
+}
+
+function markSnippet(content: string, query: string): string {
+  const trimmed = query.trim();
+  if (trimmed.length === 0) return content;
+  const lower = content.toLowerCase();
+  const qLower = trimmed.toLowerCase();
+  const idx = lower.indexOf(qLower);
+  if (idx === -1) return content;
+  return `${content.slice(0, idx)}[${content.slice(idx, idx + trimmed.length)}]${content.slice(idx + trimmed.length)}`;
+}
+
+/** Create the memories store. */
+export function createDbMemoriesStore(db: Database): DbMemoriesStore {
+  function search(query: string, options?: MemorySearchOptions): MemoryHit[] {
+    const phrase = sanitiseQuery(query);
+    if (phrase.length === 0) return [];
+    const limit = options?.limit ?? 20;
+    let sql = `SELECT m.rowid AS rowid, m.id, m.content, m.subject, m.scope,
+                      m.agent_id, m.core, m.source_chat_id, m.created_at, m.updated_at
+                 FROM memory_search
+                 JOIN memories m ON m.rowid = memory_search.rowid
+                WHERE memory_search MATCH ?`;
+    const params: unknown[] = [phrase];
+    if (options?.scope !== undefined) {
+      sql += ` AND m.scope = ?`;
+      params.push(options.scope);
+    }
+    if (options?.agent_id !== undefined) {
+      sql += ` AND m.agent_id = ?`;
+      params.push(options.agent_id);
+    }
+    if (options?.core_only === true) {
+      sql += ` AND m.core = 1`;
+    }
+    sql += ` LIMIT ?`;
+    params.push(limit);
+    const rows = db.prepare(sql).all(...(params as (string | number | null)[]));
+    const hits: MemoryHit[] = [];
+    for (const row of rows) {
+      const memory = rowToMemory(row);
+      hits.push({
+        memory,
+        snippet: markSnippet(memory.content, query),
+      });
+    }
+    return hits;
+  }
+
+  function save(input: {
+    content: string;
+    subject: string;
+    scope?: 'global' | 'agent';
+    agent_id?: string;
+    core?: boolean;
+    source_chat_id?: string;
+  }): Memory {
+    const id = newUuidv7();
+    const scope = input.scope ?? 'agent';
+    const core = input.core ?? false;
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO memories (id, content, subject, scope, agent_id, core, source_chat_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      id,
+      input.content,
+      input.subject,
+      scope,
+      input.agent_id ?? null,
+      core ? 1 : 0,
+      input.source_chat_id ?? null,
+      now,
+      now,
+    );
+    return {
+      id,
+      content: input.content,
+      subject: input.subject,
+      scope,
+      agent_id: input.agent_id,
+      core,
+      source_chat_id: input.source_chat_id,
+      created_at: now,
+      updated_at: now,
+    };
+  }
+
+  function update(
+    id: string,
+    input: {
+      content?: string;
+      subject?: string;
+      scope?: 'global' | 'agent';
+      agent_id?: string | null;
+      core?: boolean;
+    },
+  ): Memory | undefined {
+    const existing = db
+      .prepare(
+        `SELECT id, content, subject, scope, agent_id, core, source_chat_id, created_at, updated_at
+           FROM memories WHERE id = ?`,
+      )
+      .get(id);
+    if (existing === undefined) return undefined;
+    const current = rowToMemory(existing);
+    const updated: Memory = {
+      ...current,
+      content: input.content ?? current.content,
+      subject: input.subject ?? current.subject,
+      scope: input.scope ?? current.scope,
+      agent_id: input.agent_id === null ? undefined : (input.agent_id ?? current.agent_id),
+      core: input.core ?? current.core,
+      updated_at: Date.now(),
+    };
+    db.prepare(
+      `UPDATE memories SET content = ?, subject = ?, scope = ?, agent_id = ?, core = ?, updated_at = ?
+       WHERE id = ?`,
+    ).run(
+      updated.content,
+      updated.subject,
+      updated.scope,
+      updated.agent_id ?? null,
+      updated.core ? 1 : 0,
+      updated.updated_at,
+      id,
+    );
+    return updated;
+  }
+
+  function deleteMemory(id: string): boolean {
+    const result = db.prepare(`DELETE FROM memories WHERE id = ?`).run(id);
+    return result.changes > 0;
+  }
+
+  function listCore(agentId: string): Memory[] {
+    const rows = db
+      .prepare(
+        `SELECT id, content, subject, scope, agent_id, core, source_chat_id, created_at, updated_at
+           FROM memories
+          WHERE core = 1 AND (scope = 'global' OR agent_id = ?)
+          ORDER BY created_at ASC`,
+      )
+      .all(agentId);
+    return rows.map(rowToMemory);
+  }
+
+  function list(): Memory[] {
+    const rows = db
+      .prepare(
+        `SELECT id, content, subject, scope, agent_id, core, source_chat_id, created_at, updated_at
+           FROM memories
+          ORDER BY updated_at DESC`,
+      )
+      .all();
+    return rows.map(rowToMemory);
+  }
+
+  return { search, save, update, delete: deleteMemory, listCore, list };
+}

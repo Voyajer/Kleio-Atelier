@@ -15,7 +15,7 @@
 import type { Database } from './database.js';
 
 /** The schema version this build of Kleio writes. Bump it with a new migration. */
-export const SCHEMA_VERSION = 8;
+export const SCHEMA_VERSION = 9;
 
 /**
  * Why opening a database failed. The codes are distinct on purpose: a
@@ -325,6 +325,52 @@ export const MIGRATIONS: Migration[] = [
       // the honest "no end time", never a guessed instant.
       db.exec(`
         ALTER TABLE chats ADD COLUMN away_until INTEGER;
+      `);
+    },
+  },
+  {
+    version: 9,
+    up(db) {
+      // Stage 4a item 1: the memories table and FTS5 search. Memories carry
+      // content, subject, scope (global or agent), agent id, core flag (a small
+      // set of core facts rides every request), source chat id, and created /
+      // updated times. The FTS5 index over content stays in step with the table
+      // through triggers (stage 3a item 7 pattern).
+      db.exec(`
+        CREATE TABLE memories (
+          id TEXT PRIMARY KEY,
+          content TEXT NOT NULL,
+          subject TEXT NOT NULL,
+          scope TEXT NOT NULL DEFAULT 'agent',
+          agent_id TEXT,
+          core INTEGER NOT NULL DEFAULT 0,
+          source_chat_id TEXT REFERENCES chats(id) ON DELETE SET NULL,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX idx_memories_scope ON memories(scope);
+        CREATE INDEX idx_memories_agent ON memories(agent_id);
+        CREATE INDEX idx_memories_core ON memories(core);
+        CREATE INDEX idx_memories_source_chat ON memories(source_chat_id);
+
+        CREATE VIRTUAL TABLE memory_search USING fts5(
+          content,
+          content='memories',
+          content_rowid='rowid'
+        );
+
+        CREATE TRIGGER memories_ai AFTER INSERT ON memories BEGIN
+          INSERT INTO memory_search (rowid, content) VALUES (new.rowid, new.content);
+        END;
+        CREATE TRIGGER memories_ad AFTER DELETE ON memories BEGIN
+          INSERT INTO memory_search (memory_search, rowid, content)
+            VALUES ('delete', old.rowid, old.content);
+        END;
+        CREATE TRIGGER memories_au AFTER UPDATE OF content ON memories BEGIN
+          INSERT INTO memory_search (memory_search, rowid, content)
+            VALUES ('delete', old.rowid, old.content);
+          INSERT INTO memory_search (rowid, content) VALUES (new.rowid, new.content);
+        END;
       `);
     },
   },
