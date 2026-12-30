@@ -104,18 +104,29 @@ function rowToMemory(row: Record<string, unknown>): Memory {
   const content = row.content;
   const subject = row.subject;
   const scope = row.scope;
-  const agent_id = row.agent_id;
+  // SQL NULL becomes undefined before the wire shape is built (see below).
+  let agent_id = row.agent_id;
   const core = row.core;
-  const source_chat_id = row.source_chat_id;
+  // Same NULL → undefined normalisation as agent_id: the wire shape is
+  // `string | undefined`, and a stored NULL would fail the protocol schema.
+  let source_chat_id = row.source_chat_id;
   const created_at = row.created_at;
   const updated_at = row.updated_at;
   if (typeof id !== 'string') throw new Error('memory row missing id');
   if (typeof content !== 'string') throw new Error('memory row missing content');
   if (typeof subject !== 'string') throw new Error('memory row missing subject');
   if (scope !== 'global' && scope !== 'agent') throw new Error('memory row bad scope');
+  // A stored row carries SQL NULL for an absent agent (the column is NOT
+  // NULL-constrained and a global memory has none): the wire shape is
+  // `string | undefined`, so NULL becomes undefined HERE — a null that
+  // crossed the wire would fail the protocol schema and the whole list would
+  // be dropped by the preload's response parse (found by the real-window
+  // check 4a-memory-page: the page showed "No memories yet" while the row
+  // was stored).
   if (typeof agent_id !== 'string' && agent_id !== null && agent_id !== undefined) {
     throw new Error('memory row bad agent_id');
   }
+  if (agent_id === null) agent_id = undefined;
   if (typeof core !== 'number') throw new Error('memory row bad core');
   if (
     typeof source_chat_id !== 'string' &&
@@ -124,6 +135,7 @@ function rowToMemory(row: Record<string, unknown>): Memory {
   ) {
     throw new Error('memory row bad source_chat_id');
   }
+  if (source_chat_id === null) source_chat_id = undefined;
   if (typeof created_at !== 'number') throw new Error('memory row bad created_at');
   if (typeof updated_at !== 'number') throw new Error('memory row bad updated_at');
   return {

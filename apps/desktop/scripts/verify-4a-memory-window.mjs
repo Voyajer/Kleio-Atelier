@@ -165,9 +165,24 @@ const STATE_EXPRESSION = `JSON.stringify({
       status: (row.querySelector('.tool-call-status') || {}).textContent || null,
     };
   }),
-  banners: Array.prototype.map.call(document.querySelectorAll('[data-testid="approval-banners"] .approval-banner, .approval-banners > div'), function (b) {
+  banners: Array.prototype.map.call(document.querySelectorAll('.approval-banner'), function (b) {
     return b.textContent || '';
   }),
+  bannerText: (document.querySelector('.approval-banner') || {}).textContent || null,
+  error: (function () {
+    var b = document.querySelector('.error-banner');
+    return b ? b.textContent : null;
+  })(),
+  pageText: (function () {
+    var p = document.querySelector('[data-testid="memory-page"]');
+    return p ? p.textContent : null;
+  })(),
+  composerValue: (document.querySelector('[data-testid="composer"]') || {}).value ?? null,
+  composerCleared: (function () {
+    var t = document.querySelector('[data-testid="composer"]');
+    return t === null || t.value.trim() === '';
+  })(),
+  slashMenuOpen: !!document.querySelector('.slash-menu'),
   chip: (document.querySelector('[data-testid="chat-state-chip"]') || {}).textContent || null,
   memoryPage: (function () {
     var page = document.querySelector('[data-testid="memory-page"]');
@@ -708,7 +723,8 @@ async function runScenario(name, { scenario, serverArgs = [], appEnv: extraAppEn
     } catch {
       /* nothing to copy */
     }
-    rmSync(base, { recursive: true, force: true });
+    if (process.env.KLEIO_4A_KEEP !== '1') rmSync(base, { recursive: true, force: true });
+    else console.log(`[driver] kept temp folder for inspection: ${base}`);
   }
 }
 
@@ -726,8 +742,11 @@ async function checkMemorySave(ctx) {
   const dbPath = join(data, 'kleio.db');
   await configureFakeServer(send, baseUrl);
 
-  await sendAndWait(send, 'remember this');
-  // The save asked: the banner is up and carries the exact action text.
+  // Send the message and wait for the SAVE ASK: the approval banner holds
+  // the turn open, so the driver must NOT wait for the turn to finish here
+  // (that would block until the deadline while the banner is up).
+  await typeInto(send, '[data-testid="composer"]', null, 'remember this');
+  await pressEnter(send);
   const asked = await waitFor(
     send,
     (s) => s.banners.some((text) => text.includes(`${SAVED_SUBJECT}: ${SAVED_CONTENT}`)),
@@ -772,9 +791,11 @@ async function checkMemoryRecall(ctx) {
   const { send, baseUrl } = ctx;
   await configureFakeServer(send, baseUrl);
 
-  // The first chat completes its turn (the scenario's ask is approved so the
-  // chat is a normal one, not an abandoned approval).
-  await sendAndWait(send, 'remember this');
+  // The first chat's save ask is approved so the chat is a normal one, not
+  // an abandoned approval: wait for the banner (the ask holds the turn
+  // open), approve, and only then wait for the turn to finish.
+  await typeInto(send, '[data-testid="composer"]', null, 'remember this');
+  await pressEnter(send);
   await waitFor(send, (s) => s.banners.some((text) => text.includes(SAVED_SUBJECT)), 20000);
   await rawClick(send, 'button[aria-label="Approve this action"]');
   await waitFor(send, (s) => !s.hasStop && s.status === 'Ready', 30000);
@@ -820,17 +841,35 @@ async function checkMemoryOff(ctx) {
   const dbPath = join(data, 'kleio.db');
   await configureFakeServer(send, baseUrl);
 
-  // One normal turn first, so the chat row exists.
-  await sendAndWait(send, 'hello');
-  await waitFor(send, (s) => !s.hasStop && s.status === 'Ready', 30000);
-
   // `/nomemory` through the composer (the slash command, sent straight
-  // through — no confirmation).
+  // through — no confirmation) BEFORE any chat message: the toggle is a
+  // command, not a message, so the chat row is created by the toggle
+  // itself (the state write creates the row, stage 3e item 1).
+  //
+  // The SAME sequence the 3e driver proved (sendCommandAndWait): while the
+  // draft is a bare `/command` the slash menu is open and a plain Enter
+  // selects the menu entry instead of submitting — so the draft is typed,
+  // the menu is awaited away, and the Send BUTTON submits it. A fixed sleep
+  // after the Enter raced the menu's re-render and the command never reached
+  // the core (the first 4a run proved it: the composer still held
+  // "/nomemory" and the chip stayed "Normal").
   await typeInto(send, '[data-testid="composer"]', null, '/nomemory');
+  const typed = await state(send);
+  if (typed.composerValue !== '/nomemory') {
+    throw new Error(
+      `typing "/nomemory" did not land: composer holds ${JSON.stringify(typed.composerValue)}`,
+    );
+  }
   await pressEnter(send);
-  await sleep(800);
-
-  const afterToggle = await state(send);
+  await waitFor(send, (s) => !s.slashMenuOpen, 5000);
+  await rawClick(send, 'button.send');
+  const cleared = await waitFor(send, (s) => s.composerCleared, 10000);
+  if (!cleared.composerCleared) {
+    throw new Error('"/nomemory" never submitted: the composer still holds text');
+  }
+  // The toggle landed when the chip flips (the core emits the state change;
+  // the chip rides it). The note ("Memory off.") and the stored flag follow.
+  const afterToggle = await waitFor(send, (s) => (s.chip ?? '').includes('Memory off'), 10000);
   const chipOk = (afterToggle.chip ?? '').includes('Memory off');
   const shotChip = await screenshot(send, 'memory-off-chip');
 
@@ -877,18 +916,38 @@ async function checkMemoryPage(ctx) {
   const { send, baseUrl } = ctx;
   await configureFakeServer(send, baseUrl);
 
-  // Save a memory first (the same ask-and-approve path as 4a-memory-save).
-  await sendAndWait(send, 'remember this');
+  // Save a memory first (the same ask-and-approve path as 4a-memory-save):
+  // wait for the banner (the ask holds the turn open), approve, then the
+  // turn finishes.
+  await typeInto(send, '[data-testid="composer"]', null, 'remember this');
+  await pressEnter(send);
   await waitFor(send, (s) => s.banners.some((text) => text.includes(SAVED_SUBJECT)), 20000);
   await rawClick(send, 'button[aria-label="Approve this action"]');
   await waitFor(send, (s) => !s.hasStop && s.status === 'Ready', 30000);
   await sleep(400);
 
-  // Open the Memory page through the header button.
+  // Open the Memory page through the header button. The click also kicks off
+  // the async `list-memories` load, so the page renders the honest empty
+  // state first and the rows land a moment later: the check waits for the
+  // SAVED row to appear, not for the page element (which is there before the
+  // load lands — the first 4a run read the empty state and called it a fail).
   await rawClick(send, '[data-testid="open-memory"]');
-  await sleep(600);
-  const at = await waitFor(send, (s) => s.memoryPage !== null, 10000);
+  const at = await waitFor(
+    send,
+    (s) => s.memoryPage !== null && s.memoryPage.items.length > 0,
+    10000,
+  );
   const shot = await screenshot(send, 'memory-page');
+  if (at.memoryPage === null || at.memoryPage.items.length === 0) {
+    // The page opened but stayed empty: capture the store error (a failed
+    // list-memories would show here) before failing the check.
+    const diag = await state(send);
+    throw new Error(
+      `Memory page shows no items: memoryPage=${JSON.stringify(at.memoryPage)} ` +
+        `pageText=${JSON.stringify(diag.pageText)} error=${JSON.stringify(diag.error)} ` +
+        `status=${JSON.stringify(diag.status)}`,
+    );
+  }
 
   const items = at.memoryPage?.items ?? [];
   const listed =
@@ -902,6 +961,7 @@ async function checkMemoryPage(ctx) {
   record('4a-memory-page', passed ? 'PASS' : 'FAIL', {
     items,
     listed,
+    error: at.error,
     screenshots: [shot],
     note: 'PASS requires: the Memory page shows the saved memory with its subject, content, scope and source chat.',
   });
