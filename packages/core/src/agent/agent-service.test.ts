@@ -5322,6 +5322,29 @@ function memoryDb(
           all: () => [],
         };
       }
+      if (/^INSERT INTO memories/.test(normalised)) {
+        return {
+          run: (...params: SqlValue[]) => {
+            const [id, content, subject, scope, agentId, core, sourceChatId, createdAt, updatedAt] =
+              params;
+            rows.push({
+              id: String(id ?? ''),
+              content: String(content ?? ''),
+              subject: String(subject ?? ''),
+              scope: String(scope ?? 'agent'),
+              agent_id: agentId === null || agentId === undefined ? null : String(agentId),
+              core: core === 1 ? 1 : 0,
+              source_chat_id:
+                sourceChatId === null || sourceChatId === undefined ? null : String(sourceChatId),
+              created_at: typeof createdAt === 'number' ? createdAt : 0,
+              updated_at: typeof updatedAt === 'number' ? updatedAt : 0,
+            });
+            return { changes: 1, lastInsertRowid: 0 };
+          },
+          get: () => undefined,
+          all: () => [],
+        };
+      }
       if (
         /^SELECT id, parent_id, title, title_source, pinned, archived_at, trashed_at,/.test(
           normalised,
@@ -5350,6 +5373,14 @@ function memoryDb(
           all: () => [],
         };
       }
+      if (/^SELECT content FROM memories WHERE core = 1/.test(normalised)) {
+        return {
+          run: () => ({ changes: 0, lastInsertRowid: 0 }),
+          get: () => undefined,
+          all: () =>
+            rows.filter((r) => r['core'] === 1).map((r) => ({ content: r['content'] ?? '' })),
+        };
+      }
       if (/^SELECT .* FROM memories WHERE core = 1/.test(normalised)) {
         return {
           run: () => ({ changes: 0, lastInsertRowid: 0 }),
@@ -5370,6 +5401,15 @@ function memoryDb(
             return rows.find((r) => r['id'] === id);
           },
           all: () => [],
+        };
+      }
+      // The plain list query (ORDER BY updated_at DESC): answers every row,
+      // like the real table would after an INSERT.
+      if (/^SELECT .* FROM memories/.test(normalised)) {
+        return {
+          run: () => ({ changes: 0, lastInsertRowid: 0 }),
+          get: () => undefined,
+          all: () => rows,
         };
       }
       return {
@@ -5652,6 +5692,148 @@ describe('memory off (stage 4a item 4)', () => {
     const listed = await service.handle({ ...base, type: 'list-memories' });
     if ('memories' in listed && listed.ok === true) {
       expect(listed.memories).toHaveLength(0);
+    }
+  });
+});
+
+describe('the save-without-asking setting (stage 4a item 2)', () => {
+  /**
+   * The "Save memories without asking" setting (off by default) skips the
+   * approval ask for the memory tool's SAVE action. The live value is the
+   * persisted config field, so a saved settings change applies without a
+   * restart; search, update and delete keep asking.
+   */
+  function waitForMemoryApproval(service: ReturnType<typeof createAgentService>) {
+    return new Promise<void>((resolve, reject) => {
+      const started = Date.now();
+      const poll = (): void => {
+        const [request] = service.pendingApprovals();
+        if (request !== undefined) {
+          resolve();
+          return;
+        }
+        if (Date.now() - started > 2000) {
+          reject(new Error('no approval request became pending'));
+          return;
+        }
+        setTimeout(poll, 5);
+      };
+      poll();
+    });
+  }
+
+  it('a save asks by default (the setting is off)', async () => {
+    const model = createFakeModel({
+      steps: [
+        {
+          toolCalls: [
+            {
+              id: 'call-1',
+              name: 'memory',
+              arguments: '{"action":"save","content":"likes dark mode","subject":"preference"}',
+            },
+          ],
+        },
+        { textChunks: ['saved.'] },
+      ],
+    });
+    const service = createAgentService({
+      emit: () => undefined,
+      createClient: () => model,
+      database: memoryDb([]),
+    });
+    const running = service.handle({ ...base, type: 'send-message', text: 'remember this' });
+    await waitForMemoryApproval(service);
+    // The save asked: an approval is pending.
+    expect(service.pendingApprovals()).toHaveLength(1);
+    const [request] = service.pendingApprovals();
+    await service.handle({
+      ...base,
+      type: 'answer-approval',
+      requestId: request?.requestId ?? '',
+      decision: 'approve',
+    });
+    await running;
+  });
+
+  it('a save runs without asking when the setting is on', async () => {
+    const model = createFakeModel({
+      steps: [
+        {
+          toolCalls: [
+            {
+              id: 'call-1',
+              name: 'memory',
+              arguments: '{"action":"save","content":"likes dark mode","subject":"preference"}',
+            },
+          ],
+        },
+        { textChunks: ['saved.'] },
+      ],
+    });
+    const service = createAgentService({
+      emit: () => undefined,
+      createClient: () => model,
+      database: memoryDb([]),
+      memorySettings: { saveWithoutAsking: true },
+    });
+    const running = service.handle({ ...base, type: 'send-message', text: 'remember this' });
+    await running;
+    // The save ran WITHOUT an approval ask: nothing was ever pending.
+    expect(service.pendingApprovals()).toHaveLength(0);
+    // And the memory landed (the save ran).
+    const listed = await service.handle({ ...base, type: 'list-memories' });
+    if ('memories' in listed && listed.ok === true) {
+      expect(listed.memories).toHaveLength(1);
+    }
+  });
+
+  it('the persisted config field is the live value (a saved change applies)', async () => {
+    const model = createFakeModel({
+      steps: [
+        {
+          toolCalls: [
+            {
+              id: 'call-1',
+              name: 'memory',
+              arguments: '{"action":"save","content":"likes dark mode","subject":"preference"}',
+            },
+          ],
+        },
+        { textChunks: ['saved.'] },
+      ],
+    });
+    const db = memoryDb([]);
+    const service = createAgentService({
+      emit: () => undefined,
+      createClient: () => model,
+      database: db,
+      // No injected option: the live value comes from the persisted config.
+    });
+    // The user saves the setting through the normal config path.
+    await service.handle({
+      ...base,
+      type: 'apply-settings',
+      result: {
+        settings: {
+          provider: {
+            id: 'unsloth',
+            name: 'Unsloth Studio',
+            type: 'openai-compatible',
+            baseUrl: 'http://localhost:8888/v1',
+          },
+          model: 'qwen3',
+          memorySaveWithoutAsking: true,
+        },
+      },
+    });
+    const running = service.handle({ ...base, type: 'send-message', text: 'remember this' });
+    await running;
+    // The save ran WITHOUT an ask: the persisted setting is the live value.
+    expect(service.pendingApprovals()).toHaveLength(0);
+    const listed = await service.handle({ ...base, type: 'list-memories' });
+    if ('memories' in listed && listed.ok === true) {
+      expect(listed.memories).toHaveLength(1);
     }
   });
 });

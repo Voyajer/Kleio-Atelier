@@ -245,6 +245,13 @@ export interface Draft {
    */
   retryAfterTextLoop: boolean;
   /**
+   * Stage 4a item 2: "Save memories without asking". Off by default — a save
+   * asks for approval like every mutating action; when on, the memory tool's
+   * save action runs without an ask. Search, update and delete keep asking
+   * (only the SAVE is covered).
+   */
+  memorySaveWithoutAsking: boolean;
+  /**
    * Fix pass item 3: whether the model's reasoning is preserved in the
    * history sent back to it, saved WITH the model. Default ON — the toggle
    * starts checked; unchecking it writes `preserveReasoning: false` for the
@@ -282,6 +289,8 @@ const EMPTY_DRAFT: Draft = {
   looserReasoningThresholds: true,
   maxOutputTokens: '',
   retryAfterTextLoop: false,
+  // Stage 4a item 2: the save-without-asking toggle defaults OFF (a save asks).
+  memorySaveWithoutAsking: false,
   // Fix pass item 3: the toggle defaults ON (checked).
   preserveReasoning: true,
   // Stage 3c item 6: the default defers to the server's detection.
@@ -353,6 +362,9 @@ function toDraft(config: ConnectionConfig | undefined): Draft {
     looserReasoningThresholds: config.looserReasoningThresholds !== false,
     maxOutputTokens: config.maxOutputTokens === undefined ? '' : String(config.maxOutputTokens),
     retryAfterTextLoop: config.retryAfterTextLoop === true,
+    // Stage 4a item 2: the save-without-asking toggle. Absent means "the user
+    // has not said", which reads as the default (OFF: a save asks).
+    memorySaveWithoutAsking: config.memorySaveWithoutAsking === true,
     // Fix pass item 3: the per-model preserve-reasoning toggle. Absent means
     // "the user has not said", which reads as the default: ON (checked).
     preserveReasoning: config.modelProfiles?.[config.model]?.preserveReasoning !== false,
@@ -699,6 +711,11 @@ export function draftToConfig(
   }
   config.retryAfterTextLoop = draft.retryAfterTextLoop;
 
+  // Stage 4a item 2: the save-without-asking toggle. Written EXPLICITLY (true
+  // or false) so a saved choice always round-trips; the default (OFF) is the
+  // only value the core reads absence as.
+  config.memorySaveWithoutAsking = draft.memorySaveWithoutAsking;
+
   // Fix pass item 3, item 2: the per-model profiles, saved WITH the model. The
   // draft's model's profile is MERGED into the saved map, never written over
   // it: other models and their flags survive the save (the old code replaced
@@ -745,7 +762,7 @@ function ruleWordsFromText(text: string): string[] {
  * nav order. One type so the nav list and the content pane cannot disagree.
  */
 type SettingsSectionId =
-  'connection' | 'models' | 'terminal' | 'system-prompt' | 'rules' | 'system-checks';
+  'connection' | 'models' | 'terminal' | 'system-prompt' | 'memory' | 'rules' | 'system-checks';
 
 /** The nav entries as data: id, label. Rendered in this order, left to right. */
 const SETTINGS_SECTIONS: ReadonlyArray<{ id: SettingsSectionId; label: string }> = [
@@ -753,6 +770,7 @@ const SETTINGS_SECTIONS: ReadonlyArray<{ id: SettingsSectionId; label: string }>
   { id: 'models', label: 'Models' },
   { id: 'terminal', label: 'Terminal' },
   { id: 'system-prompt', label: 'System Prompt' },
+  { id: 'memory', label: 'Memory' },
   { id: 'rules', label: 'Rules' },
   { id: 'system-checks', label: 'System Checks' },
 ];
@@ -1987,6 +2005,38 @@ export function SettingsForm({
 
             {activeSection === 'system-prompt' && (
               <SystemPromptSection draft={draft} setDraft={setDraft} />
+            )}
+
+            {activeSection === 'memory' && (
+              <div className="settings-form-fields" data-testid="settings-section-memory">
+                {/* Stage 4a item 2: the memory settings. Off by default — a
+                  save asks for approval like every mutating action. */}
+                <div className="settings-section" data-testid="memory-section">
+                  <h3>Memory</h3>
+                  <p className="settings-hint">
+                    The agent can search, save, update and delete memories. Saving asks for approval
+                    by default; turn it off only if you trust the agent to save what you said.
+                    Search, update and delete always ask.
+                  </p>
+                  <div className="settings-field">
+                    <label htmlFor="memory-save-without-asking">
+                      <input
+                        id="memory-save-without-asking"
+                        data-testid="memory-save-without-asking"
+                        type="checkbox"
+                        checked={draft.memorySaveWithoutAsking}
+                        onChange={(event) => {
+                          setDraft({
+                            ...draft,
+                            memorySaveWithoutAsking: event.target.checked,
+                          });
+                        }}
+                      />
+                      Save memories without asking
+                    </label>
+                  </div>
+                </div>
+              </div>
             )}
 
             {activeSection === 'rules' && (

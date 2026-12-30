@@ -22,8 +22,13 @@ export interface MemoryToolOptions {
   memories: DbMemoriesStore;
   /** The chat's agent id (for scope filtering). */
   agentId: string;
-  /** Whether to skip approval for saves (the "Save memories without asking" setting). */
-  skipApprovalForSave?: boolean;
+  /**
+   * Whether to skip approval for saves (the "Save memories without asking"
+   * setting). A GETTER: the live value is read at call time, so a saved
+   * settings change applies without a restart (the agent service reads the
+   * persisted config here).
+   */
+  skipApprovalForSave?: () => boolean;
   /**
    * Stage 4a item 4: true when the chat's memory is off AT CALL TIME. The
    * tool refuses every action then (the refusal is the honest "memory off"
@@ -107,7 +112,7 @@ export function createMemoryTool(options: MemoryToolOptions): ToolDefinition {
       // Search never asks. Save asks unless the setting says otherwise.
       // Update and delete always ask.
       if (input.action === 'search') return false;
-      if (input.action === 'save') return options.skipApprovalForSave !== true;
+      if (input.action === 'save') return options.skipApprovalForSave?.() !== true;
       return true;
     },
     approvalText(input: MemoryInput) {

@@ -950,3 +950,78 @@ describe('loop detection settings round-trip (stage 3d item 5)', () => {
     }
   });
 });
+
+/**
+ * Stage 4a item 2: the "Save memories without asking" toggle round-trips the
+ * same way every other persisted field does — saved through the file, carried
+ * into the live config, absent stays absent (the default: a save asks).
+ */
+describe('memory save-without-asking round-trip (stage 4a item 2)', () => {
+  it('carries the saved setting into the live config', () => {
+    const result = toConnectionConfig({
+      provider: {
+        id: 'unsloth',
+        name: 'Unsloth Studio',
+        type: 'openai-compatible',
+        baseUrl: 'http://localhost:8888/v1',
+      },
+      model: 'qwen3',
+      memorySaveWithoutAsking: true,
+    });
+    expect('settings' in result).toBe(true);
+    if ('settings' in result) {
+      expect(result.settings.memorySaveWithoutAsking).toBe(true);
+    }
+  });
+
+  it('connectionConfigFromPersisted carries it into the live config too', () => {
+    const config = connectionConfigFromPersisted({
+      provider: {
+        id: 'unsloth',
+        name: 'Unsloth Studio',
+        type: 'openai-compatible',
+        baseUrl: 'http://localhost:8888/v1',
+      },
+      model: 'qwen3',
+      memorySaveWithoutAsking: true,
+    });
+    expect(config.memorySaveWithoutAsking).toBe(true);
+  });
+
+  it('absent stays absent (the default: a save asks)', () => {
+    const config = connectionConfigFromPersisted({
+      provider: {
+        id: 'unsloth',
+        name: 'Unsloth Studio',
+        type: 'openai-compatible',
+        baseUrl: 'http://localhost:8888/v1',
+      },
+      model: 'qwen3',
+    });
+    expect(config.memorySaveWithoutAsking).toBeUndefined();
+  });
+
+  it('round-trips through the persisted file: a saved choice survives startup', () => {
+    const live: ConnectionConfig = {
+      provider: {
+        id: 'unsloth',
+        name: 'Unsloth Studio',
+        type: 'openai-compatible',
+        baseUrl: 'http://localhost:8888/v1',
+      },
+      model: 'qwen3',
+      memorySaveWithoutAsking: true,
+    };
+    const text = serialiseSettings(toPersistedConfig(live));
+    const reloaded = toConnectionConfig(text);
+    expect('settings' in reloaded).toBe(true);
+    if ('settings' in reloaded) {
+      expect(reloaded.settings.memorySaveWithoutAsking).toBe(true);
+    }
+  });
+
+  it('a config that never set it writes nothing', () => {
+    const plain = serialiseSettings(toPersistedConfig(FULL_CONFIG));
+    expect(plain).not.toContain('memorySaveWithoutAsking');
+  });
+});

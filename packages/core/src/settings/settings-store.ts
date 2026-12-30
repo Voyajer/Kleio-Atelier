@@ -251,6 +251,11 @@ export function toPersistedConfig(config: ConnectionConfig): PersistedConnection
   if (config.retryAfterTextLoop !== undefined) {
     persisted.retryAfterTextLoop = config.retryAfterTextLoop;
   }
+  // Stage 4a item 2: the "Save memories without asking" toggle. Written only
+  // when the user set it; absent stays absent (the default: a save asks).
+  if (config.memorySaveWithoutAsking !== undefined) {
+    persisted.memorySaveWithoutAsking = config.memorySaveWithoutAsking;
+  }
   return persisted;
 }
 

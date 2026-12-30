@@ -508,6 +508,11 @@ export interface AgentServiceOptions {
    * Stage 4a item 2: memory settings. The "Save memories without asking"
    * option (off by default). When true, saves skip the approval ask.
    * Absent means the default (ask).
+   *
+   * The live value is the PERSISTED setting (`config.memorySaveWithoutAsking`,
+   * the Settings form's toggle); this option is the fallback for a service
+   * built without a saved config. The tool reads the live config at call time,
+   * so a saved change applies without a restart.
    */
   memorySettings?: { saveWithoutAsking?: boolean };
 }
@@ -1723,8 +1728,12 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
           memories: memoriesStore,
           agentId,
           // The "Save memories without asking" setting (stage 4a item 2).
-          // Off by default; when on, saves skip the approval ask.
-          skipApprovalForSave: options.memorySettings?.saveWithoutAsking === true,
+          // Off by default; when on, saves skip the approval ask. Read from
+          // the LIVE config so a saved settings change applies without a
+          // restart; the injected option is the fallback for a service built
+          // without a saved config.
+          skipApprovalForSave: () =>
+            config.memorySaveWithoutAsking ?? options.memorySettings?.saveWithoutAsking === true,
           // Stage 4a item 4: the tool refuses a call when the chat's memory
           // is off AT CALL TIME (a mid-turn `/nomemory` applies from the next
           // call; an in-flight call that already started is refused too —

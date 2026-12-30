@@ -343,6 +343,13 @@ export const connectionConfigSchema = z.object({
    * Off by default; never for tool loops.
    */
   retryAfterTextLoop: z.boolean().optional(),
+  /**
+   * Stage 4a item 2: save memories without asking for approval. Off by
+   * default (a save asks, like every mutating action); when on, the memory
+   * tool's save action runs without an approval ask. Search, update and
+   * delete keep asking (only the SAVE is covered by this setting).
+   */
+  memorySaveWithoutAsking: z.boolean().optional(),
 });
 
 export const persistedConfigSchema = z.object({
@@ -395,6 +402,8 @@ export const persistedConfigSchema = z.object({
     .optional(),
   /** See `retryAfterTextLoop` on the live config. Persisted as typed. */
   retryAfterTextLoop: z.boolean().optional(),
+  /** See `memorySaveWithoutAsking` on the live config. Persisted as typed. */
+  memorySaveWithoutAsking: z.boolean().optional(),
 });
 
 /**

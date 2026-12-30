@@ -45,6 +45,8 @@ function draft(overrides: Partial<Draft> = {}): Draft {
     looserReasoningThresholds: true,
     maxOutputTokens: '',
     retryAfterTextLoop: false,
+    // Stage 4a item 2: the save-without-asking toggle defaults OFF.
+    memorySaveWithoutAsking: false,
     // Fix pass item 3: the preserve-reasoning toggle defaults ON.
     preserveReasoning: true,
     // Stage 3c item 6: the vision setting defaults to Auto.
@@ -881,7 +883,7 @@ describe('SettingsForm', () => {
    * unmounted. The default section is Connection, so a driver (and the user)
    * lands on the Base URL field.
    */
-  it('shows six nav entries in order, with Connection selected by default', () => {
+  it('shows seven nav entries in order, with Connection selected by default', () => {
     render(<SettingsForm {...baseProps} />);
 
     const nav = screen.getByTestId('settings-nav');
@@ -891,6 +893,7 @@ describe('SettingsForm', () => {
       'Models',
       'Terminal',
       'System Prompt',
+      'Memory',
       'Rules',
       'System Checks',
     ]);
@@ -903,6 +906,7 @@ describe('SettingsForm', () => {
     expect(screen.queryByTestId('settings-section-rules')).toBeNull();
     expect(screen.queryByTestId('settings-section-terminal')).toBeNull();
     expect(screen.queryByTestId('settings-section-system-prompt')).toBeNull();
+    expect(screen.queryByTestId('settings-section-memory')).toBeNull();
     expect(screen.queryByTestId('settings-section-system-checks')).toBeNull();
   });
 
@@ -1909,6 +1913,66 @@ describe('loop detection settings (stage 3d item 5)', () => {
     }
     expect(parsePositiveInteger('5000')).toBe(5000);
     expect(parsePositiveInteger(' 1024 ')).toBe(1024);
+  });
+});
+
+describe('memory save-without-asking toggle (stage 4a item 2)', () => {
+  afterEach(cleanup);
+
+  const baseProps = {
+    config: undefined,
+    models: ['qwen3', 'llama'],
+    detectedContextSize: undefined,
+    connectionState: undefined,
+    contextSizeDetectionFailed: undefined,
+    probeStatus: 'unchecked' as const,
+    hasApiKey: false,
+    warning: undefined,
+    onSave: vi.fn(),
+    onTest: vi.fn(),
+    onRefreshModels: vi.fn(),
+    onSetApiKey: vi.fn(),
+    onClearApiKey: vi.fn(),
+    rules: [] as RuleUi[],
+    onClose: vi.fn(),
+  };
+
+  function openMemory(): void {
+    fireEvent.click(screen.getByTestId('settings-nav-button-memory'));
+  }
+
+  it('the section lives in the nav and the toggle defaults OFF (a save asks)', () => {
+    render(<SettingsForm {...baseProps} />);
+    openMemory();
+    expect(screen.getByTestId('memory-section')).toBeTruthy();
+    const box = screen.getByTestId('memory-save-without-asking') as HTMLInputElement;
+    // OFF by default: a save asks for approval like every mutating action.
+    expect(box.checked).toBe(false);
+  });
+
+  it('a saved config comes back checked', () => {
+    const config = {
+      provider: {
+        id: 'unsloth' as const,
+        name: 'Unsloth Studio',
+        type: 'openai-compatible' as const,
+        baseUrl: 'http://localhost:8888/v1',
+      },
+      model: 'qwen3',
+      memorySaveWithoutAsking: true,
+    };
+    render(<SettingsForm {...baseProps} config={config} />);
+    openMemory();
+    expect((screen.getByTestId('memory-save-without-asking') as HTMLInputElement).checked).toBe(
+      true,
+    );
+  });
+
+  it('draftToConfig carries the toggle explicitly', () => {
+    const on = draftToConfig(draft({ model: 'qwen3', memorySaveWithoutAsking: true }));
+    expect(on.memorySaveWithoutAsking).toBe(true);
+    const off = draftToConfig(draft({ model: 'qwen3', memorySaveWithoutAsking: false }));
+    expect(off.memorySaveWithoutAsking).toBe(false);
   });
 });
 
