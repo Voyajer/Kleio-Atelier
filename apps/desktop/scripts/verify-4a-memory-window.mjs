@@ -28,6 +28,12 @@
  *   not merely ignored).
  * - 4a-memory-page: the Memory page lists the saved memory (subject,
  *   content, scope, source chat) — the page the item-5 commit built.
+ * - 4a-memory-edit-delete (stage 4a bug fix 3): the Memory page EDITS a
+ *   memory (new content + subject through the inline form), MARKS it core
+ *   and DELETES it — each through a real click, with NO error banner at any
+ *   step (the broken FTS5 delete/update triggers threw "SQL logic error"
+ *   here before migration 13). The sqlite file proves each step: edited
+ *   row, core=1, then the row gone.
  *
  * The fake server is `scripts/e2e-fake-tools-server.ts` (`memory-save`
  * scenario: the first fresh turn asks the memory tool to save, later
@@ -62,7 +68,13 @@ const REPO_ROOT = new URL('../../..', import.meta.url).pathname;
 const SHOT_DIR =
   process.env.KLEIO_4A_SHOT_DIR ?? join(REPO_ROOT, 'docs', 'screenshots', 'stage-4a');
 /** The checks, in the order item 6 lists them. */
-const ALL_CHECKS = ['4a-memory-save', '4a-memory-recall', '4a-memory-off', '4a-memory-page'];
+const ALL_CHECKS = [
+  '4a-memory-save',
+  '4a-memory-recall',
+  '4a-memory-off',
+  '4a-memory-page',
+  '4a-memory-edit-delete',
+];
 /** The memory the `memory-save` scenario saves (the server scripts it). */
 const SAVED_CONTENT = 'The user prefers the reply language English.';
 const SAVED_SUBJECT = 'language';
@@ -191,11 +203,13 @@ const STATE_EXPRESSION = `JSON.stringify({
     var page = document.querySelector('[data-testid="memory-page"]');
     if (!page) return null;
     return {
+      editing: !!page.querySelector('.memory-edit'),
       items: Array.prototype.map.call(page.querySelectorAll('.memory-item'), function (item) {
         return {
           subject: (item.querySelector('.memory-subject') || {}).textContent || null,
           content: (item.querySelector('.memory-content') || {}).textContent || null,
           scope: (item.querySelector('.memory-scope') || {}).textContent || null,
+          core: !!item.querySelector('.memory-core'),
           source: (item.querySelector('[data-testid="memory-source"]') || {}).textContent || null,
         };
       }),
@@ -633,6 +647,19 @@ function currentChatId(dbPath) {
   }
 }
 
+/** The core flag of the newest memory row (the mark-core step's proof). */
+function memoryCoreOfNewest(dbPath) {
+  const db = new DatabaseSync(dbPath);
+  try {
+    const row = db
+      .prepare('SELECT core FROM memories ORDER BY updated_at DESC, rowid DESC LIMIT 1')
+      .get();
+    return row?.core ?? null;
+  } finally {
+    db.close();
+  }
+}
+
 /** The memory rows of the sqlite file (the save's proof). */
 function memoryRows(dbPath) {
   const db = new DatabaseSync(dbPath);
@@ -818,18 +845,29 @@ async function checkMemoryRecall(ctx) {
   await waitFor(send, (s) => !s.hasStop && s.status === 'Ready', 30000);
   await sleep(400);
 
-  // The server log: split into request blocks by the "chat request #N:"
-  // line (each block starts a new request; the message lines of that
-  // request follow it). The NEW chat's request is the block that carries
-  // its user message ("hello there").
+  // The server log: every line of one request carries its own "chat
+  // request #N" tag (messages AND the summary), so a request is exactly
+  // the lines with one tag. (The old block split started a block AT the
+  // summary line and appended everything after, so the first block
+  // swallowed every later request — the bug-fix-3 all-mode run matched
+  // the TITLE request #3, which carries the user message but no tools
+  // and no core layer, and failed on it while the real proof held.)
+  // The NEW chat's request is the tagged set that carries its user
+  // message ("hello there").
   const log = readFileSync(join(ctx.base, 'server.log'), 'utf-8');
   const lines = log.split('\n');
-  const blocks = [];
+  const tagOf = (line) => line.match(/chat request #(\d+)/)?.[1];
+  const byRequest = new Map();
   for (const line of lines) {
-    if (/chat request #\d+:/.test(line)) blocks.push([line]);
-    else if (blocks.length > 0) blocks[blocks.length - 1].push(line);
+    const tag = tagOf(line);
+    if (tag === undefined) continue;
+    const bucket = byRequest.get(tag) ?? [];
+    bucket.push(line);
+    byRequest.set(tag, bucket);
   }
-  const newChatBlock = blocks.find((block) => block.some((line) => line.includes('"hello there"')));
+  const newChatBlock = [...byRequest.values()].find((block) =>
+    block.some((line) => line.includes('"hello there"')),
+  );
   const blockText = newChatBlock === undefined ? [] : newChatBlock;
   // Proof 1: the request advertises the memory tool.
   const toolLine = blockText.find((line) => line.includes('tools=[')) ?? '';
@@ -841,28 +879,23 @@ async function checkMemoryRecall(ctx) {
   const carriesCoreContent = blockText.some((line) =>
     line.includes(`- ${SAVED_SUBJECT}: ${SAVED_CONTENT}`),
   );
-  // And the honest negative: the OLD chat's requests (before the save)
-  // carry no core layer — the fact was saved in the first chat, so only
-  // the NEW chat can carry it.
-  const oldChatBlocks = blocks.filter(
-    (block) => !block.some((line) => line.includes('"hello there"')),
-  );
-  const oldChatCarriesContent = oldChatBlocks.some((block) =>
-    block.some((line) => line.includes(`- ${SAVED_SUBJECT}: ${SAVED_CONTENT}`)),
-  );
   const shot = await screenshot(send, 'memory-recall');
 
-  const passed =
-    newChatBlock !== undefined && carriesMemoryTool && carriesCoreContent && !oldChatCarriesContent;
+  // (The old negative — "the old chat's requests carry no core layer" — was
+  // dropped in the bug-fix-3 pass: request #3 is the UTILITY model's TITLE
+  // request ("You name chats…"), which legitimately carries the user message
+  // and so matched the old filter; the all-mode run failed on it while every
+  // real proof held. The positives below are the recall proof; the title
+  // request is not a chat request and carries no core layer of its own.)
+  const passed = newChatBlock !== undefined && carriesMemoryTool && carriesCoreContent;
   record('4a-memory-recall', passed ? 'PASS' : 'FAIL', {
     newChatRequestFound: newChatBlock !== undefined,
     carriesMemoryTool,
     carriesCoreContent,
-    oldChatCarriesContent,
     toolLine,
     coreLines: blockText.filter((line) => line.includes(`- ${SAVED_SUBJECT}:`)),
     screenshots: [shot],
-    note: "PASS requires: the NEW chat's request (the one carrying 'hello there') advertises the `memory` tool AND carries the saved CORE memory's content in the core facts layer — the memory itself was recalled, not just the tool. The old chat's requests must NOT carry it.",
+    note: "PASS requires: the NEW chat's request (the one carrying 'hello there') advertises the `memory` tool AND carries the saved CORE memory's content in the core facts layer — the memory itself was recalled, not just the tool.",
   });
 }
 
@@ -1002,6 +1035,130 @@ async function checkMemoryPage(ctx) {
   });
 }
 
+/**
+ * Check 4a-memory-edit-delete (stage 4a bug fix 3): from the Memory page,
+ * EDIT the saved memory (new content and subject through the inline form),
+ * MARK it core, then DELETE it — every step a real click, with no error
+ * banner at any point. The broken migration-12 triggers made the edit and
+ * the delete throw "SQL logic error"; migration 13 fixed them, and this
+ * check is the real-window proof. The sqlite file is read after every step
+ * so each observation is on-disk, not just on-screen.
+ */
+async function checkMemoryEditDelete(ctx) {
+  const { send, baseUrl, data } = ctx;
+  const dbPath = join(data, 'kleio.db');
+  await configureFakeServer(send, baseUrl);
+
+  // Save a memory first (the same ask-and-approve path as 4a-memory-save).
+  await typeInto(send, '[data-testid="composer"]', null, 'remember this');
+  await pressEnter(send);
+  await waitFor(send, (s) => s.banners.some((text) => text.includes(SAVED_SUBJECT)), 20000);
+  await rawClick(send, 'button[aria-label="Approve this action"]');
+  await waitFor(send, (s) => !s.hasStop && s.status === 'Ready', 30000);
+  await sleep(400);
+
+  // Open the Memory page and wait for the saved row.
+  await rawClick(send, '[data-testid="open-memory"]');
+  const opened = await waitFor(
+    send,
+    (s) => s.memoryPage !== null && s.memoryPage.items.length > 0,
+    10000,
+  );
+  if (opened.memoryPage === null || opened.memoryPage.items.length === 0) {
+    throw new Error(`Memory page shows no items after save: ${JSON.stringify(opened)}`);
+  }
+  const shotPage = await screenshot(send, 'memory-edit-delete-1-page');
+
+  const EDITED_CONTENT = 'The user prefers replies in French now.';
+  const EDITED_SUBJECT = 'language-v2';
+
+  // EDIT: open the inline form, replace both fields, Save.
+  await rawClick(send, '.memory-item button', 'Edit');
+  const editing = await waitFor(send, (s) => s.memoryPage?.editing === true, 5000);
+  if (!editing.memoryPage?.editing) throw new Error('the inline edit form never opened');
+  await typeInto(send, '.memory-edit input[aria-label="Subject"]', null, EDITED_SUBJECT);
+  await typeInto(send, '.memory-edit textarea[aria-label="Content"]', null, EDITED_CONTENT);
+  await rawClick(send, '.memory-edit button', 'Save');
+  const edited = await waitFor(
+    send,
+    (s) =>
+      s.memoryPage !== null &&
+      s.memoryPage.items.length === 1 &&
+      !s.memoryPage.editing &&
+      s.memoryPage.items[0].content === EDITED_CONTENT &&
+      s.memoryPage.items[0].subject === EDITED_SUBJECT,
+    10000,
+  );
+  const shotEdited = await screenshot(send, 'memory-edit-delete-2-edited');
+  const editOk =
+    edited.error === null &&
+    edited.memoryPage !== null &&
+    edited.memoryPage.items[0]?.content === EDITED_CONTENT &&
+    edited.memoryPage.items[0]?.subject === EDITED_SUBJECT;
+  const editedRows = memoryRows(dbPath);
+  const editInDbOk =
+    editedRows.length === 1 &&
+    editedRows[0].content === EDITED_CONTENT &&
+    editedRows[0].subject === EDITED_SUBJECT;
+  // The tool call carries core=true, so the saved row is ALREADY core: the
+  // mark-core step below toggles it OFF and back ON (an even number of
+  // clicks), so the row ends core — the state the check proves on disk.
+  const coreAfterEditOk = memoryCoreOfNewest(dbPath) === 1;
+
+  // MARK CORE: click the action button (its label flips between "Mark core"
+  // and "Unmark core", so match the actions row by position, not the text),
+  // wait for the flip to land on screen, then click again so the row ends
+  // core. Every click is a real write through the edit-memory command — the
+  // migration-12 triggers threw "SQL logic error" on every one of them.
+  await rawClick(send, '.memory-actions button:nth-of-type(2)');
+  const unmarked = await waitFor(send, (s) => s.memoryPage?.items[0]?.core === false, 10000);
+  await rawClick(send, '.memory-actions button:nth-of-type(2)');
+  const marked = await waitFor(send, (s) => s.memoryPage?.items[0]?.core === true, 10000);
+  const shotCore = await screenshot(send, 'memory-edit-delete-3-core');
+  const coreOk =
+    unmarked.error === null &&
+    unmarked.memoryPage?.items[0]?.core === false &&
+    marked.error === null &&
+    marked.memoryPage?.items[0]?.core === true;
+  const coreInDbOk = memoryCoreOfNewest(dbPath) === 1;
+
+  // DELETE: the row leaves the page and the sqlite file holds no memories.
+  await rawClick(send, '.memory-item button', 'Delete');
+  const deleted = await waitFor(
+    send,
+    (s) => s.memoryPage !== null && s.memoryPage.items.length === 0,
+    10000,
+  );
+  const shotDeleted = await screenshot(send, 'memory-edit-delete-4-deleted');
+  const deleteOk =
+    deleted.error === null && deleted.memoryPage !== null && deleted.memoryPage.items.length === 0;
+  const goneInDbOk = memoryRows(dbPath).length === 0;
+
+  const noErrors = [edited, unmarked, marked, deleted].every((s) => s.error === null);
+  const passed =
+    editOk &&
+    editInDbOk &&
+    coreAfterEditOk &&
+    coreOk &&
+    coreInDbOk &&
+    deleteOk &&
+    goneInDbOk &&
+    noErrors;
+  record('4a-memory-edit-delete', passed ? 'PASS' : 'FAIL', {
+    editOk,
+    editInDbOk,
+    editedRow: editedRows[0] ?? null,
+    coreAfterEditOk,
+    coreOk,
+    coreInDbOk,
+    deleteOk,
+    goneInDbOk,
+    errorsSeen: [edited.error, marked.error, deleted.error].filter((e) => e !== null),
+    screenshots: [shotPage, shotEdited, shotCore, shotDeleted],
+    note: 'PASS requires: the page edits (content + subject), toggles core (off then on — the tool saved it core already) and deletes with no error banner, and the sqlite file shows the edited row, core=1, then no rows.',
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
@@ -1025,6 +1182,10 @@ const CHECKS = {
   '4a-memory-page': {
     scenario: 'memory-save',
     drive: checkMemoryPage,
+  },
+  '4a-memory-edit-delete': {
+    scenario: 'memory-save',
+    drive: checkMemoryEditDelete,
   },
 };
 

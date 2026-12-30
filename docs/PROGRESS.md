@@ -186,12 +186,15 @@ set persisted on the row (`chats.core_fact_ids`, migration 10) and the 2000-char
 `6459ec7`, `f25fcd5`), memory off — `/nomemory`, the chip menu item, no memory tool advertised,
 an in-flight call refused mid-turn (item 4, `319df7e`, `8a093f3`), and the Memory page behind
 the header button (item 5, `97f5844`). The real-window driver
-(`apps/desktop/scripts/verify-4a-memory-window.mjs`) passed **4/4 in `all` mode** (item 6,
-`6e58268`); the run found and fixed one product bug — SQL NULL `agent_id`/`source_chat_id`
-failed the protocol `memory` schema and the preload's response union parse silently dropped the
-`memories` array (`rowToMemory` now converts NULL to undefined, `730716e`). Item 0 (`5b25c27`)
-fixes the `/away abc` mistype ending a running reply. `pnpm check` green at `730716e`: 2450
-tests / 96 files.
+(`apps/desktop/scripts/verify-4a-memory-window.mjs`) passed **5/5 in `all` mode** (item 6,
+`6e58268`; the fifth check `4a-memory-edit-delete` added by the bug-fix-3 pass); the run found
+and fixed one product bug — SQL NULL `agent_id`/`source_chat_id` failed the protocol `memory`
+schema and the preload's response union parse silently dropped the `memories` array
+(`rowToMemory` now converts NULL to undefined, `730716e`). The bug-fix-3 pass (`c507d4f`) fixed
+the FTS5 triggers (migration 13: migration 12 kept the external-content delete form on a plain
+table, so every edit and delete threw "SQL logic error" on a real database) and added the
+edit/mark-core/delete real-window check. Item 0 (`5b25c27`) fixes the `/away abc` mistype ending
+a running reply. `pnpm check` green at the bug-fix-3 head: 2482 tests / 98 files.
 
 Part 3e is COMPLETE (item 9 is this docs commit). Keep this file
 updated after every working step so work can resume after a context condense. Rule reminder: read
@@ -3638,31 +3641,46 @@ green at `730716e`: typecheck clean, lint 0 errors (pre-existing warnings unchan
    real-window `4a-memory-page` PASS.
 7. **Real-window verification** (`6e58268`, `730716e`): the fake tools server's `memory-save`
    scenario (first fresh turn asks the memory tool to save; every request logs its advertised tools)
-   - driver `apps/desktop/scripts/verify-4a-memory-window.mjs` — **4/4 PASS**: `4a-memory-save`
-     (the banner carries the exact save text, Approve runs it, the sqlite row lands with the source
-     chat), `4a-memory-recall` (a new chat's request carries BOTH the `memory` tool AND the saved
-     CORE memory's content in the core facts layer — read from the server's own log; the tool
-     being advertised alone proved nothing about recall, fixed in the stage-4a bug fix pass),
-     `4a-memory-off` (chip "Memory off", sqlite `memory_off=1`, the next request carries no
-     memory tool), `4a-memory-page` (the row lists with subject, content, scope, source chat).
-     6 PNGs in `docs/screenshots/stage-4a/`. The run found the NULL-schema product bug (`730716e`)
-     and fixed the driver's memory-off send sequence (the open slash menu consumed the Enter — the
-     proven 3e `sendCommandAndWait` sequence now) and the approval-banner waits (the ask holds the
-     turn open: wait for the banner, approve, then wait for the turn).
+   - driver `apps/desktop/scripts/verify-4a-memory-window.mjs` — **5/5 PASS** (the fifth check
+     added by the bug-fix-3 pass): `4a-memory-save` (the banner carries the exact save text, Approve
+     runs it, the sqlite row lands with the source chat), `4a-memory-recall` (a new chat's request
+     carries BOTH the `memory` tool AND the saved CORE memory's content in the core facts layer —
+     read from the server's own log; the tool being advertised alone proved nothing about recall,
+     fixed in the stage-4a bug fix pass), `4a-memory-off` (chip "Memory off", sqlite `memory_off=1`,
+     the next request carries no memory tool), `4a-memory-page` (the row lists with subject, content,
+     scope, source chat), `4a-memory-edit-delete` (the bug-fix-3 pass: the page edits content and
+     subject, toggles core and deletes — real clicks, no error banner, the sqlite file read after
+     every step; the real-window proof of migration 13). 10 PNGs in `docs/screenshots/stage-4a/`.
+     The run found the NULL-schema product bug (`730716e`) and fixed the driver's memory-off send
+     sequence (the open slash menu consumed the Enter — the proven 3e `sendCommandAndWait` sequence
+     now), the approval-banner waits (the ask holds the turn open: wait for the banner, approve,
+     then wait for the turn) and the recall check's log parsing (the block split let the utility
+     model's title request match the "new chat" filter — requests are now grouped by their own
+     `chat request #N` tag).
+8. **The FTS5 trigger fix (bug fix 8, `c507d4f`)**: migration 12 built `memory_search` as a plain
+   FTS5 table but kept the external-content `INSERT ... VALUES ('delete', ...)` trigger form, so
+   every edit and delete threw "SQL logic error" on a real database. Migration 13 (schema version
+   13) replaces the delete and update triggers with the plain-table form and rebuilds the index
+   from `memories`; migration 12 is untouched so a database already on 12 migrates forward.
+   Real-DB tests (`apps/desktop/src/core-host/db-memories.test.ts`) cover editing content, editing
+   subject, marking core, making global and deleting — each asserts the search finds the new words
+   and not the old ones.
 
 ### What was verified
 
-- **Test counts progressed across the item commits to 2450 tests / 96 files** (`pnpm check` green
-  at `730716e`, the last code commit); the docs commit re-runs the full check before committing.
-- **Real window:** all 4 checks PASS end to end in `all` mode (exit 0), observed in the built app
+- **Test counts progressed across the item commits to 2482 tests / 98 files** (`pnpm check`
+  green at the bug-fix-3 head: typecheck clean, lint 0 errors, tests green — three
+  consecutive full runs). The docs commit re-runs the full check before committing.
+- **Real window:** all 5 checks PASS end to end in `all` mode (exit 0), observed in the built app
   with the fake model server; screenshots in `docs/screenshots/stage-4a/`.
 - **Safety rules:** temp data folders everywhere (`mkdtemp` per check); fake server only — no real
   model server contacted; no real user settings/database touched; nothing pushed.
 
 ### What could NOT be verified / known gaps
 
-1. **The FTS5 search path has no real-database test** — the unit fakes do not model the index and
-   the real-window checks list (not search); a real FTS5 hit has not been observed end to end.
+1. **The Memory page's search box is not exercised in the real window** — the FTS5 path is proven
+   at the database level (the real-DB tests above) and the edit/delete writes are proven in the
+   window, but the page's search input itself is only unit-tested.
 2. **The Memory page's own Save button** is unit-tested but not run in the real window (the window
    saves through the model tool — the ask-and-approve path the spec describes).
 3. **The NULL-schema unit-test gap was not closed:** the fake `memoryDb` still returns no NULL

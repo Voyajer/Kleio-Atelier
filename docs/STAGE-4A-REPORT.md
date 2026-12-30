@@ -1,13 +1,15 @@
 # Stage 4A Report: Basic Memory
 
 **Date:** 2026-12-30
-**Commit range:** `5b25c27` → `730716e` (13 commits) plus this docs commit
+**Commit range:** `5b25c27` → the bug-fix-3 commits (`c507d4f` and the driver/docs commits after
+it) plus this docs commit
 **Status:** All 7 items of part 4A are implemented, tested and committed, and the real-window
-verification passed **4/4** against the built app with the fake model server and temp HOME/data
+verification passed **5/5** against the built app with the fake model server and temp HOME/data
 folders. Item 6's run found and fixed one product bug (the Memory page showed "No memories yet"
-because SQL `NULL` columns failed the protocol `memory` schema — commit `730716e`). `pnpm check`
-green at `730716e`: typecheck clean, lint 0 errors (pre-existing warnings only), **2450 tests /
-96 files pass**.
+because SQL `NULL` columns failed the protocol `memory` schema — commit `730716e`). The
+bug-fix-3 pass (migration 13, `c507d4f`) fixed the FTS5 triggers and added the fifth check
+(`4a-memory-edit-delete`). `pnpm check` green at the bug-fix-3 head: typecheck clean, lint 0
+errors (146 warnings / 292 infos, the pre-existing baseline), **2482 tests / 98 files pass**.
 
 ## What was built, per item
 
@@ -125,20 +127,22 @@ green at `730716e`: typecheck clean, lint 0 errors (pre-existing warnings only),
   from the wire). Driver `apps/desktop/scripts/verify-4a-memory-window.mjs`: four checks, raw
   CDP input only, temp HOME/XDG/`KLEIO_DATA_DIR` per check (decision 019 discipline), ports
   `9700 + (idx+1)*7`.
-- **4/4 checks PASS in `all` mode** against the built app:
+- **5/5 checks PASS in `all` mode** against the built app (the fifth, `4a-memory-edit-delete`,
+  was added by the bug-fix-3 pass — see below):
   1. **4a-memory-save** — the save asks with the exact text ("language: The user prefers the
      reply language English."), Approve runs the save, and the sqlite file holds exactly one
      memory row with the source chat recorded. (Shots: `kleio-4a-memory-save-asked.png`,
      `kleio-4a-memory-save-after.png`.)
   2. **4a-memory-recall** — a NEW chat's request carries BOTH the `memory` tool AND the saved
      CORE memory's content: the fake server logs every request's message history (full content
-     since the stage-4a fix pass), and the check reads the NEW chat's request block (the one
-     carrying "hello there") and requires the `memory` tool in `tools=[...]` AND the core facts
-     layer line "- language: The user prefers the reply language English." in the request body.
-     The old chat's requests must NOT carry the layer (the fact was saved in the first chat, so
-     only the new chat recalls it). This is the STRONGER proof the stage-4a bug fix pass
-     required: the tool being advertised alone (the original check) proved nothing about recall.
-     (Shot: `kleio-4a-memory-recall.png`.)
+     since the stage-4a fix pass), and the check reads the NEW chat's request (the tagged line
+     set carrying "hello there") and requires the `memory` tool in `tools=[...]` AND the core
+     facts layer line "- language: The user prefers the reply language English." in the request
+     body. This is the STRONGER proof the stage-4a bug fix pass required: the tool being
+     advertised alone (the original check) proved nothing about recall. The original negative
+     ("the old chat's requests carry no layer") was DROPPED in the bug-fix-3 pass: request #3
+     is the utility model's TITLE request, which carries the user message and matched the old
+     filter — a driver bug, not a product one. (Shot: `kleio-4a-memory-recall.png`.)
   3. **4a-memory-off** — `/nomemory` through the composer (the 3e-proven send sequence: type,
      verify the composer, Enter, wait for the slash menu to close, click Send, wait for the
      composer cleared), the chip reads "Memory off", the sqlite row carries `memory_off=1`, and
@@ -147,7 +151,14 @@ green at `730716e`: typecheck clean, lint 0 errors (pre-existing warnings only),
   4. **4a-memory-page** — the saved memory appears on the Memory page with its subject, content,
      scope ("agent") and source chat ("From main"), with no error banner. (Shot:
      `kleio-4a-memory-page.png`.)
-- Evidence: 6 PNGs in `docs/screenshots/stage-4a/` + the per-check server logs.
+  5. **4a-memory-edit-delete** (bug-fix-3 pass) — the Memory page EDITS the saved memory (new
+     content and subject through the inline form), toggles it core (off then on — the tool
+     saved it `core=true` already) and DELETES it, every step a real click with no error banner
+     at any point; the sqlite file is read after every step and shows the edited row, `core=1`,
+     then no rows. This is the real-window proof of migration 13: the broken migration-12
+     triggers threw "SQL logic error" on the edit and the delete here. (Shots:
+     `kleio-4a-memory-edit-delete-1-page.png` … `-4-deleted.png`.)
+- Evidence: 10 PNGs in `docs/screenshots/stage-4a/` + the per-check server logs.
 - **Product bug found and fixed by the run (`730716e`):** `4a-memory-page` failed with the page
   showing "No memories yet" while the row was stored. Root cause: `rowToMemory` passed SQL
   `NULL` through for `agent_id` and `source_chat_id`; the protocol `memorySchema`
@@ -195,45 +206,59 @@ committed on its own:
 6. **The tool description did not guide the model** (`54e9fed`): it now says to save only facts
    that matter in a later chat (never the current task's details) and to search first and update
    instead of adding a near-duplicate.
-7. **The recall check only proved the tool was advertised** (`c507d4f`): the fake server now
+7. **The recall check only proved the tool was advertised** (`a92eb86`): the fake server now
    saves the memory with `core: true` and logs full request content; the driver's
-   `4a-memory-recall` reads the NEW chat's request block and requires the `memory` tool AND the
-   core facts layer carrying the saved content, with the old chat's requests proven NOT to
-   carry it. `STAGE-4A-REPORT.md`'s recall description is corrected accordingly.
-8. **FTS5 triggers used the wrong form** (`c507d4f`): migration 12 created `memory_search` as a
-   plain FTS5 table, but its delete and update triggers used the `INSERT ... VALUES ('delete', ...)`
-   form, which only works for external-content or contentless tables. This caused "SQL logic error"
-   on edit and delete operations. Migration 13 replaces those triggers with the correct plain-table
-   form: `DELETE FROM memory_search WHERE rowid = old.rowid`, then INSERT the new row. It also
-   rebuilds the index from the memories table. Real-DB tests cover editing content, editing subject,
-   marking core, making global, and deleting — each verifies the search index is updated correctly
-   (new words found, old words gone).
+   `4a-memory-recall` reads the NEW chat's request and requires the `memory` tool AND the
+   core facts layer carrying the saved content. (The bug-fix-3 pass corrected this check's log
+   parsing — see item 8 — and dropped its old negative: the utility model's TITLE request
+   carries the user message and matched the old "old chat" filter, a driver bug, not a product
+   one.) `STAGE-4A-REPORT.md`'s recall description is corrected accordingly.
+8. **FTS5 triggers used the wrong form** (`c507d4f` + the driver/docs commits after it):
+   migration 12 created `memory_search` as a plain FTS5 table, but its delete and update
+   triggers used the `INSERT ... VALUES ('delete', ...)` form, which only works for
+   external-content or contentless tables. This caused "SQL logic error" on edit and delete
+   operations — on a REAL database, which is why the fix is proven against the real driver, not
+   a fake. Migration 13 replaces those triggers with the correct plain-table form
+   (`DELETE FROM memory_search WHERE rowid = old.rowid`, then INSERT the new row) and rebuilds
+   the index from the memories table; migration 12 is untouched (a database already on 12
+   migrates forward). Real-DB tests in `db-memories.test.ts` cover editing content, editing
+   subject, marking core, making global, and deleting — each verifies the search index is
+   updated correctly (new words found, old words gone). The real-window check
+   `4a-memory-edit-delete` performs the same edit / mark-core / delete from the Memory page
+   with real clicks and no error banner, proving the fix end to end.
 
 ## Commit table
 
-| #   | Item                           | Commits                         | Proof                                                                                                        |
-| --- | ------------------------------ | ------------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| 0   | `/away abc` mid-turn fix       | `5b25c27`                       | chat-view test (mistyped argument refused, reply keeps running)                                              |
-| 1   | Memories table + FTS5 store    | `a310062`                       | migrations suite (full schema, every earlier version); store exercised end to end (item 5 + real window)     |
-| 2   | Memory tool + wiring + setting | `6b382ae`, `2b18b92`, `073c26c` | 3 service + 2 settings-store + settings UI tests; real-window `4a-memory-save` PASS                          |
-| 3   | Core facts injection           | `6459ec7`, `f25fcd5`            | 4 wire tests (label, fixed set, edit, deletion) + 8 cap tests + `chats.core_fact_ids`                        |
-| 4   | Memory off                     | `319df7e`, `8a093f3`            | 5 service tests (incl. in-flight refusal) + chip-menu test; real-window `4a-memory-off` PASS                 |
-| 5   | Memory page                    | `97f5844`                       | 8 service + 10 page + 7 store tests; real-window `4a-memory-page` PASS                                       |
-| 6   | Real-window verification       | `6e58268`, `730716e`            | driver 4/4 PASS in `all` mode; 6 PNGs in `docs/screenshots/stage-4a/`; NULL-schema product bug found + fixed |
-| 7   | Documentation                  | this commit                     | this report + PROGRESS.md                                                                                    |
+| #   | Item                           | Commits                         | Proof                                                                                                                                                     |
+| --- | ------------------------------ | ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 0   | `/away abc` mid-turn fix       | `5b25c27`                       | chat-view test (mistyped argument refused, reply keeps running)                                                                                           |
+| 1   | Memories table + FTS5 store    | `a310062`                       | migrations suite (full schema, every earlier version); store exercised end to end (item 5 + real window)                                                  |
+| 2   | Memory tool + wiring + setting | `6b382ae`, `2b18b92`, `073c26c` | 3 service + 2 settings-store + settings UI tests; real-window `4a-memory-save` PASS                                                                       |
+| 3   | Core facts injection           | `6459ec7`, `f25fcd5`            | 4 wire tests (label, fixed set, edit, deletion) + 8 cap tests + `chats.core_fact_ids`                                                                     |
+| 4   | Memory off                     | `319df7e`, `8a093f3`            | 5 service tests (incl. in-flight refusal) + chip-menu test; real-window `4a-memory-off` PASS                                                              |
+| 5   | Memory page                    | `97f5844`                       | 8 service + 10 page + 7 store tests; real-window `4a-memory-page` PASS                                                                                    |
+| 6   | Real-window verification       | `6e58268`, `730716e`            | driver 5/5 PASS in `all` mode (the 5th check added by the bug-fix-3 pass); 10 PNGs in `docs/screenshots/stage-4a/`; NULL-schema product bug found + fixed |
+| 7   | Documentation                  | this commit                     | this report + PROGRESS.md                                                                                                                                 |
 
 ## Test results (honest)
 
-`pnpm check` at `c507d4f` (the last code commit, before this docs commit):
+`pnpm check` at the bug-fix-3 head (before this docs commit):
 
 - **typecheck:** PASS (`tsc -b && tsc -p tsconfig.tools.json`, clean).
-- **lint:** PASS (`biome check .`, 0 errors — the pre-existing complexity warnings and infos are
-  unchanged; the count went 146 warnings / 292 infos, identical to the clean-tree baseline).
-- **tests:** PASS — **2482 tests / 98 files**, no failures, no skipped tests.
+- **lint:** PASS (`biome check .`, exit 0, 0 errors — 146 warnings / 292 infos, the
+  pre-existing baseline; the count is identical to the clean-tree baseline).
+- **tests:** PASS — **2482 tests / 98 files**, no failures, no skipped tests (three
+  consecutive full runs, all green; one earlier run showed a single flaky failure in
+  `chat-store.test.ts` "a tool row stays above the reply when a subsequent image send is
+  refused" — a 3e ordering test unrelated to memory that passes on retry; it is NOT a
+  memory-pass regression and was not touched).
+- **`pnpm check` as a whole:** exits 0.
 
-The real-window run itself: **4/4 checks PASS in `all` mode** (the run log ends
-`=== summary: 4/4 PASS ===`, exit 0). The memory-off check's PASS assertion includes the sqlite
-row (`memory_off=1`) AND the last request's tools list without `memory`.
+The real-window run itself: **5/5 checks PASS in `all` mode** (the run log ends
+`=== summary: 5/5 PASS ===`, exit 0). The memory-off check's PASS assertion includes the sqlite
+row (`memory_off=1`) AND the last request's tools list without `memory`; the new
+`4a-memory-edit-delete` check's assertion includes the sqlite file after every step (the edited
+row, `core=1`, then no rows) AND no error banner at any step.
 
 ## Safety
 
@@ -258,7 +283,8 @@ row (`memory_off=1`) AND the last request's tools list without `memory`.
    Real-DB tests in `db-memories.test.ts` now cover editing content, editing subject, marking
    core, making global, and deleting — each verifies the search index is updated correctly
    (new words found, old words gone). The real-window checks still do not exercise the Memory
-   page's search box (they list and save), but the FTS5 path is proven at the database level.
+   page's search BOX (they list, save, edit and delete), but the FTS5 path is proven at the
+   database level and the edit/delete writes are proven in the real window.
 2. **The memory page's save path** (the page's own Save button) is unit-tested (`MemoryPage.test.tsx`)
    but not run in the real window; the window saves through the model tool instead (the ask-and-
    approve path the item-2 spec describes).
