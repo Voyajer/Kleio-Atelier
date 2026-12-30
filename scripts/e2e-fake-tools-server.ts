@@ -254,7 +254,14 @@ export type Scenario =
   // asking ("Not run: this chat is read-only."), the loop continues and the
   // turn ends with a plain reply. Every step is decided from the request's
   // own history, so a second run of the check is answered identically.
-  | 'mid-two-asks';
+  | 'mid-two-asks'
+  // Stage 4a: the memory-tool scenarios. The FIRST fresh turn asks the
+  // `memory` tool to SAVE a memory (the approval banner holds the turn
+  // open — the save-with-approval check's window), and EVERY later request
+  // answers with a plain text reply. The memory-off check reuses this
+  // scenario: with the tool not advertised the model cannot ask for it, so
+  // the request carries no memory tool and the turn completes plain.
+  | 'memory-save';
 
 /** The knobs, all settable from the command line or the environment. */
 interface Options {
@@ -451,6 +458,8 @@ const SCENARIOS: Scenario[] = [
   // Stage 3e fix pass item 8: first turn asks `terminal open`, then the SAME
   // turn asks `terminal run` (the second call the read-only refusal must hit).
   'mid-two-asks',
+  // Stage 4a: first fresh turn asks the `memory` tool to save; later requests plain.
+  'memory-save',
 ];
 const ROUTE_MODES: RouteMode[] = ['both', 'v1', 'root'];
 
@@ -2117,6 +2126,41 @@ export function createFakeToolsServer(options: Options) {
     // second run of the check is answered identically.
     if (options.scenario === 'mid-two-asks') {
       await streamMidTwoAsksStep(response, log, options, toolResultCount);
+      return;
+    }
+
+    // Stage 4a: the `memory-save` scenario — the FIRST fresh turn asks the
+    // `memory` tool to SAVE a memory (the approval banner holds the turn
+    // open: the save-with-approval check's window), and EVERY later request
+    // answers with a plain text reply. The memory-off check reuses this
+    // scenario: with the tool not advertised the model cannot ask for it, so
+    // the request carries no memory tool and the turn completes plain. Every
+    // step is decided from the request's own history (the tool-result count),
+    // so a second run of the check is answered identically.
+    if (options.scenario === 'memory-save') {
+      if (toolResultCount === 0 && freshTurn) {
+        await streamScenarioFrames(
+          response,
+          log,
+          'memory-save save ask',
+          buildToolCallFramesFor(
+            'call-e2e-memory-save',
+            'memory',
+            JSON.stringify({
+              action: 'save',
+              content: 'The user prefers the reply language English.',
+              subject: 'language',
+            }),
+          ),
+        );
+        return;
+      }
+      await streamScenarioFrames(
+        response,
+        log,
+        'memory-save plain reply',
+        buildToolFollowUpFrames('Plain reply. '),
+      );
       return;
     }
 
