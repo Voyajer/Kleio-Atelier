@@ -68,6 +68,21 @@ function recordingStore(
   return { store, writes, reads, row };
 }
 
+describe('the memory tool description (stage 4a bug fix 6)', () => {
+  it('guides the model: save only lasting facts, search first, update instead of duplicating', () => {
+    const { store } = recordingStore();
+    const tool = createMemoryTool({ memories: store, agentId: 'main' });
+    // The description is what the model reads before calling the tool: it
+    // must say what to save (facts that matter in a later chat, never the
+    // current task's details) and to search first and update an existing
+    // memory instead of adding a near-duplicate.
+    expect(tool.description).toContain('later chat');
+    expect(tool.description).toContain('current task');
+    expect(tool.description).toContain('search');
+    expect(tool.description).toContain('near-duplicate');
+  });
+});
+
 describe('the memory tool approvalText (stage 4a bug fixes 3 and 4)', () => {
   it('the update approvalText NEVER writes: the box is built from reads only', () => {
     // Bug fix 3: composing the approval text used to call update(id, {}),

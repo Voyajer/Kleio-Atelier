@@ -86,7 +86,9 @@ export function createMemoryTool(options: MemoryToolOptions): ToolDefinition {
     name: 'memory',
     description:
       'Search, save, update and delete memories. Search runs without asking. Save, update and delete ask for approval by default. ' +
-      'The agent sees global memories and its own. Save only what the user said or confirmed, and never passwords or keys.',
+      'The agent sees global memories and its own. Save only what the user said or confirmed, and never passwords or keys. ' +
+      'Save only facts that will still matter in a later chat, never details of the current task; ' +
+      'search first and update an existing memory instead of adding a near-duplicate.',
     input: memoryInputSchema,
     advertisedSchema: memoryInputSchema,
     actionUsage: [
