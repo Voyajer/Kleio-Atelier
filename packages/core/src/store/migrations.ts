@@ -15,7 +15,7 @@
 import type { Database } from './database.js';
 
 /** The schema version this build of Kleio writes. Bump it with a new migration. */
-export const SCHEMA_VERSION = 12;
+export const SCHEMA_VERSION = 13;
 
 /**
  * Why opening a database failed. The codes are distinct on purpose: a
@@ -439,6 +439,33 @@ export const MIGRATIONS: Migration[] = [
       // Rebuild the index from the current rows (the store writes the index
       // through these triggers, never directly — same contract as migration 9).
       db.exec(`
+        INSERT INTO memory_search (rowid, content, subject)
+          SELECT rowid, content, subject FROM memories;
+      `);
+    },
+  },
+  {
+    version: 13,
+    up(db) {
+      // Stage 4a bug fix 3: migration 12 created memory_search as a plain (non-external-content)
+      // FTS5 table, but its delete and update triggers still used the INSERT ... VALUES ('delete', ...)
+      // form, which only works for external-content or contentless tables. This migration replaces
+      // those triggers with the correct plain-table form: DELETE FROM ... and INSERT INTO ... (rowid, ...).
+      db.exec(`
+        DROP TRIGGER IF EXISTS memories_ad;
+        DROP TRIGGER IF EXISTS memories_au;
+        CREATE TRIGGER memories_ad AFTER DELETE ON memories BEGIN
+          DELETE FROM memory_search WHERE rowid = old.rowid;
+        END;
+        CREATE TRIGGER memories_au AFTER UPDATE OF content, subject ON memories BEGIN
+          DELETE FROM memory_search WHERE rowid = old.rowid;
+          INSERT INTO memory_search (rowid, content, subject) VALUES (new.rowid, new.content, new.subject);
+        END;
+      `);
+      // Rebuild the index from the memories table (the store writes the index
+      // through these triggers, never directly — same contract as migration 12).
+      db.exec(`
+        DELETE FROM memory_search;
         INSERT INTO memory_search (rowid, content, subject)
           SELECT rowid, content, subject FROM memories;
       `);

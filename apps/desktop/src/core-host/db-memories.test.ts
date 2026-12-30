@@ -267,3 +267,98 @@ describe('the memories search over a real database (stage 4a bug fix 2)', () => 
     h.db.close();
   });
 });
+describe('the memories store FTS5 triggers (stage 4a bug fix 3)', () => {
+  function harness(): Harness {
+    const h = openDb();
+    return { db: h, memories: createDbMemoriesStore(h) };
+  }
+
+  it('editing content updates the index (old words gone, new words found)', () => {
+    const h = harness();
+    const saved = h.memories.save({ content: 'the user prefers dark mode', subject: 'preference' });
+    
+    // Before edit: old words findable
+    expect(h.memories.search('dark')).toHaveLength(1);
+    expect(h.memories.search('light')).toHaveLength(0);
+    
+    // Edit: change content to new words
+    const updated = h.memories.update(saved.id, { content: 'the user prefers light mode', subject: 'preference' });
+    expect(updated?.content).toBe('the user prefers light mode');
+    
+    // After edit: new words findable, old words NOT findable
+    expect(h.memories.search('light')).toHaveLength(1);
+    expect(h.memories.search('dark')).toHaveLength(0);
+    h.db.close();
+  });
+
+  it('editing subject updates the index (old subject gone, new subject found)', () => {
+    const h = harness();
+    const saved = h.memories.save({ content: 'works at Acme', subject: 'job' });
+    
+    // Before edit: old subject findable
+    expect(h.memories.search('job')).toHaveLength(1);
+    expect(h.memories.search('career')).toHaveLength(0);
+    
+    // Edit: change subject
+    const updated = h.memories.update(saved.id, { subject: 'career' });
+    expect(updated?.subject).toBe('career');
+    
+    // After edit: new subject findable, old subject NOT findable
+    expect(h.memories.search('career')).toHaveLength(1);
+    expect(h.memories.search('job')).toHaveLength(0);
+    h.db.close();
+  });
+
+  it('marking core does not break search (core flag change leaves index correct)', () => {
+    const h = harness();
+    const saved = h.memories.save({ content: 'prefers coffee', subject: 'drink' });
+    
+    // Before mark: searchable
+    expect(h.memories.search('coffee')).toHaveLength(1);
+    
+    // Mark core
+    const marked = h.memories.update(saved.id, { core: true });
+    expect(marked?.core).toBe(true);
+    
+    // After mark: still searchable with correct content
+    expect(h.memories.search('coffee')).toHaveLength(1);
+    expect(h.memories.search('coffee')[0]?.memory.core).toBe(true);
+    h.db.close();
+  });
+
+  it('making global does not break search (scope change leaves index correct)', () => {
+    const h = harness();
+    const saved = h.memories.save({ content: 'lives in Berlin', subject: 'location' });
+    
+    // Before make global: searchable
+    expect(h.memories.search('Berlin')).toHaveLength(1);
+    
+    // Make global: explicitly clear agent_id
+    const madeGlobal = h.memories.update(saved.id, { scope: 'global', agent_id: null });
+    expect(madeGlobal?.scope).toBe('global');
+    expect(madeGlobal?.agent_id).toBeUndefined();
+    
+    // After make global: still searchable with correct content
+    expect(h.memories.search('Berlin')).toHaveLength(1);
+    expect(h.memories.search('Berlin')[0]?.memory.scope).toBe('global');
+    h.db.close();
+  });
+
+  it('deleting removes from index (words no longer found)', () => {
+    const h = harness();
+    const saved = h.memories.save({ content: 'likes tea with milk', subject: 'drink' });
+    
+    // Before delete: searchable
+    expect(h.memories.search('tea')).toHaveLength(1);
+    expect(h.memories.search('milk')).toHaveLength(1);
+    
+    // Delete
+    const deleted = h.memories.delete(saved.id);
+    expect(deleted).toBe(true);
+    
+    // After delete: words NOT found
+    expect(h.memories.search('tea')).toHaveLength(0);
+    expect(h.memories.search('milk')).toHaveLength(0);
+    h.db.close();
+  });
+});
