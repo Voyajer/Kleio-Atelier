@@ -588,46 +588,51 @@ export function ChatsPanel({
       )}
       {trashed.length > 0 && (
         <section className="chats-section" aria-label="Trash">
-          {/* Item 5: the header is the toggle — it shows the count and the
-              section expands on click. The rows render only while open. */}
-          <button
-            type="button"
-            className="chats-section-toggle"
-            aria-expanded={trashOpen}
-            aria-controls="chats-trash-list"
-            onClick={() => setTrashOpen((open) => !open)}
-          >
-            <h2 className="chats-section-title">Trash ({trashed.length})</h2>
+          {/* Item 7: the header is ONE flex row — title left, the trash button
+              on the right (centred), caret at the far right. The row is a div
+              because a button cannot nest another button (invalid HTML): the
+              toggle lives on the title, a real button, so the section stays
+              keyboard-accessible and the empty-all button can sit INSIDE the
+              header row without ever toggling it (its own handler stops
+              propagation too). The rows render only while open. */}
+          <div className="chats-section-toggle">
+            <button
+              type="button"
+              className="chats-section-toggle-title"
+              aria-expanded={trashOpen}
+              aria-controls="chats-trash-list"
+              onClick={() => setTrashOpen((open) => !open)}
+            >
+              <h2 className="chats-section-title">Trash ({trashed.length})</h2>
+            </button>
+            {/* Item 6: the empty-all button — the trash icon deletes the whole
+                trash like the 30-day purge does, after a confirm that shows
+                the count. It lives INSIDE the header row (item 7), on the
+                right, centred; its click never toggles the section. */}
+            {onEmptyTrash !== undefined && (
+              <button
+                type="button"
+                className="chats-empty-trash-button"
+                aria-label="Empty trash"
+                title="Empty trash"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  if (confirmEmptyTrash) {
+                    onEmptyTrash();
+                    setConfirmEmptyTrash(false);
+                    setTrashOpen(false);
+                  } else {
+                    setConfirmEmptyTrash(true);
+                  }
+                }}
+              >
+                {confirmEmptyTrash ? `Delete ${trashed.length} forever?` : '🗑'}
+              </button>
+            )}
             <span className="chats-section-caret" aria-hidden="true">
               {trashOpen ? '▾' : '▸'}
             </span>
-          </button>
-          {/* Item 6: the empty-all button — the trash icon deletes the whole
-              trash like the 30-day purge does, after a confirm that shows the
-              count. It lives OUTSIDE the toggle button (a sibling of the
-              header, not nested inside it) so its click can never toggle the
-              section; its handler stops propagation too, and the per-chat
-              Delete forever and the purge keep their own confirms. */}
-          {onEmptyTrash !== undefined && (
-            <button
-              type="button"
-              className="chats-empty-trash-button"
-              aria-label="Empty trash"
-              title="Empty trash"
-              onClick={(event) => {
-                event.stopPropagation();
-                if (confirmEmptyTrash) {
-                  onEmptyTrash();
-                  setConfirmEmptyTrash(false);
-                  setTrashOpen(false);
-                } else {
-                  setConfirmEmptyTrash(true);
-                }
-              }}
-            >
-              {confirmEmptyTrash ? `Delete ${trashed.length} forever?` : '🗑'}
-            </button>
-          )}
+          </div>
           {trashOpen && (
             <div id="chats-trash-list">{trashed.map((chat) => renderChatRow(chat, 0))}</div>
           )}

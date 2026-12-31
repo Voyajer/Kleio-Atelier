@@ -430,6 +430,28 @@ describe('ChatsPanel (stage 3a item 5, decision 034)', () => {
     expect(screen.queryByLabelText('Empty trash')).toBeNull();
   });
 
+  it('item 7: the empty-all button lives INSIDE the "Trash (n)" header row, on the right', () => {
+    const onEmptyTrash = vi.fn();
+    renderPanel([chatInfo({ id: 'chat-1', title: 'Doomed one', section: 'trash' })], {
+      onEmptyTrash,
+    });
+    const header = document.querySelector('.chats-section-toggle');
+    expect(header).not.toBeNull();
+    // The button is a child of the header row — not a sibling after it —
+    // and the title sits in the same row.
+    const button = header?.querySelector('.chats-empty-trash-button');
+    expect(button).not.toBeNull();
+    const title = header?.querySelector('.chats-section-title');
+    expect(title).not.toBeNull();
+    expect(title?.textContent).toBe('Trash (1)');
+    // The row is a div (a button cannot nest a button): the toggle lives on
+    // the title, so the section stays keyboard-accessible.
+    expect(header?.tagName).toBe('DIV');
+    const titleButton = header?.querySelector('.chats-section-toggle-title');
+    expect(titleButton).not.toBeNull();
+    expect(titleButton?.tagName).toBe('BUTTON');
+  });
+
   it('the empty state is honest: "No chats yet"', () => {
     renderPanel([]);
     expect(screen.getByText('No chats yet. Create one to begin.')).toBeDefined();

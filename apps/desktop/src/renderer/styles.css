@@ -358,24 +358,32 @@ button:disabled {
 }
 
 /*
- * Stage 4 follow-up item 5: the Trash section's collapsible header — a full
- * row button (the title plus the caret), so the whole header is the click
- * target. It reads like the plain section title otherwise.
+ * Stage 4 follow-up item 5 + item 7: the Trash section's collapsible header —
+ * ONE flex row (title left, empty-all button right, caret far right). The row
+ * is a div, because a button cannot nest another button: the toggle lives on
+ * the title (a real button, keyboard-accessible) and the empty-all button sits
+ * INSIDE the header row without ever toggling it.
  */
 .chats-section-toggle {
   display: flex;
   align-items: center;
   justify-content: space-between;
   width: 100%;
+  padding: 0;
+}
+
+.chats-section-toggle-title {
   background: none;
   border: none;
   color: inherit;
   font: inherit;
   cursor: pointer;
   padding: 0;
+  display: flex;
+  align-items: center;
 }
 
-.chats-section-toggle .chats-section-title {
+.chats-section-toggle-title .chats-section-title {
   margin: 0 0 4px 12px;
 }
 
@@ -386,10 +394,11 @@ button:disabled {
 }
 
 /*
- * Stage 4 follow-up item 6: the Trash section's empty-all button — the trash
- * icon beside the collapsible header. It sits OUTSIDE the toggle button, so
- * its click never toggles the section. The armed state shows the count
- * instead of the icon, so the confirm reads "Delete N forever?".
+ * Stage 4 follow-up item 6 + item 7: the Trash section's empty-all button —
+ * the trash icon INSIDE the collapsible header row, on the right, vertically
+ * centred (the row's align-items: center). Its click never toggles the
+ * section. The armed state shows the count instead of the icon, so the
+ * confirm reads "Delete N forever?".
  */
 .chats-empty-trash-button {
   background: none;
@@ -398,8 +407,9 @@ button:disabled {
   font: inherit;
   cursor: pointer;
   opacity: 0.7;
-  margin: 0 12px 4px 0;
+  margin: 0 8px 0 0;
   padding: 0;
+  align-self: center;
 }
 
 .chats-empty-trash-button:hover {

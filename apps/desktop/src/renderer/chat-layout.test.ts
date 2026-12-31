@@ -196,6 +196,22 @@ describe('chat wrapping and scrolling (item 5)', () => {
     expect(has('.chat-header button', 'white-space: nowrap')).toBe(true);
   });
 
+  it('places the trash button INSIDE the Trash header row, right and centred (item 7)', () => {
+    // The defect: the empty-all button was a sibling BELOW the collapsible
+    // header. The contract now:
+    //  - `.chats-section-toggle` is the header row: flex, items centred, so
+    //    the button and caret sit on the same line as the title;
+    //  - the empty-all button carries `align-self: center` so it is vertically
+    //    centred even if the row grows taller (armed text wraps);
+    //  - the toggle is a real BUTTON inside the row (`.chats-section-toggle-
+    //    title`) so the section stays keyboard-accessible — a div cannot nest
+    //    a button, which is why the row itself is a div.
+    expect(has('.chats-section-toggle', 'display: flex')).toBe(true);
+    expect(has('.chats-section-toggle', 'align-items: center')).toBe(true);
+    expect(has('.chats-empty-trash-button', 'align-self: center')).toBe(true);
+    expect(has('.chats-section-toggle-title', 'cursor: pointer')).toBe(true);
+  });
+
   it('gives the reasoning body its own wrapping and scrolling declarations', () => {
     // The element that carries the model's thinking. Every declaration here is
     // load-bearing:
