@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+// Stage 4 follow-up item 4: the user-stop notice the turn-finished carries.
+import { USER_STOP_NOTICE } from './run-turn.js';
 import type { ChatMessage, CoreEvent } from '@kleio/protocol';
 import { coreEventSchema } from '@kleio/protocol';
 
@@ -905,6 +907,53 @@ describe('runTurn event sequence (characterisation)', () => {
     const last = history.snapshot().at(-1);
     expect(last?.role).toBe('assistant');
     expect(last?.content.length).toBeGreaterThan(0);
+  });
+
+  it('a user stop carries the stop notice on turn-finished (item 4)', async () => {
+    // Stage 4 follow-up item 4: a stop is the user's own doing, but the
+    // reply still ends incomplete — the event says what happened instead of
+    // leaving the UI to explain it with the restart text.
+    const controller = new AbortController();
+    const client = createFakeModel({
+      textChunks: ['one', 'two', 'three', 'four'],
+      chunkDelayMs: 5,
+    });
+    const history = createInMemoryHistory([{ role: 'user', content: 'go' }]);
+    const { events, sink } = collector();
+
+    const running = runTurn({
+      client,
+      history,
+      model: 'fake-model',
+      ...base,
+      sink,
+      signal: controller.signal,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 12));
+    controller.abort();
+    await running;
+
+    const finished = events.find((event) => event.type === 'turn-finished');
+    expect(finished?.type === 'turn-finished' ? finished.reason : null).toBe('stopped');
+    expect(finished?.type === 'turn-finished' ? finished.notice : undefined).toBe(USER_STOP_NOTICE);
+  });
+
+  it('a done turn carries NO notice — the stop notice is only for stops (item 4)', async () => {
+    const client = createFakeModel({ textChunks: ['all done'] });
+    const history = createInMemoryHistory([{ role: 'user', content: 'go' }]);
+    const { events, sink } = collector();
+
+    await runTurn({
+      client,
+      history,
+      model: 'fake-model',
+      ...base,
+      sink,
+      signal: new AbortController().signal,
+    });
+
+    const finished = events.find((event) => event.type === 'turn-finished');
+    expect(finished?.type === 'turn-finished' ? finished.notice : undefined).toBeUndefined();
   });
 
   it('abort before any chunk: stopped with nothing stored and no reply event', async () => {

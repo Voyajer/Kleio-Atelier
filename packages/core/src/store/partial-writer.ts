@@ -29,6 +29,12 @@ import type { History, HistoryAppendMeta } from '../history/in-memory-history.js
  *   place (see chat-history.ts `promoteIfPartial`).
  * - `wrote()` — whether anything was written since the last feed, so the
  *   caller knows a partial row exists to recover.
+ *
+ * Stage 4 follow-up item 4: when the turn ends `stopped` or on a loop, the
+ * final promote carries the cause on the row (`incomplete_cause`), so the
+ * stored row says WHY it is incomplete — not just that it is. A row the
+ * process never got to promote (a kill) keeps a NULL cause: the honest
+ * "unknown, probably the restart", which is what it is.
  */
 
 /** Options for {@link createPartialWriter}. */
@@ -124,12 +130,19 @@ export function createPartialWriter(options: PartialWriterOptions): PartialWrite
    * an accident of the clock's origin.
    */
   let firstFeedPending = true;
+  /**
+   * Stage 4 follow-up item 4: the cause the final `finalise` recorded, so
+   * `causeFor()` can hand it to the final append. Undefined until a stop or
+   * a loop is finalised — a `done` promote carries no cause.
+   */
+  let finalCause: 'stopped' | 'loop' | undefined;
 
   const metaFor = (): HistoryAppendMeta => ({
     ...(turnId !== undefined ? { turnId } : {}),
     step,
     status: 'incomplete',
     ...(reasoning.length > 0 ? { reasoning } : {}),
+    ...(finalCause !== undefined ? { incompleteCause: finalCause } : {}),
   });
 
   /** The tool_calls an adopted message carries, if any (decision 032). */
@@ -182,6 +195,10 @@ export function createPartialWriter(options: PartialWriterOptions): PartialWrite
     finalise(result, nextTurnId, nextStep): void {
       turnId = nextTurnId;
       step = nextStep;
+      // A new turn's finalise starts from a clean cause: the writer is
+      // reused across turns, and a stale cause would be stamped on the
+      // next turn's row.
+      finalCause = undefined;
       if (result === 'error') {
         // The pinned "an error stores nothing" rule: a partial must not
         // survive an error turn. clearPartial is a no-op on an in-memory
@@ -192,6 +209,16 @@ export function createPartialWriter(options: PartialWriterOptions): PartialWrite
           step,
         });
         return;
+      }
+      // Stage 4 follow-up item 4: remember WHY this partial ends incomplete
+      // so the final promote (recordReply's append) can stamp the cause on
+      // the row. `loop` covers both loop verdicts; `stopped` is the user's
+      // own stop. A `done` / `step-limit` / brake partial is promoted to
+      // `complete` anyway, so its cause is not carried.
+      if (result === 'stopped') {
+        finalCause = 'stopped';
+      } else if (result === 'tool-loop' || result === 'loop-detected') {
+        finalCause = 'loop';
       }
       // done / stopped / step-limit / brake: the row stays `incomplete`
       // until the final append promotes it (chat-history.ts

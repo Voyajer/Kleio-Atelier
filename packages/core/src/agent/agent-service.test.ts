@@ -3838,6 +3838,8 @@ describe('slash commands handled by the core (stage 3b item 9)', () => {
       is_active: number | null;
       parts_json: string;
       usage_json: string | null;
+      /** The incomplete cause (item 4): null unless a stop/loop was persisted. */
+      incomplete_cause: string | null;
       created_at: number;
     }
 
@@ -3996,14 +3998,27 @@ describe('slash commands handled by the core (stage 3b item 9)', () => {
             };
           }
           // The DB history's message INSERT (id, chat_id, seq, role, agent_id,
-          // turn_id, step, status, usage_json, parts_json, created_at). A turn
-          // writes its user message through here BEFORE the model is called, so
-          // a fake without this table cannot carry a turn at all.
+          // turn_id, step, status, usage_json, parts_json, incomplete_cause,
+          // created_at — item 4). A turn writes its user message through here
+          // BEFORE the model is called, so a fake without this table cannot
+          // carry a turn at all.
           if (/^INSERT INTO messages/.test(normalised)) {
             return {
               run: (...params: SqlValue[]) => {
-                const [id, chatId, seq, role, , turnId, step, status, usage, parts, createdAt] =
-                  params;
+                const [
+                  id,
+                  chatId,
+                  seq,
+                  role,
+                  ,
+                  turnId,
+                  step,
+                  status,
+                  usage,
+                  parts,
+                  cause,
+                  createdAt,
+                ] = params;
                 messageRows.push({
                   id: String(id ?? `msg-${nextMessageId++}`),
                   chat_id: String(chatId ?? ''),
@@ -4016,6 +4031,7 @@ describe('slash commands handled by the core (stage 3b item 9)', () => {
                   is_active: null,
                   parts_json: typeof parts === 'string' ? parts : '',
                   usage_json: typeof usage === 'string' ? usage : null,
+                  incomplete_cause: typeof cause === 'string' ? cause : null,
                   created_at: typeof createdAt === 'number' ? createdAt : 0,
                 });
                 return { changes: 1, lastInsertRowid: 0 };
@@ -4047,8 +4063,28 @@ describe('slash commands handled by the core (stage 3b item 9)', () => {
               all: () => [],
             };
           }
+          // `SELECT status, incomplete_cause FROM messages WHERE chat_id = ?
+          // ORDER BY seq` — the incomplete markers (with their item-4 cause) a
+          // get-state read reports. The two-column query comes FIRST: the
+          // recovery helper falls back to the status-only query when this one
+          // is unknown, so both are handled.
+          if (
+            /^SELECT status, incomplete_cause FROM messages WHERE chat_id = \?/.test(normalised)
+          ) {
+            return {
+              run: () => ({ changes: 0, lastInsertRowid: 0 }),
+              get: () => undefined,
+              all: (...params: SqlValue[]) => {
+                const [chatId] = params;
+                return messageRows
+                  .filter((m) => m.chat_id === chatId)
+                  .sort((a, b) => a.seq - b.seq)
+                  .map((m) => ({ status: m.status, incomplete_cause: m.incomplete_cause }));
+              },
+            };
+          }
           // `SELECT status FROM messages WHERE chat_id = ? ORDER BY seq` — the
-          // incomplete markers a get-state read reports.
+          // incomplete markers a get-state read reports (the pre-item-4 query).
           if (/^SELECT status FROM messages WHERE chat_id = \?/.test(normalised)) {
             return {
               run: () => ({ changes: 0, lastInsertRowid: 0 }),
@@ -4290,6 +4326,57 @@ describe('slash commands handled by the core (stage 3b item 9)', () => {
         (e) => e.type === 'message-completed' && e.message.role === 'local_note',
       );
       expect(JSON.stringify(notes)).toContain('Away mode ended');
+      db.close();
+    });
+
+    it('a user stop is PERSISTED as an incomplete marker with the stopped cause (item 4)', async () => {
+      // The bug this fixes: the marker after a stop said "Kleio restarted"
+      // for every incomplete row. The cause now rides the append meta onto
+      // the row (migration 14) and the get-state read reports it, so the
+      // reopen text says the user stopped — not that the process died.
+      const { service, events, db } = dbSetup({ hang: true });
+      const running = service.handle({
+        ...base,
+        chatId: 'chat-1',
+        type: 'send-message',
+        text: 'hi',
+      });
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      const stopped = await service.handle({ ...base, type: 'stop' });
+      expect(stopped.ok).toBe(true);
+      await running;
+      // The turn really stopped mid-reply (the setup is proven, as the
+      // sibling mid-turn tests prove their waits).
+      const finished = events.find((e) => e.type === 'turn-finished');
+      expect(finished?.type === 'turn-finished' ? finished.reason : null).toBe('stopped');
+
+      const state = await service.handle({ ...base, chatId: 'chat-1', type: 'get-state' });
+      const result = state as {
+        ok: boolean;
+        incomplete?: number[];
+        incompleteCauses?: Array<{ index: number; cause?: 'stopped' | 'loop' }>;
+      };
+      expect(result.ok).toBe(true);
+      expect(result.incomplete).toBeDefined();
+      // The last assistant row is the stopped partial; its marker carries the
+      // honest cause. (No cause at all would mean the marker reads "restart".)
+      expect(result.incompleteCauses?.length).toBeGreaterThan(0);
+      const markers = result.incompleteCauses ?? [];
+      expect(markers.at(-1)?.cause).toBe('stopped');
+      db.close();
+    });
+
+    it('a plain done turn carries NO incomplete marker at all (item 4)', async () => {
+      const { service, db } = dbSetup();
+      await service.handle({ ...base, chatId: 'chat-1', type: 'send-message', text: 'hi' });
+      const state = await service.handle({ ...base, chatId: 'chat-1', type: 'get-state' });
+      const result = state as {
+        ok: boolean;
+        incomplete?: number[];
+        incompleteCauses?: Array<{ index: number; cause?: 'stopped' | 'loop' }>;
+      };
+      expect(result.ok).toBe(true);
+      expect(result.incompleteCauses).toBeUndefined();
       db.close();
     });
 

@@ -7,6 +7,7 @@ import type {
   Command,
   CommandResult,
   CoreEvent,
+  IncompleteCause,
   SwipeGroup,
 } from '@kleio/protocol';
 
@@ -2719,6 +2720,7 @@ describe('ChatView crash safety (stage 3a item 3, decision 032)', () => {
   function storeWithState(state: {
     history: ChatMessage[];
     incomplete?: number[];
+    incompleteCauses?: IncompleteCause[];
     recovery?: string;
   }) {
     const listeners = new Set<(event: CoreEvent) => void>();
@@ -2737,6 +2739,9 @@ describe('ChatView crash safety (stage 3a item 3, decision 032)', () => {
             },
             state: { reachable: true, models: ['fake-model'] },
             ...(state.incomplete !== undefined ? { incomplete: state.incomplete } : {}),
+            ...(state.incompleteCauses !== undefined
+              ? { incompleteCauses: state.incompleteCauses }
+              : {}),
             ...(state.recovery !== undefined ? { recovery: state.recovery } : {}),
           };
         }
@@ -2769,6 +2774,42 @@ describe('ChatView crash safety (stage 3a item 3, decision 032)', () => {
     expect(marker.textContent).toBe('Reply was incomplete — Kleio restarted before it finished.');
     // The partial itself is still on screen — kept, never dropped.
     expect(screen.getByText('Let me')).toBeTruthy();
+    unsubscribe();
+  });
+
+  it('a stored stop cause renders the stop marker, not the restart one (item 4)', async () => {
+    const store = storeWithState({
+      history: [
+        { role: 'user', content: 'hi' },
+        { role: 'assistant', content: 'Let me' },
+      ],
+      incomplete: [1],
+      incompleteCauses: [{ index: 1, cause: 'stopped' }],
+    });
+    await store.load();
+    const { unsubscribe } = renderChat(store);
+
+    const marker = screen.getByTestId('incomplete-marker');
+    expect(marker.textContent).toBe('Stopped — you pressed Stop, so the reply was cut short.');
+    // The restart claim is gone: the marker no longer lies about the cause.
+    expect(marker.textContent).not.toContain('restarted');
+    unsubscribe();
+  });
+
+  it('a stored loop cause renders the loop marker (item 4)', async () => {
+    const store = storeWithState({
+      history: [
+        { role: 'user', content: 'hi' },
+        { role: 'assistant', content: 'Let me' },
+      ],
+      incomplete: [1],
+      incompleteCauses: [{ index: 1, cause: 'loop' }],
+    });
+    await store.load();
+    const { unsubscribe } = renderChat(store);
+
+    const marker = screen.getByTestId('incomplete-marker');
+    expect(marker.textContent).toBe('Stopped — a repeating reply was cut short.');
     unsubscribe();
   });
 

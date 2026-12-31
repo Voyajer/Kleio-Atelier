@@ -366,6 +366,24 @@ function AttachmentThumbnail({
   );
 }
 
+/**
+ * Stage 4 follow-up item 4: the honest incomplete-marker text, one line per
+ * cause. The cause comes from the STORED row (migration 14's column, read
+ * through the get-state result's `incompleteCauses`), so the text is the
+ * same after a reopen as it was live. An absent cause is the restart case —
+ * and also every row written before the column existed — which is the only
+ * honest reading left for it.
+ */
+function incompleteText(cause: 'stopped' | 'loop' | undefined): string {
+  if (cause === 'stopped') {
+    return 'Stopped — you pressed Stop, so the reply was cut short.';
+  }
+  if (cause === 'loop') {
+    return 'Stopped — a repeating reply was cut short.';
+  }
+  return 'Reply was incomplete — Kleio restarted before it finished.';
+}
+
 function MessageBubble({
   message,
   showRaw,
@@ -477,12 +495,18 @@ function MessageBubble({
         </div>
       )}
       {message.incomplete && (
-        // Stage 3a item 3 (decision 032): the reply a hard kill cut short.
-        // The partial is real content the user saw being written, so it stays
-        // visible — this marker says honestly that it was not finished. A
-        // label, not an alert (same reasoning as the failed marker above).
+        // Stage 3a item 3 (decision 032): the reply cut short. The partial is
+        // real content the user saw being written, so it stays visible — this
+        // marker says honestly what happened. A label, not an alert (same
+        // reasoning as the failed marker above).
+        //
+        // Stage 4 follow-up item 4: the marker says WHAT happened, from the
+        // cause stored ON the row — a user stop, a loop, or the restart. The
+        // old text claimed the restart for every cut-short reply, which was
+        // a lie for a stopped or looped one. The cause survives a reopen
+        // because it lives in the database, not in the event that ended it.
         <div className="message-incomplete-marker" data-testid="incomplete-marker">
-          Reply was incomplete — Kleio restarted before it finished.
+          {incompleteText(message.incompleteCause)}
         </div>
       )}
     </div>

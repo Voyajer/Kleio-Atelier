@@ -32,6 +32,8 @@ interface RecordedRow extends SqlRow {
   status: SqlValue;
   /** The swipe-candidate column (decision 042): NULL for a normal row. */
   is_active: SqlValue;
+  /** The incomplete cause (item 4): NULL unless a stop/loop was persisted. */
+  incomplete_cause: SqlValue;
 }
 
 class RecordingDatabase implements Database {
@@ -57,6 +59,7 @@ class RecordingDatabase implements Database {
             step: params[6] ?? null,
             status: params[7] ?? 'complete',
             is_active: null,
+            incomplete_cause: params[10] ?? null,
           });
           return { changes: 1, lastInsertRowid: this.rows.length };
         },
@@ -103,12 +106,15 @@ class RecordingDatabase implements Database {
       return {
         run: (...params: SqlValue[]) => {
           this.inserts.push(params);
-          const [partsJson, status, usageJson, id] = params;
+          // The promote UPDATE carries the incomplete cause (item 4) between
+          // usage and id: params are [parts_json, status, usage_json, cause, id].
+          const [partsJson, status, usageJson, cause, id] = params;
           const row = this.rows.find((candidate) => candidate.id === id);
           if (row !== undefined) {
             row.parts_json = partsJson ?? '';
             row.status = status ?? 'complete';
             row.usage_json = usageJson ?? null;
+            row.incomplete_cause = status === 'incomplete' ? (cause ?? null) : null;
           }
           return { changes: row === undefined ? 0 : 1, lastInsertRowid: 0 };
         },
@@ -412,11 +418,52 @@ describe('createDbHistory round-trip (stage 3a item 2)', () => {
     const insert = db.inserts.find((row) => row[3] === 'assistant');
     expect(insert).toBeDefined();
     // Column order: id, chat_id, seq, role, agent_id, turn_id, step, status,
-    // usage_json, parts_json, created_at.
+    // usage_json, parts_json, incomplete_cause, created_at.
     expect(insert?.[5]).toBe('turn-1');
     expect(insert?.[6]).toBe(2);
     expect(insert?.[7]).toBe('incomplete');
     expect(insert?.[8]).toBe(JSON.stringify({ inputTokens: 5, outputTokens: 3 }));
+    // Item 4: an incomplete append with no cause stores NULL — the honest
+    // "unknown" (the restart case), never a guessed reason.
+    expect(insert?.[10]).toBeNull();
+  });
+
+  it('the incomplete cause lands on the row (item 4)', () => {
+    const db = new RecordingDatabase();
+    const history = createDbHistory(db, 'chat-1');
+    history.append(
+      { role: 'assistant', content: 'partial answer' },
+      {
+        turnId: 'turn-1',
+        step: 2,
+        status: 'incomplete',
+        incompleteCause: 'stopped',
+      },
+    );
+    const insert = db.inserts.find((row) => row[3] === 'assistant');
+    expect(insert).toBeDefined();
+    // Column order: id, chat_id, seq, role, agent_id, turn_id, step, status,
+    // usage_json, parts_json, incomplete_cause, created_at.
+    expect(insert?.[7]).toBe('incomplete');
+    expect(insert?.[10]).toBe('stopped');
+  });
+
+  it('a complete append carries no cause, even if the meta names one', () => {
+    const db = new RecordingDatabase();
+    const history = createDbHistory(db, 'chat-1');
+    history.append(
+      { role: 'assistant', content: 'full answer' },
+      {
+        turnId: 'turn-1',
+        step: 2,
+        status: 'complete',
+        incompleteCause: 'stopped',
+      },
+    );
+    const insert = db.inserts.find((row) => row[3] === 'assistant');
+    expect(insert).toBeDefined();
+    expect(insert?.[7]).toBe('complete');
+    expect(insert?.[10]).toBeNull();
   });
 
   it('clear empties the history', () => {

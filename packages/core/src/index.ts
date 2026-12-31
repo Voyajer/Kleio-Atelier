@@ -326,9 +326,11 @@ export {
   RESTART_CANCELLED_NOTE,
   RESTART_NOT_RUN_TEXT,
   incompleteIndices,
+  incompleteMarkers,
   recoverAllChats,
   recoverChat,
   recoveryNotice,
+  type IncompleteMarker,
   type RecoveryResult,
   type RecoverChatOptions,
 } from './store/recovery.js';

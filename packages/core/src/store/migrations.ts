@@ -15,7 +15,7 @@
 import type { Database } from './database.js';
 
 /** The schema version this build of Kleio writes. Bump it with a new migration. */
-export const SCHEMA_VERSION = 13;
+export const SCHEMA_VERSION = 14;
 
 /**
  * Why opening a database failed. The codes are distinct on purpose: a
@@ -468,6 +468,24 @@ export const MIGRATIONS: Migration[] = [
         DELETE FROM memory_search;
         INSERT INTO memory_search (rowid, content, subject)
           SELECT rowid, content, subject FROM memories;
+      `);
+    },
+  },
+  {
+    version: 14,
+    up(db) {
+      // Stage 4 follow-up item 4: the honest incomplete-cause. An assistant
+      // row stored `incomplete` used to say only "cut short" — the UI could
+      // not tell a user stop from a loop stop from a restart, so every
+      // marker claimed the restart. The column stores the cause for every
+      // incomplete row written from now on: 'stopped' (the user pressed
+      // Stop), 'loop' (loop detection cut it) or NULL for a cause the
+      // writer could not know (a row left behind by a kill — the restart
+      // case, which is also the honest default for rows this migration
+      // already created). The marker text reads from it, and it survives a
+      // restart because it lives ON the row.
+      db.exec(`
+        ALTER TABLE messages ADD COLUMN incomplete_cause TEXT;
       `);
     },
   },

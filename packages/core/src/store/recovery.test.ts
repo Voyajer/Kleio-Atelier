@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   incompleteIndices,
+  incompleteMarkers,
   recoverAllChats,
   recoverChat,
   recoveryNotice,
@@ -27,6 +28,8 @@ interface Row extends SqlRow {
   turn_id: SqlValue;
   step: SqlValue;
   status: SqlValue;
+  /** Migration 14's column (stage 4 item 4): the incomplete cause. */
+  incomplete_cause: SqlValue;
   parts_json: string;
 }
 
@@ -123,6 +126,21 @@ class RecoveryDatabase implements Database {
         all: () => [],
       };
     }
+    if (
+      normalised.startsWith(
+        'SELECT status, incomplete_cause FROM messages WHERE chat_id = ? ORDER BY seq',
+      )
+    ) {
+      return {
+        run: () => ({ changes: 0, lastInsertRowid: 0 }),
+        get: () => undefined,
+        all: (...params: SqlValue[]) =>
+          this.messages
+            .filter((row) => row.chat_id === params[0])
+            .sort((a, b) => a.seq - b.seq)
+            .map((row) => ({ status: row.status, incomplete_cause: row.incomplete_cause })),
+      };
+    }
     if (normalised.startsWith('SELECT status FROM messages WHERE chat_id = ?')) {
       return {
         run: () => ({ changes: 0, lastInsertRowid: 0 }),
@@ -168,6 +186,7 @@ class RecoveryDatabase implements Database {
             turn_id: null,
             step: null,
             status: 'complete',
+            incomplete_cause: null,
             parts_json: String(params[5]),
           });
           return { changes: 1, lastInsertRowid: this.nextMessageId };
@@ -196,7 +215,7 @@ class RecoveryDatabase implements Database {
     chatId: string,
     role: string,
     parts: MessagePart[],
-    options: { status?: string; turnId?: string; step?: number } = {},
+    options: { status?: string; turnId?: string; step?: number; incompleteCause?: string } = {},
   ): void {
     this.nextMessageId += 1;
     this.messages.push({
@@ -207,6 +226,7 @@ class RecoveryDatabase implements Database {
       turn_id: options.turnId ?? null,
       step: options.step ?? null,
       status: options.status ?? 'complete',
+      incomplete_cause: options.incompleteCause ?? null,
       parts_json: serialiseParts(parts),
     });
   }
@@ -335,8 +355,30 @@ describe('recoverAllChats (stage 3a item 3, decision 032)', () => {
   });
 });
 
-describe('incompleteIndices and recoveryNotice (stage 3a item 3, decision 032)', () => {
-  it('the incomplete indices come from the stored rows, in seq order', () => {
+describe('incompleteMarkers and recoveryNotice (stage 3a item 3, decision 032)', () => {
+  it('the markers carry the stored cause: stopped, loop, or none (item 4)', () => {
+    const db = new RecoveryDatabase();
+    db.seedMessage('chat-1', 'user', [{ kind: 'text', text: 'hi' }]);
+    db.seedMessage('chat-1', 'assistant', [{ kind: 'text', text: 'a' }], {
+      status: 'incomplete',
+      incompleteCause: 'stopped',
+    });
+    db.seedMessage('chat-1', 'assistant', [{ kind: 'text', text: 'b' }], {
+      status: 'incomplete',
+      incompleteCause: 'loop',
+    });
+    db.seedMessage('chat-1', 'assistant', [{ kind: 'text', text: 'c' }], {
+      status: 'incomplete',
+    });
+
+    expect(incompleteMarkers(db, 'chat-1')).toEqual([
+      { index: 1, cause: 'stopped' },
+      { index: 2, cause: 'loop' },
+      { index: 3 },
+    ]);
+  });
+
+  it('the indices come from the stored rows, in seq order', () => {
     const db = new RecoveryDatabase();
     db.seedMessage('chat-1', 'user', [{ kind: 'text', text: 'hi' }]);
     db.seedMessage('chat-1', 'assistant', [{ kind: 'text', text: 'partial' }], {

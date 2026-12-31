@@ -130,10 +130,17 @@ export function createDbHistory(
     const id = existing.id;
     if (typeof id !== 'string') return undefined;
     const parts = partsFromMessage(message, meta);
-    db.prepare(`UPDATE messages SET parts_json = ?, status = ?, usage_json = ? WHERE id = ?`).run(
+    // Stage 4 follow-up item 4: the cause rides the meta (the partial
+    // writer's finalise recorded it) and is stamped on the row ONLY when the
+    // promoted row stays incomplete — a complete row has no cause to tell.
+    const cause = meta.status === 'incomplete' ? (meta.incompleteCause ?? null) : null;
+    db.prepare(
+      `UPDATE messages SET parts_json = ?, status = ?, usage_json = ?, incomplete_cause = ? WHERE id = ?`,
+    ).run(
       serialiseParts(parts),
       meta.status ?? 'complete',
       meta.usage !== undefined ? JSON.stringify(meta.usage) : null,
+      cause,
       id,
     );
     touchChat();
@@ -154,9 +161,13 @@ export function createDbHistory(
     if (promoted !== undefined) return promoted;
     const id = makeId();
     const parts = partsFromMessage(message, meta);
+    // Stage 4 follow-up item 4: the incomplete cause on a fresh insert too —
+    // the row the partial writer left behind when the process died is the
+    // honest NULL (unknown cause), and a promoted-in-place row never reaches
+    // this path.
     db.prepare(
-      `INSERT INTO messages (id, chat_id, seq, role, agent_id, turn_id, step, status, usage_json, parts_json, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO messages (id, chat_id, seq, role, agent_id, turn_id, step, status, usage_json, parts_json, incomplete_cause, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       id,
       chatId,
@@ -168,6 +179,7 @@ export function createDbHistory(
       meta?.status ?? 'complete',
       meta?.usage !== undefined ? JSON.stringify(meta.usage) : null,
       serialiseParts(parts),
+      meta?.status === 'incomplete' ? (meta.incompleteCause ?? null) : null,
       now(),
     );
     touchChat();

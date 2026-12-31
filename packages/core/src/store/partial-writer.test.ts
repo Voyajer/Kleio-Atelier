@@ -197,6 +197,52 @@ describe('createPartialWriter adopt / finalise (stage 3a item 3, decision 032)',
     expect(rec.clears).toHaveLength(0);
   });
 
+  it('a stopped finalise marks the cause for the promote (item 4)', () => {
+    const clock = fakeClock();
+    const rec = recordingHistory();
+    const writer = createPartialWriter({ history: rec.history, now: clock.now });
+    writer.feed('partial', '', 0);
+    writer.finalise('stopped', 'turn-1', 0);
+    // The next write after a stop finalise carries the cause, so the final
+    // append promotes the row with `stopped` — the honest user-stop reason.
+    clock.advance(DEFAULT_PARTIAL_INTERVAL_MS);
+    writer.feed('partial grew', '', 0);
+    expect(rec.upserts[1]?.meta.incompleteCause).toBe('stopped');
+  });
+
+  it('a loop finalise marks the loop cause (item 4)', () => {
+    const clock = fakeClock();
+    const rec = recordingHistory();
+    const writer = createPartialWriter({ history: rec.history, now: clock.now });
+    writer.feed('partial', '', 0);
+    writer.finalise('tool-loop', 'turn-1', 0);
+    clock.advance(DEFAULT_PARTIAL_INTERVAL_MS);
+    writer.feed('partial grew', '', 0);
+    expect(rec.upserts[1]?.meta.incompleteCause).toBe('loop');
+  });
+
+  it('a done finalise carries NO cause (item 4)', () => {
+    const clock = fakeClock();
+    const rec = recordingHistory();
+    const writer = createPartialWriter({ history: rec.history, now: clock.now });
+    writer.feed('partial', '', 0);
+    writer.finalise('done', 'turn-1', 0);
+    clock.advance(DEFAULT_PARTIAL_INTERVAL_MS);
+    writer.feed('partial grew', '', 0);
+    expect(rec.upserts[1]?.meta.incompleteCause).toBeUndefined();
+  });
+
+  it('a second finalise resets a stale cause (item 4)', () => {
+    const clock = fakeClock();
+    const rec = recordingHistory();
+    const writer = createPartialWriter({ history: rec.history, now: clock.now });
+    writer.finalise('stopped', 'turn-1', 0);
+    writer.finalise('done', 'turn-1', 1);
+    clock.advance(DEFAULT_PARTIAL_INTERVAL_MS);
+    writer.feed('fresh', '', 1);
+    expect(rec.upserts[0]?.meta.incompleteCause).toBeUndefined();
+  });
+
   it('finalise is safe when nothing was ever written', () => {
     const clock = fakeClock();
     const rec = recordingHistory();

@@ -122,6 +122,7 @@ import { parseParts } from '../store/parts.js';
 import { createPartialWriter } from '../store/partial-writer.js';
 import {
   incompleteIndices,
+  incompleteMarkers,
   recoverAllChats,
   recoveryNotice,
   type RecoveryResult,
@@ -3576,6 +3577,11 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     const history = chat.history.snapshotForUi?.() ?? chat.history.snapshot();
     const incomplete =
       options.database !== undefined ? incompleteIndices(options.database, command.chatId) : [];
+    // Stage 4 follow-up item 4: the stored causes ride the same read, so the
+    // marker text says what happened (a stop, a loop, a restart) after a
+    // reopen. Absent when nothing is incomplete.
+    const incompleteCauses =
+      options.database !== undefined ? incompleteMarkers(options.database, command.chatId) : [];
     // Stage 3b fix pass (item 3): the per-message markdown/raw toggles,
     // keyed by 1-based position (decision 039). Absent when none were ever set.
     const markdownToggles =
@@ -3588,6 +3594,7 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       config,
       state,
       ...(incomplete.length > 0 ? { incomplete } : {}),
+      ...(incompleteCauses.length > 0 ? { incompleteCauses } : {}),
       ...(chat.recoveryNotice !== undefined ? { recovery: chat.recoveryNotice } : {}),
       ...(chat.persistedWorkingFolder !== undefined
         ? { workingFolder: chat.persistedWorkingFolder }
@@ -4282,6 +4289,11 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         // message shape is untouched.
         const incomplete =
           options.database !== undefined ? incompleteIndices(options.database, chatId) : [];
+        // Stage 4 follow-up item 4: the stored causes (migration 14's
+        // column), read from the same rows. Absent when nothing is
+        // incomplete or the database predates the column.
+        const incompleteCauses =
+          options.database !== undefined ? incompleteMarkers(options.database, chatId) : [];
         // Stage 3b fix pass (decision 042): the stored swipe groups — the
         // replies that were swiped and still have siblings. Empty when
         // nothing is swiped (the honest "no candidates yet").
@@ -4297,6 +4309,7 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
           config,
           state,
           ...(incomplete.length > 0 ? { incomplete } : {}),
+          ...(incompleteCauses.length > 0 ? { incompleteCauses } : {}),
           ...(chat.recoveryNotice !== undefined ? { recovery: chat.recoveryNotice } : {}),
           // Stage 3a item 4 (decision 033): the persisted working folder,
           // when the chat set one. Absent when it never did — the UI shows

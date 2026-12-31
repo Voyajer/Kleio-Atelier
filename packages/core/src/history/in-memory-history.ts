@@ -27,6 +27,15 @@ export interface HistoryAppendMeta {
    * `complete`.
    */
   status?: 'complete' | 'incomplete';
+  /**
+   * Stage 4 follow-up item 4: WHY an incomplete row is incomplete — the
+   * user pressed Stop (`'stopped'`), loop detection cut it short (`'loop'`),
+   * or the writer never knew (absent: the restart case, and the honest
+   * default for every row written before this field existed). Read by the
+   * DB history on promote/insert; an in-memory history ignores it, like the
+   * rest of this meta.
+   */
+  incompleteCause?: 'stopped' | 'loop';
   /** The usage report of the step that produced an assistant message. */
   usage?: { inputTokens?: number; outputTokens?: number };
 }

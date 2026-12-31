@@ -22,6 +22,21 @@ import { chatMessageSchema } from './messages.js';
  */
 export const okResultSchema = z.object({ ok: z.literal(true) });
 
+/**
+ * Stage 4 follow-up item 4: one incomplete marker's stored cause. The index
+ * addresses a message in the history; the cause says WHY the row is
+ * incomplete — `stopped` (the user pressed Stop), `loop` (loop detection cut
+ * it short) or absent when the writer never knew (the restart case, and
+ * every row written before the cause column existed). Read from the stored
+ * rows, so the UI's marker text survives a restart.
+ */
+export const incompleteCauseSchema = z.object({
+  index: z.number().int().min(0),
+  cause: z.enum(['stopped', 'loop']).optional(),
+});
+
+export type IncompleteCause = z.infer<typeof incompleteCauseSchema>;
+
 export const settingsResultSchema = z.object({
   ok: z.literal(true),
   config: connectionConfigSchema,
@@ -242,6 +257,14 @@ export const openChatResultSchema = z.object({
   config: connectionConfigSchema,
   state: connectionStateSchema,
   incomplete: z.array(z.number().int().min(0)).optional(),
+  /**
+   * Stage 4 follow-up item 4: the incomplete-cause list — the same indices
+   * as `incomplete`, each carrying the stored WHY (`stopped` / `loop`, or
+   * absent for a cause the writer never knew — the restart case). Read from
+   * the rows themselves, so the marker text survives a restart. Absent when
+   * nothing is incomplete or the core is too old to report causes.
+   */
+  incompleteCauses: incompleteCauseSchema.array().optional(),
   recovery: z.string().optional(),
   workingFolder: z.string().min(1).optional(),
   /**
@@ -278,6 +301,14 @@ export const stateResultSchema = z.object({
    * rows, never from events. Absent (or empty) means nothing is incomplete.
    */
   incomplete: z.array(z.number().int().min(0)).optional(),
+  /**
+   * Stage 4 follow-up item 4: the incomplete-cause list — the same indices
+   * as `incomplete`, each carrying the stored WHY (`stopped` / `loop`, or
+   * absent for a cause the writer never knew — the restart case). The UI
+   * reads the marker text from it, so the cause survives a restart. Absent
+   * when nothing is incomplete or the core is too old to report causes.
+   */
+  incompleteCauses: incompleteCauseSchema.array().optional(),
   /**
    * Stage 3a item 3 (decision 032): the per-chat recovery notice, present
    * once after a restart that found something to repair (orphaned tool

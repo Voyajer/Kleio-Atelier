@@ -49,6 +49,14 @@ export type TurnResult =
  */
 export const MAX_CONSECUTIVE_INVALID_ARGS = 3;
 
+/**
+ * Stage 4 follow-up item 4: the visible notice a plain user stop carries.
+ * The stop is the user's own doing, but the reply still ends incomplete, so
+ * the event says plainly what happened instead of leaving the UI to explain
+ * it with the restart text. A stop-with-notice, like every other early end.
+ */
+export const USER_STOP_NOTICE = 'Stopped — you pressed Stop, so the reply was cut short.';
+
 /** The visible notice text the brake's turn-finished carries. */
 export const INVALID_ARGS_BRAKE_NOTICE =
   'Stopped after 3 consecutive invalid tool arguments. The model may be stuck; try rephrasing the request or starting a new turn.';
@@ -582,12 +590,18 @@ function recordReply(
     // history shows the reply was cut short by a loop, not by a stop.
     const isLoopStop = result === 'loop-detected' || result === 'tool-loop';
     const content = isLoopStop ? `${output.text}\n${LOOP_TRIM_MARKER}` : output.text;
+    // Stage 4 follow-up item 4: the incomplete CAUSE rides the append meta,
+    // so the DB history stamps it on the row (migration 14's column) and the
+    // marker can say what happened — a user stop, a loop, or (no cause) the
+    // restart. An in-memory history ignores the field, like the rest of meta.
+    const incompleteCause = isLoopStop ? 'loop' : result === 'stopped' ? 'stopped' : undefined;
     rowId = history.append(
       { role: 'assistant', content },
       {
         ...(turnId !== undefined ? { turnId } : {}),
         step,
         status: result === 'stopped' || isLoopStop ? 'incomplete' : 'complete',
+        ...(incompleteCause !== undefined ? { incompleteCause } : {}),
         ...(output.reasoning.length > 0 ? { reasoning: output.reasoning } : {}),
         ...(output.usage !== undefined
           ? {
@@ -1367,6 +1381,12 @@ export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
   // `loop` marker — the same persistence rule a user stop follows, plus the
   // marker that tells the trim which tail to cut next time.
   recordReply(history, output, events, messageId, result, toolPhaseRan, lastStep, options.turnId);
-  closeTurn(result, output, events, brakeNotice ?? loopNotice);
+  // Stage 4 follow-up item 4: a plain user stop carries its own notice, so
+  // the live event says what happened instead of the UI having to explain a
+  // stopped reply with the restart text. The stored cause comes from the row
+  // itself (the partial writer's finalise stamps it), so it survives a
+  // restart too.
+  const stopNotice = result === 'stopped' ? USER_STOP_NOTICE : undefined;
+  closeTurn(result, output, events, brakeNotice ?? loopNotice ?? stopNotice);
   return result;
 }

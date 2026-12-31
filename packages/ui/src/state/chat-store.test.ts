@@ -7,6 +7,7 @@ import type {
   Command,
   CommandResult,
   CoreEvent,
+  IncompleteCause,
   Memory,
   SwipeGroup,
 } from '@kleio/protocol';
@@ -2759,6 +2760,7 @@ describe('ChatStore crash safety hydration (stage 3a item 3, decision 032)', () 
   function connectionWithState(state: {
     history: ChatMessage[];
     incomplete?: number[];
+    incompleteCauses?: IncompleteCause[];
     recovery?: string;
     workingFolder?: string;
   }) {
@@ -2778,6 +2780,9 @@ describe('ChatStore crash safety hydration (stage 3a item 3, decision 032)', () 
             },
             state: { reachable: true, models: ['fake-model'] },
             ...(state.incomplete !== undefined ? { incomplete: state.incomplete } : {}),
+            ...(state.incompleteCauses !== undefined
+              ? { incompleteCauses: state.incompleteCauses }
+              : {}),
             ...(state.recovery !== undefined ? { recovery: state.recovery } : {}),
             ...(state.workingFolder !== undefined ? { workingFolder: state.workingFolder } : {}),
           };
@@ -2813,6 +2818,45 @@ describe('ChatStore crash safety hydration (stage 3a item 3, decision 032)', () 
     // dropped.
     expect(state.messages[1]?.content).toBe('Let me');
     expect(state.recoveryNotice).toBeUndefined();
+  });
+
+  it('the stored cause rides the bubble, so the marker survives a reopen (item 4)', async () => {
+    const connection = connectionWithState({
+      history: [
+        { role: 'user', content: 'hi' },
+        { role: 'assistant', content: 'Let me' },
+      ],
+      incomplete: [1],
+      incompleteCauses: [{ index: 1, cause: 'stopped' }],
+    });
+    const store = new ChatStore(connection, ids);
+    store.attach();
+
+    await store.load();
+
+    const state = store.getState();
+    // The cause is ON the bubble: the view reads it for the marker text, and
+    // it came from the stored row — it survives the reopen.
+    expect(state.messages[1]?.incomplete).toBe(true);
+    expect(state.messages[1]?.incompleteCause).toBe('stopped');
+  });
+
+  it('an absent cause list leaves the bubble without a cause — the restart reading', async () => {
+    const connection = connectionWithState({
+      history: [
+        { role: 'user', content: 'hi' },
+        { role: 'assistant', content: 'Let me' },
+      ],
+      incomplete: [1],
+    });
+    const store = new ChatStore(connection, ids);
+    store.attach();
+
+    await store.load();
+
+    const state = store.getState();
+    expect(state.messages[1]?.incomplete).toBe(true);
+    expect(state.messages[1]?.incompleteCause).toBeUndefined();
   });
 
   it('an absent incomplete field marks nothing — an older core marks nothing', async () => {

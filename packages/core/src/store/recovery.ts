@@ -1,4 +1,4 @@
-import type { Database } from './database.js';
+import type { Database, SqlValue } from './database.js';
 import { newUuidv7, type Uuidv7Options } from './ids.js';
 import { parseParts, serialiseParts, type MessagePart, type ToolResultPart } from './parts.js';
 
@@ -209,18 +209,54 @@ export function recoverAllChats(db: Database, options: RecoverChatOptions = {}):
 }
 
 /**
+ * Stage 4 follow-up item 4: WHY an incomplete row is incomplete, as stored
+ * by migration 14's `incomplete_cause` column. `'stopped'` (the user pressed
+ * Stop), `'loop'` (loop detection cut it short) or undefined — a row the
+ * writer never got to stamp (the restart case) and every row written before
+ * the column existed. The column is OPTIONAL in the read: a database that
+ * has not migrated yet (an older core) answers the plain query, and every
+ * cause stays undefined — the honest "unknown".
+ */
+export interface IncompleteMarker {
+  index: number;
+  cause?: 'stopped' | 'loop';
+}
+
+/**
  * The indices into a snapshot's history of the messages whose stored row is
  * `incomplete` (stage 3a item 3, decision 032). Read straight from the
  * messages table — the stored truth, not events — so the UI's `incomplete`
  * markers come from the same rows the model request is built from.
  */
 export function incompleteIndices(db: Database, chatId: string): number[] {
-  const indices: number[] = [];
-  const rows = db.prepare(`SELECT status FROM messages WHERE chat_id = ? ORDER BY seq`).all(chatId);
+  return incompleteMarkers(db, chatId).map((marker) => marker.index);
+}
+
+/**
+ * The same read WITH the stored cause (stage 4 follow-up item 4). The query
+ * falls back to the status-only shape when the cause column is not there
+ * yet: an un-migrated database must still answer, with every cause absent.
+ */
+export function incompleteMarkers(db: Database, chatId: string): IncompleteMarker[] {
+  let rows: Array<Record<string, SqlValue>>;
+  try {
+    rows = db
+      .prepare(`SELECT status, incomplete_cause FROM messages WHERE chat_id = ? ORDER BY seq`)
+      .all(chatId) as Array<Record<string, SqlValue>>;
+  } catch {
+    // The column is not there (an older database): the status-only read.
+    rows = db
+      .prepare(`SELECT status FROM messages WHERE chat_id = ? ORDER BY seq`)
+      .all(chatId) as Array<Record<string, SqlValue>>;
+  }
+  const markers: IncompleteMarker[] = [];
   rows.forEach((row, index) => {
-    if (row.status === 'incomplete') indices.push(index);
+    if (row.status !== 'incomplete') return;
+    const cause = row.incomplete_cause;
+    if (cause === 'stopped' || cause === 'loop') markers.push({ index, cause });
+    else markers.push({ index });
   });
-  return indices;
+  return markers;
 }
 
 /**

@@ -3,6 +3,7 @@ import type {
   ChatMessage,
   ChatStateWire,
   CommandResult,
+  IncompleteCause,
   Memory,
   MemoryHit,
   QueuedApproval,
@@ -239,11 +240,17 @@ export interface UiMessage {
   failed?: MessageFailure;
   /**
    * Stage 3a item 3 (decision 032): true when the message's stored row is
-   * `incomplete` — a reply a hard kill cut short, kept as real content. Set
-   * from the `get-state` result's `incomplete` indices during hydration; the
-   * view marks the bubble so the user can see the reply was not finished.
+   * `incomplete` — a reply cut short, kept as real content. Set from the
+   * `get-state` result's `incomplete` indices during hydration; the view
+   * marks the bubble so the user can see the reply was not finished.
+   *
+   * Stage 4 follow-up item 4: the stored cause of the incompleteness, so the
+   * marker says WHAT happened (a user stop, a loop, a restart) and it
+   * survives a reopen — the cause lives ON the row. Absent when the core
+   * reports no cause (the restart case, an older core).
    */
   incomplete?: boolean;
+  incompleteCause?: 'stopped' | 'loop';
   /**
    * Stage 2g item 11: the model step this ASSISTANT message belongs to, from
    * the core's `message-completed` event (one assistant message per step).
@@ -936,11 +943,36 @@ export class ChatStore {
    */
   private applyTurnFinished(event: TurnFinishedEvent): void {
     const reported = readUsage(event.usage);
+    // Stage 4 follow-up item 4: a user stop now marks the last assistant
+    // bubble incomplete WITH its cause, live — the same mark the stored row
+    // carries after a reopen, so the marker text is identical either way.
+    // The mark goes on the bubble ONLY when this turn actually stored one
+    // (a partial to keep); a stop with nothing streamed marks nothing, and
+    // the event names no row, so the store refuses to guess (the store also
+    // refuses a second turn while one runs, so the last assistant message,
+    // when there is one, IS this turn's).
+    const last = this.state.messages.at(-1);
+    const markStop =
+      event.reason === 'stopped' &&
+      last !== undefined &&
+      last.role === 'assistant' &&
+      !last.incomplete &&
+      last.content.length > 0;
+    const messages = markStop
+      ? this.state.messages.map((message, index) =>
+          index === this.state.messages.length - 1
+            ? { ...message, incomplete: true, incompleteCause: 'stopped' as const }
+            : message,
+        )
+      : this.state.messages;
     this.set({
       running: false,
       status: event.reason === 'stopped' ? 'stopped' : 'idle',
       ...(reported ? { lastUsage: { messageId: event.messageId, ...reported } } : {}),
       ...(event.notice ? { turnNotice: event.notice } : {}),
+      ...(markStop
+        ? { messages, transcript: this.rebuildTranscriptFrom(this.state.toolCalls, messages) }
+        : {}),
     });
   }
 
@@ -1481,7 +1513,11 @@ export class ChatStore {
    * derived from it — not the live event's summary/note fields, which were
    * never persisted. The live path is unchanged.
    */
-  private hydrateFromHistory(history: ChatMessage[], incompleteIndices: number[] = []): void {
+  private hydrateFromHistory(
+    history: ChatMessage[],
+    incompleteIndices: number[] = [],
+    causes: IncompleteCause[] = [],
+  ): void {
     const messages: UiMessage[] = [];
     const toolCalls: ToolCallUi[] = [];
     const transcript: TranscriptEntry[] = [];
@@ -1491,9 +1527,16 @@ export class ChatStore {
     const openByCallId = new Map<string, ToolCallUi>();
     // Stage 3a item 3 (decision 032): the indices whose stored row is
     // `incomplete` (from the get-state result). A message at one of these
-    // indices is a reply a hard kill cut short — kept as real content and
-    // marked, never dropped.
+    // indices is a reply cut short — kept as real content and marked, never
+    // dropped.
     const incomplete = new Set(incompleteIndices);
+    // Stage 4 follow-up item 4: the stored cause per incomplete index, so the
+    // marker can say WHAT happened and survive a reopen. Absent entries stay
+    // absent (the restart case, an older core).
+    const causeByIndex = new Map<number, 'stopped' | 'loop'>();
+    for (const entry of causes) {
+      if (entry.cause !== undefined) causeByIndex.set(entry.index, entry.cause);
+    }
 
     history.forEach((message, index) => {
       if (message.role === 'local_note') {
@@ -1509,6 +1552,7 @@ export class ChatStore {
           message,
           index,
           incomplete,
+          causeByIndex,
           messages,
           toolCalls,
           transcript,
@@ -1542,11 +1586,13 @@ export class ChatStore {
     message: ChatMessage,
     index: number,
     incomplete: Set<number>,
+    causeByIndex: Map<number, 'stopped' | 'loop'>,
     messages: UiMessage[],
     toolCalls: ToolCallUi[],
     transcript: TranscriptEntry[],
     openByCallId: Map<string, ToolCallUi>,
   ): void {
+    const cause = causeByIndex.get(index);
     const message_: UiMessage = {
       id: this.newId('assistant'),
       // Decision 043: the stored row id, so the bubble the view renders can be
@@ -1557,6 +1603,9 @@ export class ChatStore {
       reasoning: message.reasoning ?? '',
       streaming: false,
       ...(incomplete.has(index) ? { incomplete: true } : {}),
+      // Stage 4 follow-up item 4: the stored cause rides the bubble, so the
+      // marker text says what happened after a reopen.
+      ...(incomplete.has(index) && cause !== undefined ? { incompleteCause: cause } : {}),
     };
     messages.push(message_);
     transcript.push({ kind: 'message', message: message_ });
@@ -2384,7 +2433,14 @@ export class ChatStore {
       // rows a hard kill cut short) and the recovery notice travel on the
       // same result; both are optional, so an older core's result simply
       // marks nothing and says nothing.
-      this.hydrateFromHistory(result.history, 'incomplete' in result ? result.incomplete : []);
+      //
+      // Stage 4 follow-up item 4: the stored causes ride the same result, so
+      // the marker text says what happened and survives a reopen.
+      this.hydrateFromHistory(
+        result.history,
+        'incomplete' in result ? result.incomplete : [],
+        'incompleteCauses' in result ? result.incompleteCauses : [],
+      );
       // Stage 3a item 4 (decision 033): the persisted working folder rides
       // the same result. Applied ONLY when present — an absent field means
       // the chat never set one, and the store keeps showing nothing (never a
@@ -3183,7 +3239,12 @@ export class ChatStore {
     // (a chat that never ran a turn) hydrates to an EMPTY transcript — the
     // honest "nothing yet" state, which is also what "+ New" shows.
     if ('history' in result) {
-      this.hydrateFromHistory(result.history, 'incomplete' in result ? result.incomplete : []);
+      // Stage 4 follow-up item 4: the same cause list on the open path.
+      this.hydrateFromHistory(
+        result.history,
+        'incomplete' in result ? result.incomplete : [],
+        'incompleteCauses' in result ? result.incompleteCauses : [],
+      );
       this.set({
         running: result.running,
         config: result.config,
