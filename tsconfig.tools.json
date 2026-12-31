@@ -20,6 +20,7 @@
     "scripts/e2e-fake-server.ts",
     "scripts/e2e-fake-tools-server.ts",
     "scripts/send-stop.ts",
+    "apps/desktop/scripts/smoke-model.ts",
     "vitest.config.ts"
   ]
 }

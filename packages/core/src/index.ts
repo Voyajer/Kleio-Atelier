@@ -131,6 +131,7 @@ export {
   type CancelOutcome,
   type PendingApproval,
   type Resolution,
+  type TimerOutcome,
 } from './approvals/approvals.js';
 export {
   createEchoTool,
@@ -161,6 +162,13 @@ export {
   type TerminalInput,
   type TerminalToolOptions,
 } from './tools/terminal-tool.js';
+export {
+  createMemoryTool,
+  memoryAdvertisedSchema,
+  memoryInputSchema,
+  type MemoryInput,
+  type MemoryToolOptions,
+} from './tools/memory-tool.js';
 export {
   FILE_DIFF_MAX_LINES,
   buildUnifiedDiff,

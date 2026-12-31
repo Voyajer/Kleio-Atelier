@@ -17,6 +17,7 @@
     "check": "pnpm run typecheck && pnpm run lint && pnpm run test",
     "dev": "pnpm run rebuild:native && pnpm run build:core-host && electron-vite dev apps/desktop",
     "e2e:server": "node --experimental-strip-types scripts/e2e-fake-server.ts",
+    "smoke:model": "node --experimental-strip-types apps/desktop/scripts/smoke-model.ts",
     "build": "pnpm run typecheck && pnpm run rebuild:native && pnpm run build:core-host && electron-vite build apps/desktop",
     "build:core-host": "vite build --config apps/desktop/vite.config.core-host.ts",
     "rebuild:native": "electron-rebuild -v 45.8.1 -o node-pty -f",

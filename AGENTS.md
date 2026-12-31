@@ -11,3 +11,4 @@
 - Commit the lockfile. Never commit secrets or user data.
 - Never push, and never work outside this folder.
 - Be honest in reports: say what you ran, what failed and what you couldn't verify.
+- `pnpm smoke:model` runs the live model smoke test (`apps/desktop/scripts/smoke-model.ts`): it asks the real model server (default `http://localhost:8888/v1`, model `Qwen4-35B-A3B`) to call one action of every production tool (file_read, file_edit, terminal, memory), prints the raw tool-call arguments, and validates them against the production registry's zod schemas. It NEVER executes a tool — the injected deps refuse every ask — so it is safe to run against a live server. Pass `[baseUrl] [model]` to target another server; `KLEIO_SMOKE_API_KEY` supplies an optional key (never printed).
