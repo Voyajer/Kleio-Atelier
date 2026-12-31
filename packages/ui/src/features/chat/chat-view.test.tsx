@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type {
   ChatMessage,
@@ -189,8 +189,10 @@ function renderChat(
   // the test body finishes (its chunks are delivered on timers). Without
   // this, a late delta reaches the store after cleanup() unmounted the root
   // and the rerender throws "Cannot update an unmounted root" — a flaky
-  // unhandled rejection, not a product bug. Both calls are idempotent, so a
-  // test that already unsubscribed is unaffected.
+  // unhandled rejection, not a product bug. The describe-level hooks run the
+  // same calls BEFORE cleanup(); both registrations are idempotent.
+  pendingUnsubscribes.push(unsubscribe);
+  pendingStores.push(store);
   afterEach(() => {
     unsubscribe();
     store.detach();
@@ -230,7 +232,31 @@ function noVisionPromptFor(
   };
 }
 
+// The test-only hygiene that `renderChat` registers (unsubscribe + detach)
+// runs here too, BEFORE `cleanup()` unmounts the root: a scripted reply that
+// lands after the test body can otherwise reach the store mid-cleanup and
+// rerender an unmounted root ("Cannot update an unmounted root" — a flaky
+// unhandled rejection, not a product bug). The calls are idempotent, so the
+// hooks renderChat itself registers stay harmless.
+let pendingUnsubscribes: Array<() => void> = [];
+let pendingStores: ChatStore[] = [];
+
 describe('ChatView', () => {
+  beforeEach(() => {
+    pendingUnsubscribes = [];
+    pendingStores = [];
+  });
+  // The hygiene hooks run BEFORE cleanup(): unsubscribe first, then unmount.
+  afterEach(() => {
+    for (const unsubscribe of pendingUnsubscribes) {
+      unsubscribe();
+    }
+    for (const store of pendingStores) {
+      store.detach();
+    }
+    pendingUnsubscribes = [];
+    pendingStores = [];
+  });
   afterEach(cleanup);
 
   it('shows the empty state before anything is sent', () => {
