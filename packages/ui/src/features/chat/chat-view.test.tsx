@@ -4701,3 +4701,167 @@ describe('ChatView: state toggles while a reply is running (stage 3e fix pass it
     expect(store.getState().pendingAttachments).toHaveLength(0);
   });
 });
+
+/**
+ * Stage 4 follow-up item 7: trashing or deleting the OPEN chat clears it
+ * from the view. The core emits `chats-changed` with `reason: 'trashed'` /
+ * `'deleted'` and the FULL list after the change; when the chat the event is
+ * ABOUT is the open one and it is no longer in the ACTIVE section, the
+ * transcript (and every per-chat field) leaves the view — the honest state of
+ * a chat that no longer lives where it was.
+ */
+describe('ChatView: the open chat leaving the active section (stage 4 follow-up item 7)', () => {
+  afterEach(cleanup);
+
+  /**
+   * A store over a connection the test can push raw core events through (the
+   * same pattern the tool-call-line tests use): the fake connection answers
+   * commands and keeps a listener set, and `attach()` registers the store on
+   * it, so an emitted event reaches the store exactly as a core event would.
+   */
+  function storeWithListener(): { store: ChatStore; emit: (event: CoreEvent) => void } {
+    // A connection with the fake's scripted-reply `send` (the reply streams
+    // through the fake's OWN listener set) plus a capturable `onEvent` for
+    // the raw `chats-changed` events the test emits. The store registers on
+    // the capturable set; the fake's internal set is bridged into it so the
+    // reply the fake emits also reaches the store.
+    const fake = createFakeConnection({ replyChunks: ['answer'] });
+    const listeners = new Set<(event: CoreEvent) => void>();
+    const connection = {
+      ready: fake.ready,
+      sent: fake.sent,
+      send: (command: Command): Promise<CommandResult> => fake.send(command),
+      onEvent: (listener: (event: CoreEvent) => void): (() => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    // Bridge the fake's internal listener set into the capturable one, so the
+    // reply the fake emits during `send` reaches the store.
+    fake.onEvent((event) => {
+      for (const listener of listeners) listener(event);
+    });
+    const store = new ChatStore(connection, { agentId: 'main', chatId: 'chat-1' });
+    store.attach();
+    const emit = (event: CoreEvent): void => {
+      for (const listener of listeners) listener(event);
+    };
+    return { store, emit };
+  }
+
+  function chatInfo(overrides: { id: string; section?: 'active' | 'archived' | 'trash' }): {
+    id: string;
+    title: string;
+    titleSource: 'auto' | 'user';
+    section: 'active' | 'archived' | 'trash';
+    pinned: boolean;
+    running: boolean;
+    waiting: boolean;
+    unread: number;
+    createdAt: number;
+    updatedAt: number;
+    state: ChatStateWire;
+  } {
+    return {
+      id: overrides.id,
+      title: 'Chat',
+      titleSource: 'auto',
+      section: overrides.section ?? 'active',
+      pinned: false,
+      running: false,
+      waiting: false,
+      unread: 0,
+      createdAt: 0,
+      updatedAt: 0,
+      state: { attendance: 'present', readOnly: false, careful: false, memoryOff: false },
+    };
+  }
+
+  it('trashing the open chat empties the transcript (the view clears)', async () => {
+    const { store, emit } = storeWithListener();
+    renderChat(store);
+    await store.load();
+    await act(async () => {
+      await store.send('hello');
+    });
+    // The transcript shows the turn (the reply streams in; wait for it).
+    await waitFor(() => {
+      expect(screen.getByText('answer')).toBeTruthy();
+    });
+
+    // The core announces the open chat was trashed (full list: it is in trash).
+    act(() => {
+      emit({
+        type: 'chats-changed',
+        agentId: 'main',
+        chatId: 'chat-1',
+        seq: 1,
+        chats: [chatInfo({ id: 'chat-1', section: 'trash' })],
+        changedChatId: 'chat-1',
+        reason: 'trashed',
+      } satisfies CoreEvent);
+    });
+
+    // The transcript is gone: the honest "no messages" state.
+    expect(screen.queryByText('answer')).toBeNull();
+    expect(screen.getByText(/No messages yet/)).toBeTruthy();
+    expect(store.getState().transcript).toHaveLength(0);
+  });
+
+  it('deleting the open chat forever empties the transcript (the view clears)', async () => {
+    const { store, emit } = storeWithListener();
+    renderChat(store);
+    await store.load();
+    await act(async () => {
+      await store.send('hello');
+    });
+    await waitFor(() => {
+      expect(screen.getByText('answer')).toBeTruthy();
+    });
+
+    act(() => {
+      emit({
+        type: 'chats-changed',
+        agentId: 'main',
+        chatId: 'chat-1',
+        seq: 1,
+        chats: [],
+        changedChatId: 'chat-1',
+        reason: 'deleted',
+      } satisfies CoreEvent);
+    });
+
+    expect(screen.queryByText('answer')).toBeNull();
+    expect(store.getState().transcript).toHaveLength(0);
+  });
+
+  it('trashing a DIFFERENT chat leaves the open transcript alone', async () => {
+    const { store, emit } = storeWithListener();
+    renderChat(store);
+    await store.load();
+    await act(async () => {
+      await store.send('hello');
+    });
+    await waitFor(() => {
+      expect(screen.getByText('answer')).toBeTruthy();
+    });
+
+    act(() => {
+      emit({
+        type: 'chats-changed',
+        agentId: 'main',
+        chatId: 'chat-1',
+        seq: 1,
+        chats: [chatInfo({ id: 'chat-1' }), chatInfo({ id: 'chat-2', section: 'trash' })],
+        changedChatId: 'chat-2',
+        reason: 'trashed',
+      } satisfies CoreEvent);
+    });
+
+    // The open chat's view is untouched — only the list swapped.
+    expect(screen.getByText('answer')).toBeTruthy();
+    expect(store.getState().transcript).toHaveLength(2);
+  });
+});

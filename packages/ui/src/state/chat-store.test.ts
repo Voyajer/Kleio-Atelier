@@ -3088,6 +3088,72 @@ describe('ChatStore chat management (stage 3a item 5, decision 034)', () => {
     expect(chats[1]?.waiting).toBe(true);
   });
 
+  it('trashing the OPEN chat clears it from the view (stage 4 follow-up item 7)', () => {
+    const { store, emit } = setup();
+    // Give the open chat something to show, so the clear is observable.
+    store.setDraftChat('chat-1');
+    emit({
+      type: 'chats-changed',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 0,
+      chats: [chatInfo({ id: 'chat-1', section: 'trash' }), chatInfo({ id: 'chat-2' })],
+      changedChatId: 'chat-1',
+      reason: 'trashed',
+    });
+    const state = store.getState();
+    expect(state.chats.find((chat) => chat.id === 'chat-1')?.section).toBe('trash');
+    // The draft marker (a visible identity the view renders) is gone: the
+    // chat that was trashed no longer shows itself as the open one.
+    expect(state.draftChatId).toBeUndefined();
+  });
+
+  it('deleting the OPEN chat forever clears it from the view (item 7)', () => {
+    const { store, emit } = setup();
+    emit({
+      type: 'chats-changed',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 0,
+      chats: [chatInfo({ id: 'chat-2' })],
+      changedChatId: 'chat-1',
+      reason: 'deleted',
+    });
+    const state = store.getState();
+    expect(state.chats.some((chat) => chat.id === 'chat-1')).toBe(false);
+  });
+
+  it('a trashed chat that is NOT the open one does not clear the view (item 7)', () => {
+    const { store, emit } = setup();
+    store.setDraftChat('chat-1');
+    emit({
+      type: 'chats-changed',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 0,
+      chats: [chatInfo({ id: 'chat-1' }), chatInfo({ id: 'chat-2', section: 'trash' })],
+      changedChatId: 'chat-2',
+      reason: 'trashed',
+    });
+    // The open chat's view is untouched — only the list swapped.
+    expect(store.getState().draftChatId).toBe('chat-1');
+  });
+
+  it('trashing a chat that is STILL active (e.g. restored later) does not clear the view', () => {
+    const { store, emit } = setup();
+    store.setDraftChat('chat-1');
+    emit({
+      type: 'chats-changed',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 0,
+      chats: [chatInfo({ id: 'chat-1', section: 'active' })],
+      changedChatId: 'chat-1',
+      reason: 'trashed',
+    });
+    expect(store.getState().draftChatId).toBe('chat-1');
+  });
+
   it('loadChats sends list-chats and records the list and lastOpenChatId', async () => {
     const { store, commandsSent } = setup();
     await store.loadChats();

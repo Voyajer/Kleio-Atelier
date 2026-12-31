@@ -1243,6 +1243,13 @@ export class ChatStore {
           const entry = event.chats.find((chat) => chat.id === this.chatId);
           if (entry !== undefined) patch.chatState = entry.state;
         }
+        // Stage 4 follow-up item 7: a chat the event is ABOUT left the
+        // ACTIVE section — it was trashed or deleted forever (the core emits
+        // `trashed`/`deleted` with the FULL list after the change). When the
+        // chat that is ABOUT is the OPEN one, its transcript must leave the
+        // view: the honest state of a chat that no longer lives in the active
+        // section. The list itself swaps in as usual.
+        this.applyChatsLeftActive(event, patch);
         this.set(patch);
         break;
       }
@@ -1254,6 +1261,39 @@ export class ChatStore {
         // never decides the folder itself.
         this.set({ workingFolder: event.workingFolder });
         break;
+    }
+  }
+
+  /**
+   * Stage 4 follow-up item 7: apply the "the chat the event is ABOUT left the
+   * ACTIVE section" rule to a `chats-changed` patch. The core emits
+   * `trashed`/`deleted` with the FULL list after the change; when the chat it
+   * is ABOUT is the OPEN one and the list no longer holds it active, its
+   * transcript leaves the view (the same fields a chat switch clears), its
+   * draft marker goes with it, and a deleted TEMPORARY chat's marker and
+   * once-per-chat warning flag go too (the label, the Keep button and the
+   * provider warning all read them).
+   *
+   * Returns nothing: the patch is mutated in place and the caller applies it.
+   */
+  private applyChatsLeftActive(
+    event: Extract<CoreEvent, { type: 'chats-changed' }>,
+    patch: Partial<ChatStoreState>,
+  ): void {
+    if (event.reason !== 'trashed' && event.reason !== 'deleted') return;
+    if (event.changedChatId === undefined || event.changedChatId !== this.chatId) return;
+    const stillActive = event.chats.some(
+      (chat) => chat.id === this.chatId && chat.section === 'active',
+    );
+    if (stillActive) return;
+    this.clearVisibleChat();
+    // The draft marker (a visible identity the view renders) goes with it: a
+    // trashed/deleted chat is no longer the draft the view shows. The store
+    // never writes it — it is UI state only.
+    patch.draftChatId = undefined;
+    if (this.state.temporaryChatId === this.chatId) {
+      patch.temporaryChatId = undefined;
+      patch.tempWarningShown = false;
     }
   }
 

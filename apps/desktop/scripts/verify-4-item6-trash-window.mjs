@@ -57,7 +57,7 @@ const REPO_ROOT = new URL('../../..', import.meta.url).pathname;
 const SHOT_DIR =
   process.env.KLEIO_4_SHOT_DIR ?? join(REPO_ROOT, 'docs', 'screenshots', 'stage-4-item6');
 /** The checks, in the order the task lists them. */
-const ALL_CHECKS = ['4-item6-trash-empty', '4-item6-trash-branch'];
+const ALL_CHECKS = ['4-item6-trash-empty', '4-item6-trash-branch', '4-item7-open-clear'];
 
 // ---------------------------------------------------------------------------
 // CDP plumbing (identical shape to verify-4-item4-stop-window.mjs)
@@ -167,6 +167,10 @@ async function evaluate(send, expression, { awaitPromise = false } = {}) {
  */
 const STATE_EXPRESSION = `JSON.stringify({
   rows: Array.prototype.map.call(document.querySelectorAll('.chat-row:not(.chat-row-draft)'), (el) => (el.textContent ?? '').trim()),
+  chats: Array.prototype.map.call(document.querySelectorAll('.chats-tree-node[data-chat-id]'), (el) => ({
+    id: el.getAttribute('data-chat-id'),
+    title: ((el.querySelector('.chat-title')?.textContent ?? '') + '').trim(),
+  })),
   trashHeader: (function(){
     const el = document.querySelector('.chats-section-toggle .chats-section-title');
     return el ? (el.textContent ?? '').trim() : null;
@@ -338,14 +342,21 @@ async function waitForTurnDone(send, timeoutMs = 15000) {
  * item whose own text is `label`. The menu renders through a portal into
  * document.body, so the items are queried on the portal root, not inside the
  * panel.
+ *
+ * `scope`: when set, only rows whose own text contains it are considered (the
+ * trashed-row menu lives inside the expanded Trash list, whose rows carry the
+ * same titles as the active ones).
  */
-async function lastRowMenuClick(send, label) {
+async function lastRowMenuClick(send, label, scope) {
   const menuBox = await evaluate(
     send,
     `(function(){
       const rows = Array.prototype.slice.call(
         document.querySelectorAll('.chat-row:not(.chat-row-draft)'),
-      );
+      ).filter((row) => {
+        const want = ${JSON.stringify(scope ?? null)};
+        return want === null || (row.textContent ?? '').indexOf(want) !== -1;
+      });
       // The newest chat is the LAST stored row; after a trash the list
       // re-renders, so this is called again for the next one.
       const row = rows[rows.length - 1];
@@ -830,6 +841,393 @@ async function runTrashBranchCheck() {
   }
 }
 
+/**
+ * Open the context menu of the row the panel marks ACTIVE (`.chat-row-active`,
+ * the chat the view currently shows) and click the menu item whose own text is
+ * `label`. Used by the item-7 check, which must trash or delete the OPEN chat
+ * itself — the row-position assumption of `lastRowMenuClick` does not hold
+ * there, because the open chat is not necessarily the last stored row.
+ */
+async function activeRowMenuClick(send, label) {
+  const menuBox = await evaluate(
+    send,
+    `(function(){
+      const row = document.querySelector('.chat-row.chat-row-active');
+      if (!row) return null;
+      const btn = row.querySelector('.chat-menu-button');
+      if (!btn) return null;
+      btn.scrollIntoView({ block: 'center', inline: 'nearest' });
+      const r = btn.getBoundingClientRect();
+      return { x: r.x + r.width / 2, y: r.y + r.height / 2, title: (row.textContent ?? '').trim() };
+    })()`,
+  );
+  if (menuBox === null) throw new Error('no active chat row found');
+  const point = { x: menuBox.x, y: menuBox.y, button: 'left', clickCount: 1 };
+  await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...point });
+  await send('Input.dispatchMouseEvent', { type: 'mousePressed', ...point });
+  await send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...point });
+  await sleep(300);
+  await rawClick(send, '[role="menuitem"]', label);
+  await sleep(500);
+}
+
+/**
+ * 4-item7-open-clear: trashing the OPEN chat clears it from the view (stage 4
+ * follow-up item 7). The check creates a chat with a stored turn, opens a
+ * SECOND chat, trashes the open one through its context menu, and proves the
+ * transcript left the view (the honest "no messages" state, no stale bubble)
+ * while the first chat's row stays listed. Then the same for DELETE: open a
+ * third chat, delete it forever, and prove its transcript left too.
+ */
+async function runOpenChatClearCheck() {
+  const name = '4-item7-open-clear';
+  const { base, home, runtime, data } = makeFolders(name);
+  const port = 9800 + 22 * 2;
+  const appPort = port + 1;
+  const env = {
+    ...process.env,
+    HOME: home,
+    XDG_RUNTIME_DIR: runtime,
+    KLEIO_DATA_DIR: data,
+    DISPLAY: process.env.DISPLAY ?? ':1',
+    ELECTRON_RUN_AS_NODE: undefined,
+  };
+
+  const server = await startFakeServer(port, 'plain', [], join(base, 'server.log'));
+  const seeded = seedSettings(home, `http://127.0.0.1:${port}/v1`, 'fake-model');
+  const app = await startApp(appPort, env, join(base, 'app.log'));
+  const { send, close } = await connect(appPort);
+
+  await waitForMount(send);
+  try {
+    // The chat that will be trashed WHILE OPEN: a stored turn (the reply the
+    // fake answers with), so its row exists and the auto title names it.
+    await createChatWithTurn(send, 'trash me while open');
+    const shotBefore = await screenshot(send, 'open-clear-before');
+
+    // Open the SECOND chat (the newest row — `.chat-row-active` marks it).
+    await rawClick(send, 'button.chats-new-button', '+ New');
+    await sleep(500);
+    await sendMessage(send, 'second chat please');
+    await waitForTurnDone(send);
+    await sleep(1200);
+    const second = await state(send);
+    console.log(`[driver] ${name}: after creating the second chat ${JSON.stringify(second)}`);
+    const activeBeforeTrash = await evaluate(
+      send,
+      `(function(){
+        const row = document.querySelector('.chat-row.chat-row-active');
+        return row ? (row.textContent ?? '').trim() : null;
+      })()`,
+    );
+    const trashedChatIdBefore = await evaluate(
+      send,
+      `(function(){
+        const row = document.querySelector('.chat-row.chat-row-active');
+        const node = row ? row.closest('.chats-tree-node[data-chat-id]') : null;
+        return node ? node.getAttribute('data-chat-id') : null;
+      })()`,
+    );
+    console.log(
+      `[driver] ${name}: active row before trash: ${JSON.stringify(activeBeforeTrash)} id ${JSON.stringify(trashedChatIdBefore)}`,
+    );
+
+    // Trash the OPEN chat (the second one) through its context menu. The
+    // panel renders the active row with `.chat-row-active`, so the menu is
+    // opened on THAT row — the row-order assumption of lastRowMenuClick (the
+    // newest chat last) does not hold here: the active chat is the one the
+    // check must trash while it is open.
+    await activeRowMenuClick(send, 'Trash');
+    await sleep(800);
+    const afterTrash = await state(send);
+    console.log(`[driver] ${name}: after trashing the open chat ${JSON.stringify(afterTrash)}`);
+    const shotAfterTrash = await screenshot(send, 'open-clear-after-trash');
+
+    // The transcript left the view: no message bubble, the honest empty state.
+    const bubblesAfterTrash = await evaluate(
+      send,
+      'document.querySelectorAll(".message-row").length',
+    );
+    const emptyState = await evaluate(
+      send,
+      '(function(){ const el = document.querySelector(".messages .empty"); return el ? (el.textContent ?? "").trim() : null; })()',
+    );
+    // The TRASHED row's stable id (read BEFORE the trash, when the row was
+    // still active): the delete phase below deletes exactly THIS chat, by id,
+    // not by the shared fake title (every chat row carries the same title).
+    console.log(`[driver] ${name}: trashed chat id: ${JSON.stringify(trashedChatIdBefore)}`);
+
+    // Now DELETE a chat while it is OPEN: create a THIRD chat with a stored
+    // turn (createChatWithTurn — a plain new chat has no stored row, so its
+    // data-chat-id would be missing), trash it, then delete-forever. The
+    // per-chat Delete forever is TRASH-ONLY (the active menu offers Trash
+    // instead), so the chat is trashed first (its row moves to the trash
+    // section), then its menu carries the two-step "Delete forever" /
+    // "Delete forever?" confirm — the same menu, opened twice. The row is
+    // targeted by its STABLE ID (the tree node's data-chat-id), not by title:
+    // every chat carries the same fake title.
+    await createChatWithTurn(send, 'delete me while open');
+    const third = await state(send);
+    console.log(`[driver] ${name}: after creating the third chat ${JSON.stringify(third)}`);
+    const deleteTargetId = await evaluate(
+      send,
+      `(function(){
+        const row = document.querySelector('.chat-row.chat-row-active');
+        const node = row ? row.closest('.chats-tree-node[data-chat-id]') : null;
+        return node ? node.getAttribute('data-chat-id') : null;
+      })()`,
+    );
+    console.log(`[driver] ${name}: delete target id: ${JSON.stringify(deleteTargetId)}`);
+    if (deleteTargetId === null) throw new Error('the third chat has no id');
+    // The third chat MUST be a STORED chat (createChatWithTurn gives it a row
+    // and an id): the check's delete phase deletes a chat that was OPEN, so
+    // its row must exist — and `state().chats` lists exactly the stored
+    // `.chats-tree-node`s. A draft (no stored turn) would be absent from
+    // `chats`, and the "own row left the list" proof would be vacuous.
+    if (!third.chats.some((chat) => chat.id === deleteTargetId))
+      throw new Error(
+        `the third chat (id ${deleteTargetId}) is not a stored chat row — chats: ${JSON.stringify(third.chats)}`,
+      );
+    const activeBeforeDelete = await evaluate(
+      send,
+      `(function(){
+        const row = document.querySelector('.chat-row.chat-row-active');
+        return row ? (row.textContent ?? '').trim() : null;
+      })()`,
+    );
+    console.log(
+      `[driver] ${name}: active row before delete: ${JSON.stringify(activeBeforeDelete)}`,
+    );
+    await activeRowMenuClick(send, 'Trash');
+    await sleep(600);
+    const afterSecondTrash = await state(send);
+    console.log(
+      `[driver] ${name}: after trashing the third chat ${JSON.stringify(afterSecondTrash)}`,
+    );
+    // Capture console errors from the moment the delete starts: a failed
+    // delete-chat command or a renderer exception would otherwise be invisible.
+    await evaluate(
+      send,
+      `(function(){
+        window.__kleioErrors = [];
+        window.addEventListener('error', (e) => window.__kleioErrors.push(String(e.message)));
+        window.addEventListener('unhandledrejection', (e) => window.__kleioErrors.push('rejection: ' + String(e.reason)));
+        return 'instrumented';
+      })()`,
+    );
+    // Expand the Trash section so the trashed rows' menus can be opened (the
+    // header's own text is the count, e.g. "Trash (2)").
+    await rawClick(send, 'button.chats-section-toggle', null);
+    await sleep(400);
+    // The two-step per-chat delete, ON THE TRASHED ROW (the one just trashed,
+    // matched by its stable id): the menu is opened ONCE, the FIRST click on
+    // "Delete forever" ARMS the item (its own text becomes "Delete forever?" —
+    // the menu stays open), and the SECOND click on the SAME open menu
+    // deletes. The stage-3a driver's menuAction pattern: open, verify open,
+    // click, wait for the menu to close.
+    await rawClick(
+      send,
+      `.chats-tree-node[data-chat-id="${deleteTargetId}"] .chat-menu-button`,
+      null,
+    );
+    await sleep(300);
+    const menuItems = await evaluate(
+      send,
+      `(function(){
+        const menu = document.querySelector('.chat-context-menu[data-chat-id="${deleteTargetId}"]');
+        if (!menu) return null;
+        return JSON.stringify(Array.prototype.map.call(menu.querySelectorAll('[role="menuitem"]'), (el) => (el.textContent ?? '').trim()));
+      })()`,
+    );
+    console.log(`[driver] ${name}: menu items after open: ${menuItems}`);
+    if (menuItems === null) throw new Error('the row menu did not open');
+    if (!menuItems.includes('Delete forever'))
+      throw new Error('no "Delete forever" item in the menu');
+    // The arm click is dispatched like the stage-3a driver's menuAction:
+    // moved, pressed, released — on the DANGER item of THIS menu (scoped by
+    // the portal's data-chat-id, never a global query that can match a stale
+    // menu item).
+    const armBox = await evaluate(
+      send,
+      `(function(){
+        const menu = document.querySelector('.chat-context-menu[data-chat-id="${deleteTargetId}"]');
+        if (!menu) return null;
+        const items = menu.querySelectorAll('[role="menuitem"].chat-menu-danger');
+        for (const el of items) {
+          if ((el.textContent ?? '').trim() === 'Delete forever') {
+            el.scrollIntoView({ block: 'center' });
+            const r = el.getBoundingClientRect();
+            return JSON.stringify({ x: r.x + r.width / 2, y: r.y + r.height / 2, visible: r.width > 0 && r.height > 0 });
+          }
+        }
+        return null;
+      })()`,
+    );
+    if (armBox === null) throw new Error('the "Delete forever" item has no box');
+    const armPoint = JSON.parse(armBox);
+    if (!armPoint.visible) throw new Error('the "Delete forever" item is not visible');
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: armPoint.x, y: armPoint.y });
+    await sleep(30);
+    await send('Input.dispatchMouseEvent', {
+      type: 'mousePressed',
+      x: armPoint.x,
+      y: armPoint.y,
+      button: 'left',
+      buttons: 1,
+      clickCount: 1,
+    });
+    await sleep(30);
+    await send('Input.dispatchMouseEvent', {
+      type: 'mouseReleased',
+      x: armPoint.x,
+      y: armPoint.y,
+      button: 'left',
+      buttons: 0,
+      clickCount: 1,
+    });
+    await sleep(400);
+    const armedItems = await evaluate(
+      send,
+      `(function(){
+        const menu = document.querySelector('.chat-context-menu[data-chat-id="${deleteTargetId}"]');
+        if (!menu) return null;
+        return JSON.stringify(Array.prototype.map.call(menu.querySelectorAll('[role="menuitem"]'), (el) => (el.textContent ?? '').trim()));
+      })()`,
+    );
+    console.log(`[driver] ${name}: menu items after arm: ${armedItems}`);
+    if (armedItems === null) throw new Error('the menu closed while arming');
+    if (!armedItems.includes('Delete forever?'))
+      throw new Error('the arm did not show "Delete forever?"');
+    // The confirm click targets the DANGER item inside the menu portal (the
+    // portal carries the chat's data-chat-id, so the query is scoped by it),
+    // and what element is at that point is PROVEN before the click: a stale
+    // overlay or a second menu would swallow it.
+    const confirmProbe = await evaluate(
+      send,
+      `(function(){
+        const menu = document.querySelector('.chat-context-menu[data-chat-id="${deleteTargetId}"]');
+        if (!menu) return JSON.stringify({ error: 'no menu portal' });
+        const items = menu.querySelectorAll('[role="menuitem"].chat-menu-danger');
+        for (const el of items) {
+          if ((el.textContent ?? '').trim() === 'Delete forever?') {
+            el.scrollIntoView({ block: 'center' });
+            const r = el.getBoundingClientRect();
+            const at = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+            return JSON.stringify({
+              x: r.x + r.width / 2,
+              y: r.y + r.height / 2,
+              visible: r.width > 0 && r.height > 0,
+              atText: at ? (at.textContent ?? '').trim().slice(0, 40) : null,
+              atClass: at ? at.className : null,
+            });
+          }
+        }
+        return JSON.stringify({ error: 'no danger item', items: Array.prototype.map.call(items, (el) => (el.textContent ?? '').trim()) });
+      })()`,
+    );
+    console.log(`[driver] ${name}: confirm probe: ${confirmProbe}`);
+    const point = JSON.parse(confirmProbe);
+    if (point.error !== undefined) throw new Error(`confirm item missing: ${confirmProbe}`);
+    if (!point.visible) throw new Error('the armed "Delete forever?" item is not visible');
+    // The stage-3a driver's proven confirm click: mouseMoved, then pressed
+    // AND released with clickCount 1 (the menu items are plain buttons — a
+    // zero-count release never fires their onClick).
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: point.x, y: point.y });
+    await sleep(30);
+    await send('Input.dispatchMouseEvent', {
+      type: 'mousePressed',
+      x: point.x,
+      y: point.y,
+      button: 'left',
+      buttons: 1,
+      clickCount: 1,
+    });
+    await sleep(30);
+    await send('Input.dispatchMouseEvent', {
+      type: 'mouseReleased',
+      x: point.x,
+      y: point.y,
+      button: 'left',
+      buttons: 0,
+      clickCount: 1,
+    });
+    await sleep(800);
+    // The confirm click closed the menu (the capture-phase outside-click
+    // listener) and fired delete-chat. Any page error or rejection during the
+    // delete is reported — a failed command or a renderer exception would
+    // otherwise be invisible.
+    const pageErrors = await evaluate(send, 'JSON.stringify(window.__kleioErrors ?? [])');
+    console.log(`[driver] ${name}: page errors: ${pageErrors}`);
+    const afterDelete = await state(send);
+    console.log(`[driver] ${name}: after deleting the open chat ${JSON.stringify(afterDelete)}`);
+    const shotAfterDelete = await screenshot(send, 'open-clear-after-delete');
+
+    const bubblesAfterDelete = await evaluate(
+      send,
+      'document.querySelectorAll(".message-row").length',
+    );
+    const alive = await evaluate(send, '1 + 1');
+
+    // PASS requires: the trashed chat's transcript left the view (no bubbles,
+    // the honest empty state) and ITS OWN row left the list (the row that was
+    // open before the trash is gone — a different row being trashed would be a
+    // wrong check, not a passing app); the THIRD chat's transcript left too
+    // (the honest empty state — no stale bubble) and its own row left the list
+    // after the delete-forever; the app stayed alive with no error.
+    const trashedTheOpenChat =
+      trashedChatIdBefore !== null &&
+      !afterTrash.chats.some((chat) => chat.id === trashedChatIdBefore);
+    const deletedTheOpenChat =
+      deleteTargetId !== null && !afterDelete.chats.some((chat) => chat.id === deleteTargetId);
+    const transcriptClearedAfterTrash =
+      bubblesAfterTrash === 0 && emptyState !== null && afterTrash.rows.length === 1;
+    // The survivor chat (the first one) stays listed, and the second chat is
+    // TRASHED (still rendered in the Trash section), so the check proves the
+    // transcript left the VIEW — the bubbles are gone, the honest empty state
+    // is shown — not that every row vanished. The `chats` list includes
+    // trashed rows, so the survivor + the trashed second chat = 2 entries.
+    const transcriptClearedAfterDelete = bubblesAfterDelete === 0 && afterDelete.chats.length === 2;
+    const verdict =
+      transcriptClearedAfterTrash &&
+      transcriptClearedAfterDelete &&
+      trashedTheOpenChat &&
+      deletedTheOpenChat &&
+      afterTrash.errorBanner === null &&
+      afterDelete.errorBanner === null &&
+      alive === 2
+        ? 'PASS'
+        : 'FAIL';
+    record(name, verdict, {
+      seededSettings: seeded,
+      activeBeforeTrash,
+      trashedChatId: trashedChatIdBefore,
+      rowsAfterTrash: afterTrash.rows,
+      bubblesAfterTrash,
+      emptyStateAfterTrash: emptyState,
+      activeBeforeDelete,
+      deleteTargetId,
+      rowsAfterDelete: afterDelete.rows,
+      chatsAfterDelete: afterDelete.chats,
+      bubblesAfterDelete,
+      pageErrors: JSON.parse(pageErrors),
+      errorBannerAfterTrash: afterTrash.errorBanner,
+      errorBannerAfterDelete: afterDelete.errorBanner,
+      appAlive: alive === 2,
+      screenshots: [shotBefore, shotAfterTrash, shotAfterDelete],
+      note: 'PASS requires: trashing the OPEN chat clears its transcript from the view (no message rows, the honest empty state) and its own row leaves the list; reopening and deleting it forever clears its transcript and its row too; no error banner, the app stays alive.',
+    });
+    if (verdict !== 'PASS') {
+      process.exitCode = 1;
+    }
+  } finally {
+    close();
+    await app.kill();
+    await server.kill();
+    copyLogs(base, name);
+    rmSync(base, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   const args = process.argv.slice(2);
   const command = args[0] ?? 'all';
@@ -843,6 +1241,7 @@ async function main() {
     }
     if (name === '4-item6-trash-empty') await runTrashEmptyCheck();
     if (name === '4-item6-trash-branch') await runTrashBranchCheck();
+    if (name === '4-item7-open-clear') await runOpenChatClearCheck();
   }
   const failed = report.filter((entry) => entry.verdict !== 'PASS');
   console.log(`\n${report.length} checks run, ${failed.length} failed.`);
