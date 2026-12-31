@@ -183,10 +183,24 @@ export function onConfigChanged(config: ConnectionConfig): void {
  * gone with it — a stale rules.json can never overwrite the database's rows.
  */
 
+/**
+ * The minimum window size. Chosen so the chat header — the chat-state chip,
+ * the status badge, the working folder, the usage line, the capability
+ * badges and the five buttons (Settings, Memory, Terminal, Export .md,
+ * Export .json) — can WRAP instead of overlap when a side panel (Memory or
+ * Terminal) narrows the chat column. The header now wraps (`.chat-header`
+ * `flex-wrap: wrap`) and every header item may shrink, so at this width with
+ * both panels open nothing overlaps and nothing is cut off.
+ */
+const MIN_WINDOW_WIDTH = 900;
+const MIN_WINDOW_HEIGHT = 500;
+
 function createWindow(): void {
   mainWindow = new BrowserWindow({
     width: 1100,
     height: 760,
+    minWidth: MIN_WINDOW_WIDTH,
+    minHeight: MIN_WINDOW_HEIGHT,
     backgroundColor: '#14161a',
     webPreferences: {
       // Context isolation on, no Node integration (STAGE-1.md).

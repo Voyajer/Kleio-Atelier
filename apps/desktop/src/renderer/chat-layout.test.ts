@@ -164,6 +164,38 @@ const CHAT_SELECTORS = [
 ];
 
 describe('chat wrapping and scrolling (item 5)', () => {
+  it('makes the chat header reflow instead of overlapping (item 1)', () => {
+    // The defect: with a side panel open (Memory or Terminal) or a narrow
+    // window, the header's items — the temporary label, the keep button, the
+    // chat-state chip, the status badge, the working folder, the usage line,
+    // the capability badges and the five buttons — no longer fit on one line,
+    // and a flex row with no wrap squeezed them into each other: overlapping
+    // buttons and badges at the minimum window size.
+    //
+    // The contract these declarations make:
+    //  - `flex-wrap: wrap` so the items flow onto further lines instead of
+    //    colliding;
+    //  - a gap so wrapped items keep breathing room;
+    //  - `min-width: 0` on every direct header item so each may shrink and
+    //    clip instead of forcing its line wider;
+    //  - the text-bearing items ellipsize (`.status`, `.usage`,
+    //    `.working-folder`), the buttons keep their shape.
+    expect(has('.chat-header', 'flex-wrap: wrap')).toBe(true);
+    expect(has('.chat-header', 'gap: 8px')).toBe(true);
+    expect(has('.chat-header', 'min-width: 0')).toBe(true);
+    expect(has('.chat-header > *', 'min-width: 0')).toBe(true);
+    for (const selector of [
+      '.chat-header .status',
+      '.chat-header .usage',
+      '.chat-header .working-folder',
+    ]) {
+      expect(has(selector, 'overflow: hidden')).toBe(true);
+      expect(has(selector, 'text-overflow: ellipsis')).toBe(true);
+      expect(has(selector, 'white-space: nowrap')).toBe(true);
+    }
+    expect(has('.chat-header button', 'white-space: nowrap')).toBe(true);
+  });
+
   it('gives the reasoning body its own wrapping and scrolling declarations', () => {
     // The element that carries the model's thinking. Every declaration here is
     // load-bearing:

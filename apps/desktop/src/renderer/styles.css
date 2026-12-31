@@ -606,12 +606,55 @@ button.chat-menu-button:hover {
   outline-offset: -4px;
 }
 
+/*
+ * Item 1: the chat header must REFLOW, never overlap. With a side panel open
+ * (Memory or Terminal) or a narrow window the header's items (the temporary
+ * label, the keep button, the chat-state chip, the status badge, the working
+ * folder, the usage line, the capability badges and the five buttons) no
+ * longer fit on one line — and a flex row with no wrap squeezed them into
+ * each other, because most of them carried no `min-width: 0` and the default
+ * `flex-shrink: 1` only shrinks down to min-content, which for a nowrap
+ * label is its full text width. The result was overlapping buttons and
+ * badges at the minimum window size.
+ *
+ * The fix states the arrangement: `flex-wrap: wrap` so the items flow onto
+ * further lines instead of colliding, a row/column gap so wrapped items keep
+ * breathing room, and `min-width: 0` on every header item so each may shrink
+ * and clip (the ellipsis rules below) instead of forcing its line wider. The
+ * window itself has a minimum size (`minWidth` on the BrowserWindow) so the
+ * chat column keeps a usable width even with both panels open.
+ */
 .chat-header {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-start;
+  flex-wrap: wrap;
+  gap: 8px;
   padding: 10px 16px;
   border-bottom: 1px solid var(--border);
+  min-width: 0;
+}
+
+/*
+ * Item 1: every direct header item may shrink and clip instead of forcing the
+ * row wider or overlapping its neighbour. Text-bearing items ellipsize; the
+ * chips and buttons keep their shape and shrink to their label.
+ */
+.chat-header > * {
+  min-width: 0;
+}
+
+.chat-header .status,
+.chat-header .usage,
+.chat-header .working-folder {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-header button {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .chat-header h1 {
