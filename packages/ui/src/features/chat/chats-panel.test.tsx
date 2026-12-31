@@ -466,6 +466,25 @@ describe('ChatsPanel (stage 3a item 5, decision 034)', () => {
   });
 
   /**
+   * Follow-up item 4: the sidebar's tab strip already names the tab
+   * ("Chats"), so the panel carried a DUPLICATE "Chats" heading under it.
+   * The heading is gone; the header keeps the two action buttons.
+   */
+  it('item 4: no duplicate "Chats" heading — the tab strip names the tab, the header keeps the actions', () => {
+    renderPanel([chatInfo({ id: 'chat-1', title: 'Alpha' })], {
+      onCreateTemporary: () => undefined,
+    });
+    expect(screen.queryByText('Chats')).toBeNull();
+    const header = document.querySelector('.chats-header');
+    expect(header).not.toBeNull();
+    // The header still carries the two buttons (+ New, + Temp)…
+    expect(screen.getByLabelText('New chat')).toBeDefined();
+    expect(screen.getByLabelText('New temporary chat')).toBeDefined();
+    // …and no heading text inside it.
+    expect(header?.textContent).toBe('+ New+ Temp');
+  });
+
+  /**
    * Stage 3b fix pass (item 6): the user's report was "The '...' menu sticks
    * out of the window." The menu is now rendered through a PORTAL into
    * `document.body` and placed by the pure `placeMenu()`, so no

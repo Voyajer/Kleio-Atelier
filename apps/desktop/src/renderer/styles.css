@@ -218,10 +218,11 @@ button:disabled {
   border-bottom: 1px solid var(--border);
 }
 
-.chats-header-title {
-  font-weight: 600;
-  font-size: 14px;
-}
+/*
+ * Follow-up item 4: the panel's "Chats" heading was removed (the sidebar's
+ * tab strip already names the tab — the heading was a duplicate). The rule
+ * goes with it: no element carries `.chats-header-title` anymore.
+ */
 
 .chats-new-button {
   border: 1px solid var(--border);

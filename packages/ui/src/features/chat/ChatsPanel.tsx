@@ -475,8 +475,13 @@ export function ChatsPanel({
 
   return (
     <aside className="chats-panel" aria-label="Chats">
+      {/*
+       * Follow-up item 4: the panel carries NO "Chats" heading — the sidebar's
+       * tab strip above already names the tab ("Chats"), and a second heading
+       * right under it was a duplicate. The header keeps the two actions
+       * ("+ New", "+ Temp") so the row still holds the panel's controls.
+       */}
       <header className="chats-header">
-        <span className="chats-header-title">Chats</span>
         <div className="chats-header-actions">
           <button
             type="button"
