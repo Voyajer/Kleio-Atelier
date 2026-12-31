@@ -752,7 +752,7 @@ function consumeLine(
     toolCalls: Map<number, ToolCallBuffer>;
     /** Counter for index-less fragments; keeps decreasing across the stream. */
     syntheticKey: { value: number };
-    /** Set when a delta carried a `finish_reason` — the calls are complete. */
+    /** Set when a delta carried a `finish_reason` — a completion signal arrived. */
     finished: boolean;
   },
 ): { chunks: StreamChunk[]; done: boolean } {
@@ -767,9 +767,16 @@ function consumeLine(
   // Tool-call fragments are buffered, never yielded as chunks (decision 010).
   bufferFragments(state.toolCalls, parsed.fragments);
   // A `finish_reason` delta says the model is done calling tools, so every
-  // buffered call is complete and is emitted now, in `index` order.
+  // buffered call is complete and is emitted now, in `index` order. EVERY
+  // finish_reason flushes, not only the first: a server may interleave
+  // text, a call, text, another call in ONE stream (the follow-up item 1
+  // two-call shape) and signal each call's completion with its own
+  // finish_reason chunk — the first chunk alone would leave the later
+  // fragments buffered past the text that follows, and the loop would see
+  // the calls out of order. `finished` records that a completion signal
+  // arrived; it does not gate the flush.
   const chunks = [...parsed.chunks];
-  if (!state.finished && finishReasonOf(payload) !== undefined) {
+  if (finishReasonOf(payload) !== undefined) {
     state.finished = true;
     chunks.push(...flushToolCallBuffers(state.toolCalls));
   }
@@ -797,7 +804,7 @@ interface SseStreamState {
   toolCalls: Map<number, ToolCallBuffer>;
   /** Counter for index-less fragments; keeps decreasing across the stream. */
   syntheticKey: { value: number };
-  /** Set when a delta carried a `finish_reason` — the calls are complete. */
+  /** Set when a delta carried a `finish_reason` — a completion signal arrived. */
   finished: boolean;
 }
 

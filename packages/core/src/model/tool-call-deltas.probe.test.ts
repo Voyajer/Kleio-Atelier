@@ -145,6 +145,57 @@ describe('tool-call delta streams (decision 010)', () => {
     ]);
   });
 
+  it('3b. sequential calls, EACH with its own finish_reason, flush in stream order', async () => {
+    // The follow-up item 1 two-call shape: one stream carries text, call 1,
+    // text, call 2, text — with the server closing EACH call with its own
+    // `finish_reason` chunk (the OpenAI wire's per-call completion signal).
+    // The client must flush at each finish_reason, so the calls arrive in
+    // stream order instead of both landing after the trailing text at [DONE].
+    const sse = [
+      'data: {"choices":[{"delta":{"content":"First. "}}]}',
+      '',
+      'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"one","type":"function","function":{"name":"echo","arguments":"{\\"x\\":1}"}}]}}]}',
+      '',
+      'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}',
+      '',
+      'data: {"choices":[{"delta":{"content":"Middle. "}}]}',
+      '',
+      'data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"two","type":"function","function":{"name":"echo","arguments":"{\\"y\\":2}"}}]}}]}',
+      '',
+      'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}',
+      '',
+      'data: {"choices":[{"delta":{"content":"Second text. "}}]}',
+      '',
+      'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}',
+      '',
+      'data: [DONE]',
+      '',
+    ].join('\n');
+    const chunks = await drain(client(sse));
+
+    // Both calls arrive, in index order, each complete.
+    expect(toolCallsOf(chunks)).toEqual([
+      {
+        kind: 'tool-call',
+        id: 'one',
+        name: 'echo',
+        arguments: '{"x":1}',
+        malformedArguments: false,
+      },
+      {
+        kind: 'tool-call',
+        id: 'two',
+        name: 'echo',
+        arguments: '{"y":2}',
+        malformedArguments: false,
+      },
+    ]);
+    // The calls interleave with the text in stream order: call 1 before the
+    // middle text, call 2 before the trailing text.
+    const kinds = chunks.map((chunk) => chunk.kind);
+    expect(kinds).toEqual(['text', 'tool-call', 'text', 'tool-call', 'text']);
+  });
+
   it('4. malformed arguments surface as a call marked unparseable, raw text preserved', async () => {
     // Decision 010: the client hands the loop the FACTS and the loop owns the
     // verdict. `{not json` must never throw and never be dropped — it is a

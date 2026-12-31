@@ -469,11 +469,15 @@ function MessageBubble({
             const previousOffset = splitIndex === 0 ? 0 : (splits[splitIndex - 1]?.offset ?? 0);
             const isLast = splitIndex === splits.length - 1;
             const call = splitCalls.find((entry) => entry.key === split.callKey);
+            // Follow-up item 1: the text AFTER the last split belongs BELOW
+            // that split's tool row, in its own segment — the pre-call text
+            // above the row, the post-call text under it. (It used to share
+            // the row's text segment, which put it above the row.)
+            const textAfter = isLast ? message.content.slice(split.offset) : '';
             return (
               <div key={split.callKey} className="message-tool-split">
                 <div className="message-content-text">
                   {message.content.slice(previousOffset, split.offset)}
-                  {isLast && message.content.slice(split.offset)}
                   {message.streaming && isLast && (
                     <span className="cursor" aria-hidden="true">
                       ▍
@@ -481,6 +485,7 @@ function MessageBubble({
                   )}
                 </div>
                 {call !== undefined && toolRender(call)}
+                {textAfter.length > 0 && <div className="message-content-text">{textAfter}</div>}
               </div>
             );
           })

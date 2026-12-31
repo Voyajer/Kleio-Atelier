@@ -1838,11 +1838,33 @@ describe('ChatView transcript order and banner position (stage 2e items 4-5)', (
     expect(line).toBeTruthy();
     expect(line?.getAttribute('data-status')).toBe('ok');
     // The text before the call sits ABOVE the row, the text after below.
+    // Follow-up item 1: the DOM order inside the split is text-before,
+    // tool row, text-after — the post-call text is its OWN segment under
+    // the row, never packed into the pre-call segment.
     const splits = bubble?.querySelectorAll('.message-tool-split');
     expect(splits).toHaveLength(1);
-    const textBefore = splits?.[0]?.querySelector('.message-content-text')?.textContent;
+    const split = splits?.[0];
+    expect(split).toBeTruthy();
+    const segments = split?.querySelectorAll('.message-content-text') ?? [];
+    const textBefore = segments[0]?.textContent;
     expect(textBefore).toContain('Before the call.');
-    expect(textBefore).toContain('After the call.');
+    expect(textBefore).not.toContain('After the call.');
+    const row = split?.querySelector('[data-testid="tool-call-line"]');
+    expect(row).toBeTruthy();
+    const textAfter = segments[1]?.textContent;
+    expect(textAfter).toContain('After the call.');
+    // DOM order, asserted by document position: before-text < row < after-text.
+    const beforeEl = segments[0];
+    const afterEl = segments[1];
+    expect(beforeEl).toBeTruthy();
+    expect(afterEl).toBeTruthy();
+    expect(row).toBeTruthy();
+    if (beforeEl && afterEl && row) {
+      expect(beforeEl.compareDocumentPosition(row) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
+      expect(row.compareDocumentPosition(afterEl) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
+    } else {
+      expect.unreachable('the split must carry both segments and the row');
+    }
     unsubscribe();
   });
 
@@ -1869,10 +1891,14 @@ describe('ChatView transcript order and banner position (stage 2e items 4-5)', (
     const line = bubble?.querySelector('[data-testid="tool-call-line"]');
     expect(line).toBeTruthy();
     expect(line?.getAttribute('data-status')).toBe('ok');
-    // The bubble keeps the whole streamed text and the split.
-    const text = bubble?.querySelector('.message-content-text')?.textContent;
-    expect(text).toContain('Before the call.');
-    expect(text).toContain('After the call.');
+    // The bubble keeps the whole streamed text and the split: the pre-call
+    // text above the row, the post-call text below it (follow-up item 1).
+    const split = bubble?.querySelector('.message-tool-split');
+    const segments = Array.from(split?.querySelectorAll('.message-content-text') ?? []).map(
+      (segment) => segment.textContent ?? '',
+    );
+    expect(segments[0]).toContain('Before the call.');
+    expect(segments[1]).toContain('After the call.');
     unsubscribe();
   });
 
@@ -1895,6 +1921,70 @@ describe('ChatView transcript order and banner position (stage 2e items 4-5)', (
     // The rows sit inside the bubble in arrival order, between the two texts.
     const splits = bubble?.querySelectorAll('.message-tool-split');
     expect(splits).toHaveLength(2);
+    // Follow-up item 1: each split segment carries only the text BEFORE its
+    // row; the text after the LAST split sits in its own segment BELOW the
+    // last row. One call: "First. " above row 1, nothing between the rows,
+    // "Both done." below row 2.
+    const splitSegments = Array.from(splits ?? []).map((split) =>
+      Array.from(split.querySelectorAll('.message-content-text')).map(
+        (segment) => segment.textContent ?? '',
+      ),
+    );
+    // The streaming cursor (▍) rides the pre-call segment while the bubble
+    // streams; the post-call segment carries only the later text.
+    expect(splitSegments[0]?.[0]).toContain('First.');
+    expect(splitSegments[0]).toHaveLength(1);
+    expect(splitSegments[1]?.[0] ?? '').not.toContain('First.');
+    expect(splitSegments[1]?.[1]).toContain('Both done.');
+    // DOM order through the WHOLE bubble: before-text, row 1, after-text.
+    const beforeEl = splits?.[0]?.querySelectorAll('.message-content-text')[0];
+    const row1 = lines?.[0];
+    const afterEl = splits?.[1]?.querySelectorAll('.message-content-text')[1];
+    expect(beforeEl).toBeTruthy();
+    expect(row1).toBeTruthy();
+    expect(afterEl).toBeTruthy();
+    if (beforeEl && row1 && afterEl) {
+      expect(beforeEl.compareDocumentPosition(row1) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
+      expect(row1.compareDocumentPosition(afterEl) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
+    } else {
+      expect.unreachable('the two-call bubble must carry both rows and both texts');
+    }
+    unsubscribe();
+  });
+
+  it('item 1: text from a later model step lands BELOW the row, not above it', () => {
+    // Follow-up item 1: the call starts mid-stream (the split stamps at the
+    // content length so far), the step keeps streaming, and a LATER model
+    // step's text continues on the same bubble id. Every piece of text
+    // written after the split offset — same stream or later step — must
+    // render BELOW the tool row.
+    const { store, emit } = storeWithEvents();
+    const { unsubscribe } = renderChat(store);
+
+    emit(textDelta('m1', 'First. '));
+    emit(started({ callId: 'c1', tool: 'file_read', summary: 'read /tmp/x', step: 0 }));
+    emit(finished({ callId: 'c1', tool: 'file_read', output: 'ok' }));
+    // The rest of step 0's stream (same message id) plus a later step's text.
+    emit(textDelta('m1', 'mid-stream. '));
+    emit(textDelta('m1', 'Later step text.'));
+
+    const messages = document.querySelector('.messages');
+    expect(messages?.children).toHaveLength(1);
+    const bubble = messages?.children[0]?.querySelector('.message');
+    const split = bubble?.querySelector('.message-tool-split');
+    expect(split).toBeTruthy();
+    const row = split?.querySelector('[data-testid="tool-call-line"]');
+    expect(row).toBeTruthy();
+    const segments = Array.from(split?.querySelectorAll('.message-content-text') ?? []).map(
+      (segment) => segment.textContent ?? '',
+    );
+    // The pre-call text is alone above the row (the streaming cursor rides
+    // that segment); everything after the split offset — including the
+    // later step's text — is below it.
+    expect(segments[0]).toContain('First.');
+    expect(segments[0]?.replace('▍', '')).toBe('First. ');
+    expect(segments.slice(1).join('')).toContain('mid-stream.');
+    expect(segments.slice(1).join('')).toContain('Later step text.');
     unsubscribe();
   });
 

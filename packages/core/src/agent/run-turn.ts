@@ -504,7 +504,22 @@ function applyChunk(
     return;
   }
   if (chunk.kind === 'tool-call') {
+    // Follow-up item 1: ANNOUNCE the call NOW, the moment the stream
+    // delivers it, so the UI's in-bubble row (stamped at event-receipt
+    // time) lands between the text written before the call and the text
+    // the same stream writes after it. Announcing at the tool phase (after
+    // the whole stream drained) would put the split past the post-call
+    // text; the wire shape (text, call, more text in ONE response) is
+    // exactly what this fixes. The tool phase re-announces nothing: it
+    // runs the calls whose started events already fired.
     output.toolCalls.push(chunk);
+    const callSpec: ToolCall = {
+      id: chunk.id,
+      name: chunk.name,
+      arguments: chunk.arguments,
+      ...(chunk.malformedArguments ? { malformedArguments: true } : {}),
+    };
+    events.toolCallStarted(callSpec, step ?? 0);
     return;
   }
   output.reasoning += chunk.text;
@@ -986,13 +1001,10 @@ async function runToolPhase(
       arguments: call.arguments,
       ...(call.malformedArguments ? { malformedArguments: call.malformedArguments } : {}),
     };
-    // Stage 2b item 5: announce the call BEFORE it runs, so the UI's collapsed
-    // line shows it as pending while validation, the approval wait and the run
-    // itself happen. The finished event below closes it with the real status.
-    // Item 2 (fix pass): the step rides the announcement — the UI places the
-    // line against the step's text bubble, so text written after the call
-    // lands BELOW it even though the whole turn streams one message id.
-    events.toolCallStarted(callSpec, step);
+    // Follow-up item 1: the call was ALREADY announced by `applyChunk` when
+    // the stream delivered it, so the tool phase runs the call without
+    // re-announcing — a second started event would stamp a second split
+    // past the post-call text.
     let result: ToolCallResult;
     try {
       result = await tools.run(callSpec, signal);
@@ -1213,7 +1225,12 @@ export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
   // Same order as before the extraction: the request is built first, so a
   // failure while snapshotting the history cannot emit a streaming status.
   let messages = initialMessages(history, options.systemLayers ?? [], options.instructions);
-  const output: TurnOutput = { text: '', reasoning: '', toolCalls: [], usage: undefined };
+  const output: TurnOutput = {
+    text: '',
+    reasoning: '',
+    toolCalls: [],
+    usage: undefined,
+  };
   // Item 2 (fix pass): the reasoning and the usage report the turn's LAST
   // model step produced, captured from that step's stream for the final
   // `recordReply`. `recordReply` runs once at the turn end with the LAST
@@ -1307,7 +1324,10 @@ export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
       break;
     }
 
-    // No tool calls: the model is done talking.
+    // Follow-up item 1: a step that asked for calls AND streamed text after
+    // them keeps going — the loop's next step IS the continuation (the model
+    // is asked again with the tool results and answers the post-call text).
+    // Ending here as 'done' would drop the calls' results entirely.
     if (output.toolCalls.length === 0) {
       result = 'done';
       break;

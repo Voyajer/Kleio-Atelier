@@ -1444,6 +1444,58 @@ describe('runTurn item 2: the step rides the deltas and the tool lines', () => {
     expect(started?.type === 'tool-call-started' ? started.step : undefined).toBe(0);
   });
 
+  it('item 1: the started event fires WHERE THE STREAM DELIVERS THE CALL, before the post-call text', async () => {
+    // Follow-up item 1: the real wire shape — ONE stream carries text, a
+    // tool call, then MORE text. The started event must fire when the stream
+    // delivers the call (between the two text pieces), NOT after the whole
+    // stream drained: that is what lets the UI place the in-bubble row
+    // between the pre-call text and the post-call text.
+    const client = createFakeModel({
+      steps: [
+        {
+          textChunks: ['Before the call. '],
+          toolCalls: [{ id: 'c1', name: 'echo', arguments: '{"text":"hi"}' }],
+          postCallTextChunks: ['After the call.'],
+        },
+        // The turn's SECOND step: the continuation. Without it the scripted
+        // step would repeat forever and the turn would never end.
+        { textChunks: ['Done.'] },
+      ],
+    });
+    const { events, sink } = collector();
+    await runTurn({
+      client,
+      history: createInMemoryHistory([{ role: 'user', content: 'go' }]),
+      model: 'fake-model',
+      tools: echoRegistry(),
+      ...base,
+      sink,
+      signal: new AbortController().signal,
+    });
+
+    // The FIRST turn's events only: the scripted step repeats forever once
+    // the script runs out, so the turn keeps asking for calls — the assertion
+    // is about the FIRST call's announcement, before any further steps.
+    const firstCallStarted = events.findIndex(
+      (event) => event.type === 'tool-call-started' && event.callId === 'c1',
+    );
+    const firstText = events.findIndex(
+      (event) => event.type === 'text-delta' && event.text === 'Before the call. ',
+    );
+    const lastText = events.findIndex(
+      (event) => event.type === 'text-delta' && event.text === 'After the call.',
+    );
+    expect(firstText).toBeGreaterThanOrEqual(0);
+    expect(firstCallStarted).toBeGreaterThan(firstText);
+    expect(lastText).toBeGreaterThan(firstCallStarted);
+    // Exactly ONE started event for the first call: the tool phase never
+    // re-announces the call it already announced during the drain.
+    const startedEvents = events.filter(
+      (event) => event.type === 'tool-call-started' && event.callId === 'c1',
+    );
+    expect(startedEvents).toHaveLength(1);
+  });
+
   it('a single-step turn carries step 0 on its deltas and started event', async () => {
     const client = createFakeModel({
       steps: [

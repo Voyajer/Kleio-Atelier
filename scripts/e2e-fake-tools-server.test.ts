@@ -41,6 +41,8 @@ function options(overrides: Partial<Options> = {}): Options {
     justification: 'I need to check what is in this folder before changing anything.',
     badCwd: '/nonexistent-kleio-e2e-cwd',
     titleAnswer: 'Kleio Fake Title',
+    slow: false,
+    twoCalls: false,
     ...overrides,
   };
 }
@@ -2460,6 +2462,37 @@ describe('the mid-text-tool scenario (item 2)', () => {
     expect(text).toContain('Plain reply.');
     // No second tool call: the turn completes with text.
     expect(text).not.toContain('"name":"file_read"');
+    expect(payloads.at(-1)).toBe('[DONE]');
+  });
+
+  it('streams text, TWO calls and text between and after them with --two-calls', async () => {
+    // Follow-up item 1: the two-call shape — text, call 1, text, call 2,
+    // text in ONE stream, so the real-window check can read both splits'
+    // DOM order (the text after the LAST split below its row).
+    const base = await start({
+      scenario: 'mid-text-tool',
+      delayMs: 0,
+      echoText: 'abc',
+      twoCalls: true,
+    });
+    const payloads = await ssePayloads(base, {
+      model: 'kleio-e2e-tools-8b',
+      messages: [{ role: 'user', content: 'do the thing' }],
+      stream: true,
+    });
+    const text = payloads.join('\n');
+    // Both calls are there, in order, with their ids.
+    expect(text).toContain('call-e2e-mid-text-tool-1');
+    expect(text).toContain('call-e2e-mid-text-tool-2');
+    expect(text.indexOf('call-e2e-mid-text-tool-1')).toBeLessThan(
+      text.indexOf('call-e2e-mid-text-tool-2'),
+    );
+    expect(text).toContain('"finish_reason":"tool_calls"');
+    // The three text pieces stream in order.
+    const content = contentOf(payloads);
+    expect(content.indexOf('First. ')).toBeLessThan(content.indexOf('Middle. '));
+    expect(content.indexOf('Middle. ')).toBeLessThan(content.indexOf('Second text. '));
+    // The stream ends cleanly.
     expect(payloads.at(-1)).toBe('[DONE]');
   });
 });

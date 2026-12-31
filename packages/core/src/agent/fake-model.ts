@@ -22,6 +22,12 @@ export interface FakeModelStep {
     arguments?: string;
     malformedArguments?: boolean;
   }>;
+  /**
+   * Follow-up item 1: text chunks emitted AFTER this step's tool calls, in
+   * the SAME stream — the real wire shape (text, call, more text in one
+   * response). Absent, the step ends after its calls.
+   */
+  postCallTextChunks?: string[];
   /** Fail with this after this step's chunks instead of finishing it. */
   failWith?: ModelError;
 }
@@ -259,6 +265,13 @@ export function createFakeModel(options: FakeModelOptions = {}): FakeModel {
           name: call.name,
           arguments: call.arguments ?? '',
           malformedArguments: call.malformedArguments ?? false,
+        })),
+        // Follow-up item 1: the post-call text rides the SAME stream, after
+        // the calls — the real wire shape (text, call, more text in one
+        // response) the started-event timing fix is pinned against.
+        ...(step.postCallTextChunks ?? []).map((text) => ({
+          kind: 'text' as const,
+          text,
         })),
       ];
 

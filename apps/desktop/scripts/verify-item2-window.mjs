@@ -64,7 +64,7 @@ const REPO_ROOT = new URL('../../..', import.meta.url).pathname;
 const SHOT_DIR =
   process.env.KLEIO_ITEM2_SHOT_DIR ?? join(REPO_ROOT, 'docs', 'screenshots', 'item2');
 /** The check, in the order the task lists it. */
-const ALL_CHECKS = ['item2-live', 'item2-reopen'];
+const ALL_CHECKS = ['item2-live', 'item2-reopen', 'item1-one-call', 'item1-two-calls'];
 
 // ---------------------------------------------------------------------------
 // CDP plumbing (identical shape to verify-3e-window.mjs)
@@ -666,6 +666,69 @@ async function waitFor(send, predicate, timeoutMs = 30000) {
   return current;
 }
 
+/**
+ * Follow-up item 1: the DOM order INSIDE the assistant bubble's last tool
+ * split. Returns, in document order, every child of the split section whose
+ * text or row is observable: `text:<content>` for a `.message-content-text`
+ * segment and `row` for the tool-call line. PASS for item 1 requires the
+ * shape ['text:Before the call. ', 'row', 'text:After the call.'] — the
+ * post-call text BELOW the row, in its own segment.
+ */
+async function readSplitOrder(send) {
+  const raw = await evaluate(
+    send,
+    `(function () {
+      var split = document.querySelector('.message-row-assistant .message-tool-split');
+      if (!split) return null;
+      var out = [];
+      for (var child = split.firstElementChild; child; child = child.nextElementSibling) {
+        if (child.classList.contains('message-content-text')) {
+          out.push('text:' + child.innerText.replace(/\\u258D$/, '').trimEnd());
+        } else if (child.classList.contains('tool-call')) {
+          out.push('row');
+        }
+      }
+      return JSON.stringify(out);
+    })()`,
+  );
+  return raw === null || raw === undefined ? null : JSON.parse(raw);
+}
+
+/**
+ * Follow-up item 1, second shape: TWO calls in one turn, with text after
+ * each. The fake server's `two-call-mid-text` scenario streams
+ * "First. ", call 1, "Middle. ", call 2, "Second text." in ONE stream, so
+ * the bubble carries two splits. The reading returns, per split, the
+ * document-order children (text segments and the row) — PASS requires
+ * split 1 to be ['text:First.', 'row'] and split 2 to be
+ * ['text:Middle.', 'row', 'text:Second text.'] — the text after the LAST
+ * split sits below that row, and the text after the FIRST split sits above
+ * the second row (it is split 2's pre-call segment).
+ */
+async function readTwoCallSplitOrder(send) {
+  const raw = await evaluate(
+    send,
+    `(function () {
+      var splits = document.querySelectorAll('.message-row-assistant .message-tool-split');
+      var out = [];
+      for (var i = 0; i < splits.length; i += 1) {
+        var split = splits[i];
+        var children = [];
+        for (var child = split.firstElementChild; child; child = child.nextElementSibling) {
+          if (child.classList.contains('message-content-text')) {
+            children.push('text:' + child.innerText.replace(/\\u258D$/, '').trimEnd());
+          } else if (child.classList.contains('tool-call')) {
+            children.push('row');
+          }
+        }
+        out.push(children);
+      }
+      return JSON.stringify(out);
+    })()`,
+  );
+  return raw === null || raw === undefined ? null : JSON.parse(raw);
+}
+
 // ---------------------------------------------------------------------------
 // The report
 // ---------------------------------------------------------------------------
@@ -780,6 +843,76 @@ async function checkItem2Live(ctx) {
 }
 
 /**
+ * Check item1-order: ONE call — the text AFTER the call must render BELOW
+ * the tool row (follow-up item 1). The mid-text-tool turn streams
+ * "Before the call.", the call, then "After the call." (the loop's second
+ * step appends its plain reply to the same bubble's post-call segment); the
+ * reading walks the split's children in document order and requires
+ * [text:Before the call., row, text:After the call. …] — the post-call text
+ * is its own segment UNDER the row, never packed above it.
+ */
+async function checkItem1OneCall(ctx) {
+  const { send, baseUrl } = ctx;
+  await configureFakeServer(send, baseUrl);
+
+  await sendAndWait(send, 'do the thing', { timeoutMs: 60000 });
+  await waitFor(send, (s) => !s.hasStop && s.status === 'Ready', 30000);
+  const order = await readSplitOrder(send);
+  const shot = await screenshot(send, 'item1-one-call-after-turn');
+
+  const expected = ['text:Before the call.', 'row', 'text:After the call.'];
+  const passed =
+    order !== null &&
+    order.length === 3 &&
+    order[0] === expected[0] &&
+    order[1] === expected[1] &&
+    (order[2] ?? '').startsWith(expected[2]);
+  record('item1-one-call', passed ? 'PASS' : 'FAIL', {
+    order,
+    expected,
+    screenshots: [shot],
+    note: "PASS requires the split's DOM order to be text-before, tool row, text-after: the text after the call renders BELOW the row.",
+  });
+}
+
+/**
+ * Check item1-two-calls: TWO calls in one stream with text after each — the
+ * text after the LAST split must sit below that row, and the text after the
+ * FIRST split must sit above the SECOND row (it is split 2's pre-call
+ * segment). Requires split 1 = [text:First., row] and split 2 =
+ * [text:Middle., row, text:Second text. …] (the loop's second step appends
+ * its plain reply to the post-call segment).
+ */
+async function checkItem1TwoCalls(ctx) {
+  const { send, baseUrl } = ctx;
+  await configureFakeServer(send, baseUrl);
+
+  await sendAndWait(send, 'do the thing', { timeoutMs: 60000 });
+  await waitFor(send, (s) => !s.hasStop && s.status === 'Ready', 30000);
+  const order = await readTwoCallSplitOrder(send);
+  const shot = await screenshot(send, 'item1-two-calls-after-turn');
+
+  const expected = [
+    ['text:First.', 'row'],
+    ['text:Middle.', 'row', 'text:Second text.'],
+  ];
+  const passed =
+    order !== null &&
+    order.length === 2 &&
+    JSON.stringify(order[0]) === JSON.stringify(expected[0]) &&
+    (order[1] ?? []).length === 3 &&
+    order[1][0] === expected[1][0] &&
+    order[1][1] === expected[1][1] &&
+    (order[1][2] ?? '').startsWith(expected[1][2]);
+  record('item1-two-calls', passed ? 'PASS' : 'FAIL', {
+    order,
+    expected,
+    screenshots: [shot],
+    note: 'PASS requires two splits: the first carries [text-before, row], the second carries [text-between, row, text-after] — the text after the last split is below its row.',
+  });
+}
+
+/**
  * Check item2-reopen: kill the app, relaunch it over the SAME data folder,
  * and read the reopened chat back. The POST-REOPEN view is UNCHANGED by
  * design: the stored history hydrates with the tool row as its own
@@ -841,6 +974,16 @@ const CHECKS = {
   'item2-reopen': {
     scenario: 'mid-text-tool',
     drive: checkItem2Reopen,
+  },
+  // Follow-up item 1: the text after the LAST split renders BELOW its row.
+  'item1-one-call': {
+    scenario: 'mid-text-tool',
+    drive: checkItem1OneCall,
+  },
+  'item1-two-calls': {
+    scenario: 'mid-text-tool',
+    serverArgs: ['--two-calls'],
+    drive: checkItem1TwoCalls,
   },
 };
 

@@ -172,6 +172,11 @@
  *                         a vision-capable server; the DEFAULT stays false,
  *                         what every earlier check assumed).
  *                         KLEIO_E2E_TOOLS_VISION=1
+ *   --two-calls           the `mid-text-tool` scenario's first fresh turn asks
+ *                         TWO file_read calls in ONE stream (text, call 1,
+ *                         text, call 2, text) — follow-up item 1's two-call
+ *                         shape. The DEFAULT stays the one-call shape.
+ *                         KLEIO_E2E_TOOLS_TWO_CALLS=1
  *
  * Run it with `node --experimental-strip-types scripts/e2e-fake-tools-server.ts`
  * and point the app's Base URL at `http://127.0.0.1:<port>/v1` through the
@@ -335,6 +340,14 @@ interface Options {
    * calls are unaffected — they stay the one-frame answer.
    */
   slow: boolean;
+  /**
+   * Follow-up item 1: the `mid-text-tool` scenario's FIRST fresh turn asks
+   * TWO tool calls in ONE stream ("First. ", call 1, "Middle. ", call 2,
+   * "Second text.") instead of one — the two-call shape whose splits must
+   * order text-between and text-after around their rows. Default false:
+   * every earlier check drives the one-call shape.
+   */
+  twoCalls: boolean;
 }
 
 /** The routes this mode answers, as bare path suffixes. */
@@ -550,6 +563,7 @@ function parseOptions(argv: string[]): Options {
     badCwd: flag(argv, '--bad-cwd', 'KLEIO_E2E_TOOLS_BAD_CWD') ?? '/nonexistent-kleio-e2e-cwd',
     titleAnswer: flag(argv, '--title-answer', 'KLEIO_E2E_TOOLS_TITLE_ANSWER') ?? 'Kleio Fake Title',
     slow: argv.includes('--slow') || process.env.KLEIO_E2E_TOOLS_SLOW === '1',
+    twoCalls: argv.includes('--two-calls') || process.env.KLEIO_E2E_TOOLS_TWO_CALLS === '1',
   };
 }
 
@@ -696,6 +710,93 @@ export function buildMidTextToolFrames(
     frames.push(frame({ content: part }));
   }
   // 4. The stream ends.
+  frames.push(frame({}, 'stop'));
+  frames.push('data: [DONE]');
+  return frames;
+}
+
+/**
+ * The frames of a TWO-CALL mid-reply turn (follow-up item 1): TEXT, call 1,
+ * MORE TEXT, call 2, MORE TEXT — all in ONE stream, in the OpenAI wire
+ * shape. The tool-call fragments carry `index: 0` and `index: 1` (the
+ * OpenAI shape for parallel calls in one response), and the closing chunk
+ * carries `finish_reason: 'tool_calls'` once. The core's stream parser must
+ * collect BOTH calls in order; the store then stamps a split per call, and
+ * the view must order: text-before-1, row 1, text-between, row 2,
+ * text-after-2.
+ */
+export function buildTwoCallMidTextFrames(
+  callId1: string,
+  callId2: string,
+  toolName: string,
+  argsPayload1: string,
+  argsPayload2: string,
+  lead: string,
+  middle: string,
+  tail: string,
+): string[] {
+  const frames: string[] = [frame({ role: 'assistant', content: null })];
+  // 1. The text BEFORE call 1.
+  for (const part of fragments(lead, 8)) {
+    frames.push(frame({ content: part }));
+  }
+  // 2. Call 1: the opening fragment (index 0, id + name + first bytes) and
+  //    the arguments-only fragments.
+  const parts1 = fragments(argsPayload1);
+  frames.push(
+    frame({
+      role: 'assistant',
+      content: null,
+      tool_calls: [
+        {
+          index: 0,
+          id: callId1,
+          function: { name: toolName, arguments: parts1[0] ?? '' },
+        },
+      ],
+    }),
+  );
+  for (const part of parts1.slice(1)) {
+    frames.push(frame({ tool_calls: [{ index: 0, function: { arguments: part } }] }));
+  }
+  // 2b. Call 1 is COMPLETE: its own `finish_reason: 'tool_calls'` chunk is
+  //     what the OpenAI wire uses to say the fragments of a call are done,
+  //     and the client's parser flushes its buffers on it — so call 1 is
+  //     emitted HERE, before the text between the calls. Without it the
+  //     fragments would only flush at the stream's single closing chunk,
+  //     after the trailing text, and both calls would stamp their splits
+  //     past the post-call text (the ordering this scenario exists to pin).
+  frames.push(frame({}, 'tool_calls'));
+  // 3. The text BETWEEN the two calls.
+  for (const part of fragments(middle, 8)) {
+    frames.push(frame({ content: part }));
+  }
+  // 4. Call 2: the opening fragment (index 1) and its argument fragments.
+  const parts2 = fragments(argsPayload2);
+  frames.push(
+    frame({
+      role: 'assistant',
+      content: null,
+      tool_calls: [
+        {
+          index: 1,
+          id: callId2,
+          function: { name: toolName, arguments: parts2[0] ?? '' },
+        },
+      ],
+    }),
+  );
+  for (const part of parts2.slice(1)) {
+    frames.push(frame({ tool_calls: [{ index: 1, function: { arguments: part } }] }));
+  }
+  // 5. Call 2 is complete: the same closing chunk flushes it before the
+  //    post-call text (same rule as 2b).
+  frames.push(frame({}, 'tool_calls'));
+  // 6. The text AFTER call 2, streamed after the closing chunk.
+  for (const part of fragments(tail, 8)) {
+    frames.push(frame({ content: part }));
+  }
+  // 7. The stream ends.
   frames.push(frame({}, 'stop'));
   frames.push('data: [DONE]');
   return frames;
@@ -2444,6 +2545,28 @@ export function createFakeToolsServer(options: Options) {
     if (options.scenario === 'mid-text-tool') {
       if (freshTurn && toolResultCount === 0) {
         const argsPayload = JSON.stringify({ path: options.echoText });
+        // Follow-up item 1: `--two-calls` drives the TWO-CALL shape — text,
+        // call 1, text, call 2, text in ONE stream — so the check can read
+        // both splits' DOM order (the text after the LAST split must sit
+        // below its row).
+        if (options.twoCalls) {
+          await streamScenarioFrames(
+            response,
+            log,
+            'mid-text-tool text-then-two-calls-then-text',
+            buildTwoCallMidTextFrames(
+              'call-e2e-mid-text-tool-1',
+              'call-e2e-mid-text-tool-2',
+              'file_read',
+              argsPayload,
+              argsPayload,
+              'First. ',
+              'Middle. ',
+              'Second text. ',
+            ),
+          );
+          return;
+        }
         await streamScenarioFrames(
           response,
           log,
