@@ -180,8 +180,12 @@ describe('ChatsPanel (stage 3a item 5, decision 034)', () => {
       chatInfo({ id: 'chat-3', title: 'Trashed one', section: 'trash' }),
     ]);
     expect(screen.getByText('Archived')).toBeDefined();
-    expect(screen.getByText('Trash')).toBeDefined();
+    expect(screen.getByText('Trash (1)')).toBeDefined();
     expect(screen.getByText('Archived one')).toBeDefined();
+    // Item 5: the Trash section starts COLLAPSED — the header carries the
+    // count, and the rows are not on screen until the header is clicked.
+    expect(screen.queryByText('Trashed one')).toBeNull();
+    fireEvent.click(screen.getByText('Trash (1)'));
     expect(screen.getByText('Trashed one')).toBeDefined();
     // The active section holds only the active chat.
     const list = document.querySelector('.chats-list');
@@ -361,6 +365,9 @@ describe('ChatsPanel (stage 3a item 5, decision 034)', () => {
       onTrash,
       onDelete,
     });
+    // Item 5: the Trash section starts collapsed — expand it first so the
+    // row (and its menu button) is on screen.
+    fireEvent.click(screen.getByText('Trash (1)'));
     fireEvent.click(screen.getByLabelText('Actions for Doomed'));
     fireEvent.click(screen.getByRole('menuitem', { name: 'Restore' }));
     expect(onTrash).toHaveBeenCalledWith('chat-3', false);

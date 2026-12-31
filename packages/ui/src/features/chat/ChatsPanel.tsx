@@ -118,6 +118,12 @@ export function ChatsPanel({
    * two-step delete-confirm and the view's inline alertdialogs).
    */
   const [confirmRegenTitleId, setConfirmRegenTitleId] = useState<string | undefined>(undefined);
+  /**
+   * Stage 4 follow-up item 5: the Trash section starts COLLAPSED — the list
+   * shows a header with the count, and clicking the header expands it. The
+   * state is local: a collapse is a display choice, never a stored fact.
+   */
+  const [trashOpen, setTrashOpen] = useState(false);
   // Stage 3a item 7: the search box state. The draft is local; the RESULTS
   // come from the core (`state.searchResults`) — the panel never filters.
   const [searchDraft, setSearchDraft] = useState('');
@@ -567,8 +573,23 @@ export function ChatsPanel({
       )}
       {trashed.length > 0 && (
         <section className="chats-section" aria-label="Trash">
-          <h2 className="chats-section-title">Trash</h2>
-          {trashed.map((chat) => renderChatRow(chat, 0))}
+          {/* Item 5: the header is the toggle — it shows the count and the
+              section expands on click. The rows render only while open. */}
+          <button
+            type="button"
+            className="chats-section-toggle"
+            aria-expanded={trashOpen}
+            aria-controls="chats-trash-list"
+            onClick={() => setTrashOpen((open) => !open)}
+          >
+            <h2 className="chats-section-title">Trash ({trashed.length})</h2>
+            <span className="chats-section-caret" aria-hidden="true">
+              {trashOpen ? '▾' : '▸'}
+            </span>
+          </button>
+          {trashOpen && (
+            <div id="chats-trash-list">{trashed.map((chat) => renderChatRow(chat, 0))}</div>
+          )}
         </section>
       )}
     </aside>

@@ -357,6 +357,34 @@ button:disabled {
   margin: 0 0 4px 12px;
 }
 
+/*
+ * Stage 4 follow-up item 5: the Trash section's collapsible header — a full
+ * row button (the title plus the caret), so the whole header is the click
+ * target. It reads like the plain section title otherwise.
+ */
+.chats-section-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  background: none;
+  border: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  padding: 0;
+}
+
+.chats-section-toggle .chats-section-title {
+  margin: 0 0 4px 12px;
+}
+
+.chats-section-caret {
+  opacity: 0.7;
+  margin-right: 12px;
+  font-size: 11px;
+}
+
 .chats-tree-node {
   position: relative;
 }
