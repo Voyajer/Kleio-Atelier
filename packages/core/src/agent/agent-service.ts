@@ -2716,6 +2716,30 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     if (!isRetry) {
       await appendUserMessageForChat(chatId, chat, turnId, replayedText, replayedAttachments);
     }
+    // Follow-up item 3: sending a message IS declaring the chat the one being
+    // viewed. A chat started by sending — no `open-chat` ever ran, so
+    // `last-open-chat` never pointed at it — must not carry an unread badge:
+    // the user is looking at the chat they just wrote into (the screenshot's
+    // badge of 2 was the whole turn's replies counted against a mark that
+    // never existed). Marking it read is the same write `open-chat` does
+    // (`markOpened`), scoped to the stored path; the list's skip then keeps
+    // the count at 0 for every later reply landing while the view stays on
+    // it. A chat that was NOT the view keeps its own mark: the user is
+    // elsewhere, so a reply landing in it counts as unread, as before.
+    // The turn's result is the truth: a store failure here must never break
+    // the send, so it is logged and swallowed (the same rule the turn-end
+    // `chats-changed` announce follows).
+    if (chatStore !== undefined && !temporaryChats.has(chatId)) {
+      try {
+        chatStore.markOpened(chatId);
+        // The mark just moved: the panel repaints on `chats-changed`, so
+        // announce it — otherwise the freshly marked chat's row keeps its
+        // old badge until the next event.
+        emitChatsChanged(chatId, 'badges');
+      } catch (error) {
+        console.error('[core] item-3 send mark failed:', error);
+      }
+    }
 
     try {
       await runTurnForChat(

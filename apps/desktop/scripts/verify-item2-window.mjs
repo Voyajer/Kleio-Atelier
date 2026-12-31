@@ -70,6 +70,8 @@ const ALL_CHECKS = [
   'item1-one-call',
   'item1-two-calls',
   'item2-markdown',
+  'item3-first-send',
+  'item4-no-heading',
 ];
 
 // ---------------------------------------------------------------------------
@@ -594,10 +596,21 @@ async function configureFakeServer(send, baseUrl) {
   // to the focused page, and a backgrounded window can drop them.
   await send('Page.bringToFront').catch(() => undefined);
   await rawClick(send, 'button', 'Settings');
-  for (let attempt = 0; attempt < 20; attempt += 1) {
+  for (let attempt = 0; attempt < 40; attempt += 1) {
     const overlay = await evaluate(send, 'document.querySelectorAll(".settings-overlay").length');
     if (overlay > 0) break;
-    await sleep(150);
+    await sleep(250);
+  }
+  // The form can still be painting its fields when the overlay appears: wait
+  // for the address input itself (the old 20×150ms overlay wait could time
+  // out just before the fields rendered).
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    const present = await evaluate(
+      send,
+      'document.querySelectorAll(".settings-form label:nth-of-type(1) input").length',
+    );
+    if (present > 0) break;
+    await sleep(250);
   }
   await typeInto(send, '.settings-form label:nth-of-type(1) input', null, baseUrl);
   await sleep(150);
@@ -986,6 +999,105 @@ async function checkItem2Markdown(ctx) {
 }
 
 /**
+ * Follow-up item 3: the first-send chat. A chat started by SENDING the first
+ * message (no "+ New", no open-chat) must be the visible chat: the panel's
+ * row for it carries `.chat-row-active` and NO unread badge. The `plain`
+ * scenario answers every request with a text reply, so the FIRST message of
+ * the fresh data folder lands in a chat that was never opened — the exact
+ * bug shape (the old screenshot showed an unread badge of 2 and no
+ * highlight).
+ */
+async function readFirstSendPanel(send) {
+  const raw = await evaluate(
+    send,
+    `(function () {
+      var nodes = document.querySelectorAll('.chats-tree-node[data-chat-id]');
+      var out = [];
+      for (var i = 0; i < nodes.length; i += 1) {
+        var node = nodes[i];
+        var row = node.querySelector('.chat-row');
+        var badge = node.querySelector('.chat-badge-unread');
+        out.push({
+          id: node.getAttribute('data-chat-id'),
+          active: row ? row.classList.contains('chat-row-active') : false,
+          unread: badge ? Number(badge.textContent) : 0,
+        });
+      }
+      return JSON.stringify(out);
+    })()`,
+  );
+  return raw === null || raw === undefined ? null : JSON.parse(raw);
+}
+
+async function checkItem3FirstSend(ctx) {
+  const { send, baseUrl } = ctx;
+  await configureFakeServer(send, baseUrl);
+
+  // The FIRST message of the fresh data folder, straight into the chat the
+  // view opened on — no New, no open. The turn completes (plain scenario).
+  await sendAndWait(send, 'hello there', { timeoutMs: 60000 });
+  await waitFor(send, (s) => !s.hasStop && s.status === 'Ready', 30000);
+  // The row appears lazily through the turn's first stored write; give the
+  // panel a moment to repaint from the chats-changed event.
+  await sleep(800);
+  const panel = await readFirstSendPanel(send);
+  const shot = await screenshot(send, 'item3-first-send-highlighted');
+
+  const row = panel?.[0] ?? null;
+  const passed =
+    panel !== null && panel.length === 1 && row !== null && row.active === true && row.unread === 0;
+  record('item3-first-send', passed ? 'PASS' : 'FAIL', {
+    panel,
+    expected: 'exactly one chat row, active, unread 0',
+    screenshots: [shot],
+    note: 'PASS requires: the chat started by SENDING (no New press) is the visible chat — its panel row carries .chat-row-active and shows NO unread badge.',
+  });
+}
+
+/**
+ * Follow-up item 4: the sidebar's tab strip names the tab ("Chats"), so the
+ * panel must NOT render a second "Chats" heading under it. The header keeps
+ * the two action buttons ("+ New", "+ Temp").
+ */
+async function checkItem4NoHeading(ctx) {
+  const { send, baseUrl } = ctx;
+  await configureFakeServer(send, baseUrl);
+
+  const reading = await evaluate(
+    send,
+    `(function () {
+      var headings = document.querySelectorAll('.chats-header-title');
+      var header = document.querySelector('.chats-header');
+      var newButton = document.querySelector('.chats-new-button');
+      var tempButton = document.querySelector('.chats-temporary-button');
+      var tab = document.querySelector('[data-testid="sidebar-tab-chats"]');
+      return JSON.stringify({
+        headingCount: headings.length,
+        headerExists: header !== null,
+        newButton: newButton !== null,
+        tempButton: tempButton !== null,
+        tabLabel: tab ? tab.textContent : null,
+      });
+    })()`,
+  );
+  const parsed = reading === null || reading === undefined ? null : JSON.parse(reading);
+  const shot = await screenshot(send, 'item4-no-duplicate-heading');
+
+  const passed =
+    parsed !== null &&
+    parsed.headingCount === 0 &&
+    parsed.headerExists === true &&
+    parsed.newButton === true &&
+    parsed.tempButton === true &&
+    parsed.tabLabel === 'Chats';
+  record('item4-no-heading', passed ? 'PASS' : 'FAIL', {
+    ...parsed,
+    screenshots: [shot],
+    note: 'PASS requires: no .chats-header-title element, the header still holds the + New and + Temp buttons, and the tab strip names the tab "Chats".',
+  });
+}
+
+/**
  * Check item2-reopen: kill the app, relaunch it over the SAME data folder,
  * and read the reopened chat back. The POST-REOPEN view is UNCHANGED by
  * design: the stored history hydrates with the tool row as its own
@@ -1064,6 +1176,18 @@ const CHECKS = {
     scenario: 'mid-text-tool',
     serverArgs: ['--markdown'],
     drive: checkItem2Markdown,
+  },
+  // Follow-up item 3: the first-send chat is the visible chat (highlighted,
+  // no unread badge). The `plain` scenario replies without a tool call, so
+  // the first message of a fresh data folder lands in a never-opened chat.
+  'item3-first-send': {
+    scenario: 'plain',
+    drive: checkItem3FirstSend,
+  },
+  // Follow-up item 4: no duplicate "Chats" heading under the tab strip.
+  'item4-no-heading': {
+    scenario: 'plain',
+    drive: checkItem4NoHeading,
   },
 };
 

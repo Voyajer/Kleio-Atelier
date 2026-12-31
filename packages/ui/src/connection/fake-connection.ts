@@ -1,6 +1,7 @@
 import {
   coreEventSchema,
   type ApplySettingsCommand,
+  type ChatInfo,
   type ChatMessage,
   type ChatStateWire,
   type Command,
@@ -153,6 +154,13 @@ export interface FakeConnectionOptions {
    * the real core in `apps/desktop/src/core-host/db-memories.test.ts`.
    */
   memories?: Memory[];
+  /**
+   * Follow-up item 3: the chat list `list-chats` answers with. Absent by
+   * default — an empty list is the honest "no chats yet" (the same rule as
+   * `list-models`). A test that needs a chat list (the panel rows, the
+   * first-send adoption in App) drives the fake with this.
+   */
+  chats?: ChatInfo[];
   /**
    * Stage 3e fix pass (item 2): the state `get-chat-state` answers with, and
    * the state `set-chat-state` starts from. Absent by default — the fake then
@@ -728,6 +736,14 @@ export function createFakeConnection(options: FakeConnectionOptions = {}): FakeC
           // no stored queue of its own; it accepts the command (the store's
           // list shrinks when the core confirms).
           return { ok: true };
+        }
+        case 'list-chats': {
+          // Follow-up item 3: the fake mirrors the core's command — the UI's
+          // job is only to SEND it and render what comes back. The fake
+          // answers with the scripted `chats` (default: the honest empty
+          // list); a test that needs the real badge logic drives the real
+          // core in `apps/desktop/src/core-host/db-history.test.ts`.
+          return { ok: true, chats: options.chats ?? [] };
         }
         case 'create-chat': {
           // Stage 3e item 7: the fake mirrors the core's command — the core

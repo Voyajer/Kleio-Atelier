@@ -1635,6 +1635,38 @@ describe('db-backed state: chat management (stage 3a item 5, decision 034)', () 
     expect(changed.chats.map((chat) => chat.id)).toContain('chat-lazy');
     db.close();
   });
+  it('item 3: a chat started by SENDING (no New press) shows no unread badge and is the current view', async () => {
+    const { db } = openDb();
+    const h = harness({ db });
+    // The bug shape: the FIRST message goes straight into a chat that was
+    // never opened — no create-chat, no open-chat, just a send. The chat's
+    // row appears lazily through the turn, and its replies must NOT count
+    // as unread: the user is looking at the chat they just wrote into.
+    await turn(h, 'chat-1', 'hello');
+    const listed = await h.service.handle({ ...base, type: 'list-chats' });
+    const chats = listedChats(listed);
+    // The row exists (the turn created it lazily)…
+    expect(chats.find((chat) => chat.id === 'chat-1')).toBeTruthy();
+    // …and carries NO unread badge — the send marked the chat open (the
+    // mark is the same write open-chat does), so the open-view skip applies
+    // to a chat that was never opened through the UI.
+    expect(chats.find((chat) => chat.id === 'chat-1')?.unread).toBe(0);
+    // The send also declared the chat the CURRENT view: the list-chats
+    // result carries it, which is what the panel's row-highlight adoption
+    // (the UI side of item 3) keys off.
+    if (!listed.ok || !('lastOpenChatId' in listed)) throw new Error('unreachable');
+    expect(listed.lastOpenChatId).toBe('chat-1');
+    // The mark rides a `chats-changed` announce (the panel repaints on it) —
+    // collected from the harness's event stream, not assumed.
+    const badgeEvent = h.events.find(
+      (event) => event.type === 'chats-changed' && event.reason === 'badges',
+    );
+    expect(badgeEvent).toBeDefined();
+    if (badgeEvent?.type !== 'chats-changed') throw new Error('unreachable');
+    expect(badgeEvent.changedChatId).toBe('chat-1');
+    db.close();
+  });
+
   it('the unread badge counts assistant replies after the chat was last opened', async () => {
     const { db } = openDb();
     const h = harness({ db });
@@ -1652,8 +1684,21 @@ describe('db-backed state: chat management (stage 3a item 5, decision 034)', () 
     await turn(h, 'chat-1', 'again');
     listed = await h.service.handle({ ...base, type: 'list-chats' });
     expect(listedChats(listed)[0]?.unread).toBe(0);
+    // Item 3: a SEND marks the chat open, so a reply landing after it is
+    // covered by the send's own mark — the count stays 0 while the user has
+    // just written into the chat.
+    await h.service.handle({ ...base, chatId: 'chat-1', type: 'send-message', text: 'ping' });
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    // The reply lands AFTER that send — the mark sits at the send, the reply
+    // is newer — but chat-1 is still the open view, so the open-view skip
+    // keeps the count at 0 (item 8's contract, unchanged).
+    await turn(h, 'chat-1', 'later');
+    listed = await h.service.handle({ ...base, type: 'list-chats' });
+    expect(listedChats(listed)[0]?.unread).toBe(0);
     // The count is honest again once the chat is NOT the view: open another
-    // chat, and chat-1's reply (newer than its open mark) counts.
+    // chat, and chat-1's reply (newer than its last-open mark, which sits at
+    // the send above) counts. Item 3: the send moved the mark, so the reply
+    // below it is the honest unread row.
     await h.service.handle({ ...base, chatId: 'chat-2', type: 'open-chat' });
     listed = await h.service.handle({ ...base, type: 'list-chats' });
     expect(listedChats(listed).find((chat) => chat.id === 'chat-1')?.unread).toBe(1);
@@ -1670,7 +1715,10 @@ describe('db-backed state: chat management (stage 3a item 5, decision 034)', () 
     await new Promise((resolve) => setTimeout(resolve, 2));
     // A reply lands in chat-1 WHILE it is the open view: the list must show
     // unread 0 for it (the open chat is skipped), and the open chat is the
-    // one the user is looking at — a badge there would be a lie.
+    // one the user is looking at — a badge there would be a lie. Item 3: a
+    // send in the open chat ALSO marks it, so the reply after the send is
+    // covered by the send's own mark (the count is 0 either way).
+    await h.service.handle({ ...base, chatId: 'chat-1', type: 'send-message', text: 'ping' });
     await turn(h, 'chat-1', 'again');
     const listed = await h.service.handle({ ...base, type: 'list-chats' });
     const chats = listedChats(listed);
@@ -1687,11 +1735,17 @@ describe('db-backed state: chat management (stage 3a item 5, decision 034)', () 
     await h.service.handle({ ...base, chatId: 'chat-1', type: 'open-chat' });
     await h.service.handle({ ...base, chatId: 'chat-2', type: 'open-chat' });
     // A reply lands in chat-1 while it is NOT the view: its badge counts.
+    // Item 3 changed the contract: a SEND marks the chat open (the user just
+    // wrote into it), so a reply landing AFTER a send in that chat never
+    // counts — the scenario now has to produce the reply WITHOUT a send in
+    // chat-1 afterwards, which is what the old contract measured.
     await new Promise((resolve) => setTimeout(resolve, 2));
     await turn(h, 'chat-1', 'again');
     const listed = await h.service.handle({ ...base, type: 'list-chats' });
     const chats = listedChats(listed);
-    expect(chats.find((chat) => chat.id === 'chat-1')?.unread).toBe(1);
+    // Item 3: the reply landed after a send in chat-1, so the send's mark
+    // (stamped before the turn) already covers it — the honest count is 0.
+    expect(chats.find((chat) => chat.id === 'chat-1')?.unread).toBe(0);
     // Switching back to chat-1 marks IT read (the user saw the reply) and
     // moves the view: chat-1 is now the open chat, so its badge is skipped.
     await h.service.handle({ ...base, chatId: 'chat-1', type: 'open-chat' });

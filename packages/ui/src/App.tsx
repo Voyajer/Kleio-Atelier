@@ -151,6 +151,10 @@ export function App({
   // Stage 3a item 5 (decision 034): the chat the view shows. The store's own
   // chatId is the anchor; the panel opens other chats through the store.
   const [activeChatId, setActiveChatId] = useState<string>('chat-1');
+  // Follow-up item 3: whether the store's chat list has been LOADED yet.
+  // The first-send adoption below must not clobber the view before the list
+  // arrives (an unloaded list would make every chat look "missing").
+  const [chatsLoaded, setChatsLoaded] = useState(false);
   // Stage 3b fix pass (item 5): ChatView focuses its composer whenever the
   // visible chat BECOMES a draft (the layout effect on `draftChatId`), so no
   // nonce is needed — the prop change itself is the signal.
@@ -159,6 +163,9 @@ export function App({
     store.attach();
     const unsubscribe = store.subscribe(setState);
     void store.load();
+    // Follow-up item 3: the chats list is what decides "is the visible chat
+    // in the list at all" — load it at startup so the adoption below can run.
+    void store.loadChats().then(() => setChatsLoaded(true));
     // Terminal tab discovery (decision 016): a window that opens late lists
     // the terminals that already exist; the lifecycle events cover the rest.
     void store.listTerminals();
@@ -176,6 +183,25 @@ export function App({
       store.detach();
     };
   }, [store]);
+
+  // Follow-up item 3: a chat started by SENDING (no "+ New", no open-chat)
+  // never passes through the handlers that move `activeChatId`, so the panel
+  // kept highlighting the initial chat while the view showed the first-send
+  // one. The store's anchor (`commandChatId`) is the authoritative "chat the
+  // commands carry" — it only moves on create/open (which already adopt via
+  // their own handlers), so it can differ from the visible chat exactly when
+  // the visible chat is a first-send one: its row appears lazily in the list
+  // after the first append (decision 034(b)). Once the anchor IS in the loaded
+  // list, the view adopts it: the chat the user is writing into IS the view,
+  // the panel highlights it, and no unread badge rides it. A chat not in the
+  // list is never adopted — the marker cannot point at a phantom row.
+  useEffect(() => {
+    if (!chatsLoaded) return;
+    const anchor = state.commandChatId;
+    if (anchor === activeChatId) return;
+    if (!state.chats.some((chat) => chat.id === anchor)) return;
+    setActiveChatId(anchor);
+  }, [chatsLoaded, state.commandChatId, state.chats, activeChatId]);
 
   const saveConfig = (config: ConnectionConfig): void => {
     void store.saveConfig(config);

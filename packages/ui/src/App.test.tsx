@@ -13,6 +13,7 @@
  */
 import { afterEach, describe, expect, it } from 'vitest';
 import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import type { ChatInfo, Command, CommandResult } from '@kleio/protocol';
 
 import { App } from './App.js';
 import { createFakeConnection } from './connection/fake-connection.js';
@@ -22,6 +23,23 @@ function storeWithMemories(): ChatStore {
   const store = new ChatStore(createFakeConnection(), { agentId: 'main', chatId: 'chat-1' });
   store.attach();
   return store;
+}
+
+function chatInfo(overrides: Partial<ChatInfo> = {}): ChatInfo {
+  return {
+    id: 'chat-1',
+    title: 'First chat',
+    titleSource: 'auto',
+    section: 'active',
+    pinned: false,
+    running: false,
+    waiting: false,
+    unread: 0,
+    createdAt: 1000,
+    updatedAt: 2000,
+    state: { attendance: 'present', readOnly: false, careful: false, memoryOff: false },
+    ...overrides,
+  };
 }
 
 describe('App: the sidebar tabs (stage 4 follow-up)', () => {
@@ -123,5 +141,71 @@ describe('App: the sidebar tabs (stage 4 follow-up)', () => {
     expect(store.getState().commandChatId).toBe('chat-1');
     // The rendered sidebar is still the chat list panel.
     expect(container.querySelector('.chats-panel')).toBeTruthy();
+  });
+
+  /**
+   * Follow-up item 3: a chat started by SENDING the first message (no "+ New",
+   * no open-chat) never passes through the handlers that move `activeChatId`.
+   * The bug: the view showed the first-send chat while the panel kept
+   * highlighting the initial one. The fix adopts the store's anchor once the
+   * anchor IS in the loaded list (the first-send row appears lazily after the
+   * first append, decision 034(b)) — this test drives the exact shape with a
+   * hand-rolled connection that answers `list-chats` and `send-message` the
+   * way the core does.
+   */
+  it('a chat started by SENDING becomes the visible chat: the panel row is highlighted, no unread badge', async () => {
+    // The fake connection does not implement the chat commands, so this uses
+    // a small connection that answers list-chats the way the core does: the
+    // honest lazy shape — NO rows before the first message (a fresh install),
+    // the first-send row only after the send (the lazy row appears through
+    // chats-changed). The store's anchor is the first-send chat from the
+    // start, exactly like the desktop app (main.tsx passes chatId: 'main').
+    let listedChats: ChatInfo[] = [];
+    const connection = {
+      ready: true,
+      sent: [] as Command[],
+      send: async (command: Command): Promise<CommandResult> => {
+        connection.sent.push(command);
+        if (command.type === 'send-message') {
+          // The first append writes the chat's row (lazy creation, 034(b)).
+          listedChats = [chatInfo({ id: command.chatId, title: 'First send', unread: 0 })];
+          return { ok: true };
+        }
+        if (command.type === 'list-chats') {
+          return { ok: true, chats: listedChats };
+        }
+        return { ok: true };
+      },
+      onEvent: (): (() => void) => () => undefined,
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, { agentId: 'main', chatId: 'first-send' });
+    store.attach();
+    render(<App store={store} />);
+
+    // The mount effect loaded the list: the honest empty list (fresh install,
+    // nothing stored yet) — the first-send chat has NO row yet.
+    await waitFor(() => {
+      expect(
+        connection.sent.some((command) => (command as { type: string }).type === 'list-chats'),
+      ).toBe(true);
+    });
+    // The first message goes straight into the not-yet-listed chat: no New,
+    // no open — the bug's shape. The send creates the row (lazy creation).
+    await store.send('hello');
+    // Drive the list through the store's own load — the same list the real
+    // core sends through chats-changed.
+    await store.loadChats();
+    // The adoption: the visible chat IS the anchor — the panel highlights it
+    // and shows NO unread badge for it (the user is looking at it).
+    await waitFor(() => {
+      const rows = document.querySelectorAll(
+        '.chats-tree-node[data-chat-id="first-send"] .chat-row',
+      );
+      expect(rows.length).toBe(1);
+      expect(rows[0]?.className).toContain('chat-row-active');
+      expect(rows[0]?.querySelector('.chat-badge-unread')).toBeNull();
+    });
   });
 });
