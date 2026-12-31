@@ -10,11 +10,13 @@
  *
  * THE CHECK (item 2, this fix pass)
  *
- * A tool called MID-REPLY must not swallow the reply's text: the text the
+ * A tool called MID-REPLY must not split the reply's bubble: the text the
  * model wrote BEFORE the call stays ABOVE the tool row, and the text it
- * wrote AFTER the call appears BELOW it — for every tool, including several
- * calls in one turn. The order must be the same while streaming, after the
- * turn ends, and after reopening the chat.
+ * wrote AFTER the call appears BELOW it — inside the ONE bubble, while the
+ * reply is live AND after the turn ends, for every tool including several
+ * calls in one turn. The POST-REOPEN view is deliberately unchanged: the
+ * stored history hydrates with the tool row as its own top-level transcript
+ * entry, before the row's text bubble.
  *
  * The fake server is `scripts/e2e-fake-tools-server.ts` (`mid-text-tool`
  * scenario): the FIRST fresh turn streams TEXT ("Before the call."), then a
@@ -25,16 +27,17 @@
  * APPROVES it — the dev-only `echo` tool is not in the production registry,
  * and the first live run showed the app refusing an unregistered call. The
  * loop's second request gets a plain reply, so the turn completes with the
- * tool line, the text before it and the text after it in one assistant
+ * tool row, the text before it and the text after it in one assistant
  * bubble.
  *
- * - item2-live: the turn completes; the transcript shows the user row, the
- *   tool row and the assistant bubble; the bubble carries BOTH texts in
- *   order (before, then after); the tool row is BETWEEN the two texts in
- *   the transcript (the pre-call text above it, the post-call text below).
+ * - item2-live: the turn completes; the transcript shows exactly the user
+ *   row and the assistant bubble; the tool row sits INSIDE the bubble
+ *   (`.message-tool-split`), between the pre-call text above and the
+ *   post-call text below.
  * - item2-reopen: the app is killed and relaunched over the SAME data
- *   folder; the reopened chat shows the SAME order (tool row still between
- *   the two texts, the bubble still carrying both).
+ *   folder; the reopened chat shows the UNCHANGED view — the tool row as
+ *   its own top-level entry between the user row and the bubble, the
+ *   bubble still carrying both texts in order.
  *
  * This file is a TOOL, not app code: nothing in `packages/` or `apps/`
  * imports it, it is not part of the shipped bundle, and `pnpm check`
@@ -157,11 +160,11 @@ async function evaluate(send, expression, { awaitPromise = false } = {}) {
 
 /**
  * The whole observable state of the window as one JSON string: the status,
- * the message rows (role + text), the tool lines (name + summary + status),
- * the approval banner (the file_read ask holds the turn open until the
- * driver answers it), and the transcript order the item-2 check reads —
- * the DOM position of every tool line and every user/assistant row, in one
- * pass.
+ * the message rows (role + text, with the text split around any tool row
+ * INSIDE the bubble by `.message-tool-split` sections), the tool lines
+ * (name + summary + status, plus whether the line sits INSIDE an assistant
+ * bubble), the approval banner, and the transcript order the item-2 check
+ * reads — top-level rows and standalone tool lines, in one pass.
  */
 const STATE_EXPRESSION = `JSON.stringify({
   status: (document.querySelector('.status') || {}).textContent || null,
@@ -181,10 +184,15 @@ const STATE_EXPRESSION = `JSON.stringify({
       user: row.classList.contains('message-row-user'),
       assistant: row.classList.contains('message-row-assistant'),
       text: bubble ? bubble.innerText : row.innerText,
+      textParts: Array.prototype.map.call(
+        bubble ? bubble.querySelectorAll('.message-content-text') : [],
+        function (part) { return part.innerText; },
+      ),
     };
   }),
   toolLines: Array.prototype.map.call(document.querySelectorAll('.tool-call'), function (line) {
-    return { text: line.innerText, status: line.getAttribute('data-status') };
+    var inBubble = !!(line.closest && line.closest('.message-row-assistant'));
+    return { text: line.innerText, status: line.getAttribute('data-status'), inBubble: inBubble };
   }),
 })`;
 
@@ -684,15 +692,41 @@ function hashName(name) {
 // ---------------------------------------------------------------------------
 
 /**
- * The item-2 transcript reading: the user row, the tool row and the
- * assistant bubble, with the bubble's text split around the tool row. PASS
- * requires:
- *  - exactly one tool row, between the user row and the assistant bubble;
- *  - the assistant bubble carries BOTH texts, "Before the call." BEFORE
- *    "After the call." (the turn streamed one bubble; the fix is the tool
- *    row's position and the text's order inside it).
+ * The item-2 LIVE reading (the new in-bubble layout). The tool row sits
+ * INSIDE the assistant bubble, so the transcript's TOP-LEVEL rows are just
+ * [user, assistant] — but the query selector also picks up every tool row
+ * that is a DESCENDANT of a row, so the in-bubble row appears in the order
+ * too (that is the proof it is inside, not a separate entry). The single
+ * tool line reports inBubble, and the bubble carries the text around it.
  */
-function readItem2(state) {
+function readItem2Live(state) {
+  const order = state.transcriptOrder;
+  const bubble = state.rows.find((row) => row.assistant);
+  const text = bubble === undefined ? '' : bubble.text;
+  const beforeIndex = text.indexOf('Before the call.');
+  const afterIndex = text.indexOf('After the call.');
+  // The top-level rows are the message rows; a tool row that is a DESCENDANT
+  // of a message row is in-bubble, one that is a direct child of `.messages`
+  // is a separate entry.
+  const topLevelRows = order.filter((entry) => entry !== 'tool');
+  return {
+    order,
+    topLevelRows,
+    toolCount: state.toolLines.length,
+    toolInBubble: state.toolLines.length > 0 && state.toolLines.every((line) => line.inBubble),
+    toolStatuses: state.toolLines.map((line) => line.status),
+    hasBothTexts: beforeIndex !== -1 && afterIndex !== -1,
+    textsInOrder: beforeIndex !== -1 && afterIndex !== -1 && beforeIndex < afterIndex,
+  };
+}
+
+/**
+ * The item-2 REOPEN reading (the unchanged post-reopen view): the stored
+ * history hydrates as it always did — the tool row as its OWN top-level
+ * transcript entry BETWEEN the user row and the assistant bubble (no
+ * bubble-splitting), with the bubble still carrying both texts in order.
+ */
+function readItem2Reopen(state) {
   const order = state.transcriptOrder;
   const toolIndex = order.indexOf('tool');
   const assistantIndex = order.indexOf('assistant');
@@ -707,6 +741,8 @@ function readItem2(state) {
     assistantIndex,
     userIndex,
     toolCount: state.toolLines.length,
+    toolAsTopLevelEntry: toolIndex !== -1,
+    toolStatuses: state.toolLines.map((line) => line.status),
     hasBothTexts: beforeIndex !== -1 && afterIndex !== -1,
     textsInOrder: beforeIndex !== -1 && afterIndex !== -1 && beforeIndex < afterIndex,
     toolBetweenRows:
@@ -715,11 +751,10 @@ function readItem2(state) {
       assistantIndex !== -1 &&
       userIndex < toolIndex &&
       toolIndex < assistantIndex,
-    toolStatuses: state.toolLines.map((line) => line.status),
   };
 }
 
-/** Check item2-live: the mid-reply tool call keeps the text order. */
+/** Check item2-live: the mid-reply tool call's row stays INSIDE the bubble. */
 async function checkItem2Live(ctx) {
   const { send, baseUrl } = ctx;
   await configureFakeServer(send, baseUrl);
@@ -727,27 +762,29 @@ async function checkItem2Live(ctx) {
   // The FIRST fresh turn streams text, then the call, then more text.
   const finished = await sendAndWait(send, 'do the thing', { timeoutMs: 60000 });
   const settled = await waitFor(send, (s) => !s.hasStop && s.status === 'Ready', 30000);
-  const reading = readItem2(settled);
+  const reading = readItem2Live(settled);
   const shot = await screenshot(send, 'live-after-turn');
 
   const passed =
     reading.toolCount === 1 &&
-    reading.toolBetweenRows &&
+    reading.toolInBubble &&
     reading.hasBothTexts &&
-    reading.textsInOrder;
+    reading.textsInOrder &&
+    JSON.stringify(reading.topLevelRows) === JSON.stringify(['user', 'assistant']);
   record('item2-live', passed ? 'PASS' : 'FAIL', {
     ...reading,
     finished: finished.status,
     screenshots: [shot],
-    note: 'PASS requires: after the mid-text-tool turn (the file_read ask APPROVED), the transcript shows the user row, the tool row and the assistant bubble, the tool row sits between the user row and the assistant bubble, and the bubble carries "Before the call." BEFORE "After the call." — the text before the call stays above the row and the text after it appears below.',
+    note: 'PASS requires: after the mid-text-tool turn (the file_read ask APPROVED), the transcript\'s top-level rows are exactly the user row and the assistant bubble (NO separate tool entry), the single tool row sits INSIDE the bubble, and the bubble carries "Before the call." and "After the call." in order — the text is never split into a second bubble.',
   });
 }
 
 /**
  * Check item2-reopen: kill the app, relaunch it over the SAME data folder,
- * and read the reopened chat back. The order must be the SAME as the live
- * run: the tool row still between the two texts, the bubble still carrying
- * both in order.
+ * and read the reopened chat back. The POST-REOPEN view is UNCHANGED by
+ * design: the stored history hydrates with the tool row as its own
+ * top-level transcript entry BEFORE the row's text bubble, and the bubble
+ * still carries both texts in order.
  */
 async function checkItem2Reopen(ctx) {
   const { send, baseUrl } = ctx;
@@ -770,11 +807,12 @@ async function checkItem2Reopen(ctx) {
   await sleep(1000);
 
   const reopened = await state(ctx.send);
-  const reading = readItem2(reopened);
+  const reading = readItem2Reopen(reopened);
   const shot = await screenshot(ctx.send, 'reopen-after-restart');
 
   const passed =
     reading.toolCount === 1 &&
+    reading.toolAsTopLevelEntry &&
     reading.toolBetweenRows &&
     reading.hasBothTexts &&
     reading.textsInOrder;
@@ -784,7 +822,7 @@ async function checkItem2Reopen(ctx) {
     reopened:
       'app killed and relaunched over the same KLEIO_DATA_DIR; the chat reopened from the list',
     screenshots: [shot],
-    note: 'PASS requires: after the kill + relaunch over the same data folder and reopening the chat, the transcript shows the SAME order — the tool row between the user row and the assistant bubble, and the bubble carrying "Before the call." BEFORE "After the call.".',
+    note: 'PASS requires (the UNCHANGED post-reopen view): after the kill + relaunch over the same data folder and reopening the chat, the stored history hydrates the tool row as its own top-level entry BETWEEN the user row and the assistant bubble (the reopen view keeps the old order by design), and the bubble carries "Before the call." BEFORE "After the call.".',
   });
 }
 

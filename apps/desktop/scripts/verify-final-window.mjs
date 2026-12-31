@@ -172,10 +172,15 @@ const STATE_EXPRESSION = `JSON.stringify({
       user: row.classList.contains('message-row-user'),
       assistant: row.classList.contains('message-row-assistant'),
       text: bubble ? bubble.innerText : row.innerText,
+      textParts: Array.prototype.map.call(
+        bubble ? bubble.querySelectorAll('.message-content-text') : [],
+        function (part) { return part.innerText; },
+      ),
     };
   }),
   toolLines: Array.prototype.map.call(document.querySelectorAll('.tool-call'), function (line) {
-    return { text: line.innerText, status: line.getAttribute('data-status') };
+    var inBubble = !!(line.closest && line.closest('.message-row-assistant'));
+    return { text: line.innerText, status: line.getAttribute('data-status'), inBubble: inBubble };
   }),
   chatRows: Array.prototype.map.call(
     document.querySelectorAll('.chats-tree-node[data-chat-id]'),
@@ -748,11 +753,12 @@ async function checkItem1HeaderMin(ctx) {
 }
 
 /**
- * Item 2: the mid-reply tool call keeps the text order. PASS requires: after
- * the mid-text-tool turn (the file_read ask APPROVED), the transcript shows
- * the user row, the tool row and the assistant bubble, the tool row sits
- * between the user row and the assistant bubble, and the bubble carries
- * "Before the call." BEFORE "After the call."
+ * Item 2: the mid-reply tool call's row stays INSIDE the reply's bubble.
+ * PASS requires: after the mid-text-tool turn (the file_read ask APPROVED),
+ * the transcript's TOP-LEVEL rows are exactly the user row and the assistant
+ * bubble (no separate tool entry), the single tool row sits inside the
+ * bubble, and the bubble carries "Before the call." and "After the call."
+ * in order.
  */
 async function checkItem2Midreply(ctx) {
   const { send, baseUrl } = ctx;
@@ -763,9 +769,7 @@ async function checkItem2Midreply(ctx) {
   const shot = await screenshot(send, 'item2-midreply');
 
   const order = settled.transcriptOrder;
-  const toolIndex = order.indexOf('tool');
-  const assistantIndex = order.indexOf('assistant');
-  const userIndex = order.indexOf('user');
+  const topLevelRows = order.filter((entry) => entry !== 'tool');
   const bubble = settled.rows.find((row) => row.assistant);
   const text = bubble === undefined ? '' : bubble.text;
   const beforeIndex = text.indexOf('Before the call.');
@@ -773,21 +777,20 @@ async function checkItem2Midreply(ctx) {
 
   const passed =
     settled.toolLines.length === 1 &&
-    toolIndex !== -1 &&
-    userIndex !== -1 &&
-    assistantIndex !== -1 &&
-    userIndex < toolIndex &&
-    toolIndex < assistantIndex &&
+    settled.toolLines.every((line) => line.inBubble) &&
+    JSON.stringify(topLevelRows) === JSON.stringify(['user', 'assistant']) &&
     beforeIndex !== -1 &&
     afterIndex !== -1 &&
     beforeIndex < afterIndex;
   record('item2-midreply', passed ? 'PASS' : 'FAIL', {
     order,
+    topLevelRows,
     toolCount: settled.toolLines.length,
+    toolInBubble: settled.toolLines.every((line) => line.inBubble),
     hasBothTexts: beforeIndex !== -1 && afterIndex !== -1,
     textsInOrder: beforeIndex !== -1 && afterIndex !== -1 && beforeIndex < afterIndex,
     screenshots: [shot],
-    note: 'PASS requires: the tool row between the user row and the assistant bubble, and the bubble carrying "Before the call." BEFORE "After the call.".',
+    note: 'PASS requires: the top-level rows are exactly the user row and the assistant bubble, the tool row INSIDE the bubble, and the bubble carrying "Before the call." and "After the call." in order.',
   });
 }
 

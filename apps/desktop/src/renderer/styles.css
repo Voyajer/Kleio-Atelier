@@ -1087,6 +1087,32 @@ button.chat-menu-button:hover {
 }
 
 /*
+ * Stage 4 follow-up (item 2): a tool call that renders INSIDE the reply
+ * bubble. The bubble is cut at the store's split point and the tool row sits
+ * between the two text slices — the text written before the call above it,
+ * the text after below. The row keeps the same `.tool-call` box as a
+ * top-level line (its own rules below); only the wrapper states the in-bubble
+ * arrangement: a full-width flex column so the text slices and the row stack
+ * inside the bubble instead of flowing inline.
+ */
+.message-tool-split {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.message-tool-split .message-content-text {
+  min-width: 0;
+}
+
+.message-tool-split .tool-call {
+  /* The row fills the bubble's width: a top-level line has the pane behind
+     it, an in-bubble row has the bubble. */
+  max-width: 100%;
+}
+
+/*
  * Fix B: the rendered-markdown box and its code blocks. The renderer emits
  * `pre.code-block` inside `.message-content-markdown`; a `<pre>` keeps line
  * breaks and its UA stylesheet gives it `white-space: pre`, so a long unbroken

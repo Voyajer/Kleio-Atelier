@@ -260,6 +260,18 @@ export interface UiMessage {
    */
   step?: number;
   /**
+   * Stage 4 follow-up (item 2): the streaming bubble's inline tool-row
+   * split points. Each entry is the content length AT WHICH a tool call
+   * started while this bubble was streaming, plus the call's key — the view
+   * renders the bubble as text slices with a tool row between them, so the
+   * text written before the call sits above it and the text written after
+   * below (the whole reply stays ONE bubble). Absent on a message that never
+   * streamed a tool call, on a completed (non-streaming) message and on the
+   * hydration path (a reopened chat renders the old transcript order, which
+   * is unchanged on purpose).
+   */
+  toolSplits?: ToolSplitUi[];
+  /**
    * Stage 3c item 2: the attachment references this message carries (a user
    * message sent with images). Absent on a text-only message — the exact
    * shape today. The view renders an inline thumbnail per reference.
@@ -440,6 +452,19 @@ export interface ToolCallUi {
    * refusal; `'dismissed'` is the deferred request the user dismissed.
    */
   noteKind: 'none' | 'user' | 'deny' | 'blocked' | 'dismissed';
+}
+
+/**
+ * Stage 4 follow-up (item 2): one split point on a streaming bubble's text —
+ * the tool call that started while the bubble was streaming, and the content
+ * length at the moment it started. The view cuts the content at this length
+ * and renders the call's row between the slices.
+ */
+export interface ToolSplitUi {
+  /** The call's stable key (the transcript's `ToolCallUi.key`). */
+  callKey: number;
+  /** The content length when the call started (the slice boundary). */
+  offset: number;
 }
 
 /**
@@ -1186,9 +1211,18 @@ export class ChatStore {
           // fallback placement for a step-less event only (item 2).
           anchor: this.state.messages.length,
         };
+        // Stage 4 follow-up (item 2): while a reply is LIVE, the call's row
+        // renders INSIDE the streaming bubble at the point the call happened —
+        // the text written before stays above it, the text after below. The
+        // bubble records the split (the content length at this moment and the
+        // call's key) in place; the store's tool list stays the single holder
+        // (the bubble only references the key), and the line's top-level
+        // transcript entry is suppressed for an in-bubble call (see
+        // `rebuildTranscriptFrom`).
+        const toolCalls = this.markToolSplit([...this.state.toolCalls, call]);
         this.set({
-          toolCalls: [...this.state.toolCalls, call],
-          transcript: this.rebuildTranscript([...this.state.toolCalls, call]),
+          toolCalls,
+          transcript: this.rebuildTranscript(toolCalls),
         });
         break;
       }
@@ -1789,6 +1823,17 @@ export class ChatStore {
   private rebuildTranscriptFrom(toolCalls: ToolCallUi[], messages: UiMessage[]): TranscriptEntry[] {
     const ordered = [...toolCalls].sort((a, b) => a.key - b.key);
 
+    // Stage 4 follow-up (item 2): the calls whose row renders INSIDE a
+    // streaming bubble are SUPPRESSED from the top-level transcript — the
+    // bubble carries them inline at their split points, so a second
+    // top-level row would duplicate them. The suppression is by the bubble's
+    // split keys: every call referenced by any streaming bubble's splits is
+    // in-bubble; the rest keep the placement rules below.
+    const inBubbleKeys = new Set<number>();
+    for (const message of messages) {
+      for (const split of message.toolSplits ?? []) inBubbleKeys.add(split.callKey);
+    }
+
     // Item 2 (fix pass): when the store is streaming text onto a bubble, a
     // STEP-anchored line goes BEFORE that bubble — the step's text is the
     // bubble, and the lines belong between the text written before the call
@@ -1824,14 +1869,14 @@ export class ChatStore {
       // event saw the bubble already on screen (anchor >= bubble index + 1).
       if (i === streamingIndex && streamingIndex >= 0) {
         for (const call of ordered) {
-          if (call.step === undefined || placed.has(call)) continue;
+          if (call.step === undefined || placed.has(call) || inBubbleKeys.has(call.key)) continue;
           if (call.anchor >= streamingIndex + 1) placeBeforeStreaming(call);
         }
       }
       transcript.push({ kind: 'message', message });
       // After processing message i, check for lines anchored at i+1.
       for (const call of ordered) {
-        if (placed.has(call) || call.anchor !== i + 1) continue;
+        if (placed.has(call) || call.anchor !== i + 1 || inBubbleKeys.has(call.key)) continue;
         // A step-anchored line anchored at the streaming bubble itself is
         // placed BEFORE it (above), never after.
         if (call.step !== undefined && streamingIndex >= 0 && i + 1 === streamingIndex) continue;
@@ -1841,6 +1886,7 @@ export class ChatStore {
     // Any remaining lines (anchored beyond the current message count) land
     // at the end, in arrival order.
     for (const call of ordered) {
+      if (inBubbleKeys.has(call.key)) continue;
       if (!placed.has(call)) placeBeforeStreaming(call);
     }
     return transcript;
@@ -1857,6 +1903,40 @@ export class ChatStore {
   private streamingMessageId(): string | undefined {
     const last = this.state.messages.at(-1);
     return last?.streaming ? last.id : undefined;
+  }
+
+  /**
+   * Stage 4 follow-up (item 2): record a tool call's split point on the
+   * bubble the store is currently streaming text onto — the content length
+   * at the moment the call started, plus the call's key. Returns the tool
+   * list with the split stamped (the caller sets it), or the list untouched
+   * when no bubble is streaming (a call that arrives between bubbles, or a
+   * step-less event): then the line keeps the old top-level placement.
+   *
+   * The split stays on the bubble for the whole turn: `finishMessage` keeps
+   * the streamed text (the deltas are the stream of record), so the bubble's
+   * rows survive the turn ending. A bubble that closed keeps its splits but
+   * the view renders them inline ONLY while it streams — a closed bubble with
+   * splits still renders them (the rows live inside it for the rest of the
+   * turn's life in the view, which is the "holds after the turn ends" rule).
+   */
+  private markToolSplit(toolCalls: ToolCallUi[]): ToolCallUi[] {
+    const streamingId = this.streamingMessageId();
+    if (streamingId === undefined) return toolCalls;
+    const streaming = this.state.messages.find((message) => message.id === streamingId);
+    if (streaming === undefined) return toolCalls;
+    // The newest call (the one just started) is the split to stamp.
+    const newest = toolCalls[toolCalls.length - 1];
+    if (newest === undefined) return toolCalls;
+    const splits = [
+      ...(streaming.toolSplits ?? []),
+      { callKey: newest.key, offset: streaming.content.length },
+    ];
+    const messages = this.state.messages.map((message) =>
+      message.id === streamingId ? { ...message, toolSplits: splits } : message,
+    );
+    this.set({ messages });
+    return toolCalls;
   }
 
   private appendDelta(messageId: string, field: 'content' | 'reasoning', text: string): void {

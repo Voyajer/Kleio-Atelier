@@ -1812,6 +1812,93 @@ describe('ChatView transcript order and banner position (stage 2e items 4-5)', (
   });
 
   /**
+   * Stage 4 follow-up (item 2): while a reply is LIVE, a tool call's row
+   * renders INSIDE the reply bubble at the point the call happened — the text
+   * written before it above, the text after below — and it holds after the
+   * turn ends (the bubble keeps its split). The top-level transcript carries
+   * only the message; the row is suppressed from it.
+   */
+  it('item 2: a live mid-reply call renders its row inside the bubble, text around it', () => {
+    const { store, emit } = storeWithEvents();
+    const { unsubscribe } = renderChat(store);
+
+    // The real wire shape: text, then the call, then more text — all on ONE
+    // message id, the bubble still streaming when the call starts.
+    emit(textDelta('m1', 'Before the call. '));
+    emit(started({ callId: 'c1', tool: 'file_read', summary: 'read /tmp/x', step: 0 }));
+    emit(finished({ callId: 'c1', tool: 'file_read', output: 'the content' }));
+    emit(textDelta('m1', 'After the call.'));
+
+    // ONE top-level message (the bubble), and the row lives INSIDE it.
+    const messages = document.querySelector('.messages');
+    expect(messages?.children).toHaveLength(1);
+    const bubble = messages?.children[0]?.querySelector('.message');
+    expect(bubble).toBeTruthy();
+    const line = bubble?.querySelector('[data-testid="tool-call-line"]');
+    expect(line).toBeTruthy();
+    expect(line?.getAttribute('data-status')).toBe('ok');
+    // The text before the call sits ABOVE the row, the text after below.
+    const splits = bubble?.querySelectorAll('.message-tool-split');
+    expect(splits).toHaveLength(1);
+    const textBefore = splits?.[0]?.querySelector('.message-content-text')?.textContent;
+    expect(textBefore).toContain('Before the call.');
+    expect(textBefore).toContain('After the call.');
+    unsubscribe();
+  });
+
+  it('item 2: the in-bubble row holds after the turn ends', () => {
+    const { store, emit } = storeWithEvents();
+    const { unsubscribe } = renderChat(store);
+
+    emit(textDelta('m1', 'Before the call. '));
+    emit(started({ callId: 'c1', tool: 'file_read', summary: 'read /tmp/x', step: 0 }));
+    emit(finished({ callId: 'c1', tool: 'file_read', output: 'the content' }));
+    emit(textDelta('m1', 'After the call.'));
+    // ONE completion at turn end, carrying only the last step's text.
+    emit({
+      type: 'message-completed',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 9,
+      message: { id: 'm1', role: 'assistant', content: 'After the call.', step: 1 },
+    });
+
+    const messages = document.querySelector('.messages');
+    expect(messages?.children).toHaveLength(1);
+    const bubble = messages?.children[0]?.querySelector('.message');
+    const line = bubble?.querySelector('[data-testid="tool-call-line"]');
+    expect(line).toBeTruthy();
+    expect(line?.getAttribute('data-status')).toBe('ok');
+    // The bubble keeps the whole streamed text and the split.
+    const text = bubble?.querySelector('.message-content-text')?.textContent;
+    expect(text).toContain('Before the call.');
+    expect(text).toContain('After the call.');
+    unsubscribe();
+  });
+
+  it('item 2: two calls in one turn render both rows inside the bubble, in order', () => {
+    const { store, emit } = storeWithEvents();
+    const { unsubscribe } = renderChat(store);
+
+    emit(textDelta('m1', 'First. '));
+    emit(started({ callId: 'c1', tool: 'file_read', summary: 'read /tmp/x', step: 0 }));
+    emit(finished({ callId: 'c1', tool: 'file_read', output: 'ok' }));
+    emit(started({ callId: 'c2', tool: 'file_read', summary: 'read /tmp/y', step: 1 }));
+    emit(finished({ callId: 'c2', tool: 'file_read', output: 'ok' }));
+    emit(textDelta('m1', 'Both done.'));
+
+    const messages = document.querySelector('.messages');
+    expect(messages?.children).toHaveLength(1);
+    const bubble = messages?.children[0]?.querySelector('.message');
+    const lines = bubble?.querySelectorAll('[data-testid="tool-call-line"]');
+    expect(lines).toHaveLength(2);
+    // The rows sit inside the bubble in arrival order, between the two texts.
+    const splits = bubble?.querySelectorAll('.message-tool-split');
+    expect(splits).toHaveLength(2);
+    unsubscribe();
+  });
+
+  /**
    * Fix pass item 4: the DENIED call renders in the same place live and after
    * a reload — the reply text bubble FIRST, then the tool line. The live path
    * (raw events) and the reload path (stored history through `load()`) are
@@ -1824,14 +1911,23 @@ describe('ChatView transcript order and banner position (stage 2e items 4-5)', (
       );
 
     // LIVE: the events a denied tool turn emits — the text, then the call,
-    // then the denied result.
+    // then the denied result. Stage 4 follow-up (item 2): while the reply is
+    // live, the call's row renders INSIDE the reply bubble at the point the
+    // call happened — the text written before the call stays above it — and
+    // the top-level transcript carries only the message. The row is found by
+    // its testid wherever it lives (top-level line, or inside a bubble).
     const { store, emit } = storeWithEvents();
     const live = renderChat(store);
     emit(textDelta('m1', 'Let me run that.'));
     emit(started({ callId: 'c1' }));
     emit(finished({ callId: 'c1', status: 'denied', output: 'The user denied this action.' }));
 
-    expect(order(document)).toEqual(['message', 'tool']);
+    expect(order(document)).toEqual(['message']);
+    // The denied row renders INSIDE the bubble (the text above it, in the
+    // same bubble, carries the pre-call text).
+    const bubble = screen.getByText('Let me run that.').closest('.message');
+    expect(bubble).toBeTruthy();
+    expect(bubble?.querySelector('[data-testid="tool-call-line"]')).toBeTruthy();
     const liveLine = screen.getByTestId('tool-call-line');
     expect(liveLine.getAttribute('data-status')).toBe('denied');
     live.unsubscribe();

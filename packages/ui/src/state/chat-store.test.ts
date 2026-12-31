@@ -841,12 +841,14 @@ describe('ChatStore failed turns (item 6)', () => {
   it('gives message ids from a stable scheme, not the list length', async () => {
     // The old ids were positional (`user-${length + 1}`), so removing a message
     // made the next one collide. Ids now come from a counter.
-    const { store } = setup({ replyChunks: ['a', 'b', 'c'], chunkDelayMs: 10 });
+    const { connection, store } = setup({ replyChunks: ['a', 'b', 'c'], chunkDelayMs: 10 });
 
     await store.send('one');
-    await new Promise((resolve) => setTimeout(resolve, 40));
+    // Wait for the fake to deliver every chunk — a fixed sleep is flaky under
+    // load: a late turn leaves the store busy and the second send is refused.
+    await connection.settled();
     await store.send('two');
-    await new Promise((resolve) => setTimeout(resolve, 40));
+    await connection.settled();
 
     const userIds = store
       .getState()
@@ -1785,6 +1787,11 @@ describe('ChatStore transcript ordering (stage 2e item 4)', () => {
     });
     emit(textDelta('m3', 'done'));
 
+    // Stage 4 follow-up (item 2): the calls that started while a bubble was
+    // streaming render INSIDE that bubble (the bubble's `toolSplits`), so
+    // they carry no top-level transcript entry — the suppression is by the
+    // bubble's split keys, and the bubble keeps its position among the
+    // messages. The store still holds every call; the view renders it inline.
     const kinds = store
       .getState()
       .transcript.map((entry) =>
@@ -1794,15 +1801,16 @@ describe('ChatStore transcript ordering (stage 2e item 4)', () => {
             ? `tool:${entry.call.callId}`
             : `note:${entry.note}`,
       );
-    expect(kinds).toEqual([
-      'message:u1',
-      'message:m1',
-      'tool:c1',
-      'message:u2',
-      'tool:c2',
-      'message:u3',
-      'message:m3',
+    expect(kinds).toEqual(['message:u1', 'message:m1', 'message:u2', 'message:u3', 'message:m3']);
+    // m1 streamed while live when c1 started, so c1 renders inside m1:
+    expect(store.getState().messages.find((message) => message.id === 'm1')?.toolSplits).toEqual([
+      { callKey: 0, offset: 8 },
     ]);
+    // c2 started with NO bubble streaming (a pure-tool step between turns),
+    // so it keeps the top-level placement — after the messages that were
+    // present when it started.
+    expect(store.getState().toolCalls.map((call) => call.key)).toEqual([0, 1]);
+    expect(store.getState().toolCalls.every((call) => call.callId !== undefined)).toBe(true);
   });
 
   it('reset clears the transcript with the rest of the state', () => {
@@ -1984,19 +1992,24 @@ describe('ChatStore transcript ordering (stage 2e item 4)', () => {
               ? `tool:${entry.call.callId}`
               : `note:${entry.note}`,
         );
-    // WHILE STREAMING: the row sits between the text written before the call
-    // and the text written after it — one bubble carries both halves, and
-    // the row is placed against the streaming bubble.
-    expect(kinds()).toEqual(['message:u1', 'tool:mem-1', 'message:m1']);
-    // The streaming bubble holds the WHOLE reply (before + after), in order.
+    // WHILE STREAMING (stage 4 follow-up item 2): the call's row renders
+    // INSIDE the bubble at the point the call happened — the text written
+    // before it stays above the row, the text after below. The bubble carries
+    // BOTH halves in order and records the split (the content length at the
+    // call and the call's key); the top-level transcript holds only the
+    // messages, the row is suppressed (the bubble carries it inline).
+    expect(kinds()).toEqual(['message:u1', 'message:m1']);
     const streaming = store.getState().messages.find((message) => message.id === 'm1');
     expect(streaming?.content).toBe('Let me save that. Saved both.');
+    expect(streaming?.toolSplits).toEqual([{ callKey: 0, offset: 18 }]);
 
     // AFTER THE TURN ENDS: the completion lands with the REAL wire shape —
     // ONE completion, carrying ONLY the last step's text (the core's
     // recordReply emits the LAST step's output, not the concatenation). The
-    // streamed bubble must KEEP its streamed text: the deltas are the stream
-    // of record. Overwriting it here would erase "Let me save that. ".
+    // streamed bubble must KEEP its streamed text and its split: the deltas
+    // are the stream of record, and the row stays inside the bubble for the
+    // rest of the turn's life. Overwriting the text here would erase
+    // "Let me save that. ".
     emit({
       type: 'message-completed',
       agentId: 'main',
@@ -2004,10 +2017,11 @@ describe('ChatStore transcript ordering (stage 2e item 4)', () => {
       seq: 4,
       message: { id: 'm1', role: 'assistant', content: 'Saved both.', step: 1 },
     });
-    expect(kinds()).toEqual(['message:u1', 'tool:mem-1', 'message:m1']);
+    expect(kinds()).toEqual(['message:u1', 'message:m1']);
     const finishedBubble = store.getState().messages.find((message) => message.id === 'm1');
     expect(finishedBubble?.content).toBe('Let me save that. Saved both.');
     expect(finishedBubble?.streaming).toBe(false);
+    expect(finishedBubble?.toolSplits).toEqual([{ callKey: 0, offset: 18 }]);
   });
 
   /**
@@ -2040,9 +2054,15 @@ describe('ChatStore transcript ordering (stage 2e item 4)', () => {
               ? `tool:${entry.call.callId}`
               : `note:${entry.note}`,
         );
-    // Both rows keep their arrival order, below the user message and above
-    // the (single, streaming) reply bubble that carries the continuation.
-    expect(kinds()).toEqual(['message:u1', 'tool:mem-1', 'tool:mem-2', 'message:m1']);
+    // Stage 4 follow-up (item 2): BOTH rows render inside the one bubble,
+    // in arrival order, each at its own split point — the top-level
+    // transcript holds only the messages.
+    expect(kinds()).toEqual(['message:u1', 'message:m1']);
+    const streaming = store.getState().messages.find((message) => message.id === 'm1');
+    expect(streaming?.toolSplits).toEqual([
+      { callKey: 0, offset: 7 },
+      { callKey: 1, offset: 7 },
+    ]);
     emit({
       type: 'message-completed',
       agentId: 'main',
@@ -2050,9 +2070,13 @@ describe('ChatStore transcript ordering (stage 2e item 4)', () => {
       seq: 4,
       message: { id: 'm1', role: 'assistant', content: 'Both saved.', step: 2 },
     });
-    expect(kinds()).toEqual(['message:u1', 'tool:mem-1', 'tool:mem-2', 'message:m1']);
+    expect(kinds()).toEqual(['message:u1', 'message:m1']);
     const finishedBubble = store.getState().messages.find((message) => message.id === 'm1');
     expect(finishedBubble?.content).toBe('First. Both saved.');
+    expect(finishedBubble?.toolSplits).toEqual([
+      { callKey: 0, offset: 7 },
+      { callKey: 1, offset: 7 },
+    ]);
   });
 
   /**
@@ -2087,13 +2111,16 @@ describe('ChatStore transcript ordering (stage 2e item 4)', () => {
     const bubble = store.getState().messages.find((message) => message.id === 'm1');
     expect(bubble?.content).toBe('Before the call. Between the calls. After the call. ');
     expect(bubble?.streaming).toBe(false);
-    // One bubble carries the whole turn's text; the rows keep their arrival
-    // order and the bubble keeps its position after them.
-    expect(store.getState().transcript.map((entry) => entry.kind)).toEqual([
-      'tool-call',
-      'tool-call',
-      'message',
+    // Stage 4 follow-up (item 2): one bubble carries the whole turn's text,
+    // with the two rows INSIDE it at their split points (the text before the
+    // first call above it, the text between the calls between them, the
+    // closing text after the second) — the top-level transcript holds the
+    // one message, the rows are suppressed from it.
+    expect(bubble?.toolSplits).toEqual([
+      { callKey: 0, offset: 17 },
+      { callKey: 1, offset: 36 },
     ]);
+    expect(store.getState().transcript.map((entry) => entry.kind)).toEqual(['message']);
   });
 });
 

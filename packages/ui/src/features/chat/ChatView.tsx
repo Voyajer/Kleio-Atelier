@@ -12,7 +12,12 @@ import type { ChatStateWire, ConnectionConfig, SwipeGroup } from '@kleio/protoco
 
 import { capabilityBadges } from '../settings/SettingsForm.js';
 
-import type { AttachmentRefUi, ChatStoreState, UiMessage } from '../../state/chat-store.js';
+import type {
+  AttachmentRefUi,
+  ChatStoreState,
+  ToolCallUi,
+  UiMessage,
+} from '../../state/chat-store.js';
 import { ApprovalBanner } from './ApprovalBanner.js';
 import { MarkdownRenderer, hasMarkdown } from './MarkdownRenderer.js';
 import { QueuedApprovals } from './QueuedApprovals.js';
@@ -387,8 +392,12 @@ function MessageBubble({
   onRetry,
   chatId,
   readAttachment,
+  toolRender,
+  toolCalls,
 }: {
   message: UiMessage;
+  /** The store's tool list — the single holder of the calls the splits point at. */
+  toolCalls: ToolCallUi[];
   /** The stored markdown/raw preference (stage 3b fix pass item 3). */
   showRaw: boolean;
   onRetry: () => void;
@@ -400,9 +409,23 @@ function MessageBubble({
         name: string,
       ) => Promise<{ ok: true; dataUrl: string } | { ok: false; code: string; message: string }>)
     | undefined;
+  /**
+   * Stage 4 follow-up (item 2): the tool row that renders INSIDE this bubble,
+   * at the split point the store stamped on it. The bubble cuts its content
+   * at the split's offset and renders the row between the slices, so the
+   * text written before the call stays above it and the text after below.
+   * Undefined for a bubble that carries no tool call.
+   */
+  toolRender?: (call: ToolCallUi) => React.ReactNode;
 }): React.ReactNode {
   const [open, setOpen] = useState(false);
   const failed = message.failed;
+  // Stage 4 follow-up (item 2): the bubble's split points and the tool calls
+  // they point at (the store's tool list is the single holder; the bubble
+  // only references the keys, and the parent renders each row through
+  // `toolRender`).
+  const splits = message.toolSplits ?? [];
+  const splitCalls = toolCalls.filter((call) => splits.some((split) => split.callKey === call.key));
 
   // Stage 3b item 1: Determine if this is an assistant message with markdown content
   const isAssistant = message.role === 'assistant';
@@ -437,8 +460,31 @@ function MessageBubble({
           )}
         </div>
       )}
+      {/* Stage 4 follow-up (item 2): the bubble's content, cut at each tool
+          split the store stamped on it, with the tool row between the slices.
+          A bubble with no splits renders its content exactly as before. */}
       <div className="message-content">
-        {shouldRenderMarkdown ? (
+        {splits.length > 0 && toolRender !== undefined ? (
+          splits.map((split, splitIndex) => {
+            const previousOffset = splitIndex === 0 ? 0 : (splits[splitIndex - 1]?.offset ?? 0);
+            const isLast = splitIndex === splits.length - 1;
+            const call = splitCalls.find((entry) => entry.key === split.callKey);
+            return (
+              <div key={split.callKey} className="message-tool-split">
+                <div className="message-content-text">
+                  {message.content.slice(previousOffset, split.offset)}
+                  {isLast && message.content.slice(split.offset)}
+                  {message.streaming && isLast && (
+                    <span className="cursor" aria-hidden="true">
+                      ▍
+                    </span>
+                  )}
+                </div>
+                {call !== undefined && toolRender(call)}
+              </div>
+            );
+          })
+        ) : shouldRenderMarkdown ? (
           <MarkdownRenderer content={message.content} isStreaming={message.streaming} />
         ) : (
           <>
@@ -1311,6 +1357,31 @@ function firstApprovalTranscriptIndex(
 }
 
 /**
+ * Stage 4 follow-up (item 2): the id of the message whose bubble carries the
+ * FIRST anchored pending approval's card (the pill's scroll target). A tool
+ * call that renders INSIDE a streaming bubble has no top-level transcript
+ * entry, so the scroll target is found through the bubble's splits instead.
+ * Undefined when no anchored approval lives on a bubble.
+ */
+function firstApprovalMessageId(
+  pendingApprovals: ChatStoreState['pendingApprovals'],
+  transcript: ChatStoreState['transcript'],
+): string | undefined {
+  for (const approval of pendingApprovals) {
+    if (approval.toolCallKey === undefined) continue;
+    const entry = transcript.find(
+      (candidate) =>
+        candidate.kind === 'message' &&
+        (candidate.message.toolSplits ?? []).some(
+          (split) => String(split.callKey) === approval.toolCallKey,
+        ),
+    );
+    if (entry !== undefined && entry.kind === 'message') return entry.message.id;
+  }
+  return undefined;
+}
+
+/**
  * The composer footer (stage 3c item 2): the queued attachment chips, the
  * no-vision prompt, the attachment error, the attach button and its file
  * picker, the slash-command menu, the message textarea and the send/stop
@@ -1709,6 +1780,11 @@ export function ChatView({
   // `firstApprovalTranscriptIndex`).
   const findFirstApprovalIndex = (): number =>
     firstApprovalTranscriptIndex(state.pendingApprovals, state.transcript);
+
+  // Stage 4 follow-up (item 2): the pill's scroll target when the first
+  // waiting approval's card renders INSIDE a streaming bubble — the bubble
+  // carries the row, so the target is the message, not a transcript entry.
+  const firstApprovalMsgId = firstApprovalMessageId(state.pendingApprovals, state.transcript);
 
   /** The pill's action: scroll to the first waiting approval's card. */
   const scrollToFirstApproval = (): void => {
@@ -2159,6 +2235,7 @@ export function ChatView({
                   which is the honest default. */}
               <MessageBubble
                 message={entry.message}
+                toolCalls={state.toolCalls}
                 showRaw={
                   entry.message.rowId === undefined
                     ? false
@@ -2170,6 +2247,28 @@ export function ChatView({
                 // one chat, and the surface knows its id).
                 chatId={attachments?.chatId}
                 readAttachment={attachments?.read}
+                // Stage 4 follow-up (item 2): the tool row that renders INSIDE
+                // this bubble, with the same approval wiring the top-level
+                // line gets (the inline approval card, the pill's scroll ref).
+                toolRender={(call) => (
+                  <ToolCallLine
+                    call={call}
+                    approval={state.pendingApprovals.find(
+                      (approval) => approval.toolCallKey === String(call.key),
+                    )}
+                    approvalCardRef={
+                      state.pendingApprovals.length > 0 && entry.message.id === firstApprovalMsgId
+                        ? firstApprovalRef
+                        : undefined
+                    }
+                    onAnswerApproval={onAnswerApproval}
+                    onUpdateApprovalNote={onUpdateApprovalNote}
+                    onPauseApprovalTimer={onPauseApprovalTimer}
+                    onResumeApprovalTimer={onResumeApprovalTimer}
+                    onAlwaysRule={onAlwaysRule}
+                    onAlwaysSegment={onAlwaysSegment}
+                  />
+                )}
               />
               {/* Stage 3b items 6,7: the per-message action bar. Decision 043:
                   every action is addressed by the message's STORED row id; a
