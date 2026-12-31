@@ -462,7 +462,14 @@ function MessageBubble({
       )}
       {/* Stage 4 follow-up (item 2): the bubble's content, cut at each tool
           split the store stamped on it, with the tool row between the slices.
-          A bubble with no splits renders its content exactly as before. */}
+          A bubble with no splits renders its content exactly as before.
+          Follow-up item 2: EVERY segment of a split bubble renders through
+          the markdown renderer when it carries markdown — a bubble with a
+          tool row used to show its text plain, which is why a mid-reply
+          call turned the whole reply into raw markdown. The segments render
+          independently (each is a complete slice), so an open code fence
+          that spans a split renders as an incomplete block in both halves —
+          the streaming renderer's honest fallback. */}
       <div className="message-content">
         {splits.length > 0 && toolRender !== undefined ? (
           splits.map((split, splitIndex) => {
@@ -474,18 +481,39 @@ function MessageBubble({
             // above the row, the post-call text under it. (It used to share
             // the row's text segment, which put it above the row.)
             const textAfter = isLast ? message.content.slice(split.offset) : '';
+            const textBefore = message.content.slice(previousOffset, split.offset);
+            // Follow-up item 2: a segment carries markdown when the WHOLE
+            // segment does (the same gate as the non-split path); plain
+            // segments keep the `.message-content-text` box. A markdown
+            // segment renders the same way the non-split path does — the
+            // renderer's own `.message-content-markdown` box, NOT wrapped in
+            // `.message-content-text`, so the flex column's gap and the
+            // bubble's pre-wrap never fight the block-level markdown.
+            const segmentIsMarkdown = isAssistant && !showRaw && hasMarkdown(textBefore);
             return (
               <div key={split.callKey} className="message-tool-split">
-                <div className="message-content-text">
-                  {message.content.slice(previousOffset, split.offset)}
-                  {message.streaming && isLast && (
-                    <span className="cursor" aria-hidden="true">
-                      ▍
-                    </span>
-                  )}
-                </div>
+                {segmentIsMarkdown ? (
+                  <MarkdownRenderer
+                    content={textBefore}
+                    isStreaming={message.streaming && isLast}
+                  />
+                ) : (
+                  <div className="message-content-text">
+                    {textBefore}
+                    {message.streaming && isLast && (
+                      <span className="cursor" aria-hidden="true">
+                        ▍
+                      </span>
+                    )}
+                  </div>
+                )}
                 {call !== undefined && toolRender(call)}
-                {textAfter.length > 0 && <div className="message-content-text">{textAfter}</div>}
+                {textAfter.length > 0 &&
+                  (isAssistant && !showRaw && hasMarkdown(textAfter) ? (
+                    <MarkdownRenderer content={textAfter} />
+                  ) : (
+                    <div className="message-content-text">{textAfter}</div>
+                  ))}
               </div>
             );
           })

@@ -64,7 +64,13 @@ const REPO_ROOT = new URL('../../..', import.meta.url).pathname;
 const SHOT_DIR =
   process.env.KLEIO_ITEM2_SHOT_DIR ?? join(REPO_ROOT, 'docs', 'screenshots', 'item2');
 /** The check, in the order the task lists it. */
-const ALL_CHECKS = ['item2-live', 'item2-reopen', 'item1-one-call', 'item1-two-calls'];
+const ALL_CHECKS = [
+  'item2-live',
+  'item2-reopen',
+  'item1-one-call',
+  'item1-two-calls',
+  'item2-markdown',
+];
 
 // ---------------------------------------------------------------------------
 // CDP plumbing (identical shape to verify-3e-window.mjs)
@@ -913,6 +919,73 @@ async function checkItem1TwoCalls(ctx) {
 }
 
 /**
+ * Follow-up item 2: the markdown segments around the tool row. The fake
+ * server's `--markdown` shape streams "Before the **call**. ", the call,
+ * then "After the `code`. " — the segments carry MARKDOWN, so the bubble
+ * must render them as markdown (a `<strong>` in the pre-call segment, a
+ * `<code>` in the post-call segment), not as plain text. The reading walks
+ * the split's children and reports, per segment, whether it rendered
+ * through the markdown box or a plain text box.
+ */
+async function readSplitMarkdown(send) {
+  const raw = await evaluate(
+    send,
+    `(function () {
+      var split = document.querySelector('.message-row-assistant .message-tool-split');
+      if (!split) return null;
+      var out = [];
+      for (var child = split.firstElementChild; child; child = child.nextElementSibling) {
+        if (child.classList.contains('message-content-markdown')) {
+          var text = child.textContent || '';
+          var tags = [];
+          if (child.querySelector('strong')) tags.push('strong');
+          if (child.querySelector('code')) tags.push('code');
+          out.push('md[' + tags.join(',') + ']:' + text.replace(/\\u258D$/, '').trimEnd());
+        } else if (child.classList.contains('message-content-text')) {
+          out.push('text:' + child.innerText.replace(/\\u258D$/, '').trimEnd());
+        } else if (child.classList.contains('tool-call')) {
+          out.push('row');
+        }
+      }
+      return JSON.stringify(out);
+    })()`,
+  );
+  return raw === null || raw === undefined ? null : JSON.parse(raw);
+}
+
+/**
+ * Check item2-markdown: the bubble with a tool row renders its segments as
+ * MARKDOWN like any other reply (follow-up item 2). The mid-reply texts
+ * carry markdown (bold before the call, inline code after), so the split's
+ * children must be md[strong]:… / row / md[code]:… — NOT plain
+ * `.message-content-text` boxes.
+ */
+async function checkItem2Markdown(ctx) {
+  const { send, baseUrl } = ctx;
+  await configureFakeServer(send, baseUrl);
+
+  await sendAndWait(send, 'do the thing', { timeoutMs: 60000 });
+  await waitFor(send, (s) => !s.hasStop && s.status === 'Ready', 30000);
+  const order = await readSplitMarkdown(send);
+  const shot = await screenshot(send, 'item2-markdown-after-turn');
+
+  const passed =
+    order !== null &&
+    order.length === 3 &&
+    order[0]?.startsWith('md[strong]') === true &&
+    order[0]?.includes('Before the ') === true &&
+    order[1] === 'row' &&
+    order[2]?.startsWith('md[code]') === true &&
+    order[2]?.includes('After the ') === true;
+  record('item2-markdown', passed ? 'PASS' : 'FAIL', {
+    order,
+    expected: ['md[strong]:Before the  the call. ', 'row', 'md[code]:After the  code. '],
+    screenshots: [shot],
+    note: 'PASS requires the bubble with a tool row to render its segments as markdown: a <strong> before the row, a <code> after it — no plain-text segments.',
+  });
+}
+
+/**
  * Check item2-reopen: kill the app, relaunch it over the SAME data folder,
  * and read the reopened chat back. The POST-REOPEN view is UNCHANGED by
  * design: the stored history hydrates with the tool row as its own
@@ -984,6 +1057,13 @@ const CHECKS = {
     scenario: 'mid-text-tool',
     serverArgs: ['--two-calls'],
     drive: checkItem1TwoCalls,
+  },
+  // Follow-up item 2: the bubble with a tool row renders its segments as
+  // markdown, not plain text.
+  'item2-markdown': {
+    scenario: 'mid-text-tool',
+    serverArgs: ['--markdown'],
+    drive: checkItem2Markdown,
   },
 };
 

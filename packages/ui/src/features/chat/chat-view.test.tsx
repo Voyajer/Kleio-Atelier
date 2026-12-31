@@ -1988,6 +1988,51 @@ describe('ChatView transcript order and banner position (stage 2e items 4-5)', (
     unsubscribe();
   });
 
+  it('item 2: a bubble with a tool row renders markdown segments like any other reply', () => {
+    // Follow-up item 2: a mid-reply tool call used to turn the WHOLE reply
+    // plain — the text segments around the row rendered raw. Every segment
+    // that carries markdown must render through the markdown renderer, the
+    // same way a reply with no tool call does.
+    const { store, emit } = storeWithEvents();
+    const { unsubscribe } = renderChat(store);
+
+    // Markdown on BOTH sides of the call: bold pre-call, code post-call.
+    emit(textDelta('m1', 'Before **bold** the call. '));
+    emit(started({ callId: 'c1', tool: 'file_read', summary: 'read /tmp/x', step: 0 }));
+    emit(finished({ callId: 'c1', tool: 'file_read', output: 'the content' }));
+    emit(textDelta('m1', 'After `code` the call.'));
+    emit(completed('m1', 'Before **bold** the call. After `code` the call.'));
+
+    const messages = document.querySelector('.messages');
+    expect(messages?.children).toHaveLength(1);
+    const bubble = messages?.children[0]?.querySelector('.message');
+    const split = bubble?.querySelector('.message-tool-split');
+    expect(split).toBeTruthy();
+    const row = split?.querySelector('[data-testid="tool-call-line"]');
+    expect(row).toBeTruthy();
+    // The PRE-call segment carries markdown: it renders as the markdown box,
+    // with the bold element — NOT as a `.message-content-text` plain box.
+    const beforeMarkdown = split?.querySelector('.message-content-markdown');
+    expect(beforeMarkdown).toBeTruthy();
+    expect(beforeMarkdown?.querySelector('strong')?.textContent).toBe('bold');
+    // The POST-call segment carries inline code: the same treatment.
+    const afterMarkdown = Array.from(split?.querySelectorAll('.message-content-markdown') ?? []).at(
+      -1,
+    );
+    expect(afterMarkdown).toBeTruthy();
+    expect(afterMarkdown?.querySelector('code')?.textContent).toBe('code');
+    // Order: pre-call markdown, row, post-call markdown.
+    const boxes = Array.from(split?.querySelectorAll('.message-content-markdown') ?? []);
+    expect(boxes).toHaveLength(2);
+    if (row && boxes[0] && boxes[1]) {
+      expect(boxes[0].compareDocumentPosition(row) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
+      expect(row.compareDocumentPosition(boxes[1]) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
+    } else {
+      expect.unreachable('the split must carry both markdown segments and the row');
+    }
+    unsubscribe();
+  });
+
   /**
    * Fix pass item 4: the DENIED call renders in the same place live and after
    * a reload — the reply text bubble FIRST, then the tool line. The live path

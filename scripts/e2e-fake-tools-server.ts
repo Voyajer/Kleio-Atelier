@@ -177,6 +177,12 @@
  *                         text, call 2, text) — follow-up item 1's two-call
  *                         shape. The DEFAULT stays the one-call shape.
  *                         KLEIO_E2E_TOOLS_TWO_CALLS=1
+ *   --markdown            the `mid-text-tool` scenario's mid-reply texts
+ *                         carry MARKDOWN (bold before the call, inline code
+ *                         after) — follow-up item 2's shape, whose segments
+ *                         must render as markdown, not plain text. The
+ *                         DEFAULT stays the plain-text shape.
+ *                         KLEIO_E2E_TOOLS_MARKDOWN=1
  *
  * Run it with `node --experimental-strip-types scripts/e2e-fake-tools-server.ts`
  * and point the app's Base URL at `http://127.0.0.1:<port>/v1` through the
@@ -348,6 +354,14 @@ interface Options {
    * every earlier check drives the one-call shape.
    */
   twoCalls: boolean;
+  /**
+   * Follow-up item 2: the `mid-text-tool` scenario's mid-reply texts carry
+   * MARKDOWN ("Before the **call**. ", "After the `code`. ") instead of
+   * plain text — the shape whose segments must render as markdown like any
+   * other reply, not plain text. Default false: every earlier check drives
+   * the plain-text shape.
+   */
+  markdown: boolean;
 }
 
 /** The routes this mode answers, as bare path suffixes. */
@@ -564,6 +578,7 @@ function parseOptions(argv: string[]): Options {
     titleAnswer: flag(argv, '--title-answer', 'KLEIO_E2E_TOOLS_TITLE_ANSWER') ?? 'Kleio Fake Title',
     slow: argv.includes('--slow') || process.env.KLEIO_E2E_TOOLS_SLOW === '1',
     twoCalls: argv.includes('--two-calls') || process.env.KLEIO_E2E_TOOLS_TWO_CALLS === '1',
+    markdown: argv.includes('--markdown') || process.env.KLEIO_E2E_TOOLS_MARKDOWN === '1',
   };
 }
 
@@ -2545,11 +2560,20 @@ export function createFakeToolsServer(options: Options) {
     if (options.scenario === 'mid-text-tool') {
       if (freshTurn && toolResultCount === 0) {
         const argsPayload = JSON.stringify({ path: options.echoText });
+        // Follow-up item 2: `--markdown` makes the mid-reply texts carry
+        // MARKDOWN — the segments must render as markdown like any other
+        // reply, not plain text. The shapes below name their markdown and
+        // their plain-text variants.
+        const lead = options.markdown ? 'Before the **call**. ' : 'Before the call. ';
+        const tail = options.markdown ? 'After the `code`. ' : 'After the call. ';
         // Follow-up item 1: `--two-calls` drives the TWO-CALL shape — text,
         // call 1, text, call 2, text in ONE stream — so the check can read
         // both splits' DOM order (the text after the LAST split must sit
         // below its row).
         if (options.twoCalls) {
+          const first = options.markdown ? 'First. **bold** ' : 'First. ';
+          const middle = options.markdown ? 'Middle. *italic* ' : 'Middle. ';
+          const second = options.markdown ? 'Second text. `code` ' : 'Second text. ';
           await streamScenarioFrames(
             response,
             log,
@@ -2560,9 +2584,9 @@ export function createFakeToolsServer(options: Options) {
               'file_read',
               argsPayload,
               argsPayload,
-              'First. ',
-              'Middle. ',
-              'Second text. ',
+              first,
+              middle,
+              second,
             ),
           );
           return;
@@ -2571,13 +2595,7 @@ export function createFakeToolsServer(options: Options) {
           response,
           log,
           'mid-text-tool text-then-call-then-text',
-          buildMidTextToolFrames(
-            'call-e2e-mid-text-tool',
-            'file_read',
-            argsPayload,
-            'Before the call. ',
-            'After the call. ',
-          ),
+          buildMidTextToolFrames('call-e2e-mid-text-tool', 'file_read', argsPayload, lead, tail),
         );
         return;
       }

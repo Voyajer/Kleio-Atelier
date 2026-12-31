@@ -43,6 +43,7 @@ function options(overrides: Partial<Options> = {}): Options {
     titleAnswer: 'Kleio Fake Title',
     slow: false,
     twoCalls: false,
+    markdown: false,
     ...overrides,
   };
 }
@@ -2493,6 +2494,32 @@ describe('the mid-text-tool scenario (item 2)', () => {
     expect(content.indexOf('First. ')).toBeLessThan(content.indexOf('Middle. '));
     expect(content.indexOf('Middle. ')).toBeLessThan(content.indexOf('Second text. '));
     // The stream ends cleanly.
+    expect(payloads.at(-1)).toBe('[DONE]');
+  });
+
+  it('streams markdown mid-reply texts with --markdown (follow-up item 2)', async () => {
+    // Follow-up item 2: the mid-reply texts carry MARKDOWN — bold before the
+    // call, inline code after it — so the real-window check can read the
+    // rendered segments (the bubble must render them as markdown, not plain
+    // text) around the tool row.
+    const base = await start({
+      scenario: 'mid-text-tool',
+      delayMs: 0,
+      echoText: 'abc',
+      markdown: true,
+    });
+    const payloads = await ssePayloads(base, {
+      model: 'kleio-e2e-tools-8b',
+      messages: [{ role: 'user', content: 'do the thing' }],
+      stream: true,
+    });
+    const content = contentOf(payloads);
+    // The markdown markers are on the wire, in order around the call.
+    expect(content.indexOf('Before the **call**. ')).toBeGreaterThanOrEqual(0);
+    expect(content.indexOf('After the `code`. ')).toBeGreaterThanOrEqual(0);
+    expect(content.indexOf('Before the **call**. ')).toBeLessThan(
+      content.indexOf('After the `code`. '),
+    );
     expect(payloads.at(-1)).toBe('[DONE]');
   });
 });
