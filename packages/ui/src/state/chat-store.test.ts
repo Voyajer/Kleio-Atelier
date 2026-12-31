@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi } from 'vitest';
+import { waitFor } from '@testing-library/react';
 import type {
   ChatInfo,
   ChatMessage,
@@ -1346,9 +1347,10 @@ describe('ChatStore tool calls (stage 2b item 5)', () => {
         output: '',
         note: undefined,
         noteKind: 'none',
-        // No messages have arrived: the call started before any message,
-        // so its step is 0 (anchored to the empty conversation state).
-        step: 0,
+        // No messages have arrived: the call started before any message, so
+        // its anchor is 0 (the empty conversation state). The event carried
+        // no step, so there is no step field (absent stays absent).
+        anchor: 0,
       },
     ]);
 
@@ -1364,7 +1366,7 @@ describe('ChatStore tool calls (stage 2b item 5)', () => {
         output: 'the text that went back',
         note: undefined,
         noteKind: 'none',
-        step: 0,
+        anchor: 0,
       },
     ]);
   });
@@ -1900,6 +1902,101 @@ describe('ChatStore transcript ordering (stage 2e item 4)', () => {
     expect(assistantMessages[0]?.message.step).toBe(0);
     expect(assistantMessages[1]?.message.step).toBe(1);
     expect(assistantMessages[2]?.message.step).toBe(2);
+  });
+
+  /**
+   * Item 2 (this fix pass): the reported defect — a turn whose text PAUSES
+   * for a tool call and then CONTINUES rendered the continuation ABOVE the
+   * tool row, because the whole turn streams ONE message id and the store
+   * placed the (single) bubble by message count. The event order the core
+   * actually produces for "text, then a call, then more text" is: the user
+   * message, the step-0 text deltas, the started/finished pair (the started
+   * event carries the step), then the step-1 deltas on the SAME message id,
+   * then the completion. The transcript must show, in that order:
+   * user, text-before, tool, text-after — the text written after the call
+   * BELOW the row it came after.
+   */
+  it('item 2: text after a mid-reply tool call renders below its row', () => {
+    const { store, emit } = storeWithEventSink();
+
+    // The user message (the optimistic bubble the send path appended).
+    emit(textDelta('u1', 'remember these two things'));
+    // Step 0: the model writes some text FIRST …
+    emit(textDelta('m1', 'Let me save that. '));
+    // … then asks for a memory call. The started event carries the step.
+    emit(started({ callId: 'mem-1', tool: 'memory', summary: 'save "one"', step: 0 }));
+    emit(finished({ callId: 'mem-1', tool: 'memory', output: 'saved' }));
+    // Step 1: the reply CONTINUES on the SAME message id, still streaming.
+    emit(textDelta('m1', 'Saved both.'));
+
+    const kinds = () =>
+      store
+        .getState()
+        .transcript.map((entry) =>
+          entry.kind === 'message'
+            ? `message:${entry.message.id}`
+            : entry.kind === 'tool-call'
+              ? `tool:${entry.call.callId}`
+              : `note:${entry.note}`,
+        );
+    // WHILE STREAMING: the row sits between the text written before the call
+    // and the text written after it — one bubble carries both halves, and
+    // the row is placed against the streaming bubble.
+    expect(kinds()).toEqual(['message:u1', 'tool:mem-1', 'message:m1']);
+    // The streaming bubble holds the WHOLE reply (before + after), in order.
+    const streaming = store.getState().messages.find((message) => message.id === 'm1');
+    expect(streaming?.content).toBe('Let me save that. Saved both.');
+
+    // AFTER THE TURN ENDS: the completion lands, the order is unchanged.
+    emit({
+      type: 'message-completed',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 4,
+      message: { id: 'm1', role: 'assistant', content: 'Let me save that. Saved both.', step: 1 },
+    });
+    expect(kinds()).toEqual(['message:u1', 'tool:mem-1', 'message:m1']);
+  });
+
+  /**
+   * Item 2 (this fix pass), the same defect with TWO calls in one turn: the
+   * rows keep their arrival order and every piece of text lands on the side
+   * of the rows it was streamed on.
+   */
+  it('item 2: two mid-reply calls keep order with text before and after', () => {
+    const { store, emit } = storeWithEventSink();
+
+    emit(textDelta('u1', 'save these'));
+    // Step 0: text, then the FIRST call.
+    emit(textDelta('m1', 'First. '));
+    emit(started({ callId: 'mem-1', tool: 'memory', summary: 'save "one"', step: 0 }));
+    emit(finished({ callId: 'mem-1', tool: 'memory', output: 'saved' }));
+    // Step 1: the SECOND call, then the continuation — all on one message id.
+    emit(started({ callId: 'mem-2', tool: 'memory', summary: 'save "two"', step: 1 }));
+    emit(finished({ callId: 'mem-2', tool: 'memory', output: 'saved', seq: 3 }));
+    emit(textDelta('m1', 'Both saved.'));
+
+    const kinds = () =>
+      store
+        .getState()
+        .transcript.map((entry) =>
+          entry.kind === 'message'
+            ? `message:${entry.message.id}`
+            : entry.kind === 'tool-call'
+              ? `tool:${entry.call.callId}`
+              : `note:${entry.note}`,
+        );
+    // Both rows keep their arrival order, below the user message and above
+    // the (single, streaming) reply bubble that carries the continuation.
+    expect(kinds()).toEqual(['message:u1', 'tool:mem-1', 'tool:mem-2', 'message:m1']);
+    emit({
+      type: 'message-completed',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 4,
+      message: { id: 'm1', role: 'assistant', content: 'First. Both saved.', step: 2 },
+    });
+    expect(kinds()).toEqual(['message:u1', 'tool:mem-1', 'tool:mem-2', 'message:m1']);
   });
 });
 
@@ -4570,8 +4667,12 @@ describe('ChatStore: tool row order after refused send (stage 3e fix pass item 5
 
     // First send: a text message that triggers a tool-using reply.
     await store.send('run a tool');
-    // Wait for the tool events to be delivered.
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    // Wait for the scripted turn to finish (the fake chain emits over several
+    // timer ticks; under load a fixed sleep is not enough — wait for the
+    // condition instead).
+    await waitFor(() => {
+      expect(store.getState().running).toBe(false);
+    });
 
     // The tool row should be present.
     const stateAfterTool = store.getState();
@@ -4609,7 +4710,9 @@ describe('ChatStore: tool row order after refused send (stage 3e fix pass item 5
 
     // First send with tool.
     await store.send('run a tool');
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await waitFor(() => {
+      expect(store.getState().running).toBe(false);
+    });
 
     // Second send with image (refused).
     store.addPendingAttachment(ref);

@@ -185,6 +185,16 @@ function renderChat(
       />,
     ),
   );
+  // Test-only hygiene: the fake connection can emit a scripted reply AFTER
+  // the test body finishes (its chunks are delivered on timers). Without
+  // this, a late delta reaches the store after cleanup() unmounted the root
+  // and the rerender throws "Cannot update an unmounted root" — a flaky
+  // unhandled rejection, not a product bug. Both calls are idempotent, so a
+  // test that already unsubscribed is unaffected.
+  afterEach(() => {
+    unsubscribe();
+    store.detach();
+  });
   return { view, unsubscribe: () => unsubscribe() };
 }
 
@@ -4781,7 +4791,7 @@ describe('ChatView: the open chat leaving the active section (stage 4 follow-up 
 
   it('trashing the open chat empties the transcript (the view clears)', async () => {
     const { store, emit } = storeWithListener();
-    renderChat(store);
+    const view = renderChat(store);
     await store.load();
     await act(async () => {
       await store.send('hello');
@@ -4808,11 +4818,13 @@ describe('ChatView: the open chat leaving the active section (stage 4 follow-up 
     expect(screen.queryByText('answer')).toBeNull();
     expect(screen.getByText(/No messages yet/)).toBeTruthy();
     expect(store.getState().transcript).toHaveLength(0);
+    view.unsubscribe();
+    store.detach();
   });
 
   it('deleting the open chat forever empties the transcript (the view clears)', async () => {
     const { store, emit } = storeWithListener();
-    renderChat(store);
+    const view = renderChat(store);
     await store.load();
     await act(async () => {
       await store.send('hello');
@@ -4835,11 +4847,13 @@ describe('ChatView: the open chat leaving the active section (stage 4 follow-up 
 
     expect(screen.queryByText('answer')).toBeNull();
     expect(store.getState().transcript).toHaveLength(0);
+    view.unsubscribe();
+    store.detach();
   });
 
   it('trashing a DIFFERENT chat leaves the open transcript alone', async () => {
     const { store, emit } = storeWithListener();
-    renderChat(store);
+    const view = renderChat(store);
     await store.load();
     await act(async () => {
       await store.send('hello');
@@ -4863,5 +4877,7 @@ describe('ChatView: the open chat leaving the active section (stage 4 follow-up 
     // The open chat's view is untouched — only the list swapped.
     expect(screen.getByText('answer')).toBeTruthy();
     expect(store.getState().transcript).toHaveLength(2);
+    view.unsubscribe();
+    store.detach();
   });
 });

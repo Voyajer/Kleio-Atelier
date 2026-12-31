@@ -3,13 +3,16 @@ import { describe, expect, it } from 'vitest';
 import { USER_STOP_NOTICE } from './run-turn.js';
 import type { ChatMessage, CoreEvent } from '@kleio/protocol';
 import { coreEventSchema } from '@kleio/protocol';
+import { z } from 'zod';
 
+import { createApprovals } from '../approvals/approvals.js';
 import { createInMemoryHistory } from '../history/in-memory-history.js';
 import { createChatEventSink } from './event-seq.js';
 import { createFakeModel } from './fake-model.js';
 import type { ModelClient, StreamChunk } from '../model/client.js';
 import { ModelError } from '../model/client.js';
 import { createOpenAiClient } from '../model/openai-client.js';
+import { createToolRegistry, defineTool } from '../tools/tools.js';
 import { runTurn } from './run-turn.js';
 
 const base = { agentId: 'main', chatId: 'chat-1', messageId: 'msg-1' };
@@ -1356,5 +1359,114 @@ describe('runTurn failed vs stopped (item 6)', () => {
       { role: 'user', content: 'go' },
       { role: 'assistant', content: 'whole reply' },
     ]);
+  });
+});
+
+/**
+ * Item 2 (fix pass): the core's side of the mid-reply tool-call ordering fix.
+ *
+ * A turn streams every step's text under the turn's ONE message id, so the
+ * UI cannot tell text written BEFORE a tool call from text written AFTER it
+ * without the step. These tests pin that the step rides the deltas and the
+ * started event, for a multi-step turn with a text pause before a call, the
+ * call, and the continuation after it.
+ */
+describe('runTurn item 2: the step rides the deltas and the tool lines', () => {
+  /** A real registry with an echo tool that never asks (approval: 'never'). */
+  function echoRegistry(): ReturnType<typeof createToolRegistry> {
+    const approvals = createApprovals({
+      emit: () => undefined,
+      agentId: 'main',
+      scheduleTimer: () => undefined,
+      cancelTimer: () => undefined,
+      minTimeoutMs: 1,
+    });
+    return createToolRegistry({
+      tools: [
+        defineTool({
+          name: 'echo',
+          description: 'Echo the given text back',
+          input: z.object({ text: z.string().min(1) }),
+          approval: 'never',
+          async run(input: { text: string }) {
+            return input.text;
+          },
+        }),
+      ],
+      approvals,
+      chatId: 'chat-1',
+      agentId: 'main',
+      timeoutMs: 2000,
+    });
+  }
+
+  it('a text-then-call-then-text turn carries the step on every delta and the started event', async () => {
+    // Step 0: text, then a call. Step 1: the continuation.
+    const client = createFakeModel({
+      steps: [
+        {
+          textChunks: ['Let me check. '],
+          toolCalls: [{ id: 'c1', name: 'echo', arguments: '{"text":"hi"}' }],
+        },
+        { textChunks: ['Checked. It echoes.'] },
+      ],
+    });
+    const { events, sink } = collector();
+    const result = await runTurn({
+      client,
+      history: createInMemoryHistory([{ role: 'user', content: 'go' }]),
+      model: 'fake-model',
+      tools: echoRegistry(),
+      ...base,
+      sink,
+      signal: new AbortController().signal,
+    });
+    expect(result).toBe('done');
+
+    // Every delta carries its step and the turn's ONE message id: step 0's
+    // text before the call, step 1's text after it.
+    const deltas = events.filter(
+      (event) => event.type === 'text-delta' || event.type === 'reasoning-delta',
+    );
+    expect(deltas.length).toBeGreaterThan(0);
+    for (const delta of deltas) {
+      if (delta.type !== 'text-delta' && delta.type !== 'reasoning-delta') continue;
+      expect(delta.messageId).toBe('msg-1');
+      expect(typeof delta.step).toBe('number');
+    }
+    const firstText = events.find((event) => event.type === 'text-delta');
+    expect(firstText?.type === 'text-delta' ? firstText.step : undefined).toBe(0);
+    const lastText = [...events].reverse().find((event) => event.type === 'text-delta');
+    expect(lastText?.type === 'text-delta' ? lastText.step : undefined).toBe(1);
+
+    // The started event carries the step of the call it announces.
+    const started = events.find((event) => event.type === 'tool-call-started');
+    expect(started?.type === 'tool-call-started' ? started.step : undefined).toBe(0);
+  });
+
+  it('a single-step turn carries step 0 on its deltas and started event', async () => {
+    const client = createFakeModel({
+      steps: [
+        {
+          textChunks: ['One step. '],
+          toolCalls: [{ id: 'c1', name: 'echo', arguments: '{"text":"hi"}' }],
+        },
+      ],
+    });
+    const { events, sink } = collector();
+    await runTurn({
+      client,
+      history: createInMemoryHistory([{ role: 'user', content: 'go' }]),
+      model: 'fake-model',
+      tools: echoRegistry(),
+      ...base,
+      sink,
+      signal: new AbortController().signal,
+    });
+
+    const started = events.find((event) => event.type === 'tool-call-started');
+    expect(started?.type === 'tool-call-started' ? started.step : undefined).toBe(0);
+    const delta = events.find((event) => event.type === 'text-delta');
+    expect(delta?.type === 'text-delta' ? delta.step : undefined).toBe(0);
   });
 });

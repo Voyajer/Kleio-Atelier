@@ -382,6 +382,25 @@ export interface ToolCallUi {
    * event updates the line in place, so the position never changes under it.
    */
   key: number;
+  /**
+   * Item 2 (fix pass): the model STEP this line belongs to, stamped from the
+   * core's `tool-call-started` event. A turn streams every step's text under
+   * the turn's ONE message id, so the step is what lets the transcript place
+   * the line against the step's text bubble: text the model wrote BEFORE the
+   * call stays above the line, text AFTER it goes below. Absent when the core
+   * sent no step (an older core) — the line then keeps the previous
+   * message-count placement (`anchor`), which is the honest fallback.
+   */
+  step?: number;
+  /**
+   * Stage 2e item 4: the message count when the call started, stamped when
+   * the line was created. This anchors the call to the conversation state at
+   * that moment, so it lands after the messages that were present when the
+   * call started, even as new messages arrive in later turns. Item 2 (fix
+   * pass): it is the FALLBACK placement for a step-less event only — a line
+   * whose started event carried a step is placed by the step instead.
+   */
+  anchor: number;
   /** The server's call id. Empty when the server sent none. */
   callId: string;
   /** The tool name the model asked for. */
@@ -421,12 +440,6 @@ export interface ToolCallUi {
    * refusal; `'dismissed'` is the deferred request the user dismissed.
    */
   noteKind: 'none' | 'user' | 'deny' | 'blocked' | 'dismissed';
-  /**
-   * Stage 2e item 4: the model step this call belongs to, assigned when the
-   * started event arrives. The transcript interleaves calls with assistant
-   * messages in conversation order; the step groups a step's calls together.
-   */
-  step: number;
 }
 
 /**
@@ -1159,11 +1172,19 @@ export class ChatStore {
           output: '',
           note: undefined,
           noteKind: 'none',
+          // Item 2 (fix pass): the model step the core reports for this call.
+          // The transcript places a step-anchored line against the step's
+          // text bubble (see `rebuildTranscriptFrom`), so text written after
+          // the call lands below it. Absent when the core sent no step (an
+          // older core): the line then keeps the previous message-count
+          // anchor below, the honest fallback.
+          ...(event.step !== undefined ? { step: event.step } : {}),
           // Stage 2e item 4: the message count when the call started. This
           // anchors the call to the conversation state at that moment, so
           // it lands after the messages that were present when the call
-          // started, even as new messages arrive in later turns.
-          step: this.state.messages.length,
+          // started, even as new messages arrive in later turns. It is the
+          // fallback placement for a step-less event only (item 2).
+          anchor: this.state.messages.length,
         };
         this.set({
           toolCalls: [...this.state.toolCalls, call],
@@ -1662,7 +1683,12 @@ export class ChatStore {
         output: '',
         note: undefined,
         noteKind: 'none',
-        step: messages.length - 1,
+        // Item 2 (fix pass): a restored line carries NO model step — the
+        // stored row does not record one — so it keeps the fallback
+        // message-count anchor: after the assistant message that asked for
+        // it (index + 1 messages seen when the line starts), which is the
+        // conversation order the stored rows carry.
+        anchor: messages.length,
       };
       toolCalls.push(line);
       transcript.push({ kind: 'tool-call', call: line });
@@ -1704,45 +1730,100 @@ export class ChatStore {
    * old list. The two lists stay the source of truth; this is the one place
    * the ordering rule is applied to a given message list.
    *
-   * Stage 2e item 4: tool calls are anchored to the message count at the time
-   * they started. A call with step N lands after the Nth message (0-indexed),
-   * so it appears in the conversation where it actually happened, even as new
-   * messages arrive in later turns.
+   * Item 2 (fix pass) — the ordering rule, in one sentence: a tool line
+   * appears AFTER the text that was streamed before its call and BEFORE the
+   * text streamed after it, for every tool, including several calls in one
+   * turn.
+   *
+   * The core streams every step's text under the turn's ONE message id, so a
+   * line cannot be placed by message count alone: the step's text is the
+   * LAST assistant message and keeps growing as the turn goes. The placement:
+   *
+   *  - a line whose started event carried a `step` sits AFTER the messages
+   *    that existed when the call started (`anchor` — the user message and
+   *    any earlier steps' bubbles) and BEFORE the streaming step's text
+   *    bubble, which is the message the step's deltas are landing on. That
+   *    is what keeps text written after the call below the line;
+   *  - a line with no step (an older core, or a restored row) keeps the
+   *    stage-2e message-count anchor: after message `anchor` (0-indexed), so
+   *    it lands after the messages that were present when it started.
+   *
+   * Both rules agree on the live shape (the streaming bubble is last, the
+   * line precedes it) and on the stored shape (the hydration path pushes the
+   * message first, then the lines, so a restored line lands right after its
+   * assistant message).
    */
   private rebuildTranscriptFrom(toolCalls: ToolCallUi[], messages: UiMessage[]): TranscriptEntry[] {
-    // Group calls by their anchor step (message count when they started).
-    const callsByStep = new Map<number, ToolCallUi[]>();
-    for (const call of [...toolCalls].sort((a, b) => a.key - b.key)) {
-      const bucket = callsByStep.get(call.step);
-      if (bucket) bucket.push(call);
-      else callsByStep.set(call.step, [call]);
-    }
+    const ordered = [...toolCalls].sort((a, b) => a.key - b.key);
+
+    // Item 2 (fix pass): when the store is streaming text onto a bubble, a
+    // STEP-anchored line goes BEFORE that bubble — the step's text is the
+    // bubble, and the lines belong between the text written before the call
+    // and the text written after it. The text after the call lands below the
+    // line, which is the whole point of the fix. Once the bubble closes (the
+    // completion arrives) the line settles after it through the anchor walk
+    // below. Lines with no step (an older core, a restored row) keep the
+    // stage-2e message-count placement untouched.
+    const streamingTarget = this.streamingMessageId();
+    const streamingIndex =
+      streamingTarget === undefined
+        ? -1
+        : messages.findIndex((message) => message.id === streamingTarget);
 
     const transcript: TranscriptEntry[] = [];
     // Walk the messages, inserting tool calls after each message based on
-    // their anchor step. A call with step N is inserted after message N-1
+    // their anchor. A line anchored at N is inserted after message N-1
     // (i.e., it appears in the transcript after N messages have been seen).
+    // A STEP-anchored line whose anchor is PAST the streaming bubble goes
+    // BEFORE that bubble instead (it belongs between the text written before
+    // the call and the text written after it); every other line keeps the
+    // message-count placement.
+    const placed = new Set<ToolCallUi>();
+    const placeBeforeStreaming = (call: ToolCallUi): void => {
+      if (placed.has(call)) return;
+      placed.add(call);
+      transcript.push({ kind: 'tool-call', call });
+    };
     for (let i = 0; i < messages.length; i += 1) {
       const message = messages[i];
-      if (message !== undefined) {
-        transcript.push({ kind: 'message', message });
+      if (message === undefined) continue;
+      // Before the streaming bubble: the step-anchored lines whose started
+      // event saw the bubble already on screen (anchor >= bubble index + 1).
+      if (i === streamingIndex && streamingIndex >= 0) {
+        for (const call of ordered) {
+          if (call.step === undefined || placed.has(call)) continue;
+          if (call.anchor >= streamingIndex + 1) placeBeforeStreaming(call);
+        }
       }
-      // After processing message i, check for tool calls anchored at step i+1.
-      const bucket = callsByStep.get(i + 1);
-      if (bucket) {
-        for (const call of bucket) transcript.push({ kind: 'tool-call', call });
-        callsByStep.delete(i + 1);
+      transcript.push({ kind: 'message', message });
+      // After processing message i, check for lines anchored at i+1.
+      for (const call of ordered) {
+        if (placed.has(call) || call.anchor !== i + 1) continue;
+        // A step-anchored line anchored at the streaming bubble itself is
+        // placed BEFORE it (above), never after.
+        if (call.step !== undefined && streamingIndex >= 0 && i + 1 === streamingIndex) continue;
+        placeBeforeStreaming(call);
       }
     }
-    // Any remaining calls (anchored beyond the current message count) land
-    // at the end, in step order.
-    const sortedBuckets = [...callsByStep.values()].sort(
-      (a, b) => (a[0]?.step ?? 0) - (b[0]?.step ?? 0),
-    );
-    for (const bucket of sortedBuckets) {
-      for (const call of bucket) transcript.push({ kind: 'tool-call', call });
+    // Any remaining lines (anchored beyond the current message count) land
+    // at the end, in arrival order.
+    for (const call of ordered) {
+      if (!placed.has(call)) placeBeforeStreaming(call);
     }
     return transcript;
+  }
+
+  /**
+   * Item 2 (fix pass): the message id the store is currently streaming text
+   * onto — the LAST message, when it is still streaming. The turn's steps
+   * share one id, so this is the bubble the step's deltas land on; a
+   * step-anchored line goes before it (the text after the call lands below
+   * the line), and once the bubble closes (the completion arrives) the line
+   * settles after it through the anchor walk above.
+   */
+  private streamingMessageId(): string | undefined {
+    const last = this.state.messages.at(-1);
+    return last !== undefined && last.streaming ? last.id : undefined;
   }
 
   private appendDelta(messageId: string, field: 'content' | 'reasoning', text: string): void {

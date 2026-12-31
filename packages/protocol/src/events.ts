@@ -24,6 +24,14 @@ export const textDeltaEventSchema = eventBaseSchema.extend({
   type: z.literal('text-delta'),
   messageId: messageIdSchema,
   text: z.string(),
+  /**
+   * Item 2 (fix pass): the model STEP this chunk belongs to. A turn streams
+   * every step's text under the turn's ONE message id, so without the step
+   * the UI cannot tell text written BEFORE a tool call from text written
+   * AFTER it. OPTIONAL: an event from an older core carries no step and the
+   * UI keeps its previous placement — absent stays absent, never a guess.
+   */
+  step: z.number().optional(),
 });
 
 /** A chunk of assistant reasoning, shown collapsed in the UI. */
@@ -31,6 +39,8 @@ export const reasoningDeltaEventSchema = eventBaseSchema.extend({
   type: z.literal('reasoning-delta'),
   messageId: messageIdSchema,
   text: z.string(),
+  /** Item 2 (fix pass): the model step this chunk belongs to, like text-delta. */
+  step: z.number().optional(),
 });
 
 /** Emitted once when a reply finishes, normally or because it was stopped. */
@@ -417,6 +427,18 @@ export const toolCallStartedEventSchema = eventBaseSchema.extend({
   summary: z.string(),
   /** The raw arguments text the model sent. Display only, plain text. */
   arguments: z.string(),
+  /**
+   * Item 2 (fix pass): the model STEP this call belongs to. A turn runs the
+   * model in steps; every step's text deltas ride the turn's ONE message id,
+   * so the UI cannot tell "text before a call" from "text after it" without
+   * the step. The tool line carries this so the transcript can place it
+   * against the step's bubble instead of the message list length.
+   *
+   * OPTIONAL on purpose: an event from an older core carries no step, and the
+   * UI then falls back to its previous placement — absent stays absent, never
+   * a guess.
+   */
+  step: z.number().optional(),
 });
 
 /**

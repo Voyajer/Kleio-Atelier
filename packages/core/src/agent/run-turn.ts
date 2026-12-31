@@ -229,8 +229,15 @@ interface TurnEvents {
   stopped(): void;
   /** A failure the user must see, with the code the UI special-cases on. */
   failed(code: ErrorCode, message: string, retryable: boolean): void;
-  textDelta(text: string): void;
-  reasoningDelta(text: string): void;
+  /**
+   * Item 2 (fix pass): the step the deltas belong to. A turn runs the model
+   * in steps and every step's text rides the turn's ONE message id, so the
+   * UI cannot tell text written BEFORE a tool call from text written AFTER
+   * it without the step. Absent on a caller that cannot say (an older core):
+   * the UI then keeps its previous placement.
+   */
+  textDelta(text: string, step: number | undefined): void;
+  reasoningDelta(text: string, step: number | undefined): void;
   /** The assistant reply is complete and has been stored. */
   messageCompleted(message: CompletedMessage): void;
   /** How the turn ended, with the usage report and optional notice. */
@@ -238,7 +245,7 @@ interface TurnEvents {
   /** Ends the turn lifecycle: idle after a reply, stopped after a stop. */
   trailingStatus(result: TurnResult): void;
   /** Stage 2b item 5: a tool call is starting (the UI line goes pending). */
-  toolCallStarted(call: ToolCall): void;
+  toolCallStarted(call: ToolCall, step: number): void;
   /** Stage 2b item 5: how one tool call ended (the UI line shows its status). */
   toolCallFinished(call: ToolCall, result: ToolCallResult): void;
 }
@@ -264,11 +271,25 @@ function createTurnEvents(options: RunTurnOptions): TurnEvents {
     failed(code: ErrorCode, message: string, retryable: boolean): void {
       sink.emit({ type: 'error', code, message, retryable });
     },
-    textDelta(text: string): void {
-      sink.emit({ type: 'text-delta', messageId, text });
+    // Item 2 (fix pass): the step is a parameter, never a closed-over field —
+    // the turn's one events object is shared by the model phase and the tool
+    // phase, and a stale step there would misplace a line. Absent stays
+    // absent (an older core's event shape is the honest fallback).
+    textDelta(text: string, step: number | undefined): void {
+      sink.emit({
+        type: 'text-delta',
+        messageId,
+        text,
+        ...(step !== undefined ? { step } : {}),
+      });
     },
-    reasoningDelta(text: string): void {
-      sink.emit({ type: 'reasoning-delta', messageId, text });
+    reasoningDelta(text: string, step: number | undefined): void {
+      sink.emit({
+        type: 'reasoning-delta',
+        messageId,
+        text,
+        ...(step !== undefined ? { step } : {}),
+      });
     },
     messageCompleted(message: CompletedMessage): void {
       sink.emit({ type: 'message-completed', message });
@@ -287,16 +308,20 @@ function createTurnEvents(options: RunTurnOptions): TurnEvents {
     trailingStatus(result: TurnResult): void {
       sink.emit({ type: 'status', status: result === 'stopped' ? 'stopped' : 'idle' });
     },
-    toolCallStarted(call: ToolCall): void {
+    toolCallStarted(call: ToolCall, step: number): void {
       // Stage 2b item 5: the collapsed tool line appears as soon as the call
       // starts, so a slow approval wait or a long tool run is visible. The
       // summary is a short digest of the key input, never a payload.
+      // Item 2 (fix pass): the step rides the event — the UI places the line
+      // against the step's text bubble, so text written after the call lands
+      // BELOW it even though the whole turn streams one message id.
       sink.emit({
         type: 'tool-call-started',
         callId: call.id,
         tool: call.name,
         summary: toolCallSummary(call),
         arguments: call.arguments,
+        step,
       });
     },
     toolCallFinished(call: ToolCall, result: ToolCallResult): void {
@@ -461,11 +486,21 @@ function classifyToolPhaseFailure(
  * client already concatenated, decision 010); accumulating one here would
  * either crash on the missing `text` field or leak raw JSON into the reply.
  * It is recorded on the output for the tool phase.
+ *
+ * Item 2 (fix pass): every delta carries the step it belongs to, so the UI
+ * can place the step's text against the step's tool lines — the whole turn
+ * streams ONE message id, and without the step the UI could not tell text
+ * written before a tool call from text written after it.
  */
-function applyChunk(chunk: StreamChunk, output: TurnOutput, events: TurnEvents): void {
+function applyChunk(
+  chunk: StreamChunk,
+  output: TurnOutput,
+  events: TurnEvents,
+  step: number | undefined,
+): void {
   if (chunk.kind === 'text') {
     output.text += chunk.text;
-    events.textDelta(chunk.text);
+    events.textDelta(chunk.text, step);
     return;
   }
   if (chunk.kind === 'tool-call') {
@@ -473,7 +508,7 @@ function applyChunk(chunk: StreamChunk, output: TurnOutput, events: TurnEvents):
     return;
   }
   output.reasoning += chunk.text;
-  events.reasoningDelta(chunk.text);
+  events.reasoningDelta(chunk.text, step);
 }
 
 /**
@@ -501,7 +536,7 @@ async function drainStream(
       output.usage = next.value;
       return undefined;
     }
-    applyChunk(next.value, output, events);
+    applyChunk(next.value, output, events, step);
 
     // Accumulate into the loop state, then run the detectors.
     if (next.value.kind === 'text') {
@@ -936,7 +971,10 @@ async function runToolPhase(
     // Stage 2b item 5: announce the call BEFORE it runs, so the UI's collapsed
     // line shows it as pending while validation, the approval wait and the run
     // itself happen. The finished event below closes it with the real status.
-    events.toolCallStarted(callSpec);
+    // Item 2 (fix pass): the step rides the announcement — the UI places the
+    // line against the step's text bubble, so text written after the call
+    // lands BELOW it even though the whole turn streams one message id.
+    events.toolCallStarted(callSpec, step);
     let result: ToolCallResult;
     try {
       result = await tools.run(callSpec, signal);
