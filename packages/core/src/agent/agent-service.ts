@@ -3563,12 +3563,19 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
   const handleOpenChat = async (command: OpenChatCommand): Promise<CommandResult> => {
     if (chatStore === undefined) return noDatabaseResult();
     // Opening a chat IS loading it: the full get-state shape for the chat,
-    // plus the last-open record (reopens on the next start) and the cleared
-    // unread badge. The base `chatId` IS the chat to open. The chat's state
-    // is created on demand (chatState), so a chat that has never run a turn
-    // still answers with an empty history.
+    // plus the last-open record (reopens on the next start). The base
+    // `chatId` IS the chat to open. The chat's state is created on demand
+    // (chatState), so a chat that has never run a turn still answers with an
+    // empty history.
+    //
+    // Item 8: opening a chat marks IT read and makes it the CURRENT view in
+    // one write (markOpened does both). The list skips the current view's
+    // unread count, so the open chat NEVER shows a badge — including a reply
+    // that lands while the view stays on it (the mark is not refreshed per
+    // reply, but the skip makes the count irrelevant). Switching to another
+    // chat moves the record; the chat left behind keeps its honest mark, so a
+    // reply landing in it while the user is elsewhere counts as unread.
     const chat = chatState(command.chatId);
-    chatStore.rememberLastOpen(command.chatId);
     chatStore.markOpened(command.chatId);
     emitChatsChanged(command.chatId, 'opened');
     // Decision 043: the UI's read carries the stored row id on every message

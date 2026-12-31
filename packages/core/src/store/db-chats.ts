@@ -230,6 +230,13 @@ export interface DbChatStore {
   lastOpenChatId(): string | undefined;
   /** Record the chat opened now as the last-open chat (reopens on the next start). */
   rememberLastOpen(chatId: string): void;
+  /**
+   * Item 8: the chat the user is CURRENTLY viewing (the `last-open-chat`
+   * record), or undefined. The unread list skips this chat's count while it is
+   * the view: the user is looking at it, so a reply landing in it must never
+   * raise a badge. Read-only — the record moves only through rememberLastOpen.
+   */
+  currentOpenChatId(): string | undefined;
 }
 
 /**
@@ -246,6 +253,15 @@ export function createDbChatStore(db: Database, options: DbChatStoreOptions = {}
   const setLiveStateFor = (fn: (chatId: string) => ChatLiveState): void => {
     liveStateFor = fn;
   };
+
+  // Item 8: the chat the user is CURRENTLY viewing (the `last-open-chat`
+  // record), read through the same stored key as lastOpenChatId — the list
+  // uses it to skip the open chat's unread count. Defined before `list` uses
+  // it; the function itself reads the record at call time, never cached.
+  const currentOpenChatId = (): string | undefined =>
+    stringOrUndefined(
+      db.prepare(`SELECT value FROM app_meta WHERE key = ?`).get('last-open-chat')?.value,
+    );
 
   /** Unread = assistant rows newer than the chat's last-open mark. */
   const unreadFor = (chatId: string): number => {
@@ -266,11 +282,17 @@ export function createDbChatStore(db: Database, options: DbChatStoreOptions = {}
 
   const list = (): ChatInfo[] => {
     const rows = db.prepare(`${SELECT_CHATS} ORDER BY pinned DESC, last_message_at DESC`).all();
+    // Item 8: the chat the user is CURRENTLY viewing never carries an unread
+    // badge — the user is looking at it, so a reply landing in it while the
+    // view is open must not count. The record moves only when the user opens
+    // another chat (rememberLastOpen), so the OPEN chat's own count is the one
+    // skipped; every other chat counts against its last-open mark as before.
+    const openChatId = currentOpenChatId();
     const infos: ChatInfo[] = [];
     for (const row of rows) {
       const id = row.id;
       if (typeof id !== 'string') continue;
-      const info = chatInfoFromRow(row, liveStateFor(id), unreadFor(id));
+      const info = chatInfoFromRow(row, liveStateFor(id), id === openChatId ? 0 : unreadFor(id));
       if (info !== undefined) infos.push(info);
     }
     return infos;
@@ -389,6 +411,15 @@ export function createDbChatStore(db: Database, options: DbChatStoreOptions = {}
       `INSERT INTO app_meta (key, value) VALUES (?, ?)
        ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
     ).run(`chat-opened:${chatId}`, now());
+    // Item 8: marking a chat read IS declaring it the chat being viewed — the
+    // same statement. The open mark clears the badge; the current-view record
+    // makes the list skip its count while the view stays on it, so a reply
+    // landing in the open chat never raises a badge. Both writes ride one
+    // call, so the two records can never drift apart.
+    db.prepare(
+      `INSERT INTO app_meta (key, value) VALUES (?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    ).run('last-open-chat', chatId);
   };
 
   const lastOpenChatId = (): string | undefined =>
@@ -486,6 +517,7 @@ export function createDbChatStore(db: Database, options: DbChatStoreOptions = {}
     markOpened,
     lastOpenChatId,
     rememberLastOpen,
+    currentOpenChatId,
     getState,
     setState,
     awayUntilFor,

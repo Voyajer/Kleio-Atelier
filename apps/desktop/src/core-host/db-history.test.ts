@@ -1646,11 +1646,58 @@ describe('db-backed state: chat management (stage 3a item 5, decision 034)', () 
     await new Promise((resolve) => setTimeout(resolve, 2));
     let listed = await h.service.handle({ ...base, type: 'list-chats' });
     expect(listedChats(listed)[0]?.unread).toBe(0);
-    // A second turn in the SAME chat (still open): the assistant reply is
-    // newer than the open mark, so the badge counts it.
+    // Item 8: a second turn in the SAME chat (still the open view) is NOT
+    // counted — the open chat is skipped while the user is looking at it, so
+    // the badge stays 0 (the old contract counted it; that was the bug).
     await turn(h, 'chat-1', 'again');
     listed = await h.service.handle({ ...base, type: 'list-chats' });
-    expect(listedChats(listed)[0]?.unread).toBe(1);
+    expect(listedChats(listed)[0]?.unread).toBe(0);
+    // The count is honest again once the chat is NOT the view: open another
+    // chat, and chat-1's reply (newer than its open mark) counts.
+    await h.service.handle({ ...base, chatId: 'chat-2', type: 'open-chat' });
+    listed = await h.service.handle({ ...base, type: 'list-chats' });
+    expect(listedChats(listed).find((chat) => chat.id === 'chat-1')?.unread).toBe(1);
+    db.close();
+  });
+
+  it('item 8: the OPEN chat never shows an unread badge, even while a reply lands', async () => {
+    const { db } = openDb();
+    const h = harness({ db });
+    // A turn in chat-2 while chat-1 is the open view: chat-2's badge counts
+    // the reply (it is not the open chat).
+    await turn(h, 'chat-2', 'hello');
+    await h.service.handle({ ...base, chatId: 'chat-1', type: 'open-chat' });
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    // A reply lands in chat-1 WHILE it is the open view: the list must show
+    // unread 0 for it (the open chat is skipped), and the open chat is the
+    // one the user is looking at — a badge there would be a lie.
+    await turn(h, 'chat-1', 'again');
+    const listed = await h.service.handle({ ...base, type: 'list-chats' });
+    const chats = listedChats(listed);
+    expect(chats.find((chat) => chat.id === 'chat-1')?.unread).toBe(0);
+    expect(chats.find((chat) => chat.id === 'chat-2')?.unread).toBe(1);
+    db.close();
+  });
+
+  it('item 8: switching away marks the previous chat read; the new open chat stays badge-free', async () => {
+    const { db } = openDb();
+    const h = harness({ db });
+    // chat-1 has a stored reply; open it, then switch to chat-2.
+    await turn(h, 'chat-1', 'hello');
+    await h.service.handle({ ...base, chatId: 'chat-1', type: 'open-chat' });
+    await h.service.handle({ ...base, chatId: 'chat-2', type: 'open-chat' });
+    // A reply lands in chat-1 while it is NOT the view: its badge counts.
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    await turn(h, 'chat-1', 'again');
+    const listed = await h.service.handle({ ...base, type: 'list-chats' });
+    const chats = listedChats(listed);
+    expect(chats.find((chat) => chat.id === 'chat-1')?.unread).toBe(1);
+    // Switching back to chat-1 marks IT read (the user saw the reply) and
+    // moves the view: chat-1 is now the open chat, so its badge is skipped.
+    await h.service.handle({ ...base, chatId: 'chat-1', type: 'open-chat' });
+    const listedAfter = await h.service.handle({ ...base, type: 'list-chats' });
+    const chatsAfter = listedChats(listedAfter);
+    expect(chatsAfter.find((chat) => chat.id === 'chat-1')?.unread).toBe(0);
     db.close();
   });
 
