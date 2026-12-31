@@ -385,6 +385,27 @@ button:disabled {
   font-size: 11px;
 }
 
+/*
+ * Stage 4 follow-up item 6: the Trash section's empty-all button — the trash
+ * icon beside the collapsible header. It sits OUTSIDE the toggle button, so
+ * its click never toggles the section. The armed state shows the count
+ * instead of the icon, so the confirm reads "Delete N forever?".
+ */
+.chats-empty-trash-button {
+  background: none;
+  border: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  opacity: 0.7;
+  margin: 0 12px 4px 0;
+  padding: 0;
+}
+
+.chats-empty-trash-button:hover {
+  opacity: 1;
+}
+
 .chats-tree-node {
   position: relative;
 }

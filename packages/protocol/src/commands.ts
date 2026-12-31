@@ -368,6 +368,18 @@ export const deleteChatCommandSchema = commandBaseSchema.extend({
 });
 
 /**
+ * Stage 4 follow-up item 6: empty the WHOLE trash — every chat with a
+ * trashed_at, regardless of age. The base `chatId` is the chat the command
+ * was SENT from (the trash section); the command itself names no chat: the
+ * core deletes exactly the trashed rows and never a non-trashed one. There
+ * is no undo — the UI confirms first, with the count (the same safety rule
+ * as delete-chat).
+ */
+export const emptyTrashCommandSchema = commandBaseSchema.extend({
+  type: z.literal('empty-trash'),
+});
+
+/**
  * Stage 3e item 1: set the chat's state (attendance, read-only, careful,
  * memory-off). The base `chatId` IS the chat. The state only ever TIGHTENS:
  * the values are validated like every command (an unknown attendance value or
@@ -1149,6 +1161,7 @@ export const commandSchema = z.discriminatedUnion('type', [
   archiveChatCommandSchema,
   trashChatCommandSchema,
   deleteChatCommandSchema,
+  emptyTrashCommandSchema,
   setChatStateCommandSchema,
   getChatStateCommandSchema,
   stopCommandSchema,
@@ -1242,6 +1255,7 @@ export type PinChatCommand = z.infer<typeof pinChatCommandSchema>;
 export type ArchiveChatCommand = z.infer<typeof archiveChatCommandSchema>;
 export type TrashChatCommand = z.infer<typeof trashChatCommandSchema>;
 export type DeleteChatCommand = z.infer<typeof deleteChatCommandSchema>;
+export type EmptyTrashCommand = z.infer<typeof emptyTrashCommandSchema>;
 export type SetChatStateCommand = z.infer<typeof setChatStateCommandSchema>;
 export type GetChatStateCommand = z.infer<typeof getChatStateCommandSchema>;
 export type KeepChatCommand = z.infer<typeof keepChatCommandSchema>;

@@ -33,6 +33,8 @@ function renderPanel(
     onArchive?: (chatId: string, archived: boolean) => void;
     onTrash?: (chatId: string, trashed: boolean) => void;
     onDelete?: (chatId: string) => void;
+    /** Stage 4 follow-up item 6: the empty-all button's handler. */
+    onEmptyTrash?: () => void;
     onCreate?: () => void;
     onCreateTemporary?: () => void;
     /** Stage 3e item 7: the draft row's chat id and temporary marker. */
@@ -55,6 +57,7 @@ function renderPanel(
   const onDelete = handlers.onDelete ?? (() => undefined);
   const onCreate = handlers.onCreate ?? (() => undefined);
   const onCreateTemporary = handlers.onCreateTemporary;
+  const onEmptyTrash = handlers.onEmptyTrash;
   const onSearch = handlers.onSearch;
   const state: ChatStoreState = {
     messages: [],
@@ -111,6 +114,7 @@ function renderPanel(
       onArchive={onArchive}
       onTrash={onTrash}
       onDelete={onDelete}
+      {...(onEmptyTrash !== undefined ? { onEmptyTrash } : {})}
       {...(onSearch !== undefined ? { onSearch } : {})}
     />,
   );
@@ -383,6 +387,47 @@ describe('ChatsPanel (stage 3a item 5, decision 034)', () => {
     expect(armed).toBeDefined();
     fireEvent.click(armed);
     expect(onDelete).toHaveBeenCalledWith('chat-3');
+  });
+
+  it('item 6: the empty-all button confirms with the count, then empties the trash', () => {
+    const onEmptyTrash = vi.fn();
+    renderPanel(
+      [
+        chatInfo({ id: 'chat-1', title: 'Doomed one', section: 'trash' }),
+        chatInfo({ id: 'chat-2', title: 'Doomed two', section: 'trash' }),
+      ],
+      { onEmptyTrash },
+    );
+    // The button is on the collapsed header — no expand needed. The FIRST click
+    // arms the confirm: the button shows the count, and NOTHING is deleted yet.
+    const button = screen.getByLabelText('Empty trash');
+    fireEvent.click(button);
+    expect(onEmptyTrash).not.toHaveBeenCalled();
+    expect(screen.getByText('Delete 2 forever?')).toBeDefined();
+    // The SECOND click on the armed button deletes the whole trash.
+    fireEvent.click(screen.getByText('Delete 2 forever?'));
+    expect(onEmptyTrash).toHaveBeenCalledTimes(1);
+  });
+
+  it('item 6: clicking the empty-all button does NOT toggle the Trash section', () => {
+    const onEmptyTrash = vi.fn();
+    renderPanel([chatInfo({ id: 'chat-1', title: 'Doomed one', section: 'trash' })], {
+      onEmptyTrash,
+    });
+    // The section starts collapsed and stays collapsed through BOTH clicks:
+    // the button's handler stops propagation, so the header toggle never runs.
+    const button = screen.getByLabelText('Empty trash');
+    expect(screen.getByText('Trash (1)')).toBeDefined();
+    fireEvent.click(button);
+    fireEvent.click(screen.getByText('Delete 1 forever?'));
+    expect(onEmptyTrash).toHaveBeenCalledTimes(1);
+    // The rows never rendered: the toggle was never fired.
+    expect(screen.queryByText('Doomed one')).toBeNull();
+  });
+
+  it('item 6: the empty-all button renders nothing without a handler', () => {
+    renderPanel([chatInfo({ id: 'chat-1', title: 'Doomed one', section: 'trash' })]);
+    expect(screen.queryByLabelText('Empty trash')).toBeNull();
   });
 
   it('the empty state is honest: "No chats yet"', () => {

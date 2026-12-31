@@ -263,6 +263,10 @@ export function App({
     },
     [store],
   );
+  // Stage 4 follow-up item 6: empty the WHOLE trash from the panel's button.
+  const emptyTrash = useCallback(() => {
+    void store.emptyTrash();
+  }, [store]);
   // Stage 3a item 7 (decision 036): search the stored history. The result
   // lands in `state.searchResults` (the store swaps it in); clicking a hit
   // opens its chat through the same `openChat` path.
@@ -292,6 +296,7 @@ export function App({
           onArchive={archiveChat}
           onTrash={trashChat}
           onDelete={deleteChat}
+          onEmptyTrash={emptyTrash}
           onSearch={searchChats}
         />
         <ChatView

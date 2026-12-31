@@ -3413,6 +3413,30 @@ export class ChatStore {
   }
 
   /**
+   * Stage 4 follow-up item 6: empty the WHOLE trash — every trashed chat,
+   * any age. The core deletes exactly the trashed rows and answers with the
+   * count; the command itself removes the chat-list rows, so this only
+   * refreshes the list. The attachment files are NOT removed here: the core
+   * never learns which chat a file belongs to when deleting a whole trash,
+   * and `deleteChat` removes one chat's files only when that chat's own
+   * delete succeeded. An orphan file is residue the user can clean up;
+   * silently deleting files for chats the user may still want would be worse.
+   */
+  async emptyTrash(): Promise<CommandResult> {
+    const result = await this.connection.send({
+      type: 'empty-trash',
+      agentId: this.agentId,
+      chatId: this.chatId,
+    });
+    if (result.ok) {
+      void this.loadChats();
+    } else {
+      this.recordFailure(result);
+    }
+    return result;
+  }
+
+  /**
    * Stage 3a item 7 (decision 036): search the stored history. The core's
    * FTS5 index is the single source — this is a command, never a local scan.
    * The result swaps `searchResults`; an empty result is the honest "nothing

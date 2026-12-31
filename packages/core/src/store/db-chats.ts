@@ -185,6 +185,15 @@ export interface DbChatStore {
    * the clock is injected in tests (the fake clock proves the boundary).
    */
   purgeTrashed(before: number): number;
+  /**
+   * Stage 4 follow-up item 6: empty the WHOLE trash — every chat with
+   * `trashed_at` set, regardless of age. The SAME cascade as the purge
+   * (messages, approvals, FTS5 rows), so nothing else in the database is
+   * touched: a chat that is NOT trashed (active or archived, and every branch
+   * of a trashed chat that is itself not trashed) is never deleted. Returns
+   * how many chats were emptied.
+   */
+  emptyTrash(): number;
   /** The unread count for a chat (assistant rows after the chat was last opened). */
   unreadFor(chatId: string): number;
   /**
@@ -354,6 +363,27 @@ export function createDbChatStore(db: Database, options: DbChatStoreOptions = {}
     return result.changes;
   };
 
+  const emptyTrash = (): number => {
+    // Stage 4 follow-up item 6: the SAME predicate as the purge minus the age
+    // bound — every trashed chat, any age. Only `trashed_at IS NOT NULL` rows
+    // go, so an active chat, an archived chat, and every branch of a trashed
+    // chat that is itself not trashed are never touched. The ids are collected
+    // FIRST so the attachment removal runs after the rows are gone (the same
+    // ordering the purge uses).
+    const ids = db
+      .prepare(`SELECT id FROM chats WHERE trashed_at IS NOT NULL`)
+      .all()
+      .map((row) => (typeof row.id === 'string' ? row.id : undefined))
+      .filter((id): id is string => id !== undefined);
+    const result = db.prepare(`DELETE FROM chats WHERE trashed_at IS NOT NULL`).run();
+    if (result.changes > 0 && options.onChatRemoved !== undefined) {
+      for (const id of ids) {
+        options.onChatRemoved(id);
+      }
+    }
+    return result.changes;
+  };
+
   const markOpened = (chatId: string): void => {
     db.prepare(
       `INSERT INTO app_meta (key, value) VALUES (?, ?)
@@ -451,6 +481,7 @@ export function createDbChatStore(db: Database, options: DbChatStoreOptions = {}
     setTrashed,
     deleteForever,
     purgeTrashed,
+    emptyTrash,
     unreadFor,
     markOpened,
     lastOpenChatId,

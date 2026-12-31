@@ -34,6 +34,13 @@ export interface ChatsPanelProps {
   /** Delete forever (no undo; the panel asks for confirmation). */
   onDelete: (chatId: string) => void;
   /**
+   * Stage 4 follow-up item 6: empty the WHOLE trash (delete forever, every
+   * trashed chat). The panel asks for confirmation with the count before
+   * calling this; absent when the shell cannot empty the trash — the button
+   * then renders nothing.
+   */
+  onEmptyTrash?: () => void;
+  /**
    * Stage 3a item 7 (decision 036): run a search over the stored history.
    * The result lands in `state.searchResults`; clicking a hit opens its chat.
    */
@@ -69,6 +76,7 @@ export function ChatsPanel({
   onArchive,
   onTrash,
   onDelete,
+  onEmptyTrash,
   onSearch,
 }: ChatsPanelProps): React.ReactNode {
   useEffect(() => {
@@ -124,6 +132,13 @@ export function ChatsPanel({
    * state is local: a collapse is a display choice, never a stored fact.
    */
   const [trashOpen, setTrashOpen] = useState(false);
+  /**
+   * Stage 4 follow-up item 6: the empty-all confirm. The trash icon starts
+   * "armed" only after the user confirms with the count (same two-step pattern
+   * as the per-chat Delete forever). The confirm shows the count, so the user
+   * knows exactly how many chats the one click will delete forever.
+   */
+  const [confirmEmptyTrash, setConfirmEmptyTrash] = useState(false);
   // Stage 3a item 7: the search box state. The draft is local; the RESULTS
   // come from the core (`state.searchResults`) — the panel never filters.
   const [searchDraft, setSearchDraft] = useState('');
@@ -587,6 +602,32 @@ export function ChatsPanel({
               {trashOpen ? '▾' : '▸'}
             </span>
           </button>
+          {/* Item 6: the empty-all button — the trash icon deletes the whole
+              trash like the 30-day purge does, after a confirm that shows the
+              count. It lives OUTSIDE the toggle button (a sibling of the
+              header, not nested inside it) so its click can never toggle the
+              section; its handler stops propagation too, and the per-chat
+              Delete forever and the purge keep their own confirms. */}
+          {onEmptyTrash !== undefined && (
+            <button
+              type="button"
+              className="chats-empty-trash-button"
+              aria-label="Empty trash"
+              title="Empty trash"
+              onClick={(event) => {
+                event.stopPropagation();
+                if (confirmEmptyTrash) {
+                  onEmptyTrash();
+                  setConfirmEmptyTrash(false);
+                  setTrashOpen(false);
+                } else {
+                  setConfirmEmptyTrash(true);
+                }
+              }}
+            >
+              {confirmEmptyTrash ? `Delete ${trashed.length} forever?` : '🗑'}
+            </button>
+          )}
           {trashOpen && (
             <div id="chats-trash-list">{trashed.map((chat) => renderChatRow(chat, 0))}</div>
           )}

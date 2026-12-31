@@ -189,6 +189,38 @@ class FakeDatabase implements Database {
         },
       };
     }
+    if (/^SELECT id FROM chats WHERE trashed_at IS NOT NULL$/.test(normalised)) {
+      // Stage 4 follow-up item 6: the empty-trash SELECT — every trashed id,
+      // any age (no cutoff). The ids feed onChatRemoved after the delete.
+      return {
+        run: () => ({ changes: 0, lastInsertRowid: 0 }),
+        get: () => undefined,
+        all: () =>
+          this.rows
+            .filter((row) => row.trashed_at !== null && row.trashed_at !== undefined)
+            .map((row) => ({ id: row.id ?? '' })),
+      };
+    }
+    if (/^DELETE FROM chats WHERE trashed_at IS NOT NULL$/.test(normalised)) {
+      // Stage 4 follow-up item 6: the empty-trash DELETE — every trashed row,
+      // any age. Everything else (active, archived, non-trashed branches) is
+      // untouched.
+      return {
+        run: () => {
+          let removed = 0;
+          for (let index = this.rows.length - 1; index >= 0; index -= 1) {
+            const row = this.rows[index];
+            if (row?.trashed_at !== null && row?.trashed_at !== undefined) {
+              this.rows.splice(index, 1);
+              removed += 1;
+            }
+          }
+          return { changes: removed, lastInsertRowid: 0 };
+        },
+        get: () => undefined,
+        all: () => [],
+      };
+    }
     if (/^DELETE FROM chats WHERE trashed_at IS NOT NULL AND trashed_at <= \?/.test(normalised)) {
       return {
         run: (...params: SqlValue[]) => {
@@ -390,6 +422,43 @@ describe('store/db-chats: the chat state (stage 3e item 1)', () => {
   it('stage 3e fix pass item 3: a chat with no row has no end time', () => {
     const { db, chats } = store();
     expect(chats.awayUntilFor('chat-never')).toBeUndefined();
+    db.close();
+  });
+});
+
+describe('store/db-chats: emptyTrash (stage 4 follow-up item 6)', () => {
+  it('deletes EVERY trashed chat, any age, and never touches a non-trashed row', () => {
+    const { db, chats } = store();
+    chats.ensureRow('chat-old');
+    chats.ensureRow('chat-fresh');
+    chats.ensureRow('chat-active');
+    chats.ensureRow('chat-archived');
+    chats.ensureRow('chat-branch');
+    // Two trashed chats — one old, one fresh. The purge would keep the fresh
+    // one; the empty-all button must delete both.
+    const old = db.rows.find((row) => row.id === 'chat-old');
+    const fresh = db.rows.find((row) => row.id === 'chat-fresh');
+    if (old !== undefined) old.trashed_at = 1000;
+    if (fresh !== undefined) fresh.trashed_at = Number.MAX_SAFE_INTEGER;
+    // The archived and the branch of a trashed chat are NOT trashed themselves.
+    const archived = db.rows.find((row) => row.id === 'chat-archived');
+    if (archived !== undefined) archived.archived_at = 1000;
+
+    const removed = chats.emptyTrash();
+    expect(removed).toBe(2);
+    expect(chats.get('chat-old')).toBeUndefined();
+    expect(chats.get('chat-fresh')).toBeUndefined();
+    expect(chats.get('chat-active')).toBeDefined();
+    expect(chats.get('chat-archived')).toBeDefined();
+    expect(chats.get('chat-branch')).toBeDefined();
+    db.close();
+  });
+
+  it('an empty trash removes nothing', () => {
+    const { db, chats } = store();
+    chats.ensureRow('chat-1');
+    expect(chats.emptyTrash()).toBe(0);
+    expect(chats.get('chat-1')).toBeDefined();
     db.close();
   });
 });

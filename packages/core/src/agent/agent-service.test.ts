@@ -3851,6 +3851,8 @@ describe('slash commands handled by the core (stage 3b item 9)', () => {
       careful: number;
       /** Stage 3e fix pass item 3: when an `/away [duration]` ends (ms), null = none. */
       away_until: number | null;
+      /** Stage 4 follow-up item 6: when the chat was trashed (ms), null = not trashed. */
+      trashed_at?: number | null;
     }
 
     const messageRows: MessageRow[] = [];
@@ -3913,6 +3915,15 @@ describe('slash commands handled by the core (stage 3b item 9)', () => {
         careful: 0,
         away_until: null,
       });
+      // Stage 4 follow-up item 6: a second chat the test can trash, so the
+      // empty-trash command has a trashed row to delete.
+      thisRows.push({
+        id: 'chat-2',
+        attendance: 'present',
+        read_only: 0,
+        careful: 0,
+        away_until: null,
+      });
       // `hang` keeps a turn in flight (the fake emits one chunk, then waits for
       // the abort), so a second command can arrive WHILE a reply is running —
       // the stage 3e fix pass item 1 case.
@@ -3945,7 +3956,7 @@ describe('slash commands handled by the core (stage 3b item 9)', () => {
                   title_source: 'auto',
                   pinned: 0,
                   archived_at: null,
-                  trashed_at: null,
+                  trashed_at: row.trashed_at ?? null,
                   working_folder: null,
                   created_at: 0,
                   updated_at: 0,
@@ -3965,7 +3976,7 @@ describe('slash commands handled by the core (stage 3b item 9)', () => {
                   title_source: 'auto',
                   pinned: 0,
                   archived_at: null,
-                  trashed_at: null,
+                  trashed_at: r.trashed_at ?? null,
                   working_folder: null,
                   created_at: 0,
                   updated_at: 0,
@@ -3992,6 +4003,37 @@ describe('slash commands handled by the core (stage 3b item 9)', () => {
                   away_until: null,
                 });
                 return { changes: 1, lastInsertRowid: 0 };
+              },
+              get: () => undefined,
+              all: () => [],
+            };
+          }
+          // Stage 4 follow-up item 6: the empty-trash statements. The SELECT
+          // collects the trashed ids FIRST; the DELETE removes exactly those
+          // rows (the same ordering the real store uses, so the ids announced
+          // through onChatRemoved are the ones that really went).
+          if (/^SELECT id FROM chats WHERE trashed_at IS NOT NULL$/.test(normalised)) {
+            return {
+              run: () => ({ changes: 0, lastInsertRowid: 0 }),
+              get: () => undefined,
+              all: () =>
+                thisRows
+                  .filter((r) => r.trashed_at !== null && r.trashed_at !== undefined)
+                  .map((r) => ({ id: r.id })),
+            };
+          }
+          if (/^DELETE FROM chats WHERE trashed_at IS NOT NULL$/.test(normalised)) {
+            return {
+              run: () => {
+                let removed = 0;
+                for (let index = thisRows.length - 1; index >= 0; index -= 1) {
+                  const row = thisRows[index];
+                  if (row?.trashed_at !== null && row?.trashed_at !== undefined) {
+                    thisRows.splice(index, 1);
+                    removed += 1;
+                  }
+                }
+                return { changes: removed, lastInsertRowid: 0 };
               },
               get: () => undefined,
               all: () => [],
@@ -4377,6 +4419,33 @@ describe('slash commands handled by the core (stage 3b item 9)', () => {
       };
       expect(result.ok).toBe(true);
       expect(result.incompleteCauses).toBeUndefined();
+      db.close();
+    });
+
+    it('empty-trash deletes ONLY the trashed chats and reports the count (item 6)', async () => {
+      const { service, events, db, chatRows } = dbSetup();
+      // chat-2 is the trashed one; chat-1 (the anchor) is not.
+      const doomed = chatRows.find((r) => r.id === 'chat-2');
+      expect(doomed).toBeDefined();
+      if (doomed !== undefined) doomed.trashed_at = 1000;
+      const result = await service.handle({ ...base, chatId: 'chat-1', type: 'empty-trash' });
+      expect(result.ok).toBe(true);
+      expect('removed' in result ? result.removed : null).toBe(1);
+      // The trashed row is gone; the non-trashed anchor survives.
+      expect(chatRows.some((r) => r.id === 'chat-2')).toBe(false);
+      expect(chatRows.some((r) => r.id === 'chat-1')).toBe(true);
+      // The list changed: the panel hears about it through chats-changed.
+      expect(events.some((e) => e.type === 'chats-changed' && e.reason === 'deleted')).toBe(true);
+      db.close();
+    });
+
+    it('empty-trash with an empty trash removes nothing and still announces the list', async () => {
+      const { service, db, chatRows } = dbSetup();
+      // No row is trashed: nothing goes, and the count is honestly zero.
+      const result = await service.handle({ ...base, chatId: 'chat-1', type: 'empty-trash' });
+      expect(result.ok).toBe(true);
+      expect('removed' in result ? result.removed : null).toBe(0);
+      expect(chatRows.length).toBe(2);
       db.close();
     });
 
@@ -5503,6 +5572,16 @@ describe('memory page commands (stage 4a item 5)', () => {
     });
     expect(saved.ok).toBe(false);
     if (!saved.ok) expect(saved.code).toBe('bad-request');
+  });
+
+  it('the empty-trash command refuses readably when the host has no database (item 6)', async () => {
+    const service = createAgentService({
+      emit: () => {},
+      createClient: () => createFakeModel({ textChunks: ['ok'] }),
+    });
+    const emptied = await service.handle({ ...base, type: 'empty-trash' });
+    expect(emptied.ok).toBe(false);
+    if (!emptied.ok) expect(emptied.code).toBe('bad-request');
   });
 
   it('save-memory refuses a core save that would break the 2000-char cap', async () => {

@@ -3351,6 +3351,18 @@ describe('ChatStore chat management (stage 3a item 5, decision 034)', () => {
     expect(command?.chatId).toBe('chat-7');
   });
 
+  it('emptyTrash sends empty-trash with the anchor chatId and refreshes the list (item 6)', async () => {
+    const { store, commandsSent } = setup();
+    const result = await store.emptyTrash();
+
+    expect(result.ok).toBe(true);
+    const command = commandsSent[0];
+    expect(command?.type).toBe('empty-trash');
+    expect(command?.chatId).toBe('chat-1');
+    // The store refreshes the list right after (the panel follows).
+    expect(commandsSent[1]?.type).toBe('list-chats');
+  });
+
   it('a failed command surfaces via state.error (loadChats)', async () => {
     const { store } = setup({ failCommands: true });
     await store.loadChats();

@@ -45,6 +45,7 @@ import {
   type ArchiveChatCommand,
   type CreateChatCommand,
   type DeleteChatCommand,
+  type EmptyTrashCommand,
   type GetChatStateCommand,
   type KeepChatCommand,
   type ListChatsCommand,
@@ -3796,6 +3797,22 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
   };
 
   /**
+   * Stage 4 follow-up item 6: empty the WHOLE trash — every chat with a
+   * trashed_at, any age. The core deletes exactly the trashed rows
+   * (`emptyTrash`), so a chat that is NOT trashed — active, archived, or a
+   * branch of a trashed chat that is itself not trashed — is never touched.
+   * The result carries the count so the UI can report what went.
+   */
+  const handleEmptyTrash = (command: EmptyTrashCommand): CommandResult => {
+    if (chatStore === undefined) return noDatabaseResult();
+    const removed = chatStore.emptyTrash();
+    // The list changed as a whole: announce it on the command's own chat (the
+    // trash section's chat), the same reason the delete event names its chat.
+    emitChatsChanged(command.chatId, 'deleted');
+    return { ok: true, removed };
+  };
+
+  /**
    * Stage 3e item 7: "Keep this chat" — promote a temporary chat into a
    * stored one. The history (in-memory messages, model view) is copied into
    * a fresh DB history under the SAME chat id, the row is created, the
@@ -4039,6 +4056,11 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         if (cmd.type !== 'delete-chat')
           return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
         return handleDeleteChat(cmd);
+      },
+      'empty-trash': async (cmd: Command) => {
+        if (cmd.type !== 'empty-trash')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        return handleEmptyTrash(cmd);
       },
       'set-chat-state': async (cmd: Command) => {
         if (cmd.type !== 'set-chat-state')

@@ -23,6 +23,18 @@ import { chatMessageSchema } from './messages.js';
 export const okResultSchema = z.object({ ok: z.literal(true) });
 
 /**
+ * Stage 4 follow-up item 6: the answer to `empty-trash` — how many chats the
+ * core deleted. Carries a `removed` key, so it must precede `okResultSchema`
+ * in the command result union (the bugfix-5 lesson — most-specific-first, zod
+ * unions strip unmatched keys).
+ */
+export const emptyTrashResultSchema = z.object({
+  ok: z.literal(true),
+  removed: z.number().int().min(0),
+});
+export type EmptyTrashResult = z.infer<typeof emptyTrashResultSchema>;
+
+/**
  * Stage 4 follow-up item 4: one incomplete marker's stored cause. The index
  * addresses a message in the history; the cause says WHY the row is
  * incomplete — `stopped` (the user pressed Stop), `loop` (loop detection cut
@@ -365,6 +377,10 @@ export const failureResultSchema = z.object({
 export const commandResultSchema = z.union([
   openChatResultSchema,
   stateResultSchema,
+  // Stage 4 follow-up item 6: the empty-trash result carries a `removed` key
+  // that `okResult` would strip, so it must precede it (the bugfix-5 lesson —
+  // most-specific-first).
+  emptyTrashResultSchema,
   // Stage 3b fix pass (decision 042): the swipe result carries a `swipeGroups`
   // key that `okResult` would strip, so it must precede it too (the bugfix-5
   // lesson — most-specific-first).
