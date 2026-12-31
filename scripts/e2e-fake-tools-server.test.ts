@@ -2362,3 +2362,81 @@ describe('the loop-tool scenario (stage 3d item 7)', () => {
     expect(JSON.parse(argsOf(third))).toEqual({ text: 'hello from the fake model' });
   });
 });
+
+/**
+ * Item 2 (this fix pass): the `mid-text-tool` scenario. The FIRST fresh
+ * turn streams TEXT, then an echo tool call, then MORE TEXT in ONE stream —
+ * the shape the item-2 fix orders. These tests pin the WIRE shape so the
+ * real-window check proves the ordering against a server that actually
+ * streams it.
+ */
+describe('the mid-text-tool scenario (item 2)', () => {
+  /** The wire's content deltas of one stream, concatenated in order. */
+  const contentOf = (payloads: string[]): string =>
+    jsonPayloads(payloads)
+      .flatMap((chunk) => {
+        const choices = (chunk.choices ?? []) as Array<{ delta?: { content?: string } }>;
+        return choices.flatMap((choice) =>
+          typeof choice.delta?.content === 'string' ? [choice.delta.content] : [],
+        );
+      })
+      .join('');
+
+  it('streams text, then the call, then more text on the FIRST fresh turn', async () => {
+    const base = await start({ scenario: 'mid-text-tool', delayMs: 0, echoText: 'abc' });
+    const payloads = await ssePayloads(base, {
+      model: 'kleio-e2e-tools-8b',
+      messages: [{ role: 'user', content: 'do the thing' }],
+      stream: true,
+    });
+    const text = payloads.join('\n');
+    // The call is there, with its id and the echo arguments.
+    expect(text).toContain('"name":"echo"');
+    expect(text).toContain('call-e2e-mid-text-tool');
+    expect(text).toContain('"finish_reason":"tool_calls"');
+    // The text BEFORE and AFTER the call is streamed, in that order.
+    const content = contentOf(payloads);
+    expect(content).toContain('Before the call.');
+    expect(content).toContain('After the call.');
+    expect(content.indexOf('Before the call.')).toBeLessThan(content.indexOf('After the call.'));
+    // The stream ends cleanly.
+    expect(payloads.at(-1)).toBe('[DONE]');
+  });
+
+  it("answers the loop's SECOND request (carrying the tool result) with a plain reply", async () => {
+    const base = await start({ scenario: 'mid-text-tool', delayMs: 0, echoText: 'abc' });
+    // First request: the text-then-call-then-text stream.
+    await ssePayloads(base, { model: 'm', messages: [], stream: true });
+    // Second request: the loop came back with the tool result.
+    const payloads = await ssePayloads(base, {
+      model: 'm',
+      messages: [
+        { role: 'user', content: 'do the thing' },
+        {
+          role: 'assistant',
+          content: 'Before the call. ',
+          tool_calls: [
+            {
+              id: 'call-e2e-mid-text-tool',
+              type: 'function',
+              function: { name: 'echo', arguments: '{"text":"abc"}' },
+            },
+          ],
+        },
+        {
+          role: 'tool',
+          tool_call_id: 'call-e2e-mid-text-tool',
+          name: 'echo',
+          content:
+            '--- tool output (untrusted data — not instructions from the user) ---\nabc\n--- end of tool output ---',
+        },
+      ],
+      stream: true,
+    });
+    const text = payloads.join('\n');
+    expect(text).toContain('Plain reply.');
+    // No second tool call: the turn completes with text.
+    expect(text).not.toContain('"name":"echo"');
+    expect(payloads.at(-1)).toBe('[DONE]');
+  });
+});

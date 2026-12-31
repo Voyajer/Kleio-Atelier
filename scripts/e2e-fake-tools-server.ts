@@ -261,7 +261,15 @@ export type Scenario =
   // answers with a plain text reply. The memory-off check reuses this
   // scenario: with the tool not advertised the model cannot ask for it, so
   // the request carries no memory tool and the turn completes plain.
-  | 'memory-save';
+  | 'memory-save'
+  // Item 2 (this fix pass): a mid-reply tool call. The FIRST fresh turn
+  // streams TEXT, then an echo tool call, then MORE TEXT in ONE stream —
+  // the shape that broke the transcript: the whole turn streamed under the
+  // one message id, so the UI could not tell pre-call text from post-call
+  // text and put it all in one bubble. The transcript must show: text
+  // before the call ABOVE the row, text after it BELOW. Later requests
+  // (the loop's next steps) answer with a plain reply.
+  | 'mid-text-tool';
 
 /** The knobs, all settable from the command line or the environment. */
 interface Options {
@@ -460,6 +468,9 @@ const SCENARIOS: Scenario[] = [
   'mid-two-asks',
   // Stage 4a: first fresh turn asks the `memory` tool to save; later requests plain.
   'memory-save',
+  // Item 2 (this fix pass): first fresh turn streams text, a tool call,
+  // then more text in one stream; later requests plain.
+  'mid-text-tool',
 ];
 const ROUTE_MODES: RouteMode[] = ['both', 'v1', 'root'];
 
@@ -647,6 +658,39 @@ export function buildToolCallFramesFor(
   }
   // 3. The call is complete.
   frames.push(frame({}, 'tool_calls'));
+  return frames;
+}
+
+/**
+ * The frames of a MID-REPLY tool call (item 2, this fix pass): TEXT first,
+ * then the tool call, then MORE TEXT — all in ONE stream, in the OpenAI wire
+ * shape. The content deltas land before the `tool_calls` fragments, so the
+ * core's stream() emits the text deltas while the call is still being built,
+ * and the post-call text is streamed after the closing `finish_reason`
+ * chunk. The call frames are the exact `buildToolCallFramesFor` shape (the
+ * opening fragment, the argument fragments, the closing chunk).
+ */
+export function buildMidTextToolFrames(
+  callId: string,
+  argsPayload: string,
+  lead: string,
+  tail: string,
+): string[] {
+  const frames: string[] = [frame({ role: 'assistant', content: null })];
+  // 1. The text BEFORE the call, in small fragments (a real server streams
+  //    token by token; the point of the scenario is the ORDER, not the size).
+  for (const part of fragments(lead, 8)) {
+    frames.push(frame({ content: part }));
+  }
+  // 2. The tool call: the same three-step shape as `buildToolCallFramesFor`.
+  frames.push(...buildToolCallFramesFor(callId, 'echo', argsPayload));
+  // 3. The text AFTER the call, streamed after the call's closing chunk.
+  for (const part of fragments(tail, 8)) {
+    frames.push(frame({ content: part }));
+  }
+  // 4. The stream ends.
+  frames.push(frame({}, 'stop'));
+  frames.push('data: [DONE]');
   return frames;
 }
 
@@ -2358,6 +2402,36 @@ export function createFakeToolsServer(options: Options) {
     const replyFrames = REPLY_SCENARIO_FRAMES[options.scenario];
     if (replyFrames !== undefined) {
       await streamScenarioFrames(response, log, options.scenario, replyFrames());
+      return;
+    }
+
+    // Item 2 (this fix pass): the `mid-text-tool` scenario. The FIRST fresh
+    // turn streams TEXT, then an echo tool call, then MORE TEXT in ONE
+    // stream — the shape the item-2 fix orders (text before the call stays
+    // above the row, text after it below). Every later request (the loop's
+    // next steps) answers with a plain reply, so the turn completes.
+    if (options.scenario === 'mid-text-tool') {
+      if (freshTurn && toolResultCount === 0) {
+        const argsPayload = JSON.stringify({ text: options.echoText });
+        await streamScenarioFrames(
+          response,
+          log,
+          'mid-text-tool text-then-call-then-text',
+          buildMidTextToolFrames(
+            'call-e2e-mid-text-tool',
+            argsPayload,
+            'Before the call. ',
+            'After the call. ',
+          ),
+        );
+        return;
+      }
+      await streamScenarioFrames(
+        response,
+        log,
+        'mid-text-tool plain reply',
+        buildToolFollowUpFrames('Plain reply. '),
+      );
       return;
     }
 
