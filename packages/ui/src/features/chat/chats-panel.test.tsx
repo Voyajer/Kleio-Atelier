@@ -450,6 +450,14 @@ describe('ChatsPanel (stage 3a item 5, decision 034)', () => {
     const titleButton = header?.querySelector('.chats-section-toggle-title');
     expect(titleButton).not.toBeNull();
     expect(titleButton?.tagName).toBe('BUTTON');
+    // Item 7 (follow-up restatement): the DOM order inside the header row is
+    // title, then the trash button, then the caret — the button sits on the
+    // RIGHT immediately before the caret.
+    const caret = header?.querySelector('.chats-section-caret');
+    expect(caret).not.toBeNull();
+    const children = header ? Array.from(header.children) : [];
+    expect(children.indexOf(titleButton!)).toBeLessThan(children.indexOf(button!));
+    expect(children.indexOf(button!)).toBeLessThan(children.indexOf(caret!));
   });
 
   it('the empty state is honest: "No chats yet"', () => {

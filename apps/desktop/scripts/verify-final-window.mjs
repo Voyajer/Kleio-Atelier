@@ -27,7 +27,8 @@
  *   memory from the main chat; open the Memory panel and assert the source
  *   line shows the chat's TITLE, not the raw id "main".
  * - item7-trash-header: trash a chat, then assert the empty-all button lives
- *   INSIDE the "Trash (n)" header row (a child of it, on the right) and that
+ *   INSIDE the "Trash (n)" header row (a child of it), on the RIGHT
+ *   immediately before the caret, and that
  *   clicking it does NOT toggle the section.
  * - item8-unread: open chat A, send a message, switch to chat B, send a
  *   message, switch back to A; assert A shows NO unread badge while open and
@@ -203,11 +204,22 @@ const STATE_EXPRESSION = `JSON.stringify({
   trashHeader: (function () {
     var header = document.querySelector('.chats-section-toggle');
     if (header === null) return null;
+    var button = header.querySelector('.chats-empty-trash-button');
+    var caret = header.querySelector('.chats-section-caret');
+    var title = header.querySelector('.chats-section-title');
+    var box = function (el) {
+      if (el === null) return null;
+      var r = el.getBoundingClientRect();
+      return { left: r.left, right: r.right, width: r.width };
+    };
     return {
       tag: header.tagName,
-      hasTrashButton: !!header.querySelector('.chats-empty-trash-button'),
-      trashButtonInside: header.contains(document.querySelector('.chats-empty-trash-button')),
-      title: (header.querySelector('.chats-section-title') || {}).textContent || null,
+      hasTrashButton: button !== null,
+      trashButtonInside: header.contains(button),
+      title: title === null ? null : title.textContent,
+      buttonBox: box(button),
+      caretBox: box(caret),
+      titleBox: box(title),
     };
   })(),
   headerOverflow: (function () {
@@ -994,17 +1006,33 @@ async function checkItem7TrashHeader(ctx) {
   const shot = await screenshot(send, 'item7-trash-header');
 
   const header = current.trashHeader;
+  // Item 7 (follow-up restatement): the trash button sits on the RIGHT of
+  // the header row, immediately BEFORE the caret (caret far right). Proven
+  // geometrically: button.right < caret.left, and both are right of the
+  // title's right edge.
+  const buttonRightOfTitle =
+    header !== null &&
+    header.buttonBox !== null &&
+    header.titleBox !== null &&
+    header.buttonBox.left >= header.titleBox.right - 1;
+  const buttonBeforeCaret =
+    header !== null &&
+    header.buttonBox !== null &&
+    header.caretBox !== null &&
+    header.buttonBox.right <= header.caretBox.left + 1;
   const passed =
     header !== null &&
     header.tag === 'DIV' &&
     header.hasTrashButton === true &&
     header.trashButtonInside === true &&
     header.title !== null &&
-    header.title.startsWith('Trash (');
+    header.title.startsWith('Trash (') &&
+    buttonRightOfTitle &&
+    buttonBeforeCaret;
   record('item7-trash-header', passed ? 'PASS' : 'FAIL', {
     header,
     screenshots: [shot],
-    note: 'PASS requires: the "Trash (n)" header is a div containing the empty-all button (right, centred) and the title.',
+    note: 'PASS requires: the "Trash (n)" header is a div containing the title, the empty-all button on the RIGHT (button.left >= title.right) and the caret immediately after it (button.right <= caret.left).',
   });
 }
 

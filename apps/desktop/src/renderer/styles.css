@@ -405,11 +405,14 @@ button:disabled {
 }
 
 /*
- * Stage 4 follow-up item 5 + item 7: the Trash section's collapsible header —
- * ONE flex row (title left, empty-all button right, caret far right). The row
- * is a div, because a button cannot nest another button: the toggle lives on
- * the title (a real button, keyboard-accessible) and the empty-all button sits
- * INSIDE the header row without ever toggling it.
+ * Stage 4 follow-up item 5 + item 7, restated in the follow-up pass: the
+ * Trash section's collapsible header — ONE flex row with the title left and
+ * the empty-all trash button on the RIGHT, immediately before the caret
+ * (caret far right). The row is a div, because a button cannot nest another
+ * button: the toggle lives on the title (a real button, keyboard-accessible)
+ * and the empty-all button sits INSIDE the header row without ever toggling
+ * it. `margin-right: auto` on the title button pushes the button and caret
+ * to the right edge even when the title grows (a long count, i18n).
  */
 .chats-section-toggle {
   display: flex;
@@ -428,6 +431,7 @@ button:disabled {
   padding: 0;
   display: flex;
   align-items: center;
+  margin-right: auto;
 }
 
 .chats-section-toggle-title .chats-section-title {

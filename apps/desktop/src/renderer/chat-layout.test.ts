@@ -205,11 +205,16 @@ describe('chat wrapping and scrolling (item 5)', () => {
     //    centred even if the row grows taller (armed text wraps);
     //  - the toggle is a real BUTTON inside the row (`.chats-section-toggle-
     //    title`) so the section stays keyboard-accessible — a div cannot nest
-    //    a button, which is why the row itself is a div.
+    //    a button, which is why the row itself is a div;
+    //  - the title button carries `margin-right: auto`, so the trash button
+    //    sits on the RIGHT immediately before the caret (caret far right)
+    //    even when the title text grows — the follow-up pass restatement of
+    //    item 7 ("move the trash button to the right, before the caret").
     expect(has('.chats-section-toggle', 'display: flex')).toBe(true);
     expect(has('.chats-section-toggle', 'align-items: center')).toBe(true);
     expect(has('.chats-empty-trash-button', 'align-self: center')).toBe(true);
     expect(has('.chats-section-toggle-title', 'cursor: pointer')).toBe(true);
+    expect(has('.chats-section-toggle-title', 'margin-right: auto')).toBe(true);
   });
 
   it('gives the reasoning body its own wrapping and scrolling declarations', () => {
