@@ -2140,6 +2140,27 @@ describe('the title scenario (stage 3a item 10)', () => {
     expect(text).toBe('Zebra Nights');
   });
 
+  it('under memory-save a title-shaped request is answered with the title answer, NOT the save ask', async () => {
+    // The memory-save scenario's own turn leaves the chat untitled unless the
+    // title flow's request gets a text answer: the save ask would answer it
+    // with tool-call frames (no text), the flow records a failed call, and the
+    // Memory page's source line can never show a title (the real-window item 6
+    // check proved exactly this). The title guard must fire FIRST.
+    const baseUrl = await start({ scenario: 'memory-save', titleAnswer: 'Zebra Nights' });
+    const payloads = await ssePayloads(baseUrl, titleBody());
+    const text = jsonPayloads(payloads)
+      .flatMap((chunk) => {
+        const choices = (chunk.choices ?? []) as Array<{ delta?: { content?: string } }>;
+        return choices.map((choice) => choice.delta?.content ?? '');
+      })
+      .join('');
+    expect(text).toBe('Zebra Nights');
+    // No tool call in the stream: the save ask was NOT answered here.
+    expect(
+      payloads.some((payload) => payload.startsWith('{') && payload.includes('tool_calls')),
+    ).toBe(false);
+  });
+
   it('a chat-shaped request is NOT answered as a title (the turn still completes)', async () => {
     const baseUrl = await start({ scenario: 'title' });
     // A chat turn: the global system prompt first, then the user message.

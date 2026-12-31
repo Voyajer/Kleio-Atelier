@@ -2189,6 +2189,25 @@ export function createFakeToolsServer(options: Options) {
     // step is decided from the request's own history (the tool-result count),
     // so a second run of the check is answered identically.
     if (options.scenario === 'memory-save') {
+      // Stage 3a item 10 (the same guard streamDefaultScenarioReply applies):
+      // the title flow's request (system 'You name chats.') is answered with
+      // the configured title answer, NOT the save ask — otherwise the memory
+      // scenario's own turn would leave the chat untitled and the Memory
+      // page's source line could never show a title (the real-window item 6
+      // check proved this: the title call came back as tool-call frames with
+      // no text, so the flow recorded a failed call and no title).
+      if (isTitleRequest(raw)) {
+        log(
+          `chat request #${chatRequests}: title call answered with ${JSON.stringify(options.titleAnswer)}`,
+        );
+        await streamScenarioFrames(
+          response,
+          log,
+          'title',
+          buildTitleAnswerFrames(options.titleAnswer),
+        );
+        return;
+      }
       if (toolResultCount === 0 && freshTurn) {
         // Stage 4a bug fix 7: the saved memory is marked CORE, so the
         // recall check can prove the NEW chat's request carries the core
