@@ -435,6 +435,7 @@ export function App({
         {memoryOpen && (
           <MemoryPage
             memories={state.memories}
+            chats={state.chats}
             hits={state.memoryHits.length > 0 ? state.memoryHits : undefined}
             onSearch={(query) => void store.searchMemories(query)}
             onEdit={(id, input) => void store.editMemory(id, input)}

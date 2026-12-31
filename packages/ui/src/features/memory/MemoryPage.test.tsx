@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
-import type { Memory } from '@kleio/protocol';
+import type { ChatInfo, Memory } from '@kleio/protocol';
 
 import { MemoryPage } from './MemoryPage.js';
 
@@ -20,9 +20,27 @@ function memory(overrides: Partial<Memory> = {}): Memory {
   };
 }
 
+function chatInfo(overrides: Partial<ChatInfo> = {}): ChatInfo {
+  return {
+    id: 'chat-1',
+    title: 'Dark mode preference',
+    titleSource: 'auto',
+    section: 'active',
+    pinned: false,
+    running: false,
+    waiting: false,
+    unread: 0,
+    createdAt: 1000,
+    updatedAt: 2000,
+    state: { attendance: 'present', readOnly: false, careful: false, memoryOff: false },
+    ...overrides,
+  };
+}
+
 function renderPage(
   memories: Memory[],
   handlers: {
+    chats?: ChatInfo[];
     onSearch?: (query: string) => void;
     onEdit?: (id: string, input: { content?: string; subject?: string }) => void;
     onDelete?: (id: string) => void;
@@ -35,6 +53,7 @@ function renderPage(
   const view = render(
     <MemoryPage
       memories={memories}
+      chats={handlers.chats}
       hits={handlers.hits}
       onSearch={handlers.onSearch ?? (() => undefined)}
       onEdit={handlers.onEdit ?? (() => undefined)}
@@ -63,6 +82,22 @@ describe('MemoryPage (stage 4a item 5)', () => {
     expect(screen.getByText('the user prefers dark mode')).toBeTruthy();
     expect(screen.getByText('agent')).toBeTruthy();
     expect(screen.getByTestId('memory-source').textContent).toContain('chat-1');
+  });
+
+  it('item 6: the source line shows the chat TITLE, not the raw id', () => {
+    renderPage([memory()], { chats: [chatInfo()] });
+    expect(screen.getByTestId('memory-source').textContent).toBe('From Dark mode preference');
+    expect(screen.getByTestId('memory-source').textContent).not.toContain('chat-1');
+  });
+
+  it('item 6: a source chat with no title yet shows "New chat"', () => {
+    renderPage([memory()], { chats: [chatInfo({ title: '' })] });
+    expect(screen.getByTestId('memory-source').textContent).toBe('From New chat');
+  });
+
+  it('item 6: a source chat the list does not know falls back to the id', () => {
+    renderPage([memory({ source_chat_id: 'chat-unknown' })], { chats: [chatInfo()] });
+    expect(screen.getByTestId('memory-source').textContent).toBe('From chat-unknown');
   });
 
   it('marks a core memory with the Core badge and the Unmark button', () => {
