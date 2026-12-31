@@ -2365,10 +2365,12 @@ describe('the loop-tool scenario (stage 3d item 7)', () => {
 
 /**
  * Item 2 (this fix pass): the `mid-text-tool` scenario. The FIRST fresh
- * turn streams TEXT, then an echo tool call, then MORE TEXT in ONE stream —
- * the shape the item-2 fix orders. These tests pin the WIRE shape so the
- * real-window check proves the ordering against a server that actually
- * streams it.
+ * turn streams TEXT, then a `file_read` tool call, then MORE TEXT in ONE
+ * stream — the shape the item-2 fix orders. The tool is `file_read`, a tool
+ * the PRODUCTION app registers (the dev-only `echo` tool is not: the first
+ * live run of this scenario showed the app refusing the unregistered call).
+ * These tests pin the WIRE shape so the real-window check proves the
+ * ordering against a server that actually streams it.
  */
 describe('the mid-text-tool scenario (item 2)', () => {
   /** The wire's content deltas of one stream, concatenated in order. */
@@ -2390,8 +2392,8 @@ describe('the mid-text-tool scenario (item 2)', () => {
       stream: true,
     });
     const text = payloads.join('\n');
-    // The call is there, with its id and the echo arguments.
-    expect(text).toContain('"name":"echo"');
+    // The call is there, with its id and the file_read arguments.
+    expect(text).toContain('"name":"file_read"');
     expect(text).toContain('call-e2e-mid-text-tool');
     expect(text).toContain('"finish_reason":"tool_calls"');
     // The text BEFORE and AFTER the call is streamed, in that order.
@@ -2419,14 +2421,14 @@ describe('the mid-text-tool scenario (item 2)', () => {
             {
               id: 'call-e2e-mid-text-tool',
               type: 'function',
-              function: { name: 'echo', arguments: '{"text":"abc"}' },
+              function: { name: 'file_read', arguments: '{"path":"abc"}' },
             },
           ],
         },
         {
           role: 'tool',
           tool_call_id: 'call-e2e-mid-text-tool',
-          name: 'echo',
+          name: 'file_read',
           content:
             '--- tool output (untrusted data — not instructions from the user) ---\nabc\n--- end of tool output ---',
         },
@@ -2436,7 +2438,7 @@ describe('the mid-text-tool scenario (item 2)', () => {
     const text = payloads.join('\n');
     expect(text).toContain('Plain reply.');
     // No second tool call: the turn completes with text.
-    expect(text).not.toContain('"name":"echo"');
+    expect(text).not.toContain('"name":"file_read"');
     expect(payloads.at(-1)).toBe('[DONE]');
   });
 });

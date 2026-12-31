@@ -1469,4 +1469,50 @@ describe('runTurn item 2: the step rides the deltas and the tool lines', () => {
     const delta = events.find((event) => event.type === 'text-delta');
     expect(delta?.type === 'text-delta' ? delta.step : undefined).toBe(0);
   });
+
+  it('a mid-reply tool call turn stores the PRE-CALL text on the tool_calls row, the continuation in its own reply', async () => {
+    // Step 0: text, then a call. Step 1: the continuation. The REAL wire
+    // shape: the assistant tool_calls row carries ONLY the pre-call text
+    // (item 2 fix: the row is the model's call record, not a bubble), and
+    // the step's continuation rides the step's own reply append — the
+    // persisted history therefore shows the row (pre-call text) and the
+    // continuation as SEPARATE rows, the same shape the UI renders.
+    const client = createFakeModel({
+      steps: [
+        {
+          textChunks: ['Before the call. '],
+          toolCalls: [{ id: 'c1', name: 'echo', arguments: '{"text":"hi"}' }],
+        },
+        { textChunks: ['After the call.'] },
+      ],
+    });
+    const history = createInMemoryHistory([{ role: 'user', content: 'go' }]);
+    const { events, sink } = collector();
+    await runTurn({
+      client,
+      history,
+      model: 'fake-model',
+      tools: echoRegistry(),
+      ...base,
+      sink,
+      signal: new AbortController().signal,
+    });
+
+    // The tool_calls row carries ONLY the pre-call text — the continuation
+    // never rides it (it would render above the tool line after a reopen).
+    const toolCallsRow = history
+      .snapshot()
+      .find((message) => message.role === 'assistant' && message.tool_calls !== undefined);
+    expect(toolCallsRow?.content).toBe('Before the call. ');
+    // The continuation is the turn's own stored reply, exactly once.
+    const reply = history.snapshot().at(-1);
+    expect(reply?.role).toBe('assistant');
+    expect(reply?.content).toBe('After the call.');
+    expect(reply?.tool_calls).toBeUndefined();
+    // The completion still fires for the reply (the lifecycle is unchanged).
+    const completed = events.find((event) => event.type === 'message-completed');
+    expect(completed?.type === 'message-completed' ? completed.message.content : null).toBe(
+      'After the call.',
+    );
+  });
 });

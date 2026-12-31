@@ -1642,6 +1642,13 @@ export class ChatStore {
    * registered in `openByCallId` so a later `role: "tool"` result can close
    * it. Extracted from `hydrateFromHistory` (the per-role branches kept the
    * whole function under the complexity cap).
+   *
+   * Item 2 (fix pass): an assistant row WITH tool calls is not a reply — it
+   * is the model's call record. Its tool lines are pushed into the transcript
+   * FIRST, then the row's text (if any) becomes the message bubble AFTER
+   * them. The stored rows carry the text on the tool_calls row, so the
+   * restored order is the SAME the live path showed: the row's text lands
+   * between the tool line and the next reply, never above it.
    */
   private hydrateAssistant(
     message: ChatMessage,
@@ -1654,6 +1661,56 @@ export class ChatStore {
     openByCallId: Map<string, ToolCallUi>,
   ): void {
     const cause = causeByIndex.get(index);
+    const calls = message.tool_calls ?? [];
+    if (calls.length > 0) {
+      // A tool-calling row: the lines go in FIRST (the row is the ask, not a
+      // reply), then the row's text (if any) renders as the message below.
+      for (const call of calls) {
+        const line: ToolCallUi = {
+          key: toolCalls.length,
+          callId: call.id,
+          tool: call.function.name,
+          // The live summary was never stored; the restored line shows the
+          // raw arguments as its digest (honest: that IS what was sent).
+          summary: call.function.arguments,
+          arguments: call.function.arguments,
+          status: 'pending',
+          output: '',
+          note: undefined,
+          noteKind: 'none',
+          // Item 2 (fix pass): a restored line carries NO model step — the
+          // stored row does not record one — so it keeps the fallback
+          // message-count anchor: after the messages seen when the line
+          // starts, which is the conversation order the stored rows carry.
+          anchor: messages.length,
+        };
+        toolCalls.push(line);
+        transcript.push({ kind: 'tool-call', call: line });
+        openByCallId.set(call.id, line);
+      }
+      // The row's text (when it has one) is the model's step text; render it
+      // as the message AFTER the lines, the same place the live path shows
+      // it (below the step's tool row, above the next reply).
+      if (message.content.length > 0) {
+        const message_: UiMessage = {
+          id: this.newId('assistant'),
+          // Decision 043: the stored row id, so the bubble the view renders can be
+          // addressed for delete/regenerate/branch/swipe and the markdown toggle.
+          ...(message.rowId !== undefined ? { rowId: message.rowId } : {}),
+          role: 'assistant',
+          content: message.content,
+          reasoning: message.reasoning ?? '',
+          streaming: false,
+          ...(incomplete.has(index) ? { incomplete: true } : {}),
+          // Stage 4 follow-up item 4: the stored cause rides the bubble, so the
+          // marker text says what happened after a reopen.
+          ...(incomplete.has(index) && cause !== undefined ? { incompleteCause: cause } : {}),
+        };
+        messages.push(message_);
+        transcript.push({ kind: 'message', message: message_ });
+      }
+      return;
+    }
     const message_: UiMessage = {
       id: this.newId('assistant'),
       // Decision 043: the stored row id, so the bubble the view renders can be
@@ -1670,30 +1727,6 @@ export class ChatStore {
     };
     messages.push(message_);
     transcript.push({ kind: 'message', message: message_ });
-    for (const call of message.tool_calls ?? []) {
-      const line: ToolCallUi = {
-        key: toolCalls.length,
-        callId: call.id,
-        tool: call.function.name,
-        // The live summary was never stored; the restored line shows the
-        // raw arguments as its digest (honest: that IS what was sent).
-        summary: call.function.arguments,
-        arguments: call.function.arguments,
-        status: 'pending',
-        output: '',
-        note: undefined,
-        noteKind: 'none',
-        // Item 2 (fix pass): a restored line carries NO model step — the
-        // stored row does not record one — so it keeps the fallback
-        // message-count anchor: after the assistant message that asked for
-        // it (index + 1 messages seen when the line starts), which is the
-        // conversation order the stored rows carry.
-        anchor: messages.length,
-      };
-      toolCalls.push(line);
-      transcript.push({ kind: 'tool-call', call: line });
-      openByCallId.set(call.id, line);
-    }
   }
 
   /**
@@ -1823,7 +1856,7 @@ export class ChatStore {
    */
   private streamingMessageId(): string | undefined {
     const last = this.state.messages.at(-1);
-    return last !== undefined && last.streaming ? last.id : undefined;
+    return last?.streaming ? last.id : undefined;
   }
 
   private appendDelta(messageId: string, field: 'content' | 'reasoning', text: string): void {
@@ -1938,7 +1971,20 @@ export class ChatStore {
             // Absent stays absent (an older core sends no id), and a message
             // with no id offers no operation rather than a guess.
             ...(event.message.rowId !== undefined ? { rowId: event.message.rowId } : {}),
-            content: event.message.content,
+            // Item 2 (fix pass): the bubble the store STREAMED keeps its
+            // streamed text. A multi-step turn streams every step's deltas
+            // under the turn's ONE message id, and the core's completion
+            // carries only the LAST step's text — overwriting it here would
+            // erase the text the earlier steps wrote. Deltas are the stream
+            // of record: an update that matches a bubble that had content
+            // keeps that content and only stamps the metadata (row id, step,
+            // attachments); a bubble with no streamed content (a slash
+            // reply, an older core's completion) still takes the event's
+            // content. The streamed text is what the user watched arrive.
+            content:
+              message.content.length > 0 && event.message.role !== 'user'
+                ? message.content
+                : event.message.content,
             reasoning: event.message.reasoning ?? message.reasoning,
             streaming: false,
             // Stage 2g item 11: the step this message belongs to rides the

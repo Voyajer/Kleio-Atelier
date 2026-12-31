@@ -669,9 +669,16 @@ export function buildToolCallFramesFor(
  * and the post-call text is streamed after the closing `finish_reason`
  * chunk. The call frames are the exact `buildToolCallFramesFor` shape (the
  * opening fragment, the argument fragments, the closing chunk).
+ *
+ * The tool name is a parameter: the scenario drives a tool the PRODUCTION app
+ * registers (`file_read`), because the dev-only `echo` tool is not in the
+ * production registry — a scenario that scripts an unregistered tool makes
+ * the real app refuse the call ("Tool does not exist"), which is exactly the
+ * failure the first live run hit.
  */
 export function buildMidTextToolFrames(
   callId: string,
+  toolName: string,
   argsPayload: string,
   lead: string,
   tail: string,
@@ -683,7 +690,7 @@ export function buildMidTextToolFrames(
     frames.push(frame({ content: part }));
   }
   // 2. The tool call: the same three-step shape as `buildToolCallFramesFor`.
-  frames.push(...buildToolCallFramesFor(callId, 'echo', argsPayload));
+  frames.push(...buildToolCallFramesFor(callId, toolName, argsPayload));
   // 3. The text AFTER the call, streamed after the call's closing chunk.
   for (const part of fragments(tail, 8)) {
     frames.push(frame({ content: part }));
@@ -2406,19 +2413,25 @@ export function createFakeToolsServer(options: Options) {
     }
 
     // Item 2 (this fix pass): the `mid-text-tool` scenario. The FIRST fresh
-    // turn streams TEXT, then an echo tool call, then MORE TEXT in ONE
+    // turn streams TEXT, then a `file_read` tool call, then MORE TEXT in ONE
     // stream — the shape the item-2 fix orders (text before the call stays
-    // above the row, text after it below). Every later request (the loop's
-    // next steps) answers with a plain reply, so the turn completes.
+    // above the row, text after it below). `file_read` is a tool the
+    // PRODUCTION app registers (approval: 'always'), so the real window shows
+    // the approval banner, the driver approves it, and the turn completes —
+    // the dev-only `echo` tool the scenario used to script is NOT registered
+    // in production, and a call to it is refused ("Tool does not exist").
+    // Every later request (the loop's next steps) answers with a plain reply,
+    // so the turn completes.
     if (options.scenario === 'mid-text-tool') {
       if (freshTurn && toolResultCount === 0) {
-        const argsPayload = JSON.stringify({ text: options.echoText });
+        const argsPayload = JSON.stringify({ path: options.echoText });
         await streamScenarioFrames(
           response,
           log,
           'mid-text-tool text-then-call-then-text',
           buildMidTextToolFrames(
             'call-e2e-mid-text-tool',
+            'file_read',
             argsPayload,
             'Before the call. ',
             'After the call. ',

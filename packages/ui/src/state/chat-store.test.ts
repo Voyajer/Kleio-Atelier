@@ -1912,9 +1912,9 @@ describe('ChatStore transcript ordering (stage 2e item 4)', () => {
    * actually produces for "text, then a call, then more text" is: the user
    * message, the step-0 text deltas, the started/finished pair (the started
    * event carries the step), then the step-1 deltas on the SAME message id,
-   * then the completion. The transcript must show, in that order:
-   * user, text-before, tool, text-after — the text written after the call
-   * BELOW the row it came after.
+   * then ONE completion carrying only the LAST step's text. The transcript
+   * must show, in that order: user, text-before, tool, text-after — the text
+   * written after the call BELOW the row it came after.
    */
   it('item 2: text after a mid-reply tool call renders below its row', () => {
     const { store, emit } = storeWithEventSink();
@@ -1947,21 +1947,30 @@ describe('ChatStore transcript ordering (stage 2e item 4)', () => {
     const streaming = store.getState().messages.find((message) => message.id === 'm1');
     expect(streaming?.content).toBe('Let me save that. Saved both.');
 
-    // AFTER THE TURN ENDS: the completion lands, the order is unchanged.
+    // AFTER THE TURN ENDS: the completion lands with the REAL wire shape —
+    // ONE completion, carrying ONLY the last step's text (the core's
+    // recordReply emits the LAST step's output, not the concatenation). The
+    // streamed bubble must KEEP its streamed text: the deltas are the stream
+    // of record. Overwriting it here would erase "Let me save that. ".
     emit({
       type: 'message-completed',
       agentId: 'main',
       chatId: 'chat-1',
       seq: 4,
-      message: { id: 'm1', role: 'assistant', content: 'Let me save that. Saved both.', step: 1 },
+      message: { id: 'm1', role: 'assistant', content: 'Saved both.', step: 1 },
     });
     expect(kinds()).toEqual(['message:u1', 'tool:mem-1', 'message:m1']);
+    const finishedBubble = store.getState().messages.find((message) => message.id === 'm1');
+    expect(finishedBubble?.content).toBe('Let me save that. Saved both.');
+    expect(finishedBubble?.streaming).toBe(false);
   });
 
   /**
    * Item 2 (this fix pass), the same defect with TWO calls in one turn: the
    * rows keep their arrival order and every piece of text lands on the side
-   * of the rows it was streamed on.
+   * of the rows it was streamed on. The completion carries ONLY the last
+   * step's text (the real wire shape), and the streamed bubble keeps its
+   * full streamed text.
    */
   it('item 2: two mid-reply calls keep order with text before and after', () => {
     const { store, emit } = storeWithEventSink();
@@ -1994,9 +2003,52 @@ describe('ChatStore transcript ordering (stage 2e item 4)', () => {
       agentId: 'main',
       chatId: 'chat-1',
       seq: 4,
-      message: { id: 'm1', role: 'assistant', content: 'First. Both saved.', step: 2 },
+      message: { id: 'm1', role: 'assistant', content: 'Both saved.', step: 2 },
     });
     expect(kinds()).toEqual(['message:u1', 'tool:mem-1', 'tool:mem-2', 'message:m1']);
+    const finishedBubble = store.getState().messages.find((message) => message.id === 'm1');
+    expect(finishedBubble?.content).toBe('First. Both saved.');
+  });
+
+  /**
+   * Item 2 (this fix pass), the live-run bug the store test had been hiding:
+   * a THREE-step turn (text, call, text, call, text) where the completion
+   * carries only the LAST step's text. The bubble must keep the FULL streamed
+   * text — "Before the call." must not be erased by the completion. This is
+   * the exact shape the real window produced before the fix.
+   */
+  it('item 2: a multi-step turn keeps every streamed step text after the completion', () => {
+    const { store, emit } = storeWithEventSink();
+
+    // Step 0: text, then a call.
+    emit(textDelta('m1', 'Before the call. '));
+    emit(started({ callId: 'c1', step: 0 }));
+    emit(finished({ callId: 'c1' }));
+    // Step 1: text, then a SECOND call.
+    emit(textDelta('m1', 'Between the calls. '));
+    emit(started({ callId: 'c2', step: 1 }));
+    emit(finished({ callId: 'c2' }));
+    // Step 2: the closing text.
+    emit(textDelta('m1', 'After the call. '));
+    // ONE completion at turn end, carrying ONLY the last step's text.
+    emit({
+      type: 'message-completed',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 9,
+      message: { id: 'm1', role: 'assistant', content: 'After the call. ', step: 2 },
+    });
+
+    const bubble = store.getState().messages.find((message) => message.id === 'm1');
+    expect(bubble?.content).toBe('Before the call. Between the calls. After the call. ');
+    expect(bubble?.streaming).toBe(false);
+    // One bubble carries the whole turn's text; the rows keep their arrival
+    // order and the bubble keeps its position after them.
+    expect(store.getState().transcript.map((entry) => entry.kind)).toEqual([
+      'tool-call',
+      'tool-call',
+      'message',
+    ]);
   });
 });
 
@@ -2716,7 +2768,7 @@ describe('ChatStore hydration from stored history (stage 3a item 2)', () => {
     ).toBe(false);
   });
 
-  it('a multi-step tool turn restores with the call after its assistant message and the result closing it', async () => {
+  it('a multi-step tool turn restores with the tool lines FIRST and the row text below them, the result closing it', async () => {
     const connection = connectionWithHistory([
       { role: 'user', content: 'echo that' },
       {
@@ -2742,7 +2794,11 @@ describe('ChatStore hydration from stored history (stage 3a item 2)', () => {
 
     const state = store.getState();
     const kinds = state.transcript.map((entry) => entry.kind);
-    expect(kinds).toEqual(['message', 'message', 'tool-call', 'message']);
+    // Item 2 (fix pass): an assistant row WITH tool calls is the model's call
+    // record, not a reply — its tool lines restore FIRST, then the row's text
+    // renders as the message BELOW them (the same shape the live path shows:
+    // text written before the call stays above the line, text after it below).
+    expect(kinds).toEqual(['message', 'tool-call', 'message', 'message']);
     const line = state.toolCalls[0];
     expect(line?.status).toBe('ok');
     expect(line?.tool).toBe('echo');
@@ -3776,7 +3832,12 @@ describe('ChatStore slash-command reply (stage 3b item 9 integration fix)', () =
     });
     const messages = store.getState().messages;
     expect(messages).toHaveLength(1);
-    expect(messages[0]?.content).toBe('hello world');
+    // Item 2 (fix pass): the bubble the store STREAMED keeps its streamed
+    // text — the deltas are the stream of record. The completion stamps the
+    // metadata (row id, step, attachments) and closes the bubble, but it
+    // never replaces content the user watched arrive.
+    expect(messages[0]?.content).toBe('hello');
+    expect(messages[0]?.streaming).toBe(false);
   });
 
   it('decision 043: a USER completion with a rowId stamps the optimistic bubble (no duplicate)', async () => {

@@ -1,0 +1,939 @@
+/**
+ * Drive the BUILT Kleio desktop app through the item-2 check over Chrome
+ * DevTools Protocol. This follows `verify-3e-window.mjs` exactly as its
+ * model: build, launch with `env -u ELECTRON_RUN_AS_NODE pnpm exec electron
+ * apps/desktop/out/main/index.cjs --remote-debugging-port=N`, poll
+ * http://127.0.0.1:N/json, raw WebSocket CDP, real Input events only —
+ * never element.click() — Runtime.evaluate for state snapshots, screenshots
+ * into a shots dir, named checks, PASS/FAIL only when observed, NOT OBSERVED
+ * when not.
+ *
+ * THE CHECK (item 2, this fix pass)
+ *
+ * A tool called MID-REPLY must not swallow the reply's text: the text the
+ * model wrote BEFORE the call stays ABOVE the tool row, and the text it
+ * wrote AFTER the call appears BELOW it — for every tool, including several
+ * calls in one turn. The order must be the same while streaming, after the
+ * turn ends, and after reopening the chat.
+ *
+ * The fake server is `scripts/e2e-fake-tools-server.ts` (`mid-text-tool`
+ * scenario): the FIRST fresh turn streams TEXT ("Before the call."), then a
+ * `file_read` tool call, then MORE TEXT ("After the call.") in ONE stream —
+ * the wire shape that broke the transcript (the whole turn streamed under
+ * the one message id). `file_read` is a tool the PRODUCTION app registers
+ * (approval: 'always'), so the app shows its approval banner and the driver
+ * APPROVES it — the dev-only `echo` tool is not in the production registry,
+ * and the first live run showed the app refusing an unregistered call. The
+ * loop's second request gets a plain reply, so the turn completes with the
+ * tool line, the text before it and the text after it in one assistant
+ * bubble.
+ *
+ * - item2-live: the turn completes; the transcript shows the user row, the
+ *   tool row and the assistant bubble; the bubble carries BOTH texts in
+ *   order (before, then after); the tool row is BETWEEN the two texts in
+ *   the transcript (the pre-call text above it, the post-call text below).
+ * - item2-reopen: the app is killed and relaunched over the SAME data
+ *   folder; the reopened chat shows the SAME order (tool row still between
+ *   the two texts, the bubble still carrying both).
+ *
+ * This file is a TOOL, not app code: nothing in `packages/` or `apps/`
+ * imports it, it is not part of the shipped bundle, and `pnpm check`
+ * typechecks it (tsconfig.tools.json) and lints it but never runs it.
+ */
+
+import { execFileSync, spawn } from 'node:child_process';
+import net from 'node:net';
+import {
+  createWriteStream,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+
+/** The repo root (this file lives in apps/desktop/scripts/). */
+const REPO_ROOT = new URL('../../..', import.meta.url).pathname;
+/** Where screenshots go, so a run leaves evidence a reader can open. */
+const SHOT_DIR =
+  process.env.KLEIO_ITEM2_SHOT_DIR ?? join(REPO_ROOT, 'docs', 'screenshots', 'item2');
+/** The check, in the order the task lists it. */
+const ALL_CHECKS = ['item2-live', 'item2-reopen'];
+
+// ---------------------------------------------------------------------------
+// CDP plumbing (identical shape to verify-3e-window.mjs)
+// ---------------------------------------------------------------------------
+
+/** Wait for the app's page target, retrying while Electron boots. */
+async function pageTarget(port, timeoutMs = 30000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const targets = await (await fetch(`http://127.0.0.1:${port}/json`)).json();
+      const page = targets.find((entry) => entry.type === 'page');
+      if (page) return page;
+    } catch {
+      /* not up yet */
+    }
+    await sleep(400);
+  }
+  throw new Error(`no page target on ${port} within ${timeoutMs}ms`);
+}
+
+/** Connect to the page target over raw CDP; return { send, close, logs }. */
+async function connect(port) {
+  const page = await pageTarget(port);
+  const socket = new WebSocket(page.webSocketDebuggerUrl);
+  const logs = [];
+  let nextId = 1;
+  const pending = new Map();
+  const events = [];
+  const eventWaiters = [];
+  socket.addEventListener('message', (event) => {
+    const message = JSON.parse(event.data);
+    if (message.id !== undefined) {
+      const entry = pending.get(message.id);
+      pending.delete(message.id);
+      if (entry !== undefined) entry(message);
+      return;
+    }
+    logs.push(`event ${message.method}`);
+    events.push(message);
+    for (const waiter of eventWaiters.splice(0)) waiter(message);
+  });
+  const send = (method, params = {}) =>
+    new Promise((resolve, reject) => {
+      const id = nextId;
+      nextId += 1;
+      pending.set(id, (message) => {
+        if (message.error !== undefined) reject(new Error(JSON.stringify(message.error)));
+        else resolve(message.result);
+      });
+      socket.send(JSON.stringify({ id, method, params }));
+    });
+  await new Promise((resolve, reject) => {
+    socket.addEventListener('open', resolve, { once: true });
+    socket.addEventListener('error', reject, { once: true });
+  });
+  await send('Runtime.enable');
+  await send('Page.enable');
+  await send('Input.enable').catch(() => undefined);
+  return {
+    send,
+    close: () => socket.close(),
+    logs,
+    events,
+    waitForEvent: (method, timeoutMs = 30000) =>
+      new Promise((resolve, reject) => {
+        const timer = setTimeout(
+          () => reject(new Error(`no ${method} within ${timeoutMs}ms`)),
+          timeoutMs,
+        );
+        eventWaiters.push((message) => {
+          if (message.method === method) {
+            clearTimeout(timer);
+            resolve(message);
+          }
+        });
+      }),
+  };
+}
+
+/** Runtime.evaluate one expression, returning the JSON value. */
+async function evaluate(send, expression, { awaitPromise = false } = {}) {
+  const result = await send('Runtime.evaluate', {
+    expression,
+    returnByValue: true,
+    awaitPromise,
+  });
+  if (result.exceptionDetails !== undefined) {
+    throw new Error(JSON.stringify(result.exceptionDetails));
+  }
+  return result.result.value;
+}
+
+/**
+ * The whole observable state of the window as one JSON string: the status,
+ * the message rows (role + text), the tool lines (name + summary + status),
+ * the approval banner (the file_read ask holds the turn open until the
+ * driver answers it), and the transcript order the item-2 check reads —
+ * the DOM position of every tool line and every user/assistant row, in one
+ * pass.
+ */
+const STATE_EXPRESSION = `JSON.stringify({
+  status: (document.querySelector('.status') || {}).textContent || null,
+  hasStop: !!document.querySelector('button.stop'),
+  hasApprovalBanner: !!document.querySelector('.approval-banner'),
+  approvalText: (document.querySelector('.approval-banner') || {}).innerText || null,
+  transcriptOrder: Array.prototype.map.call(
+    document.querySelectorAll('.messages .message-row, .messages .tool-call'),
+    function (node) {
+      if (node.classList.contains('tool-call')) return 'tool';
+      return node.classList.contains('message-row-user') ? 'user' : 'assistant';
+    },
+  ),
+  rows: Array.prototype.map.call(document.querySelectorAll('.message-row'), function (row) {
+    var bubble = row.querySelector('.message');
+    return {
+      user: row.classList.contains('message-row-user'),
+      assistant: row.classList.contains('message-row-assistant'),
+      text: bubble ? bubble.innerText : row.innerText,
+    };
+  }),
+  toolLines: Array.prototype.map.call(document.querySelectorAll('.tool-call'), function (line) {
+    return { text: line.innerText, status: line.getAttribute('data-status') };
+  }),
+})`;
+
+/** Read the state expression. */
+async function state(send) {
+  const raw = await evaluate(send, STATE_EXPRESSION);
+  return JSON.parse(raw);
+}
+
+/** The bounding box of the first element matching `selector` (and `contains`). */
+async function boxOf(send, selector, contains) {
+  const expression = `(function () {
+    var all = document.querySelectorAll(${JSON.stringify(selector)});
+    var want = ${JSON.stringify(contains ?? null)};
+    var el = null;
+    for (var i = 0; i < all.length; i++) {
+      var node = all[i];
+      var own = '';
+      for (var c = node.firstChild; c; c = c.nextSibling) {
+        if (c.nodeType === 3) own += c.nodeValue;
+      }
+      if (want === null || own.indexOf(want) !== -1) { el = node; break; }
+    }
+    if (!el) return null;
+    el.scrollIntoView({ block: 'center', inline: 'nearest' });
+    var r = el.getBoundingClientRect();
+    return { x: r.x + r.width / 2, y: r.y + r.height / 2, w: r.width, h: r.height,
+             visible: r.width > 0 && r.height > 0 &&
+                      r.top >= 0 && r.bottom <= innerHeight &&
+                      r.left >= 0 && r.right <= innerWidth };
+  })()`;
+  return evaluate(send, expression);
+}
+
+/**
+ * A REAL mouse click: coordinates dispatched through the browser's input
+ * pipeline, so hit-testing runs exactly as it does for a user.
+ */
+async function rawClick(send, selector, contains) {
+  const box = await boxOf(send, selector, contains);
+  if (!box) throw new Error(`element not found: ${selector}${contains ? ` "${contains}"` : ''}`);
+  if (!box.visible) {
+    console.log(`[driver] rawClick: "${selector}" reports hidden, clicking anyway`);
+  }
+  for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) {
+    await send('Input.dispatchMouseEvent', {
+      type,
+      x: box.x,
+      y: box.y,
+      button: 'left',
+      buttons: type === 'mouseReleased' ? 0 : 1,
+      clickCount: type === 'mouseMoved' ? 0 : 1,
+    });
+    // The pause between the press and the release matters on this build: a
+    // 30ms gap was too tight for the input pipeline to deliver the press
+    // before the release landed (the click never fired). 50ms is observed
+    // working; a slower click is harmless.
+    await sleep(50);
+  }
+  return { x: Math.round(box.x), y: Math.round(box.y) };
+}
+
+/**
+ * The virtual key code and text for one character, for a real key event.
+ * Same table and rules as the fixb driver.
+ */
+const KEY_CODES = {
+  ' ': { code: 'Space', key: ' ', vk: 32 },
+  ',': { code: 'Comma', key: ',', vk: 188 },
+  '.': { code: 'Period', key: '.', vk: 190 },
+  ':': { code: 'Semicolon', key: ';', vk: 186 },
+  ';': { code: 'Semicolon', key: ';', vk: 186 },
+  '/': { code: 'Slash', key: '/', vk: 191 },
+  '-': { code: 'Minus', key: '-', vk: 189 },
+  _: { code: 'Minus', key: '_', vk: 189, shift: true },
+  '?': { code: 'Slash', key: '?', vk: 191, shift: true },
+  '=': { code: 'Equal', key: '=', vk: 187 },
+  '+': { code: 'Equal', key: '+', vk: 187, shift: true },
+  '(': { code: 'Digit9', key: '(', vk: 57, shift: true },
+  ')': { code: 'Digit0', key: ')', vk: 48, shift: true },
+  '[': { code: 'BracketLeft', key: '[', vk: 219, shift: true },
+  ']': { code: 'BracketRight', key: ']', vk: 221, shift: true },
+  '{': { code: 'BracketLeft', key: '{', vk: 219, shift: true },
+  '}': { code: 'BracketRight', key: '}', vk: 221, shift: true },
+  '<': { code: 'Comma', key: '<', vk: 188, shift: true },
+  '>': { code: 'Period', key: '>', vk: 190, shift: true },
+  '!': { code: 'Digit1', key: '!', vk: 49, shift: true },
+  '@': { code: 'Digit2', key: '@', vk: 50, shift: true },
+  '#': { code: 'Digit3', key: '#', vk: 51, shift: true },
+  $: { code: 'Digit4', key: '$', vk: 52, shift: true },
+  '%': { code: 'Digit5', key: '%', vk: 53, shift: true },
+  '^': { code: 'Digit6', key: '^', vk: 54, shift: true },
+  '&': { code: 'Digit7', key: '&', vk: 55, shift: true },
+  '*': { code: 'Digit8', key: '*', vk: 56, shift: true },
+  '"': { code: 'Quote', key: '"', vk: 222, shift: true },
+  "'": { code: 'Quote', key: "'", vk: 222 },
+  '`': { code: 'Backquote', key: '`', vk: 192, shift: true },
+  '~': { code: 'Backquote', key: '~', vk: 192, shift: true },
+  '\\': { code: 'Backslash', key: '\\', vk: 220 },
+  '|': { code: 'Backslash', key: '|', vk: 220, shift: true },
+};
+
+/** Focus an input by clicking it, then clear it with a real select-all + delete. */
+async function clearInput(send, selector, contains) {
+  await rawClick(send, selector, contains);
+  await sleep(80);
+  await send('Input.dispatchKeyEvent', {
+    type: 'keyDown',
+    key: 'a',
+    code: 'KeyA',
+    windowsVirtualKeyCode: 65,
+    modifiers: 2, // Ctrl
+    text: '\x01',
+  });
+  await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'a', code: 'KeyA', modifiers: 2 });
+  await send('Input.dispatchKeyEvent', {
+    type: 'keyDown',
+    key: 'Delete',
+    code: 'Delete',
+    windowsVirtualKeyCode: 46,
+    text: '\x7f',
+  });
+  await send('Input.dispatchKeyEvent', {
+    type: 'keyUp',
+    key: 'Delete',
+    code: 'Delete',
+    windowsVirtualKeyCode: 46,
+  });
+}
+
+/** Type into an element with real key events, replacing whatever it holds. */
+async function typeInto(send, selector, contains, text) {
+  await rawClick(send, selector, contains);
+  await clearInput(send, selector, contains);
+  for (const ch of text) {
+    const mapped = KEY_CODES[ch] ?? {
+      code: `Key${ch.toUpperCase()}`,
+      key: ch,
+      vk: ch.toUpperCase().charCodeAt(0),
+    };
+    const modifiers = mapped.shift ? 8 : 0; // Shift
+    await send('Input.dispatchKeyEvent', {
+      type: 'keyDown',
+      key: mapped.key,
+      code: mapped.code,
+      windowsVirtualKeyCode: mapped.vk,
+      nativeVirtualKeyCode: mapped.vk,
+      modifiers,
+      text: mapped.shift ? undefined : ch,
+    });
+    await send('Input.dispatchKeyEvent', {
+      type: 'keyUp',
+      key: mapped.key,
+      code: mapped.code,
+      windowsVirtualKeyCode: mapped.vk,
+      nativeVirtualKeyCode: mapped.vk,
+      modifiers,
+    });
+    await sleep(15);
+  }
+}
+
+/** Press Enter with a real key event. */
+async function pressEnter(send) {
+  await send('Input.dispatchKeyEvent', {
+    type: 'rawKeyDown',
+    key: 'Enter',
+    code: 'Enter',
+    windowsVirtualKeyCode: 13,
+    nativeVirtualKeyCode: 13,
+  });
+  await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter' });
+}
+
+/** Screenshot the page into the shot dir; return the path. */
+async function screenshot(send, name) {
+  const path = join(SHOT_DIR, `kleio-item2-${name}.png`);
+  const { data } = await send('Page.captureScreenshot', { format: 'png' });
+  writeFileSync(path, Buffer.from(data, 'base64'));
+  return path;
+}
+
+// ---------------------------------------------------------------------------
+// Process plumbing (identical shape to verify-3e-window.mjs)
+// ---------------------------------------------------------------------------
+
+/**
+ * Resolve the local electron BINARY directly (node_modules/electron/dist/
+ * electron). The driver must NOT go through `pnpm exec` with `shell: true`:
+ * the wrapper shell can outlive the driver and keep the app (and its
+ * debugging port) alive as a stray.
+ */
+const ELECTRON_BIN = join(
+  REPO_ROOT,
+  'node_modules',
+  '.pnpm',
+  'electron@45.8.1',
+  'node_modules',
+  'electron',
+  'dist',
+  'electron',
+);
+
+/** A spawned child with its captured output and a bounded, escalating kill. */
+function spawnTracked(command, args, env, label, logPath) {
+  const stream = createWriteStream(logPath, { flags: 'a' });
+  const child = spawn(command, args, {
+    env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    detached: true,
+  });
+  const chunks = [];
+  child.stdout.on('data', (chunk) => {
+    chunks.push(chunk);
+    stream.write(chunk);
+  });
+  child.stderr.on('data', (chunk) => {
+    chunks.push(chunk);
+    stream.write(chunk);
+  });
+  const waitExit = async (ms) => {
+    const deadline = Date.now() + ms;
+    while (Date.now() < deadline && child.exitCode === null && child.signalCode === null) {
+      await sleep(100);
+    }
+  };
+  return {
+    child,
+    output: () => Buffer.concat(chunks).toString('utf-8'),
+    kill: async () => {
+      // THE PROCESS-GROUP RULE: `kill(-pid)` is only safe once the child
+      // leads its OWN group (its pgid equals its pid — what `detached: true`
+      // arranges once the child has run setsid). Before that it may still
+      // share the DRIVER's group, and a group kill would take out the
+      // driver mid-run. Verify with `ps` (portable); fall back to the
+      // single process.
+      const leadsOwnGroup = () => {
+        if (child.exitCode !== null || child.killed) return false;
+        try {
+          const output = execFileSync('ps', ['-o', 'pgid=', '-p', String(child.pid)], {
+            encoding: 'utf-8',
+            stdio: ['ignore', 'pipe', 'ignore'],
+            timeout: 1000,
+          });
+          const pgid = Number.parseInt(output.trim(), 10);
+          return Number.isInteger(pgid) && pgid === child.pid;
+        } catch {
+          return false;
+        }
+      };
+      const signalGroup = (signal) => {
+        if (leadsOwnGroup()) {
+          try {
+            process.kill(-child.pid, signal);
+          } catch {
+            /* the group is gone or not signalable: fall through */
+          }
+        }
+        child.kill(signal);
+      };
+      signalGroup('SIGTERM');
+      await waitExit(2500);
+      if (child.exitCode !== null || child.signalCode !== null) {
+        stream.end();
+        return;
+      }
+      signalGroup('SIGKILL');
+      await waitExit(1000);
+      stream.end();
+    },
+  };
+}
+
+/** Refuse to start when something already holds the port. */
+async function assertPortFree(port) {
+  try {
+    await fetch(`http://127.0.0.1:${port}/v1/models`, { signal: AbortSignal.timeout(700) });
+    throw new Error(
+      `port ${port} is already served (a stray process from an earlier run?). ` +
+        'Kill it and re-run; the driver refuses to share the port.',
+    );
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith('port')) throw error;
+    /* connection refused — the port is free */
+  }
+}
+
+/** Start the fake tools server on `port` with the given scenario flags. */
+async function startFakeServer(port, scenario, extraArgs = [], logPath) {
+  await assertPortFree(port);
+  const args = [
+    '--experimental-strip-types',
+    'scripts/e2e-fake-tools-server.ts',
+    '--port',
+    String(port),
+    '--scenario',
+    scenario,
+    '--delay',
+    '40',
+    ...extraArgs,
+  ];
+  const server = spawnTracked('node', args, process.env, `fake-server:${scenario}`, logPath);
+  const deadline = Date.now() + 15000;
+  while (Date.now() < deadline) {
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/v1/models`, {
+        signal: AbortSignal.timeout(700),
+      });
+      if (response.ok) return server;
+    } catch {
+      /* not listening yet */
+    }
+    if (server.child.exitCode !== null) {
+      throw new Error(`fake server exited early: ${server.output().slice(-500)}`);
+    }
+    await sleep(200);
+  }
+  throw new Error(`fake server never listened: ${server.output().slice(-500)}`);
+}
+
+/** Launch the built app with a temp environment; return the tracked child. */
+async function startApp(port, env, logPath) {
+  const appEnv = { ...env, XDG_SESSION_TYPE: 'x11' };
+  const args = [
+    'apps/desktop/out/main/index.cjs',
+    `--remote-debugging-port=${port}`,
+    '--no-sandbox',
+    '--disable-gpu',
+    '--in-process-gpu',
+    '--disable-gpu-compositing',
+    '--use-gl=swiftshader',
+  ];
+  const app = spawnTracked(
+    ELECTRON_BIN,
+    ['--ozone-platform=x11', ...args],
+    { ...appEnv, ELECTRON_RUN_AS_NODE: undefined },
+    'electron',
+    logPath,
+  );
+  app.child.once('exit', (code, signal) => {
+    console.error(`[driver] electron exited: code=${code} signal=${signal}`);
+    console.error(app.output().slice(-2000));
+  });
+  const deadline = Date.now() + 40000;
+  while (Date.now() < deadline) {
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/json`, {
+        signal: AbortSignal.timeout(2500),
+      });
+      const targets = await response.json();
+      const page = targets.find((entry) => entry.type === 'page');
+      if (page !== undefined) {
+        console.log(`[driver] startApp saw page ${page.id} on ${port}`);
+        return app;
+      }
+    } catch {
+      /* not up yet */
+    }
+    await sleep(400);
+  }
+  throw new Error(
+    `electron never exposed a page target on ${port}. Last output:\n${app.output().slice(-2000)}`,
+  );
+}
+
+/** Wait until the app's real UI is in the DOM (React finished mounting). */
+async function waitForMount(send) {
+  const readyDeadline = Date.now() + 45000;
+  while (Date.now() < readyDeadline) {
+    const rendered = await evaluate(
+      send,
+      '(function(){ return document.querySelectorAll("button").length > 0 && document.body.innerText.includes("Settings") ? "yes" : "no"; })()',
+    ).catch((error) => `err:${String(error).slice(0, 120)}`);
+    if (rendered === 'yes') return;
+    if (typeof rendered === 'string' && rendered.startsWith('err:')) {
+      console.log('[driver] waitForMount evaluate error:', rendered);
+    }
+    await sleep(300);
+  }
+  console.log('[driver] waitForMount timed out');
+}
+
+// ---------------------------------------------------------------------------
+// The app-facing helpers
+// ---------------------------------------------------------------------------
+
+/**
+ * Point the app at the fake server through the Settings form (same shape as
+ * verify-3e-window.mjs: type the address, Test connection, Save, Close).
+ */
+async function configureFakeServer(send, baseUrl) {
+  // Bring the window to the front first: the input pipeline delivers events
+  // to the focused page, and a backgrounded window can drop them.
+  await send('Page.bringToFront').catch(() => undefined);
+  await rawClick(send, 'button', 'Settings');
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    const overlay = await evaluate(send, 'document.querySelectorAll(".settings-overlay").length');
+    if (overlay > 0) break;
+    await sleep(150);
+  }
+  await typeInto(send, '.settings-form label:nth-of-type(1) input', null, baseUrl);
+  await sleep(150);
+  await rawClick(send, '.settings-form footer button', 'Test connection');
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    const listed = await evaluate(
+      send,
+      '(function(){ var f = document.querySelector(".settings-form");' +
+        ' if (!f) return "no";' +
+        ' return /The server listed \\d+ model/.test(f.innerText) ? "yes" : "no"; })()',
+    );
+    if (listed === 'yes') break;
+    await sleep(250);
+  }
+  await sleep(400);
+  await rawClick(send, '.settings-form footer button', 'Save');
+  await sleep(600);
+  await rawClick(send, '.settings-form footer button', 'Close');
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    const overlay = await evaluate(send, 'document.querySelectorAll(".settings-overlay").length');
+    if (overlay === 0) return;
+    await sleep(150);
+  }
+  throw new Error('the Settings overlay did not close after Save');
+}
+
+/**
+ * Send one chat message with real key events and a real Enter, and wait for
+ * the turn to reach a terminal state (no Stop button, status back to Ready).
+ *
+ * The `file_read` ask holds the turn open on its approval banner, so a
+ * plain wait would hang: when the banner shows, the driver APPROVES it (a
+ * read of a scratch path is the harmless action under test) and keeps
+ * waiting. This is the same shape the 3e driver uses (wait for the banner,
+ * answer it, then wait for the turn).
+ */
+async function sendAndWait(send, text, { timeoutMs = 40000 } = {}) {
+  await typeInto(send, '[data-testid="composer"]', null, text);
+  await pressEnter(send);
+
+  let current = await state(send);
+  const deadline = Date.now() + timeoutMs;
+  let started = false;
+  while (Date.now() < deadline) {
+    current = await state(send);
+    if (
+      !started &&
+      (current.hasStop || current.status === 'Replying…' || current.status === 'Connecting…')
+    ) {
+      started = true;
+    }
+    // The approval banner is up: answer it so the turn can continue.
+    if (current.hasApprovalBanner) {
+      await rawClick(send, '.approval-banner button', 'Approve');
+      await sleep(500);
+    }
+    if (started && !current.hasStop && current.status === 'Ready') return current;
+    await sleep(250);
+  }
+  return current;
+}
+
+/** Wait until `predicate(state)` holds, or the deadline passes. */
+async function waitFor(send, predicate, timeoutMs = 30000) {
+  const deadline = Date.now() + timeoutMs;
+  let current = await state(send);
+  while (Date.now() < deadline) {
+    current = await state(send);
+    if (predicate(current)) return current;
+    await sleep(250);
+  }
+  return current;
+}
+
+// ---------------------------------------------------------------------------
+// The report
+// ---------------------------------------------------------------------------
+
+const report = [];
+
+function record(name, verdict, detail) {
+  report.push({ name, verdict, detail });
+  console.log(`\n[${verdict}] ${name}`);
+  console.log(JSON.stringify(detail, null, 2));
+}
+
+function hashName(name) {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < name.length; i += 1) {
+    hash ^= name.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return hash >>> 0;
+}
+
+// ---------------------------------------------------------------------------
+// The checks
+// ---------------------------------------------------------------------------
+
+/**
+ * The item-2 transcript reading: the user row, the tool row and the
+ * assistant bubble, with the bubble's text split around the tool row. PASS
+ * requires:
+ *  - exactly one tool row, between the user row and the assistant bubble;
+ *  - the assistant bubble carries BOTH texts, "Before the call." BEFORE
+ *    "After the call." (the turn streamed one bubble; the fix is the tool
+ *    row's position and the text's order inside it).
+ */
+function readItem2(state) {
+  const order = state.transcriptOrder;
+  const toolIndex = order.indexOf('tool');
+  const assistantIndex = order.indexOf('assistant');
+  const userIndex = order.indexOf('user');
+  const bubble = state.rows.find((row) => row.assistant);
+  const text = bubble === undefined ? '' : bubble.text;
+  const beforeIndex = text.indexOf('Before the call.');
+  const afterIndex = text.indexOf('After the call.');
+  return {
+    order,
+    toolIndex,
+    assistantIndex,
+    userIndex,
+    toolCount: state.toolLines.length,
+    hasBothTexts: beforeIndex !== -1 && afterIndex !== -1,
+    textsInOrder: beforeIndex !== -1 && afterIndex !== -1 && beforeIndex < afterIndex,
+    toolBetweenRows:
+      toolIndex !== -1 &&
+      userIndex !== -1 &&
+      assistantIndex !== -1 &&
+      userIndex < toolIndex &&
+      toolIndex < assistantIndex,
+    toolStatuses: state.toolLines.map((line) => line.status),
+  };
+}
+
+/** Check item2-live: the mid-reply tool call keeps the text order. */
+async function checkItem2Live(ctx) {
+  const { send, baseUrl } = ctx;
+  await configureFakeServer(send, baseUrl);
+
+  // The FIRST fresh turn streams text, then the call, then more text.
+  const finished = await sendAndWait(send, 'do the thing', { timeoutMs: 60000 });
+  const settled = await waitFor(send, (s) => !s.hasStop && s.status === 'Ready', 30000);
+  const reading = readItem2(settled);
+  const shot = await screenshot(send, 'live-after-turn');
+
+  const passed =
+    reading.toolCount === 1 &&
+    reading.toolBetweenRows &&
+    reading.hasBothTexts &&
+    reading.textsInOrder;
+  record('item2-live', passed ? 'PASS' : 'FAIL', {
+    ...reading,
+    finished: finished.status,
+    screenshots: [shot],
+    note: 'PASS requires: after the mid-text-tool turn (the file_read ask APPROVED), the transcript shows the user row, the tool row and the assistant bubble, the tool row sits between the user row and the assistant bubble, and the bubble carries "Before the call." BEFORE "After the call." — the text before the call stays above the row and the text after it appears below.',
+  });
+}
+
+/**
+ * Check item2-reopen: kill the app, relaunch it over the SAME data folder,
+ * and read the reopened chat back. The order must be the SAME as the live
+ * run: the tool row still between the two texts, the bubble still carrying
+ * both in order.
+ */
+async function checkItem2Reopen(ctx) {
+  const { send, baseUrl } = ctx;
+  await configureFakeServer(send, baseUrl);
+
+  // The SAME turn as item2-live, so the reopened chat is the same one.
+  await sendAndWait(send, 'do the thing', { timeoutMs: 60000 });
+  await waitFor(send, (s) => !s.hasStop && s.status === 'Ready', 30000);
+
+  // Restart over the same data folder, then reopen the chat from the list.
+  await ctx.restartApp();
+  await sleep(1500);
+  const chatId = await evaluate(
+    ctx.send,
+    `(function(){ var row = document.querySelector('.chats-tree-node[data-chat-id]'); return row ? row.getAttribute('data-chat-id') : null; })()`,
+  );
+  if (chatId !== null) {
+    await rawClick(ctx.send, `.chats-tree-node[data-chat-id="${chatId}"]`, null);
+  }
+  await sleep(1000);
+
+  const reopened = await state(ctx.send);
+  const reading = readItem2(reopened);
+  const shot = await screenshot(ctx.send, 'reopen-after-restart');
+
+  const passed =
+    reading.toolCount === 1 &&
+    reading.toolBetweenRows &&
+    reading.hasBothTexts &&
+    reading.textsInOrder;
+  record('item2-reopen', passed ? 'PASS' : 'FAIL', {
+    ...reading,
+    chatId,
+    reopened:
+      'app killed and relaunched over the same KLEIO_DATA_DIR; the chat reopened from the list',
+    screenshots: [shot],
+    note: 'PASS requires: after the kill + relaunch over the same data folder and reopening the chat, the transcript shows the SAME order — the tool row between the user row and the assistant bubble, and the bubble carrying "Before the call." BEFORE "After the call.".',
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+const [, , command, ...rest] = process.argv;
+mkdirSync(SHOT_DIR, { recursive: true });
+
+const CHECKS = {
+  'item2-live': {
+    scenario: 'mid-text-tool',
+    drive: checkItem2Live,
+  },
+  'item2-reopen': {
+    scenario: 'mid-text-tool',
+    drive: checkItem2Reopen,
+  },
+};
+
+/**
+ * Run ONE check in a fully isolated environment (same shape as
+ * verify-3e-window.mjs runScenario): temp HOME / XDG_RUNTIME_DIR /
+ * KLEIO_DATA_DIR folders, the fake server and a fresh Electron app, CDP,
+ * `drive`, then kill both and remove the temp folder.
+ */
+async function runScenario(name, { scenario, serverArgs = [], appEnv: extraAppEnv = {}, drive }) {
+  const base = mkdtempSync(join(tmpdir(), `kleio-item2-${name}-`));
+  const home = join(base, 'home');
+  const runtime = join(base, 'runtime');
+  const data = join(base, 'data');
+  for (const dir of [home, runtime, data]) mkdirSync(dir, { recursive: true });
+
+  const port = 9900 + (hashName(name) % 80) * 2;
+  const appPort = port + 1;
+  const env = {
+    ...process.env,
+    HOME: home,
+    XDG_RUNTIME_DIR: runtime,
+    KLEIO_DATA_DIR: data,
+    DISPLAY: process.env.DISPLAY ?? ':1',
+    ELECTRON_RUN_AS_NODE: undefined,
+    ...extraAppEnv,
+  };
+
+  const server = await startFakeServer(port, scenario, serverArgs, join(base, 'server.log'));
+  const app = await startApp(appPort, env, join(base, 'app.log'));
+  const { send: initialSend, close: initialClose, logs } = await connect(appPort);
+
+  await waitForMount(initialSend);
+
+  let currentSend = initialSend;
+  let currentClose = initialClose;
+  let appHandle = app;
+  try {
+    await drive({
+      get send() {
+        return currentSend;
+      },
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      home,
+      runtime,
+      data,
+      base,
+      logs,
+      env,
+      port,
+      appPort,
+      server,
+      restartApp: async () => {
+        currentClose();
+        await appHandle.kill();
+        const refusedDeadline = Date.now() + 15000;
+        while (Date.now() < refusedDeadline) {
+          try {
+            await fetch(`http://127.0.0.1:${appPort}/json`, { signal: AbortSignal.timeout(500) });
+          } catch {
+            break; // connection refused: the old app is gone
+          }
+          await sleep(200);
+        }
+        const freeDeadline = Date.now() + 15000;
+        while (Date.now() < freeDeadline) {
+          const free = await new Promise((resolve) => {
+            const socket = net.createConnection({ host: '127.0.0.1', port: appPort });
+            socket.setTimeout(500);
+            socket.once('connect', () => {
+              socket.destroy();
+              resolve(false);
+            });
+            socket.once('timeout', () => {
+              socket.destroy();
+              resolve(true);
+            });
+            socket.once('error', () => resolve(true));
+          });
+          if (free) break;
+          await sleep(200);
+        }
+        await sleep(300);
+        const relaunched = await startApp(appPort, env, join(base, 'app-relaunch.log'));
+        const session = await connect(appPort);
+        await waitForMount(session.send);
+        appHandle = relaunched;
+        currentSend = session.send;
+        currentClose = session.close;
+        return { send: session.send, close: session.close, app: relaunched };
+      },
+    });
+  } finally {
+    currentClose();
+    await sleep(300);
+    await appHandle.kill();
+    await server.kill();
+    for (const logName of ['server.log', 'app.log', 'app-relaunch.log']) {
+      try {
+        const log = readFileSync(join(base, logName), 'utf-8');
+        writeFileSync(`${SHOT_DIR}/kleio-item2-${name}-${logName}`, log);
+      } catch {
+        /* nothing to copy */
+      }
+    }
+    rmSync(base, { recursive: true, force: true });
+  }
+}
+
+async function main() {
+  const names = command === 'all' ? ALL_CHECKS : rest.length > 0 ? rest : [command];
+  for (const name of names) {
+    const check = CHECKS[name];
+    if (check === undefined) {
+      console.error(`unknown check "${name}" (one of: ${ALL_CHECKS.join(', ')}, all)`);
+      process.exitCode = 1;
+      continue;
+    }
+    console.log(`\n>>> running ${name} (scenario: ${check.scenario})`);
+    await runScenario(name, check);
+  }
+
+  const failed = report.filter((entry) => entry.verdict !== 'PASS');
+  console.log(`\n=== summary: ${report.length - failed.length}/${report.length} PASS ===`);
+  if (failed.length > 0) {
+    console.log(`FAILED: ${failed.map((entry) => entry.name).join(', ')}`);
+    process.exitCode = 1;
+  }
+}
+
+main().catch((error) => {
+  console.error('[driver] fatal:', error);
+  process.exitCode = 1;
+});

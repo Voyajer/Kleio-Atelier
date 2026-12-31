@@ -1885,14 +1885,16 @@ describe('ChatView transcript order and banner position (stage 2e items 4-5)', (
     // Hydrate FIRST, then render: the store re-renders the view through its
     // own subscription, so the hydrated history lands on screen as-is. The
     // stored history carries the user row too, so the order is
-    // [user, assistant, tool] — the assistant text BEFORE the tool line, the
-    // same relative order the live path rendered.
+    // [user, tool, assistant] — item 2 (fix pass): the tool-calling row is
+    // the model's call record, not a reply; its line restores FIRST and the
+    // row's text renders BELOW it (the same relative order the live path
+    // rendered: text before the call above, text after it below).
     await reloaded.load();
     renderChat(reloaded);
     await waitFor(() => {
       const root = document.querySelector('.messages');
       expect(root).toBeTruthy();
-      expect(order(root as ParentNode)).toEqual(['message', 'message', 'tool']);
+      expect(order(root as ParentNode)).toEqual(['message', 'tool', 'message']);
       const reloadedLine = screen.getByTestId('tool-call-line');
       expect(reloadedLine.getAttribute('data-status')).toBe('error');
     });

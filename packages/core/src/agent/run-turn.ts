@@ -594,6 +594,8 @@ function recordReply(
   toolPhaseRan: boolean,
   step: number,
   turnId: string | undefined,
+  reasoning: string | undefined,
+  usage: StreamUsage | undefined,
 ): void {
   // Stage 2e item 3: the brake is a NORMAL stop-with-notice, so its step's
   // text is kept like any stopped turn's partial — but the phase already
@@ -637,12 +639,12 @@ function recordReply(
         step,
         status: result === 'stopped' || isLoopStop ? 'incomplete' : 'complete',
         ...(incompleteCause !== undefined ? { incompleteCause } : {}),
-        ...(output.reasoning.length > 0 ? { reasoning: output.reasoning } : {}),
-        ...(output.usage !== undefined
+        ...(reasoning !== undefined ? { reasoning } : {}),
+        ...(usage !== undefined
           ? {
               usage: {
-                inputTokens: output.usage.inputTokens,
-                outputTokens: output.usage.outputTokens,
+                inputTokens: usage.inputTokens,
+                outputTokens: usage.outputTokens,
               },
             }
           : {}),
@@ -763,19 +765,30 @@ function advertisedTools(tools: ToolRegistry): ToolSpec[] {
  * function: { name, arguments } }`. `ChatMessage` IS the wire shape — the
  * OpenAI client puts `messages` straight into the POST body — so this
  * message goes out exactly as built.
- *
  * The model's own text rides along as `content` (empty string when the step
  * was pure tool calls, which is legal on the wire). When the server sent no
  * call ids, deterministic positional ids (`call-<step>-<index>`) are
  * substituted so every result can still pair back to its call by id.
+ *
+ * Item 2 (fix pass): `content` is the step's PRE-CALL text — what the model
+ * wrote BEFORE the first tool call. `text` carries the whole step's text
+ * (pre-call + any post-call tail): a wire whose steps stream text, a tool
+ * call, then MORE text in one response makes `output.text` the concatenation
+ * of both, but only the pre-call text may ride the tool_calls row — the tail
+ * is stored by the step's own `recordReply` append, so the row never carries
+ * text that belongs to a bubble below its tool line.
  */
-function buildAssistantToolCallsMessage(output: TurnOutput, step: number): ChatMessage {
+function buildAssistantToolCallsMessage(
+  output: TurnOutput,
+  step: number,
+  text: string = output.text,
+): ChatMessage {
   const tool_calls = output.toolCalls.map((call, index) => ({
     id: turnScopedId(step, index, call.id),
     type: 'function' as const,
     function: { name: call.name, arguments: call.arguments },
   }));
-  return { role: 'assistant', content: output.text, tool_calls };
+  return { role: 'assistant', content: text, tool_calls };
 }
 
 /**
@@ -915,6 +928,7 @@ async function runToolPhase(
   events: TurnEvents,
   step: number,
   brake: InvalidArgsBrake,
+  preCallText: string | undefined,
 ): Promise<{ messages: ChatMessage[]; result: TurnResult | undefined; ran: boolean }> {
   const { tools, signal, history, partial } = options;
   const messages: ChatMessage[] = [];
@@ -925,7 +939,11 @@ async function runToolPhase(
   // continued in. It is the FIRST message of the buffered phase (d) — a
   // throw in the phase drops the whole buffer, assistant message included,
   // matching the model phase's "an error stores nothing" rule.
-  const assistantMessage = buildAssistantToolCallsMessage(output, step);
+  //
+  // Item 2 (fix pass): the row carries the PRE-CALL text (`preCallText`),
+  // never the whole step's text — a mid-reply call's post-call tail rides
+  // the step's own `recordReply` append, below the tool line.
+  const assistantMessage = buildAssistantToolCallsMessage(output, step, preCallText ?? output.text);
   messages.push(assistantMessage);
 
   // Stage 3a item 3 (decision 032): the tool_calls message becomes the
@@ -1196,6 +1214,15 @@ export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
   // failure while snapshotting the history cannot emit a streaming status.
   let messages = initialMessages(history, options.systemLayers ?? [], options.instructions);
   const output: TurnOutput = { text: '', reasoning: '', toolCalls: [], usage: undefined };
+  // Item 2 (fix pass): the reasoning and the usage report the turn's LAST
+  // model step produced, captured from that step's stream for the final
+  // `recordReply`. `recordReply` runs once at the turn end with the LAST
+  // step's output, so without this the final append would carry the last
+  // step's reasoning/usage — a turn that ends in the tool phase would drop
+  // the reasoning its text was streamed with (the pre-fix shape accumulated
+  // the whole turn's output in one object; the per-step reset split them).
+  let lastReasoning: string | undefined;
+  let lastUsage: StreamUsage | undefined;
   let result: TurnResult = 'done';
   // Stage 2g item 11: the step index the turn ENDED on, for the completion
   // event. 0 before the loop (a turn that never made a model call stores
@@ -1247,6 +1274,15 @@ export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
     output.reasoning = '';
     output.toolCalls = [];
 
+    // Item 2 (fix pass): the PRE-CALL text of a mid-reply tool call — the
+    // text streamed BEFORE the step's first tool call (every text chunk of
+    // a stream precedes its tool-call chunks on the wire; a pure-tool step
+    // leaves this empty). The tool_calls row carries only this text, and the
+    // step's own `recordReply` append stores the whole step's text (the
+    // pre-call part plus any post-call tail) below the tool line. Reset at
+    // the start of every step, like the output.
+    let preCallText: string | undefined;
+
     // Stage 3D item 2: hand the step's loop settings and the tool-call
     // history to the model step so the detectors run with the right config.
     const stepOptions: RunTurnOptions = {
@@ -1255,6 +1291,12 @@ export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
       loopConfig: options.loopConfig ?? DEFAULT_LOOP_DETECTION_CONFIG,
     };
     const stepFailure = await runModelStep(stepOptions, events, messages, output, step);
+    // Item 2 (fix pass): capture the step's own reasoning and usage before
+    // the next step resets the output (a pure-tool step clears them, and the
+    // turn's final append must still carry what the last text-bearing step
+    // streamed — the pre-fix accumulation shape).
+    if (output.reasoning.length > 0) lastReasoning = output.reasoning;
+    if (output.usage !== undefined) lastUsage = output.usage;
     if (stepFailure !== undefined) {
       result = stepFailure;
       // Stage 3D item 2: a text loop ends the turn with the notice and the
@@ -1270,6 +1312,10 @@ export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
       result = 'done';
       break;
     }
+    // Item 2 (fix pass): capture the pre-call text of this step (the text
+    // streamed before its first tool call) for the tool_calls row and the
+    // phase's promote identity.
+    preCallText = output.text;
     // Stage 3D item 3: check the tool-call history PLUS this step's calls
     // BEFORE the tool phase, so a verdict stops the calls from running at
     // all. The detector runs on the whole turn's history (earlier steps
@@ -1330,7 +1376,9 @@ export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
     const repeatedItself =
       candidateVerdict.ok === false && earlierVerdict.ok === true && !isLastStep;
     if (repeatedItself) {
-      const phaseMessages: ChatMessage[] = [buildAssistantToolCallsMessage(output, step)];
+      const phaseMessages: ChatMessage[] = [
+        buildAssistantToolCallsMessage(output, step, preCallText),
+      ];
       for (let skipped = 0; skipped < output.toolCalls.length; skipped += 1) {
         const skippedCall = output.toolCalls[skipped];
         if (skippedCall === undefined) continue;
@@ -1363,7 +1411,7 @@ export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
       break;
     }
 
-    const toolPhase = await runToolPhase(stepOptions, output, events, step, brake);
+    const toolPhase = await runToolPhase(stepOptions, output, events, step, brake, preCallText);
     toolPhaseRan = toolPhase.ran;
     messages = [...messages, ...toolPhase.messages];
 
@@ -1418,7 +1466,18 @@ export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
   // Stage 3D item 2: a loop stop keeps the partial as incomplete with a
   // `loop` marker — the same persistence rule a user stop follows, plus the
   // marker that tells the trim which tail to cut next time.
-  recordReply(history, output, events, messageId, result, toolPhaseRan, lastStep, options.turnId);
+  recordReply(
+    history,
+    output,
+    events,
+    messageId,
+    result,
+    toolPhaseRan,
+    lastStep,
+    options.turnId,
+    lastReasoning,
+    lastUsage,
+  );
   // Stage 4 follow-up item 4: a plain user stop carries its own notice, so
   // the live event says what happened instead of the UI having to explain a
   // stopped reply with the restart text. The stored cause comes from the row
