@@ -85,6 +85,48 @@ export interface AppProps {
 }
 
 /**
+ * Stage 4 follow-up (sidebar tabs): the sidebar's tab registry. Adding a tab
+ * is ONE entry here — the id, the label, and how the body renders — and the
+ * strip renders itself from the list. Only the tabs the product wants are
+ * registered (no empty placeholders).
+ *
+ * The "chats" tab owns the chat list: the App renders it inline (it needs the
+ * chat actions wired above), so its `body` is a marker the JSX switches on.
+ * Every OTHER tab is a self-contained body component here.
+ */
+type SidebarTabId = 'chats' | 'memory';
+
+interface SidebarTab {
+  id: SidebarTabId;
+  label: string;
+  /**
+   * Render the tab's body, or `null` for a tab the App renders inline (the
+   * chats tab). Called with the store and the latest state.
+   */
+  body: (props: { store: ChatStore; state: ChatStoreState }) => React.ReactNode | null;
+}
+
+const SIDEBAR_TABS: SidebarTab[] = [
+  { id: 'chats', label: 'Chats', body: () => null },
+  {
+    id: 'memory',
+    label: 'Memory',
+    body: ({ store, state }) => (
+      <MemoryPage
+        memories={state.memories}
+        chats={state.chats}
+        hits={state.memoryHits.length > 0 ? state.memoryHits : undefined}
+        onSearch={(query) => void store.searchMemories(query)}
+        onEdit={(id, input) => void store.editMemory(id, input)}
+        onDelete={(id) => void store.deleteMemory(id)}
+        onMarkCore={(id, core) => void store.markMemoryCore(id, core)}
+        onMakeGlobal={(id) => void store.makeMemoryGlobal(id)}
+      />
+    ),
+  },
+];
+
+/**
  * Wires the store to the views. Stage 1 has one chat and a settings panel; the
  * docked workspace and chat list arrive in later stages.
  */
@@ -97,10 +139,12 @@ export function App({
 }: AppProps): React.ReactNode {
   const [state, setState] = useState<ChatStoreState>(() => store.getState());
   const [settingsOpen, setSettingsOpen] = useState(false);
-  // Stage 4 follow-up item 2: the Memory page is a SIDE PANEL beside the
-  // chat, toggled by the header's Memory button — the same pattern the
-  // terminal workspace uses. The list is loaded when it opens.
-  const [memoryOpen, setMemoryOpen] = useState(false);
+  // Stage 4 follow-up (sidebar tabs): the left sidebar has TWO tabs —
+  // "Chats" and "Memory" — and the active one fills the sidebar. The tabs are
+  // a registry (SIDEBAR_TABS below) so a future tab is one entry; the active
+  // tab is pure UI state: switching never touches the store, the open chat or
+  // a running reply (the core owns the turn, not this component).
+  const [sidebarTab, setSidebarTab] = useState<SidebarTabId>('chats');
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [hasApiKey, setHasApiKey] = useState(false);
   const [secretWarning, setSecretWarning] = useState<string | undefined>(undefined);
@@ -279,26 +323,66 @@ export function App({
     },
     [store],
   );
+  /**
+   * Stage 4 follow-up (sidebar tabs): switch the sidebar's active tab. Pure UI
+   * state — the store, the open chat and any running reply are untouched. The
+   * Memory tab loads the list when it becomes active (the same "load when it
+   * opens" rule the side panel had).
+   */
+  const selectSidebarTab = useCallback(
+    (tabId: SidebarTabId) => {
+      setSidebarTab(tabId);
+      if (tabId === 'memory') {
+        void store.loadMemories();
+      }
+    },
+    [store],
+  );
 
   return (
     <main className="app">
       <div className="app-main-row">
-        <ChatsPanel
-          state={state}
-          activeChatId={activeChatId}
-          onLoad={loadChats}
-          onCreate={createChat}
-          onCreateTemporary={createTemporaryChat}
-          onOpen={openChat}
-          onRename={renameChat}
-          onRegenerateTitle={regenerateTitle}
-          onPin={pinChat}
-          onArchive={archiveChat}
-          onTrash={trashChat}
-          onDelete={deleteChat}
-          onEmptyTrash={emptyTrash}
-          onSearch={searchChats}
-        />
+        <div className="sidebar">
+          <div className="sidebar-tabs" role="tablist" aria-label="Sidebar tabs">
+            {SIDEBAR_TABS.map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                id={`sidebar-tab-${tab.id}`}
+                aria-selected={sidebarTab === tab.id}
+                aria-controls="sidebar-body"
+                data-testid={`sidebar-tab-${tab.id}`}
+                className={`sidebar-tab${sidebarTab === tab.id ? ' sidebar-tab-active' : ''}`}
+                onClick={() => selectSidebarTab(tab.id)}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+          <div className="sidebar-body" id="sidebar-body" role="tabpanel">
+            {sidebarTab === 'chats' ? (
+              <ChatsPanel
+                state={state}
+                activeChatId={activeChatId}
+                onLoad={loadChats}
+                onCreate={createChat}
+                onCreateTemporary={createTemporaryChat}
+                onOpen={openChat}
+                onRename={renameChat}
+                onRegenerateTitle={regenerateTitle}
+                onPin={pinChat}
+                onArchive={archiveChat}
+                onTrash={trashChat}
+                onDelete={deleteChat}
+                onEmptyTrash={emptyTrash}
+                onSearch={searchChats}
+              />
+            ) : (
+              SIDEBAR_TABS.find((tab) => tab.id === sidebarTab)?.body({ store, state })
+            )}
+          </div>
+        </div>
         <ChatView
           state={state}
           // Stage 3b fix pass (item 5): the draft chat's visible identity and
@@ -409,13 +493,6 @@ export function App({
           onRetry={() => void store.retry()}
           onStop={() => void store.stop()}
           onOpenSettings={() => setSettingsOpen(true)}
-          // Stage 4 follow-up item 2: the Memory button TOGGLES the side
-          // panel (the same behaviour the Terminal button has). The list
-          // loads when it opens.
-          onOpenMemory={() => {
-            void store.loadMemories();
-            setMemoryOpen((open) => !open);
-          }}
           onOpenTerminal={() => setTerminalOpen((open) => !open)}
           onAnswerApproval={(requestId, decision, note) =>
             void store.answerApproval(requestId, decision, note)
@@ -428,22 +505,6 @@ export function App({
         />
         {terminalOpen && (
           <TerminalView store={store} state={state} theme={state.config?.terminalTheme} />
-        )}
-        {/* Stage 4 follow-up item 2: the Memory side panel — a panel beside
-            the chat, toggled by the header's Memory button (the same pattern
-            the terminal workspace uses). It scrolls on its own. */}
-        {memoryOpen && (
-          <MemoryPage
-            memories={state.memories}
-            chats={state.chats}
-            hits={state.memoryHits.length > 0 ? state.memoryHits : undefined}
-            onSearch={(query) => void store.searchMemories(query)}
-            onEdit={(id, input) => void store.editMemory(id, input)}
-            onDelete={(id) => void store.deleteMemory(id)}
-            onMarkCore={(id, core) => void store.markMemoryCore(id, core)}
-            onMakeGlobal={(id) => void store.makeMemoryGlobal(id)}
-            onClose={() => setMemoryOpen(false)}
-          />
         )}
       </div>
       {settingsOpen && (

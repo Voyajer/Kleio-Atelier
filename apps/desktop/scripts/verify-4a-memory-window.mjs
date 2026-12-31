@@ -994,12 +994,13 @@ async function checkMemoryPage(ctx) {
   await waitFor(send, (s) => !s.hasStop && s.status === 'Ready', 30000);
   await sleep(400);
 
-  // Open the Memory page through the header button. The click also kicks off
-  // the async `list-memories` load, so the page renders the honest empty
-  // state first and the rows land a moment later: the check waits for the
-  // SAVED row to appear, not for the page element (which is there before the
-  // load lands — the first 4a run read the empty state and called it a fail).
-  await rawClick(send, '[data-testid="open-memory"]');
+  // Open the Memory tab in the sidebar (the tab replaces the old header
+  // button). The click also kicks off the async `list-memories` load, so the
+  // page renders the honest empty state first and the rows land a moment
+  // later: the check waits for the SAVED row to appear, not for the page
+  // element (which is there before the load lands — the first 4a run read
+  // the empty state and called it a fail).
+  await rawClick(send, '[data-testid="sidebar-tab-memory"]');
   const at = await waitFor(
     send,
     (s) => s.memoryPage !== null && s.memoryPage.items.length > 0,
@@ -1057,8 +1058,8 @@ async function checkMemoryEditDelete(ctx) {
   await waitFor(send, (s) => !s.hasStop && s.status === 'Ready', 30000);
   await sleep(400);
 
-  // Open the Memory page and wait for the saved row.
-  await rawClick(send, '[data-testid="open-memory"]');
+  // Open the Memory tab and wait for the saved row.
+  await rawClick(send, '[data-testid="sidebar-tab-memory"]');
   const opened = await waitFor(
     send,
     (s) => s.memoryPage !== null && s.memoryPage.items.length > 0,

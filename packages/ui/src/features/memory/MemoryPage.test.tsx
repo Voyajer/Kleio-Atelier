@@ -46,7 +46,6 @@ function renderPage(
     onDelete?: (id: string) => void;
     onMarkCore?: (id: string, core: boolean) => void;
     onMakeGlobal?: (id: string) => void;
-    onClose?: () => void;
     hits?: Array<{ memory: Memory; snippet: string }>;
   } = {},
 ) {
@@ -60,7 +59,6 @@ function renderPage(
       onDelete={handlers.onDelete ?? (() => undefined)}
       onMarkCore={handlers.onMarkCore ?? (() => undefined)}
       onMakeGlobal={handlers.onMakeGlobal ?? (() => undefined)}
-      onClose={handlers.onClose ?? (() => undefined)}
     />,
   );
   return view;
@@ -159,10 +157,11 @@ describe('MemoryPage (stage 4a item 5)', () => {
     expect(screen.queryByText('Make global')).toBeNull();
   });
 
-  it('close calls onClose', () => {
-    const onClose = vi.fn();
-    renderPage([memory()], { onClose });
-    fireEvent.click(screen.getByLabelText('Close memory page'));
-    expect(onClose).toHaveBeenCalled();
+  // Stage 4 follow-up (sidebar tabs): the page is a TAB body now — the tab
+  // strip is the header, so the page carries no header and no close button.
+  it('renders no close button — the tab strip is the way back', () => {
+    renderPage([memory()]);
+    expect(screen.queryByLabelText('Close memory page')).toBeNull();
+    expect(screen.queryByText('Memory')).toBeNull();
   });
 });

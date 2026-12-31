@@ -23,7 +23,6 @@ export interface MemoryPageProps {
   onDelete: (id: string) => void;
   onMarkCore: (id: string, core: boolean) => void;
   onMakeGlobal: (id: string) => void;
-  onClose: () => void;
 }
 
 /**
@@ -35,6 +34,11 @@ export interface MemoryPageProps {
  *
  * The core is the single holder: every action here is a command, and the list
  * the caller passes is the core's answer (never a local copy the page edits).
+ *
+ * Stage 4 follow-up (sidebar tabs): the page is now a TAB of the left sidebar
+ * (App renders it inside `.sidebar-body`), so it no longer carries a header or
+ * a close button — the tab strip above it is the header, and the tab itself is
+ * the way back.
  */
 export function MemoryPage({
   memories,
@@ -45,7 +49,6 @@ export function MemoryPage({
   onDelete,
   onMarkCore,
   onMakeGlobal,
-  onClose,
 }: MemoryPageProps): React.ReactNode {
   const [query, setQuery] = useState('');
   const [editingId, setEditingId] = useState<string | undefined>(undefined);
@@ -93,12 +96,6 @@ export function MemoryPage({
 
   return (
     <div className="memory-page" data-testid="memory-page">
-      <div className="memory-page-header">
-        <h2>Memory</h2>
-        <button type="button" onClick={onClose} aria-label="Close memory page">
-          ×
-        </button>
-      </div>
       <div className="memory-search">
         <input
           type="text"

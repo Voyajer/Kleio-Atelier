@@ -725,8 +725,9 @@ async function checkItem1HeaderMin(ctx) {
   });
   await sleep(800);
 
-  // Open both side panels.
-  await rawClick(send, '[data-testid="open-memory"]');
+  // Open the Memory tab (the sidebar tab, not a header button) and the
+  // Terminal workspace.
+  await rawClick(send, '[data-testid="sidebar-tab-memory"]');
   await sleep(600);
   await rawClick(send, 'button', 'Terminal');
   await sleep(600);
@@ -914,15 +915,12 @@ async function checkItem6MemoryTitle(ctx) {
   await sendAndWait(send, 'remember this', { timeoutMs: 60000 });
   await waitFor(send, (s) => !s.hasStop && s.status === 'Ready', 30000);
 
-  // Open the Memory panel and read the source line. The panel is a TOGGLE:
-  // click once, then wait until the panel is in the DOM (the list loads
-  // asynchronously). If a click was swallowed (a repaint between the hit test
-  // and the event), the next click closes the panel again — so the retry
-  // loop re-checks the panel's presence after EVERY click instead of
-  // clicking blindly.
+  // Open the Memory tab and read the source line. The tab is a SELECTOR
+  // (idempotent), so the retry loop simply re-clicks the tab until the page
+  // is in the DOM (the list loads asynchronously).
   let memoryOpen = false;
   for (let attempt = 0; attempt < 12; attempt += 1) {
-    await rawClick(send, '[data-testid="open-memory"]').catch(() => undefined);
+    await rawClick(send, '[data-testid="sidebar-tab-memory"]').catch(() => undefined);
     for (let wait = 0; wait < 20; wait += 1) {
       const open = await evaluate(
         send,

@@ -49,9 +49,6 @@ export interface ChatViewProps {
   onRetry: () => void;
   onStop: () => void;
   onOpenSettings: () => void;
-  /** Stage 4a item 5: open the Memory page. Absent when the shell has no
-   * memory surface — the header then shows no Memory button at all. */
-  onOpenMemory?: () => void;
   /** Stage 2c item 4: toggle the terminal workspace beside the chat. */
   onOpenTerminal: () => void;
   /** Stage 2a: answer a pending approval request. */
@@ -1622,7 +1619,6 @@ export function ChatView({
   onRetry,
   onStop,
   onOpenSettings,
-  onOpenMemory,
   onOpenTerminal,
   onAnswerApproval,
   onAlwaysRule,
@@ -2017,13 +2013,6 @@ export function ChatView({
         <button type="button" onClick={onOpenSettings}>
           Settings
         </button>
-        {/* Stage 4a item 5: open the Memory page (list, search, edit, delete,
-            mark core, make global). */}
-        {onOpenMemory !== undefined && (
-          <button type="button" data-testid="open-memory" onClick={onOpenMemory}>
-            Memory
-          </button>
-        )}
         {/* Stage 2c item 4 (decision 016): toggle the terminal workspace beside
             the chat. The workspace shows itself only when the chat has terminals
             — an empty strip is the honest state, not an error. */}

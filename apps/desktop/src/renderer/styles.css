@@ -152,7 +152,13 @@ button:disabled {
  * button is written with a compound selector (`button.chat-row`,
  * `.chat-context-menu button`) so the order never descends.
  */
-.chats-panel {
+/*
+ * Stage 4 follow-up (sidebar tabs): the left sidebar — the column that holds
+ * the tab strip ("Chats" / "Memory") and the active tab's body. The WIDTH
+ * lives here so both tabs fill the same width; `.chats-panel` and
+ * `.memory-page` are now full-width bodies inside, never width owners.
+ */
+.sidebar {
   display: flex;
   flex-direction: column;
   width: 240px;
@@ -161,6 +167,47 @@ button:disabled {
   min-height: 0;
   border-right: 1px solid var(--border);
   background: var(--bg);
+}
+
+.sidebar-tabs {
+  display: flex;
+  flex-direction: row;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.sidebar-tab {
+  flex: 1;
+  min-width: 0;
+  padding: 8px 4px;
+  background: none;
+  border: none;
+  border-bottom: 2px solid transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.sidebar-tab-active {
+  color: var(--text);
+  border-bottom-color: var(--accent);
+}
+
+.sidebar-body {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.chats-panel {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
 }
 
 .chats-header {
@@ -2186,16 +2233,15 @@ button.danger {
 }
 
 /*
- * Stage 4 follow-up item 2: the Memory side panel — a column beside the chat,
- * toggled by the header's Memory button (the same pattern the terminal
- * workspace uses). Layout contract, same house pattern as `.terminal-view`:
- *  - it is a flex child of `.app-main-row` with a fixed width share;
- *  - `.memory-page` is the column: header and search pinned, the list fills
- *    the rest (`flex: 1` + `min-height: 0`) and SCROLLS on its own;
- *  - nothing overflows the row (`min-width: 0`).
+ * Stage 4 follow-up (sidebar tabs): the Memory page is a TAB body inside the
+ * sidebar — it fills the sidebar's width (the width lives on `.sidebar`), no
+ * longer a side panel beside the chat. Layout contract:
+ *  - `.memory-page` is the column: search pinned, the list fills the rest
+ *    (`flex: 1` + `min-height: 0`) and SCROLLS on its own;
+ *  - nothing overflows the sidebar (`min-width: 0`).
  *
  * The house pattern keeps every button rule a compound selector
- * (`.memory-page-header button`), so the specificity order never descends
+ * (`.memory-search button`), so the specificity order never descends
  * past the generic `button` rules at the top of the file.
  */
 .memory-page {
@@ -2204,35 +2250,7 @@ button.danger {
   flex: 1;
   min-height: 0;
   min-width: 0;
-  max-width: 360px;
-  border-left: 1px solid var(--border);
   background: var(--bg);
-}
-
-.memory-page-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 10px 12px;
-  border-bottom: 1px solid var(--border);
-  background: var(--panel);
-  flex-shrink: 0;
-}
-
-.memory-page-header h2 {
-  margin: 0;
-  font-size: 14px;
-  font-weight: 600;
-}
-
-.memory-page-header button {
-  background: none;
-  border: none;
-  color: var(--muted);
-  font-size: 16px;
-  line-height: 1;
-  padding: 0 4px;
-  cursor: pointer;
 }
 
 .memory-search {
