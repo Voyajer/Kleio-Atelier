@@ -255,11 +255,12 @@ export function onConfigChanged(config: ConnectionConfig): void {
 /**
  * The minimum window size. Chosen so the chat header — the chat-state chip,
  * the status badge, the working folder, the usage line, the capability
- * badges and the five buttons (Settings, Memory, Terminal, Export .md,
- * Export .json) — can WRAP instead of overlap when a side panel (Memory or
- * Terminal) narrows the chat column. The header now wraps (`.chat-header`
- * `flex-wrap: wrap`) and every header item may shrink, so at this width with
- * both panels open nothing overlaps and nothing is cut off.
+ * badges and the header buttons (Settings, Terminal, Export .md, Export
+ * .json) — can WRAP instead of overlap when the Terminal workspace narrows
+ * the chat column. The header wraps (`.chat-header` `flex-wrap: wrap`) and
+ * every header item may shrink, so at this width with the Terminal workspace
+ * open nothing overlaps, nothing is cut off, and the message box stays
+ * usable (pinned by verify-final-window.mjs item4-min-terminal).
  */
 const MIN_WINDOW_WIDTH = 900;
 const MIN_WINDOW_HEIGHT = 500;

@@ -20,6 +20,10 @@
  * - item4-db-failure: seed the temp data dir with a database from a NEWER
  *   schema version, launch the app over it, and assert the error banner shows
  *   the REAL reason and names `./kleio.sh update`.
+ * - item4-min-terminal: resize the window to its minimum (900x500), open the
+ *   Terminal workspace, and assert nothing is cut off (no document overflow,
+ *   header wraps, composer fully on screen) and the message box is usable
+ *   (a real typed message reaches the composer).
  * - item5-second-instance: with the app running over the temp data dir, launch
  *   a SECOND app over the SAME dir; the second must quit and the first must
  *   still serve its page target (the first instance focuses its window).
@@ -67,6 +71,7 @@ const ALL_CHECKS = [
   'item1-header-min',
   'item2-midreply',
   'item4-db-failure',
+  'item4-min-terminal',
   'item5-second-instance',
   'item6-memory-title',
   'item7-trash-header',
@@ -227,6 +232,30 @@ const STATE_EXPRESSION = `JSON.stringify({
     if (header === null) return null;
     var r = header.getBoundingClientRect();
     return { width: r.width, scrollWidth: header.scrollWidth, overflow: header.scrollWidth > r.width + 1 };
+  })(),
+  minLayout: (function () {
+    var box = function (selector) {
+      var el = document.querySelector(selector);
+      if (el === null) return null;
+      var r = el.getBoundingClientRect();
+      return { top: r.top, left: r.left, right: r.right, bottom: r.bottom, width: r.width, height: r.height };
+    };
+    var composer = box('.composer');
+    var composerInput = box('textarea[data-testid="composer"]');
+    return {
+      viewport: { width: window.innerWidth, height: window.innerHeight },
+      documentOverflowX: document.documentElement.scrollWidth > window.innerWidth + 1,
+      documentOverflowY: document.documentElement.scrollHeight > window.innerHeight + 1,
+      terminalOpen: !!document.querySelector('.terminal-view'),
+      composer: composer,
+      composerInput: composerInput,
+      headerOverflow: (function () {
+        var header = document.querySelector('.chat-header');
+        if (header === null) return null;
+        var r = header.getBoundingClientRect();
+        return { overflow: header.scrollWidth > r.width + 1 };
+      })(),
+    };
   })(),
 })`;
 
@@ -765,6 +794,77 @@ async function checkItem1HeaderMin(ctx) {
 }
 
 /**
+ * Item 4 (follow-up pass): at the minimum window size (900x500) with the
+ * Terminal workspace open, nothing is cut off and the message box is usable.
+ * PASS requires: the viewport is 900x500, the Terminal workspace is open,
+ * the document reports no horizontal or vertical overflow, the chat header
+ * wraps, the composer and its textarea are fully on screen, and a real typed
+ * message reaches the composer (the message box is usable, not just visible).
+ */
+async function checkItem4MinTerminal(ctx) {
+  const { send, baseUrl } = ctx;
+  await configureFakeServer(send, baseUrl);
+
+  // Resize the viewport to the app's minimum window size (900x500) through
+  // the renderer's device metrics — the same shape item 1 uses.
+  await send('Emulation.setDeviceMetricsOverride', {
+    width: 900,
+    height: 500,
+    deviceScaleFactor: 1,
+    mobile: false,
+  });
+  await sleep(800);
+
+  // Open the Terminal workspace beside the chat.
+  await rawClick(send, 'button', 'Terminal');
+  await sleep(600);
+
+  const before = await state(send);
+  const layout = before.minLayout;
+
+  // The message box is USABLE: type a real message into the composer with
+  // real key events and read the value back through the DOM.
+  const typed = 'min size check';
+  await typeInto(send, 'textarea[data-testid="composer"]', null, typed);
+  const composerValue = await evaluate(
+    send,
+    `(document.querySelector('textarea[data-testid="composer"]') || {}).value || null`,
+  );
+
+  const shot = await screenshot(send, 'item4-min-terminal');
+
+  // 1px tolerance: fractional layout can land a bottom edge a hair past the
+  // viewport (500.00002) without anything being visually cut off.
+  const composerOnScreen =
+    layout !== null &&
+    layout.composer !== null &&
+    layout.composerInput !== null &&
+    layout.composer.left >= -1 &&
+    layout.composer.right <= layout.viewport.width + 1 &&
+    layout.composer.top >= -1 &&
+    layout.composer.bottom <= layout.viewport.height + 1 &&
+    layout.composerInput.width > 0 &&
+    layout.composerInput.height > 0;
+  const passed =
+    layout !== null &&
+    layout.viewport.width === 900 &&
+    layout.viewport.height === 500 &&
+    layout.terminalOpen === true &&
+    layout.documentOverflowX === false &&
+    layout.documentOverflowY === false &&
+    layout.headerOverflow !== null &&
+    layout.headerOverflow.overflow === false &&
+    composerOnScreen &&
+    composerValue === typed;
+  record('item4-min-terminal', passed ? 'PASS' : 'FAIL', {
+    layout,
+    composerValue,
+    screenshots: [shot],
+    note: 'PASS requires: at 900x500 with the Terminal workspace open, no document overflow, the header wraps, the composer is fully on screen and a typed message reaches it.',
+  });
+}
+
+/**
  * Item 2: the mid-reply tool call's row stays INSIDE the reply's bubble.
  * PASS requires: after the mid-text-tool turn (the file_read ask APPROVED),
  * the transcript's TOP-LEVEL rows are exactly the user row and the assistant
@@ -1167,6 +1267,10 @@ const CHECKS = {
     scenario: 'plain',
     drive: checkItem4DbFailure,
     seedNewerDatabase: true,
+  },
+  'item4-min-terminal': {
+    scenario: 'plain',
+    drive: checkItem4MinTerminal,
   },
   'item5-second-instance': {
     scenario: 'plain',
