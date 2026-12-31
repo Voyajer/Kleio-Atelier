@@ -168,6 +168,17 @@ export class CoreProcess {
       return;
     }
 
+    // The core host reports a failed database open/migration here so the REAL
+    // reason reaches the screen (a generic "could not open" is useless when a
+    // newer database asks the user to update the app).
+    if (record.type === 'database-failed') {
+      const parsed = z.string().safeParse((message as { message?: unknown }).message);
+      if (parsed.success) {
+        this.emitSyntheticError(parsed.data);
+      }
+      return;
+    }
+
     // The core host reports connection-config changes here so the main process
     // can persist them. Validated before use: a malformed message is ignored.
     if (record.type === 'config-changed') {

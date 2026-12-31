@@ -10,6 +10,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 import { createAgentService, migrate } from '@kleio/core';
+import type { MigrationFailure } from '@kleio/core';
 import { createDatabaseBackupKeeper } from './database-backup.js';
 import { eventEnvelopeSchema, rpcRequestSchema } from '@kleio/protocol';
 import type { CommandResult, ConnectionConfig, CoreEvent } from '@kleio/protocol';
@@ -117,11 +118,29 @@ function legacyUserDataDir(): string {
 }
 
 /**
+ * The honest, user-facing message for a failed migration/open. The REAL reason
+ * must reach the screen: `newer-version` says the database was written by a
+ * newer Kleio and names the command that updates the app; the other failures
+ * carry the underlying error text verbatim.
+ */
+function databaseFailureMessage(failure: MigrationFailure): string {
+  switch (failure.code) {
+    case 'newer-version':
+      return `The database was created by a newer version of Kleio (schema ${String(failure.databaseVersion)}; this Kleio knows ${String(failure.appVersion)}). Update Kleio to continue: run ./kleio.sh update.`;
+    case 'backup-failed':
+      return `The database could not be backed up before migrating, so nothing was changed: ${failure.message}.`;
+    case 'migration-failed':
+      return `The database migration failed (from schema version ${String(failure.fromVersion)}): ${failure.message}.`;
+  }
+}
+
+/**
  * Stage 3a item 4 (decision 033): open and migrate the database. The backup
  * runs before any schema change (the migration runner's own rule); a failed
- * open or a failed migration is logged and the service starts WITHOUT a
- * database — the fail-closed shape of the pty/fs conditions (the in-memory
- * history and the in-memory rule store keep the app usable).
+ * open or a failed migration is logged AND reported to the main process as a
+ * `database-failed` message so the user sees the real reason on screen — the
+ * fail-closed shape of the pty/fs conditions (the in-memory history and the
+ * in-memory rule store keep the app usable).
  */
 function openDatabase(): ReturnType<typeof createNodeSqliteDatabase> | undefined {
   const path = join(dataDir, 'kleio.db');
@@ -136,13 +155,20 @@ function openDatabase(): ReturnType<typeof createNodeSqliteDatabase> | undefined
       },
     });
     if (!result.ok) {
-      console.error(`[core] database not opened: ${JSON.stringify(result.failure)}`);
+      const message = databaseFailureMessage(result.failure);
+      console.error(`[core] database not opened: ${message}`);
+      postToMain({ type: 'database-failed', message });
       db.close();
       return undefined;
     }
     return db;
   } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
     console.error('[core] database not opened:', error);
+    postToMain({
+      type: 'database-failed',
+      message: `The database could not be opened: ${message}. The app is running without a database; your history and chats will not be saved.`,
+    });
     return undefined;
   }
 }

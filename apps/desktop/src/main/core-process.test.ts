@@ -138,6 +138,41 @@ describe('CoreProcess', () => {
   });
 
   /**
+   * Item 4: the core host reports a failed database open/migration with the
+   * REAL reason (`{type: 'database-failed', message}`). The main process must
+   * surface it as an error event so the error banner shows the real text — a
+   * newer database must tell the user to run `./kleio.sh update`.
+   */
+  it('surfaces a database-failed message as an error event with the real reason', () => {
+    core.start();
+
+    mockStub.current.emit('message', {
+      type: 'database-failed',
+      message:
+        'The database was created by a newer version of Kleio (schema 19; this Kleio knows 14). Update Kleio to continue: run ./kleio.sh update.',
+    });
+
+    expect(events).toHaveLength(1);
+    const event = events[0]!;
+    expect(event.type).toBe('error');
+    if (event.type === 'error') {
+      expect(event.message).toContain('./kleio.sh update');
+      expect(event.code).toBe('unknown');
+    }
+    // The forwarded event must be a valid CoreEvent per the protocol schema.
+    expect(coreEventSchema.safeParse(event).success).toBe(true);
+  });
+
+  it('ignores a malformed database-failed message without throwing', () => {
+    core.start();
+
+    // No message field, or a non-string one: nothing is emitted, no crash.
+    mockStub.current.emit('message', { type: 'database-failed' });
+    mockStub.current.emit('message', { type: 'database-failed', message: 42 });
+    expect(events).toHaveLength(0);
+  });
+
+  /**
    * Regression test for the negative startup id (stage 1.5 item 8, found by
    * driving the real window): `rpcRequestSchema` requires a NON-NEGATIVE id, but
    * the startup namespace started at -1_000_000, so the persisted `apply-settings`
