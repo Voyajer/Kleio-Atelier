@@ -1,5 +1,6 @@
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
 import { writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 import {
@@ -100,6 +101,36 @@ function hostEntryPath(): string {
 /** Where the connection settings file lives. User data only, never the repo. */
 function settingsPath(): string {
   return join(app.getPath('userData'), 'settings.json');
+}
+
+/**
+ * Item 5: the data folder this process was started against — the SAME
+ * resolution the core host, the doctor and the attachment store use
+ * (`KLEIO_DATA_DIR` override, else `~/.local/share/kleio`). The single-instance
+ * lock is keyed on it, so two Kleios with DIFFERENT data folders coexist and
+ * two with the SAME folder do not. Exported for the lock-key test.
+ */
+export function dataFolder(): string {
+  const override = process.env.KLEIO_DATA_DIR?.trim();
+  return override && override.length > 0 ? override : join(homedir(), '.local', 'share', 'kleio');
+}
+
+/**
+ * Item 5: exactly ONE instance per data folder. The lock is taken in `ready`;
+ * the second instance quits immediately and the first focuses its window.
+ * `second-instance` arguments carry a second instance's cwd — the argv that
+ * started it — which is the identity the lock was taken with.
+ */
+function acquireSingleInstanceLock(): boolean {
+  const gotLock = app.requestSingleInstanceLock();
+  if (gotLock) {
+    app.on('second-instance', (_event, _argv) => {
+      if (mainWindow === null) return;
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
+    });
+  }
+  return gotLock;
 }
 
 /**
@@ -551,6 +582,13 @@ function requestId(request: unknown): number {
 }
 
 void app.whenReady().then(async () => {
+  // Item 5: one instance per data folder. A second start quits at once; the
+  // first instance's `second-instance` handler focuses its window.
+  if (!acquireSingleInstanceLock()) {
+    app.quit();
+    return;
+  }
+
   // Keep user data out of the repo (DESIGN.md section 3).
   app.setPath('userData', join(app.getPath('appData'), 'kleio'));
 
