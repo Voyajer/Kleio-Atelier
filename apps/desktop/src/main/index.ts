@@ -11,7 +11,7 @@ import {
   konsoleSchemeToTheme,
   parseKonsoleProfile,
 } from '@kleio/core';
-import type { Command, CommandResult, ConnectionConfig } from '@kleio/protocol';
+import type { Command, CommandResult, ConnectionConfig, CoreEvent } from '@kleio/protocol';
 
 import {
   readAttachment,
@@ -46,6 +46,44 @@ let mainWindow: BrowserWindow | null = null;
 let core: CoreProcess | null = null;
 let controlSocket: ControlSocket | null = null;
 let tray: TrayHandle | null = null;
+
+/**
+ * Item 4 (the real-window follow-up): core events that arrived BEFORE the
+ * window's renderer was ready are buffered here instead of being dropped.
+ * The core host posts `database-failed` at module top level — before the
+ * `ready` message and before the main process has created the window — so a
+ * plain `mainWindow?.webContents.send(...)` silently discards the real
+ * database-open reason (a newer-schema database asks the user to update the
+ * app; a generic "chat management needs the database" is a lie). Even with a
+ * window, `webContents.send` before the page loads is dropped by Electron
+ * (the preload's listener is not subscribed yet) — found by driving the real
+ * window: the synthetic error was forwarded into a loading page and lost.
+ * The buffer flushes on `did-finish-load`, when the preload's listener is up.
+ */
+let pendingCoreEvents: CoreEvent[] = [];
+let rendererReady = false;
+
+/** Send one core event to the window, or buffer it until the renderer is up. */
+function forwardCoreEvent(event: CoreEvent): void {
+  const window = mainWindow;
+  if (!rendererReady || window === null || window.isDestroyed()) {
+    pendingCoreEvents.push(event);
+    return;
+  }
+  window.webContents.send(IPC.event, { event });
+}
+
+/** Flush the buffered events once the renderer (and its preload) is loaded. */
+function flushPendingCoreEvents(): void {
+  const window = mainWindow;
+  if (window === null || window.isDestroyed()) return;
+  rendererReady = true;
+  const buffered = pendingCoreEvents;
+  pendingCoreEvents = [];
+  for (const event of buffered) {
+    window.webContents.send(IPC.event, { event });
+  }
+}
 
 /**
  * Stage 3c item 3: the last config the main process saw. The attachment cap
@@ -254,8 +292,19 @@ function createWindow(): void {
     void mainWindow.loadFile(join(__dirname, '../renderer/index.html'));
   }
 
+  // Item 4: the renderer's preload subscribes to IPC.event on load; a core
+  // event that arrived before this point (the database-failed report is the
+  // common case) is buffered and flushed now, so the real reason reaches the
+  // banner instead of being dropped on the floor.
+  mainWindow.webContents.on('did-finish-load', () => {
+    flushPendingCoreEvents();
+  });
+
   mainWindow.on('closed', () => {
     mainWindow = null;
+    // A new window (the activate path) starts with a fresh renderer: events
+    // must buffer again until ITS load finishes.
+    rendererReady = false;
   });
 }
 
@@ -595,7 +644,7 @@ void app.whenReady().then(async () => {
   core = new CoreProcess(
     hostEntryPath(),
     (event) => {
-      mainWindow?.webContents.send(IPC.event, { event });
+      forwardCoreEvent(event);
     },
     {
       onConfigChanged,

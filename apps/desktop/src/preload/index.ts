@@ -106,9 +106,24 @@ let nextId = 0;
 
 const listeners = new Set<(event: CoreEvent) => void>();
 
+/**
+ * Item 4 (the real-window follow-up): events that arrive BEFORE the first
+ * listener attaches are buffered here and replayed on attach. The main
+ * process flushes its own buffer at `did-finish-load`, but the store only
+ * subscribes once React mounts — a moment later — so a `database-failed`
+ * report flushed into a page with no listener would be dropped exactly like
+ * the pre-window case. The buffer closes that gap; the first `onEvent`
+ * caller replays it.
+ */
+let pendingEvents: CoreEvent[] = [];
+
 ipcRenderer.on(IPC.event, (_event, payload: unknown) => {
   const parsed = eventEnvelopeSchema.safeParse(payload);
   if (!parsed.success) return;
+  if (listeners.size === 0) {
+    pendingEvents.push(parsed.data.event);
+    return;
+  }
   for (const listener of listeners) listener(parsed.data.event);
 });
 
@@ -131,6 +146,10 @@ const api: KleioApi = {
 
   onEvent(listener: (event: CoreEvent) => void): () => void {
     listeners.add(listener);
+    // Replay anything that arrived before the first listener attached.
+    const buffered = pendingEvents;
+    pendingEvents = [];
+    for (const event of buffered) listener(event);
     return () => {
       listeners.delete(listener);
     };

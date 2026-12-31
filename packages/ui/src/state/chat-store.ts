@@ -2923,8 +2923,18 @@ export class ChatStore {
   /**
    * Record a failed CommandResult the same way an 'error' event is applied, so
    * ChatView's error banner shows it (App.tsx discards the returned results).
+   *
+   * Item 4 (the real-window follow-up): a command failure does NOT replace an
+   * error that is already on the banner. The database-open failure arrives as
+   * an 'error' event (the REAL reason — a newer schema names ./kleio.sh
+   * update); the store's own startup commands (get-state, list-chats) then
+   * fail against the dead database and would otherwise replace it with the
+   * generic "Chat management needs the database" notice — masking the reason
+   * the user needs. An 'error' EVENT stays authoritative over the command
+   * failures that follow it; a later event still replaces whatever is shown.
    */
   private recordFailure(result: { code: string; message: string }): void {
+    if (this.state.error !== undefined) return;
     this.set({
       error: { code: result.code, message: result.message, retryable: false },
       // Only clear `running` when a turn was in flight; a failed settings

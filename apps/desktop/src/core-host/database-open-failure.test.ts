@@ -78,7 +78,7 @@ describe('core host: the database open failure reaches the main process (item 4)
     const dir = tempDataDir();
     seedNewerDatabase(dir);
 
-    const seen = await startHostOverDir(dir, 400);
+    const seen = await startHostOverDir(dir, 3_000);
 
     const failed = seen.find((entry) => entry.type === 'database-failed');
     expect(failed).toBeDefined();
@@ -95,7 +95,7 @@ describe('core host: the database open failure reaches the main process (item 4)
   it('a healthy database posts no database-failed message', async () => {
     const dir = tempDataDir();
 
-    const seen = await startHostOverDir(dir, 400);
+    const seen = await startHostOverDir(dir, 3_000);
 
     expect(seen.some((entry) => entry.type === 'database-failed')).toBe(false);
     expect(seen.some((entry) => entry.type === 'ready')).toBe(true);

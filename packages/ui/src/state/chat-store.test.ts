@@ -200,6 +200,51 @@ describe('ChatStore', () => {
     expect(state.running).toBe(false);
   });
 
+  it('an error event is not masked by a later command failure (item 4)', async () => {
+    // The database-open failure arrives as an 'error' event carrying the REAL
+    // reason; the store's own startup commands then fail against the dead
+    // database. The generic command failure must NOT replace the real reason —
+    // that is exactly the masking the real-window item-4 check caught.
+    const listeners = new Set<(event: CoreEvent) => void>();
+    const connection = {
+      ready: true,
+      sent: [] as Command[],
+      send: async (_command: Command): Promise<CommandResult> => ({
+        ok: false as const,
+        code: 'bad-request' as const,
+        message: 'Chat management needs the database; this host has none',
+      }),
+      onEvent: (listener: (event: CoreEvent) => void): (() => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, ids);
+    store.attach();
+
+    // The real reason lands first (the flushed synthetic error).
+    const event: CoreEvent = {
+      type: 'error',
+      agentId: 'main',
+      chatId: 'main',
+      seq: 1,
+      code: 'unknown',
+      message:
+        'The database was created by a newer version of Kleio (schema 99; this Kleio knows 14). Update Kleio to continue: run ./kleio.sh update.',
+      retryable: false,
+    };
+    for (const listener of listeners) listener(event);
+    expect(store.getState().error?.message).toContain('./kleio.sh update');
+
+    // A command failure lands after: it must NOT mask the real reason.
+    await store.loadChats();
+    const state = store.getState();
+    expect(state.error?.message).toContain('./kleio.sh update');
+    expect(state.error?.message).not.toContain('Chat management needs the database');
+  });
+
   it('surfaces a settings-load-failed event as a user-visible error', async () => {
     // The persisted settings file was corrupt: the core kept the defaults and
     // emitted an event. The store must show it, not swallow it.
