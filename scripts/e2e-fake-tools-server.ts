@@ -293,7 +293,13 @@ export type Scenario =
   // watch the pruning/compaction path on the wire. The FIRST fresh turn of a
   // chat answers with the long reply; every later request answers with the
   // short plain reply.
-  | 'long-plain';
+  | 'long-plain'
+  // Stage 4c item 5: the FIRST fresh turn asks `file_read` of a document
+  // path (`--document-path`); every later request answers with a plain
+  // reply. The document read rides the production approval path exactly
+  // like any other file_read, so the real-window check can attach a PDF,
+  // a docx and a big xlsx and watch the read go through the wire.
+  | 'doc-read';
 
 /** The knobs, all settable from the command line or the environment. */
 interface Options {
@@ -383,6 +389,14 @@ interface Options {
    * compaction/pruning window the item-6 check drives.
    */
   longReplySentences: number;
+  /**
+   * Stage 4c item 5: the `doc-read` scenario's `file_read` path — a document
+   * the driver wrote into the run's temp folder (a PDF, a docx or a big xlsx).
+   * Default: a path under /tmp the driver never writes, so a run without
+   * `--document-path` fails the read honestly instead of reading something
+   * real.
+   */
+  documentPath: string;
 }
 
 /** The routes this mode answers, as bare path suffixes. */
@@ -522,6 +536,10 @@ const SCENARIOS: Scenario[] = [
   // Stage 4b item 6: first fresh turn streams a LONG plain reply (many
   // repeated sentences); later requests plain.
   'long-plain',
+  // Stage 4c item 5: first fresh turn asks `file_read` of a document path
+  // (--document-path); later requests plain. The document read rides the
+  // production approval path exactly like any other file_read.
+  'doc-read',
 ];
 const ROUTE_MODES: RouteMode[] = ['both', 'v1', 'root'];
 
@@ -617,6 +635,9 @@ function parseOptions(argv: string[]): Options {
     twoCalls: argv.includes('--two-calls') || process.env.KLEIO_E2E_TOOLS_TWO_CALLS === '1',
     markdown: argv.includes('--markdown') || process.env.KLEIO_E2E_TOOLS_MARKDOWN === '1',
     longReplySentences: parseLongReplySentences(argv, 'KLEIO_E2E_TOOLS_LONG_REPLY_SENTENCES'),
+    documentPath:
+      flag(argv, '--document-path', 'KLEIO_E2E_TOOLS_DOCUMENT_PATH') ??
+      '/tmp/kleio-4c-docs-missing/report.pdf',
   };
 }
 
@@ -2523,6 +2544,48 @@ export function createFakeToolsServer(options: Options) {
         response,
         log,
         'memory-save plain reply',
+        buildToolFollowUpFrames('Plain reply. '),
+      );
+      return;
+    }
+
+    // Stage 4c item 5: the `doc-read` scenario — the FIRST fresh turn asks
+    // `file_read` of the document path (`--document-path`, default
+    // /tmp/kleio-4c-docs/report.pdf); every later request answers with a
+    // plain reply. The ask is a PRODUCTION tool call (file_read, approval
+    // 'always'), so the real window shows the approval banner, the driver
+    // approves it, and the turn completes with the plain reply — the same
+    // shape the memory-save check drives.
+    if (options.scenario === 'doc-read') {
+      if (isTitleRequest(raw)) {
+        log(
+          `chat request #${chatRequests}: title call answered with ${JSON.stringify(options.titleAnswer)}`,
+        );
+        await streamScenarioFrames(
+          response,
+          log,
+          'title',
+          buildTitleAnswerFrames(options.titleAnswer),
+        );
+        return;
+      }
+      if (toolResultCount === 0 && freshTurn) {
+        await streamScenarioFrames(
+          response,
+          log,
+          'doc-read file_read ask',
+          buildToolCallFramesFor(
+            'call-e2e-doc-read',
+            'file_read',
+            JSON.stringify({ path: options.documentPath }),
+          ),
+        );
+        return;
+      }
+      await streamScenarioFrames(
+        response,
+        log,
+        'doc-read plain reply',
         buildToolFollowUpFrames('Plain reply. '),
       );
       return;

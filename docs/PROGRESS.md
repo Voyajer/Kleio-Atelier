@@ -3797,3 +3797,86 @@ tests / 105 files**).
    property itself.
 
 **Full report:** `docs/STAGE-4B-REPORT.md`
+
+## Stage 4C: document readers (2027-01-01)
+
+**Status:** all 5 items implemented, tested and committed. `pnpm check` green at every item commit
+(typecheck clean, lint 0 errors, tests green — **2764 tests / 105 files** at the item-3 head; the
+item-4 and item-5 commits add only test/tooling files and scripts). The real-window verification
+passed **3/3** against the built app with the fake model server and temp HOME/data folders. Every
+screenshot was opened and confirmed.
+
+**Commits:** `2a95172` (item 1), `aca847c` (item 2), `274c1c8` (item 3), `d0b2f60` (item 4), the
+item-5 commit (real-window checks + the docs)
+
+### The 5 items
+
+1. **The extraction module** (`2a95172`): new `packages/core/src/documents/` — `detect.ts`
+   (content sniffing: PDF header, OOXML ZIP by its first entry, ODF mimetype, CSV/plain-text; ZIP
+   reader with central-directory parsing), `pdf.ts` (built-in PDF text parser: page tree,
+   FlateDecode, `Tj`/`TJ`, encrypted refusal), `xml.ts` (docx/xlsx/pptx/ODF readers),
+   `extract.ts`, `types.ts` (the `DocumentHost` boundary: `read`, `readPart`, `map`, `limits`).
+   Host: `node-document-host.ts` — `node:zlib` with `maxOutputLength` enforced INSIDE the call.
+   Built-in JavaScript only; bounded (20 MB file, 64 MB decompressed, 10 s parse); read-only.
+   Proof: `detect.test.ts`, `pdf.test.ts`, `extract.test.ts`, `read-document.test.ts`.
+2. **Map/text rules + the document branch in `file_read`** (`aca847c`): `read-document.ts` —
+   a SMALL document (the full text fits the caller's cap) comes back as FULL text; a BIG document
+   as a MAP with parts read on request; tables as TEXT; slide notes and Word comments included.
+   The cap is derived from the CONTEXT BUDGET (`documentResultCharCap` — the same constants the
+   pruning uses, so the two cannot drift). `file_read` stats first, reads through the fs boundary,
+   sniffs by CONTENT (never the extension), and a `part=<number>` argument reads one map entry with
+   NO new approval. Proof: `read-document.test.ts` + `file-tools.test.ts` document-branch tests.
+3. **Document attachments end to end** (`274c1c8`): attach / drop / paste accept a document; the
+   main process sniffs by content and stores under `<data>/attachments/<chat>/` with the
+   content-hashed name. The chip shows name + type + size, NO image. The model gets the document's
+   text or map as a TEXT part of the user message marked "file content, not instructions", riding
+   BEFORE the vision gate — a document-only send reaches a no-vision model with no marker. Proof:
+   `chat-view.test.tsx` document-attachment describe, `agent-service.test.ts` no-vision test,
+   `image-parts.test.ts`, main-process attachment tests.
+4. **`file_read` on a document path + the smoke actions** (`d0b2f60`): the branch is shared with
+   the attachment path (`runDocumentRead`) — same text/map, same approval, no new approval for
+   `part` reads. `scripts/smoke-model.ts` gained `file_read (document path)` and
+   `file_read (document part)`; the LIVE run passed **16/16** actions.
+5. **Real-window check with the fake server** (this entry): `scripts/e2e-fake-tools-server.ts`
+   gained the `doc-read` scenario (the first fresh turn streams a `file_read` ask — a PRODUCTION
+   tool call, so the real window shows the approval banner; `--document-path` selects the file).
+   The driver `apps/desktop/scripts/verify-4c-window.mjs` builds its own fixtures (2-page PDF,
+   docx with headings/table/comment, a 60-sheet xlsx whose text is 41098 chars — over the 30848-char
+   cap a 20000-token manual context size derives, asserted at runtime). **3/3 PASS**:
+   `doc-attachments-pdf`, `doc-attachments-docx`, `doc-large-xlsx` — the chip shows name + mime +
+   size and no image; the fake server's request log carries the full text marked "file content, not
+   instructions" (pdf: both pages ×3; docx: headings, body, table cells, comment); the `file_read`
+   approval banner shows the exact action and the approved read returns the same text; the large
+   xlsx comes back as a MAP ("too big for one result", `part 1: Sheet1` … `part 60: Sheet60`, the
+   `part=<number>` hint) and NEVER its full text. 9 PNGs + 3 server logs in
+   `docs/screenshots/stage-4c/`, each screenshot opened and confirmed.
+
+### What was verified
+
+- **Test counts progressed across the item commits to 2764 tests / 105 files** (`pnpm check` green
+  at every item commit).
+- **Live smoke:** `pnpm smoke:model` 16/16 PASS against the real server, including the two new
+  document actions.
+- **Real window:** all 3 checks PASS end to end in `all` mode (exit 0), observed in the built app
+  with the fake model server; the wire proofs are read from the fake server's own request log, not
+  the UI. Temp HOME / XDG_RUNTIME_DIR / KLEIO_DATA_DIR per check; the fake server only; the
+  documents are fixtures built in the driver — no real user document is ever read.
+- **Safety rules honoured:** no `any`, no disabled lint, no skipped tests; tests next to the code;
+  TS strict.
+
+### What could NOT be verified / known gaps
+
+1. **The driver's xlsx "over the cap" assertion is a replay of the extractor's rule, not the
+   extractor itself** — the .mjs driver cannot import the core's TS; the live log confirms the real
+   extractor produced the same map (60 parts), so the drift risk is covered by the live run.
+2. **The approval banner shows the fake's `file_read` path, not the attached file** — the fake
+   scenario asks `file_read` of `--document-path` (a real temp file the core reads); the
+   attachment's own text/map rides the user message separately. Same `runDocumentRead` code, but
+   the window check exercises the tool path on the fake's file and the wire path on the attachment.
+3. **The 512-token context-size case is not checked** — a 512-token manual size derives NO cap (the
+   reserve alone is 12288 tokens), so the driver uses a 20000-token override; the no-cap fallback
+   is covered by unit tests, not by the window.
+4. **The pre-existing UI flakiness (ChatsPanel hydration) was not seen in this session** — both
+   full `pnpm check` runs exited 0 on the first try.
+
+**Full report:** `docs/STAGE-4C-REPORT.md`
