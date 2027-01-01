@@ -712,7 +712,10 @@ function contextUsageText(database: Database | undefined, chatId: string): strin
  * 1. the GLOBAL prompt (Settings), when present — the bottom layer, for every
  *    agent; it NEVER names the agent;
  * 2. the BUILT-IN AGENT prompt ({@link DEFAULT_AGENT_SYSTEM_PROMPT}) — the
- *    character layer, immediately after the global one; always sent.
+ *    character layer, immediately after the global one; always sent;
+ * 3. the USER NAME line (stage 4b item 2), when the user set one — "The user's
+ *    name is X. Address them as X when you use a name." — one short line after
+ *    the agent layer, never at the very start (prefix caching stays intact).
  *
  * So a saved-empty global (item 2 semantics: no global layer) still leaves the
  * agent layer as the first — and only — system message. Tools ride in the
@@ -724,6 +727,14 @@ export function systemPromptLayersFor(config: ConnectionConfig): string[] {
   const global = globalSystemPromptFor(config);
   if (global !== undefined) layers.push(global);
   layers.push(DEFAULT_AGENT_SYSTEM_PROMPT);
+  // Stage 4b item 2: the user's name, when set. One short line, AFTER the
+  // character layer (never at the very start). NOT a memory: this is a
+  // setting, so it applies with memory off and in temporary chats. Empty or
+  // absent means no line — the request body is exactly as it was.
+  const userName = config.userName?.trim();
+  if (userName !== undefined && userName.length > 0) {
+    layers.push(`The user's name is ${userName}. Address them as ${userName} when you use a name.`);
+  }
   return layers;
 }
 

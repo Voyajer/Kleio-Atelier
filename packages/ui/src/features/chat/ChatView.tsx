@@ -394,10 +394,18 @@ function MessageBubble({
   readAttachment,
   toolRender,
   toolCalls,
+  userLabel,
 }: {
   message: UiMessage;
   /** The store's tool list — the single holder of the calls the splits point at. */
   toolCalls: ToolCallUi[];
+  /**
+   * Stage 4b item 2: the label a user message bubble carries. The user's name
+   * when they set one in Settings ("What should Kleio call you?"); 'You'
+   * otherwise. The message itself is untouched — role 'user' and the content
+   * are exactly as they are — only the label above it changes.
+   */
+  userLabel: string;
   /** The stored markdown/raw preference (stage 3b fix pass item 3). */
   showRaw: boolean;
   onRetry: () => void;
@@ -439,7 +447,7 @@ function MessageBubble({
       data-incomplete={message.incomplete ? 'true' : undefined}
     >
       <div className="message-role">
-        {message.role === 'user' ? 'You' : message.role === 'local_note' ? 'Note' : 'Kleio'}
+        {message.role === 'user' ? userLabel : message.role === 'local_note' ? 'Note' : 'Kleio'}
       </div>
       {message.reasoning.length > 0 && (
         <div className="reasoning">
@@ -2269,6 +2277,10 @@ export function ChatView({
               <MessageBubble
                 message={entry.message}
                 toolCalls={state.toolCalls}
+                // Stage 4b item 2: the user's name when they set one; 'You'
+                // otherwise. Read from the live config so a save is visible
+                // on the next render without a restart.
+                userLabel={state.config?.userName?.trim() || 'You'}
                 showRaw={
                   entry.message.rowId === undefined
                     ? false

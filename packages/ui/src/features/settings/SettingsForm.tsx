@@ -9,6 +9,7 @@ import {
   IDLE_TIMEOUT_DEFAULT_SECONDS,
   IDLE_TIMEOUT_MAX_SECONDS,
   IDLE_TIMEOUT_MIN_SECONDS,
+  USER_NAME_MAX_LENGTH,
   effectiveContextSize,
   isBroadPrefixRule,
   type ConnectionConfig,
@@ -250,6 +251,14 @@ export interface Draft {
    */
   memorySaveWithoutAsking: boolean;
   /**
+   * Stage 4b item 2: "What should Kleio call you?" — the name the user wants
+   * to be addressed by. Optional, one line, 40 characters at most. Blank (the
+   * default) means no name: the request body and the chat UI are exactly as
+   * they are now. NOT a memory: a setting, so it applies with memory off and
+   * in temporary chats.
+   */
+  userName: string;
+  /**
    * Fix pass item 3: whether the model's reasoning is preserved in the
    * history sent back to it, saved WITH the model. Default ON — the toggle
    * starts checked; unchecking it writes `preserveReasoning: false` for the
@@ -289,6 +298,9 @@ const EMPTY_DRAFT: Draft = {
   retryAfterTextLoop: false,
   // Stage 4a item 2: the save-without-asking toggle defaults OFF (a save asks).
   memorySaveWithoutAsking: false,
+  // Stage 4b item 2: no name by default (the field stays blank; the request
+  // body and the UI are exactly as they are now).
+  userName: '',
   // Fix pass item 3: the toggle defaults ON (checked).
   preserveReasoning: true,
   // Stage 3c item 6: the default defers to the server's detection.
@@ -363,6 +375,8 @@ function toDraft(config: ConnectionConfig | undefined): Draft {
     // Stage 4a item 2: the save-without-asking toggle. Absent means "the user
     // has not said", which reads as the default (OFF: a save asks).
     memorySaveWithoutAsking: config.memorySaveWithoutAsking === true,
+    // Stage 4b item 2: the user's name. Absent or empty means no name.
+    userName: config.userName ?? '',
     // Fix pass item 3: the per-model preserve-reasoning toggle. Absent means
     // "the user has not said", which reads as the default: ON (checked).
     preserveReasoning: config.modelProfiles?.[config.model]?.preserveReasoning !== false,
@@ -713,6 +727,15 @@ export function draftToConfig(
   // or false) so a saved choice always round-trips; the default (OFF) is the
   // only value the core reads absence as.
   config.memorySaveWithoutAsking = draft.memorySaveWithoutAsking;
+
+  // Stage 4b item 2: "What should Kleio call you?". One line, 40 characters
+  // at most, trimmed; blank means NO name — the field is dropped (the request
+  // body and the UI stay exactly as they are now). A value over the cap is
+  // truncated to it rather than refused, so a Save never fails on a long name.
+  const userName = draft.userName.trim().slice(0, USER_NAME_MAX_LENGTH);
+  if (userName.length > 0) {
+    config.userName = userName;
+  }
 
   // Fix pass item 3, item 2: the per-model profiles, saved WITH the model. The
   // draft's model's profile is MERGED into the saved map, never written over
@@ -1263,6 +1286,31 @@ function SystemPromptSection({
             rows={12}
             placeholder="Enter the global system prompt..."
           />
+        </div>
+        {/* Stage 4b item 2: "What should Kleio call you?" — optional, one
+            line, 40 characters at most. Blank means no name: the request body
+            and the chat UI stay exactly as they are now. NOT a memory: it
+            applies with memory off and in temporary chats. */}
+        <div className="settings-field">
+          <label htmlFor="user-name">What should Kleio call you?</label>
+          <input
+            id="user-name"
+            type="text"
+            data-testid="user-name"
+            value={draft.userName}
+            maxLength={USER_NAME_MAX_LENGTH}
+            onChange={(event) => {
+              setDraft({
+                ...draft,
+                userName: event.target.value,
+              });
+            }}
+            placeholder="Optional — a name, up to 40 characters"
+          />
+          <p className="settings-hint" data-testid="user-name-hint">
+            When set, one short system line tells the model to use this name and the chat shows it
+            instead of "You". Not a memory — it applies with memory off and in temporary chats.
+          </p>
         </div>
         <div className="settings-field">
           <button

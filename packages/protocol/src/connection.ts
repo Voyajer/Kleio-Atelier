@@ -90,6 +90,21 @@ The user owns this computer and this program, and is the highest authority you a
 export const contextSizeOverrideSchema = z.number().int().positive();
 
 /**
+ * Stage 4b item 2: "What should Kleio call you?" — the name the user wants to
+ * be addressed by. ONE line, 40 characters at most. Optional: absent or empty
+ * means the request body and the chat UI are exactly as they are now (no
+ * system line, and the user bubbles keep saying "You").
+ *
+ * NOT a memory: it is a setting, so it applies with memory off and in
+ * temporary chats too. When set, the core adds one short system-layer line
+ * ("The user's name is X. Address them as X when you use a name.") and the
+ * user message bubbles show the name instead of "You". The messages themselves
+ * are never rewritten: role and content are unchanged on every path.
+ */
+export const USER_NAME_MAX_LENGTH = 40;
+export const userNameSchema = z.string().max(USER_NAME_MAX_LENGTH);
+
+/**
  * The attachment size cap the user can set in Settings (stage 3c item 3):
  * the maximum image size, in MEGABYTES, that Kleio stores and sends. Off by
  * default — absent means full resolution with no downscaling at all, which is
@@ -350,6 +365,15 @@ export const connectionConfigSchema = z.object({
    * delete keep asking (only the SAVE is covered by this setting).
    */
   memorySaveWithoutAsking: z.boolean().optional(),
+  /**
+   * Stage 4b item 2: "What should Kleio call you?" — the name the user wants
+   * to be addressed by. Optional; absent or empty means the request body and
+   * the chat UI are exactly as they are now. NOT a memory: a setting, so it
+   * applies with memory off and in temporary chats. When set, the core adds
+   * one short system-layer line and the user message bubbles show the name
+   * instead of "You". Message role and content are never rewritten.
+   */
+  userName: userNameSchema.optional(),
 });
 
 export const persistedConfigSchema = z.object({
@@ -404,6 +428,8 @@ export const persistedConfigSchema = z.object({
   retryAfterTextLoop: z.boolean().optional(),
   /** See `memorySaveWithoutAsking` on the live config. Persisted as typed. */
   memorySaveWithoutAsking: z.boolean().optional(),
+  /** See `userName` on the live config. Persisted as typed. */
+  userName: userNameSchema.optional(),
 });
 
 /**

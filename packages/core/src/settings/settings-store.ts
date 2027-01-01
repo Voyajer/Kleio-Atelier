@@ -256,6 +256,12 @@ export function toPersistedConfig(config: ConnectionConfig): PersistedConnection
   if (config.memorySaveWithoutAsking !== undefined) {
     persisted.memorySaveWithoutAsking = config.memorySaveWithoutAsking;
   }
+  // Stage 4b item 2: "What should Kleio call you?". Written only when the user
+  // set one; absent or empty stays absent (the default: no name, request body
+  // and UI unchanged).
+  if (config.userName !== undefined && config.userName.length > 0) {
+    persisted.userName = config.userName;
+  }
   return persisted;
 }
 

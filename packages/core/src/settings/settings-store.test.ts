@@ -1025,3 +1025,48 @@ describe('memory save-without-asking round-trip (stage 4a item 2)', () => {
     expect(plain).not.toContain('memorySaveWithoutAsking');
   });
 });
+
+/**
+ * Stage 4b item 2: "What should Kleio call you?" round-trips like every other
+ * persisted field — saved through the file, carried into the live config,
+ * absent or empty stays absent (the default: no name, request body and UI
+ * unchanged). NOT a memory: a setting, so it travels with the config itself.
+ */
+describe('user-name round-trip (stage 4b item 2)', () => {
+  const provider = {
+    id: 'unsloth',
+    name: 'Unsloth Studio',
+    type: 'openai-compatible' as const,
+    baseUrl: 'http://localhost:8888/v1',
+  };
+
+  it('carries the saved name into the live config', () => {
+    const config = connectionConfigFromPersisted({
+      provider,
+      model: 'qwen3',
+      userName: 'Jon',
+    });
+    expect(config.userName).toBe('Jon');
+  });
+
+  it('absent stays absent (the default: no name)', () => {
+    const config = connectionConfigFromPersisted({ provider, model: 'qwen3' });
+    expect(config.userName).toBeUndefined();
+  });
+
+  it('round-trips through the persisted file: a saved name survives startup', () => {
+    const live: ConnectionConfig = { provider, model: 'qwen3', userName: 'Jon' };
+    const text = serialiseSettings(toPersistedConfig(live));
+    const reloaded = toConnectionConfig(text);
+    expect('settings' in reloaded).toBe(true);
+    if ('settings' in reloaded) {
+      expect(reloaded.settings.userName).toBe('Jon');
+    }
+  });
+
+  it('a blank name writes nothing (the request body stays unchanged)', () => {
+    const live: ConnectionConfig = { provider, model: 'qwen3', userName: '' };
+    const plain = serialiseSettings(toPersistedConfig(live));
+    expect(plain).not.toContain('userName');
+  });
+});

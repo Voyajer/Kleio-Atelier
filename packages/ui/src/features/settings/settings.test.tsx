@@ -47,6 +47,8 @@ function draft(overrides: Partial<Draft> = {}): Draft {
     retryAfterTextLoop: false,
     // Stage 4a item 2: the save-without-asking toggle defaults OFF.
     memorySaveWithoutAsking: false,
+    // Stage 4b item 2: no name by default (the field stays blank).
+    userName: '',
     // Fix pass item 3: the preserve-reasoning toggle defaults ON.
     preserveReasoning: true,
     // Stage 3c item 6: the vision setting defaults to Auto.
@@ -1118,6 +1120,76 @@ describe('SettingsForm', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     const savedTyped = typedSave.mock.calls[0]?.[0] as { systemPrompt?: string } | undefined;
     expect(savedTyped?.systemPrompt).toBe('You are a pirate. Arr.');
+  });
+
+  /**
+   * Stage 4b item 2: the "What should Kleio call you?" field. Optional, one
+   * line, 40 characters at most. Blank means no name — the saved config
+   * carries NO field, so the request body and the chat UI stay as they are
+   * now. NOT a memory: a setting, so it applies with memory off and in
+   * temporary chats.
+   */
+  it('saves the name when typed; a blank name saves nothing', () => {
+    // Typed: the name rides the saved config, trimmed.
+    const onSave = vi.fn();
+    render(<SettingsForm {...baseProps} onSave={onSave} />);
+    openSection('system-prompt');
+    fireEvent.change(screen.getByTestId('user-name'), { target: { value: '  Jon  ' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    const saved = onSave.mock.calls[0]?.[0] as { userName?: string } | undefined;
+    expect(saved?.userName).toBe('Jon');
+    cleanup();
+
+    // Blank (or spaces only): NO field at all — the request body and the UI
+    // stay exactly as they are now.
+    const blankSave = vi.fn();
+    render(<SettingsForm {...baseProps} onSave={blankSave} />);
+    openSection('system-prompt');
+    fireEvent.change(screen.getByTestId('user-name'), { target: { value: '   ' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    const savedBlank = blankSave.mock.calls[0]?.[0] as { userName?: string } | undefined;
+    expect(savedBlank?.userName).toBeUndefined();
+    cleanup();
+    // (the trailing cleanup of this test is below)
+  });
+
+  /**
+   * Stage 4b item 2: a value over 40 characters is truncated to the cap, not
+   * refused — tested on `draftToConfig` directly, because the input's
+   * maxLength already stops a typed event at 40 (a paste could exceed it, and
+   * the config builder is where the cap must hold).
+   */
+  it('a name over the cap is truncated to 40, not refused', () => {
+    const config = draftToConfig(draft({ model: 'qwen3', userName: 'x'.repeat(60) }));
+    expect(config.userName).toBe('x'.repeat(40));
+    // The cap is on the config, so a blank draft still saves nothing.
+    expect(draftToConfig(draft({ model: 'qwen3', userName: '' })).userName).toBeUndefined();
+  });
+
+  it('shows the name field only in the System Prompt section, loaded from the config', () => {
+    // No field before the section is opened.
+    render(<SettingsForm {...baseProps} />);
+    expect(screen.queryByTestId('user-name')).toBeNull();
+
+    cleanup();
+    // The field shows the saved name (round-trips from the config).
+    const config: ConnectionConfig = {
+      provider: {
+        id: 'unsloth',
+        name: 'Unsloth Studio',
+        type: 'openai-compatible',
+        baseUrl: 'http://localhost:8888/v1',
+      },
+      model: 'qwen3',
+      userName: 'Jon',
+    };
+    render(<SettingsForm {...baseProps} config={config} />);
+    openSection('system-prompt');
+    expect((screen.getByTestId('user-name') as HTMLInputElement).value).toBe('Jon');
+    expect(
+      screen.getByText(/Not a memory — it applies with memory off and in temporary chats\./),
+    ).toBeTruthy();
+    cleanup();
   });
 
   /**

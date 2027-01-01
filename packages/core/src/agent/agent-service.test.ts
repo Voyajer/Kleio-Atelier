@@ -3650,6 +3650,38 @@ describe('the two-layer system prompt on the wire (fix pass item 3)', () => {
   });
 
   /**
+   * Stage 4b item 2: the user's name adds ONE short system-layer line AFTER
+   * the agent layer. Blank or absent means NO line — the request body is
+   * exactly as it was (the schema and the form drop a blank field, but the
+   * layer builder is the last gate, so it checks both).
+   */
+  it('a set name adds one system line after the agent layer; blank adds nothing', () => {
+    const provider = {
+      id: 'p',
+      name: 'p',
+      type: 'openai-compatible' as const,
+      baseUrl: 'http://x/v1',
+    };
+    // Absent: no line at all.
+    expect(systemPromptLayersFor({ provider, model: 'm', userName: undefined })).toEqual([
+      DEFAULT_SYSTEM_PROMPT,
+      DEFAULT_AGENT_SYSTEM_PROMPT,
+    ]);
+    // Empty: no line (the field would not be persisted, but the builder never
+    // emits an empty-name line either).
+    expect(systemPromptLayersFor({ provider, model: 'm', userName: '' })).toEqual([
+      DEFAULT_SYSTEM_PROMPT,
+      DEFAULT_AGENT_SYSTEM_PROMPT,
+    ]);
+    // Set: the one line rides AFTER the agent layer, verbatim.
+    expect(systemPromptLayersFor({ provider, model: 'm', userName: 'Jon' })).toEqual([
+      DEFAULT_SYSTEM_PROMPT,
+      DEFAULT_AGENT_SYSTEM_PROMPT,
+      "The user's name is Jon. Address them as Jon when you use a name.",
+    ]);
+  });
+
+  /**
    * The startup path: the main process hands the persisted payload over as
    * `apply-settings`, and the live config must keep the never-saved /
    * saved-empty distinction so the wire decision above is made on the right

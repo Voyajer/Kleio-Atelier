@@ -65,6 +65,8 @@ const FULL_CONFIG: ConnectionConfig = {
   idleTimeoutSeconds: 45,
   approvalTimeoutSeconds: 120,
   systemPrompt: 'Be terse.',
+  // Stage 4b item 2: the user's name must reach the core at startup too.
+  userName: 'Jon',
   // The four fields the hand-built list omitted. Every one of them must reach
   // the core at startup; the bug was that none did.
   terminalTheme: {
@@ -171,6 +173,7 @@ describe('startup settings command (item 1)', () => {
     expect(payload.approvalTimeoutSeconds).toBe(FULL_CONFIG.approvalTimeoutSeconds);
     expect(payload.systemPrompt).toBe(FULL_CONFIG.systemPrompt);
     expect(payload.attachmentMaxMb).toBe(FULL_CONFIG.attachmentMaxMb);
+    expect(payload.userName).toBe(FULL_CONFIG.userName);
 
     // And the core's LIVE config — after the real apply-settings command has
     // been through the real handler — matches the saved config field for field.

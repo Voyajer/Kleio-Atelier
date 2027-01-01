@@ -2991,6 +2991,8 @@ describe('ChatView crash safety (stage 3a item 3, decision 032)', () => {
     incomplete?: number[];
     incompleteCauses?: IncompleteCause[];
     recovery?: string;
+    /** Stage 4b item 2: the user's name, when the config carries one. */
+    userName?: string;
   }) {
     const listeners = new Set<(event: CoreEvent) => void>();
     const connection = {
@@ -3005,6 +3007,7 @@ describe('ChatView crash safety (stage 3a item 3, decision 032)', () => {
             config: {
               provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://x/v1' },
               model: 'fake-model',
+              ...(state.userName !== undefined ? { userName: state.userName } : {}),
             },
             state: { reachable: true, models: ['fake-model'] },
             ...(state.incomplete !== undefined ? { incomplete: state.incomplete } : {}),
@@ -3123,6 +3126,39 @@ describe('ChatView crash safety (stage 3a item 3, decision 032)', () => {
 
     expect(screen.queryByTestId('recovery-notice')).toBeNull();
     unsubscribe();
+  });
+
+  /**
+   * Stage 4b item 2: the user's name replaces "You" on user message bubbles.
+   * The message itself is untouched — role 'user' and the content are exactly
+   * as they are — only the label above it changes. No name (absent or blank):
+   * the label stays 'You'.
+   */
+  it('a set name labels the user bubble with the name; no name keeps "You"', async () => {
+    const store = storeWithState({
+      history: [{ role: 'user', content: 'what is my name' }],
+      userName: 'Jon',
+    });
+    await store.load();
+    const { unsubscribe } = renderChat(store);
+
+    expect(screen.getByText('Jon')).toBeTruthy();
+    expect(screen.queryByText('You')).toBeNull();
+    // The content is unchanged — the name is only a label.
+    expect(screen.getByText('what is my name')).toBeTruthy();
+    unsubscribe();
+    // Detach BEFORE unmounting, so no state change can rerender an unmounted
+    // root (the store keeps a subscription alive otherwise).
+    store.detach();
+    cleanup();
+
+    const noName = storeWithState({ history: [{ role: 'user', content: 'what is my name' }] });
+    await noName.load();
+    const second = renderChat(noName);
+    expect(screen.getByText('You')).toBeTruthy();
+    expect(screen.queryByText('Jon')).toBeNull();
+    second.unsubscribe();
+    noName.detach();
   });
 });
 
