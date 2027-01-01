@@ -1,4 +1,4 @@
-import { deflateRawSync, inflateRawSync } from 'node:zlib';
+import { zipSync } from 'fflate';
 
 import { describe, expect, it } from 'vitest';
 
@@ -16,88 +16,25 @@ import {
 // extract pipeline (sniff → zip read → xml/pdf parse → map/parts).
 // ---------------------------------------------------------------------------
 
+/** Build a ZIP container (store or deflate) from entries with fflate — the
+ *  maintained writer (4C fix item 2). Real CRC-32s: fflate's reader
+ *  verifies them, so a fixture must carry the true ones. */
 function buildZip(
   entries: Array<{ name: string; data: Uint8Array; deflate?: boolean }>,
 ): Uint8Array {
-  const chunks: Uint8Array[] = [];
-  const central: Uint8Array[] = [];
-  let offset = 0;
+  const files: Record<string, [Uint8Array, { level: 0 | 6 }]> = {};
   for (const entry of entries) {
-    const nameBytes = new TextEncoder().encode(entry.name);
-    const data =
-      entry.deflate === true ? new Uint8Array(deflateRawSync(Buffer.from(entry.data))) : entry.data;
-    const method = entry.deflate === true ? 8 : 0;
-    const local = new Uint8Array(30 + nameBytes.length);
-    const localView = new DataView(local.buffer);
-    localView.setUint32(0, 0x04034b50, true);
-    localView.setUint16(4, 20, true);
-    localView.setUint16(6, 0, true);
-    localView.setUint16(8, method, true);
-    localView.setUint16(10, 0, true);
-    localView.setUint16(12, 0, true);
-    localView.setUint32(14, 0, true);
-    localView.setUint32(18, data.length, true);
-    localView.setUint32(22, data.length, true);
-    localView.setUint16(26, nameBytes.length, true);
-    localView.setUint16(28, 0, true);
-    local.set(nameBytes, 30);
-    chunks.push(local, data);
-    const centralHeader = new Uint8Array(46 + nameBytes.length);
-    const centralView = new DataView(centralHeader.buffer);
-    centralView.setUint32(0, 0x02014b50, true);
-    centralView.setUint16(4, 20, true);
-    centralView.setUint16(6, 20, true);
-    centralView.setUint16(8, 0, true);
-    centralView.setUint16(10, method, true);
-    centralView.setUint32(20, data.length, true);
-    centralView.setUint32(24, 0, true);
-    centralView.setUint16(28, nameBytes.length, true);
-    centralView.setUint32(42, offset, true);
-    centralHeader.set(nameBytes, 46);
-    central.push(centralHeader);
-    offset += local.length + data.length;
+    files[entry.name] =
+      entry.deflate === true ? [entry.data, { level: 6 as const }] : [entry.data, { level: 0 }];
   }
-  const centralSize = central.reduce((sum, chunk) => sum + chunk.length, 0);
-  const eocd = new Uint8Array(22);
-  const eocdView = new DataView(eocd.buffer);
-  eocdView.setUint32(0, 0x06054b50, true);
-  eocdView.setUint16(8, entries.length, true);
-  eocdView.setUint16(10, entries.length, true);
-  eocdView.setUint32(12, centralSize, true);
-  eocdView.setUint32(16, offset, true);
-  return concatBytes([...chunks, ...central, eocd]);
-}
-
-function concatBytes(chunks: Uint8Array[]): Uint8Array {
-  const total = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    out.set(chunk, offset);
-    offset += chunk.length;
-  }
-  return out;
+  return zipSync(files);
 }
 
 const encoder = new TextEncoder();
 
-const testInflate = (bytes: Uint8Array, maxBytes: number) => {
-  try {
-    const out = inflateRawSync(Buffer.from(bytes), { maxOutputLength: maxBytes, finishFlush: 3 });
-    return { ok: true as const, value: new Uint8Array(out) };
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    return {
-      ok: false as const,
-      reason: /too small|ENOBUFS|buffer/i.test(message) ? 'too-large' : `corrupt:${message}`,
-    };
-  }
-};
-
 const options: ExtractorOptions = {
   maxDecompressedBytes: 1024 * 1024,
   maxTimeMs: 1000,
-  inflate: testInflate,
   now: () => Date.now(),
 };
 
@@ -167,12 +104,12 @@ function pptxBytes(): Uint8Array {
   const slide1 =
     '<?xml version="1.0"?>' +
     '<p:sld><p:cSld><p:spTree>' +
-    '<p:sp><p:nvSpPr><p:cNvPr name="Title 1"/></p:nvSpPr><p:txBody><a:p><a:r><a:t>Opening</a:t></a:r></p:txBody></p:sp>' +
+    '<p:sp><p:nvSpPr><p:cNvPr name="Title 1"/></p:nvSpPr><p:txBody><a:p><a:r><a:t>Opening</a:t></a:r></a:p></p:txBody></p:sp>' +
     '</p:spTree></p:cSld></p:sld>';
   const slide2 =
     '<?xml version="1.0"?>' +
     '<p:sld><p:cSld><p:spTree>' +
-    '<p:sp><p:nvSpPr><p:cNvPr name="Title 2"/></p:nvSpPr><p:txBody><a:p><a:r><a:t>Closing</a:t></a:r></p:txBody></p:sp>' +
+    '<p:sp><p:nvSpPr><p:cNvPr name="Title 2"/></p:nvSpPr><p:txBody><a:p><a:r><a:t>Closing</a:t></a:r></a:p></p:txBody></p:sp>' +
     '</p:spTree></p:cSld></p:sld>';
   const slide1Rels =
     '<?xml version="1.0"?>' +
@@ -180,7 +117,7 @@ function pptxBytes(): Uint8Array {
   const notes1 =
     '<?xml version="1.0"?>' +
     '<p:notes><p:cSld><p:spTree>' +
-    '<p:sp><p:nvSpPr><p:cNvPr name="Slide Image"/></p:nvSpPr><p:txBody><a:p><a:r><a:t>Remember to smile.</a:t></a:r></p:txBody></p:sp>' +
+    '<p:sp><p:nvSpPr><p:cNvPr name="Slide Image"/></p:nvSpPr><p:txBody><a:p><a:r><a:t>Remember to smile.</a:t></a:r></a:p></p:txBody></p:sp>' +
     '</p:spTree></p:cSld></p:notes>';
   return buildZip([
     { name: 'ppt/presentation.xml', data: encoder.encode(presentationXml), deflate: true },
@@ -251,8 +188,8 @@ function odpBytes(): Uint8Array {
 // ---------------------------------------------------------------------------
 
 describe('extractDocument — plain text and CSV', () => {
-  it('returns the whole text for plain text', () => {
-    const result = extractDocument(encoder.encode('hello world\n'), options);
+  it('returns the whole text for plain text', async () => {
+    const result = await extractDocument(encoder.encode('hello world\n'), options);
     expect('kind' in result).toBe(true);
     if ('kind' in result) {
       expect(result.kind).toBe('plain-text');
@@ -260,8 +197,8 @@ describe('extractDocument — plain text and CSV', () => {
     }
   });
 
-  it('returns a text table for CSV and parses quoted fields', () => {
-    const result = extractDocument(encoder.encode('a,b\n"x,1","say ""hi"""\n'), options);
+  it('returns a text table for CSV and parses quoted fields', async () => {
+    const result = await extractDocument(encoder.encode('a,b\n"x,1","say ""hi"""\n'), options);
     expect('kind' in result).toBe(true);
     if ('kind' in result) {
       expect(result.kind).toBe('csv');
@@ -282,8 +219,8 @@ describe('extractDocument — plain text and CSV', () => {
 });
 
 describe('extractDocument — docx', () => {
-  it('reads headings as map entries, body as parts, tables and comments', () => {
-    const result = extractDocument(docxBytes(), options);
+  it('reads headings as map entries, body as parts, tables and comments', async () => {
+    const result = await extractDocument(docxBytes(), options);
     expect('kind' in result).toBe(true);
     if ('kind' in result) {
       expect(result.kind).toBe('docx');
@@ -296,7 +233,7 @@ describe('extractDocument — docx', () => {
     }
   });
 
-  it('reports damaged for a docx with a broken document part', () => {
+  it('reports damaged for a docx with a broken document part', async () => {
     // Truly malformed XML: an element that is never closed.
     const bytes = buildZip([
       {
@@ -305,7 +242,7 @@ describe('extractDocument — docx', () => {
         deflate: true,
       },
     ]);
-    const result = extractDocument(bytes, options);
+    const result = await extractDocument(bytes, options);
     expect('kind' in result).toBe(false);
     if (!('kind' in result)) {
       expect(result.reason).toBe('damaged');
@@ -314,8 +251,8 @@ describe('extractDocument — docx', () => {
 });
 
 describe('extractDocument — xlsx', () => {
-  it('maps sheet names, reads shared and inline strings, one part per sheet', () => {
-    const result = extractDocument(xlsxBytes(), options);
+  it('maps sheet names, reads shared and inline strings, one part per sheet', async () => {
+    const result = await extractDocument(xlsxBytes(), options);
     expect('kind' in result).toBe(true);
     if ('kind' in result) {
       expect(result.kind).toBe('xlsx');
@@ -330,7 +267,7 @@ describe('extractDocument — xlsx', () => {
     }
   });
 
-  it('reports damaged when the workbook has no sheets', () => {
+  it('reports damaged when the workbook has no sheets', async () => {
     const bytes = buildZip([
       {
         name: 'xl/workbook.xml',
@@ -338,15 +275,15 @@ describe('extractDocument — xlsx', () => {
         deflate: true,
       },
     ]);
-    const result = extractDocument(bytes, options);
+    const result = await extractDocument(bytes, options);
     expect('kind' in result).toBe(false);
     if (!('kind' in result)) expect(result.reason).toBe('damaged');
   });
 });
 
 describe('extractDocument — pptx', () => {
-  it('maps slide titles, includes slide notes, one part per slide', () => {
-    const result = extractDocument(pptxBytes(), options);
+  it('maps slide titles, includes slide notes, one part per slide', async () => {
+    const result = await extractDocument(pptxBytes(), options);
     expect('kind' in result).toBe(true);
     if ('kind' in result) {
       expect(result.kind).toBe('pptx');
@@ -356,7 +293,7 @@ describe('extractDocument — pptx', () => {
     }
   });
 
-  it('reports damaged when the presentation has no slides', () => {
+  it('reports damaged when the presentation has no slides', async () => {
     const bytes = buildZip([
       { name: 'ppt/presentation.xml', data: encoder.encode('<p:presentation/>'), deflate: true },
       {
@@ -365,15 +302,15 @@ describe('extractDocument — pptx', () => {
         deflate: true,
       },
     ]);
-    const result = extractDocument(bytes, options);
+    const result = await extractDocument(bytes, options);
     expect('kind' in result).toBe(false);
     if (!('kind' in result)) expect(result.reason).toBe('damaged');
   });
 });
 
 describe('extractDocument — ODF', () => {
-  it('reads an odt: heading map, parts and annotations', () => {
-    const result = extractDocument(odtBytes(), options);
+  it('reads an odt: heading map, parts and annotations', async () => {
+    const result = await extractDocument(odtBytes(), options);
     expect('kind' in result).toBe(true);
     if ('kind' in result) {
       expect(result.kind).toBe('odt');
@@ -383,8 +320,8 @@ describe('extractDocument — ODF', () => {
     }
   });
 
-  it('reads an ods: sheet map, rows and repeated cells', () => {
-    const result = extractDocument(odsBytes(), options);
+  it('reads an ods: sheet map, rows and repeated cells', async () => {
+    const result = await extractDocument(odsBytes(), options);
     expect('kind' in result).toBe(true);
     if ('kind' in result) {
       expect(result.kind).toBe('ods');
@@ -393,8 +330,8 @@ describe('extractDocument — ODF', () => {
     }
   });
 
-  it('reads an odp: slide titles and notes', () => {
-    const result = extractDocument(odpBytes(), options);
+  it('reads an odp: slide titles and notes', async () => {
+    const result = await extractDocument(odpBytes(), options);
     expect('kind' in result).toBe(true);
     if ('kind' in result) {
       expect(result.kind).toBe('odp');
@@ -403,9 +340,9 @@ describe('extractDocument — ODF', () => {
     }
   });
 
-  it('refuses a ZIP that is not a known container', () => {
+  it('refuses a ZIP that is not a known container', async () => {
     const bytes = buildZip([{ name: 'hello.txt', data: encoder.encode('hi') }]);
-    const result = extractDocument(bytes, options);
+    const result = await extractDocument(bytes, options);
     expect('kind' in result).toBe(false);
     if (!('kind' in result)) expect(result.reason).toBe('unsupported');
   });
@@ -422,8 +359,8 @@ describe('createDocumentExtractor — the host-facing rules', () => {
     });
   });
 
-  it('returns the FULL text when it fits the caller cap (small document)', () => {
-    const result = host.read(encoder.encode('hello world\n'), { maxTextChars: 100 });
+  it('returns the FULL text when it fits the caller cap (small document)', async () => {
+    const result = await host.read(encoder.encode('hello world\n'), { maxTextChars: 100 });
     expect(result.ok).toBe(true);
     if (result.ok) {
       expect(result.complete).toBe(true);
@@ -432,8 +369,8 @@ describe('createDocumentExtractor — the host-facing rules', () => {
     }
   });
 
-  it('returns the MAP when the text does not fit the cap (big document)', () => {
-    const result = host.read(docxBytes(), { maxTextChars: 5 });
+  it('returns the MAP when the text does not fit the cap (big document)', async () => {
+    const result = await host.read(docxBytes(), { maxTextChars: 5 });
     expect(result.ok).toBe(true);
     if (result.ok) {
       expect(result.complete).toBe(false);
@@ -442,30 +379,30 @@ describe('createDocumentExtractor — the host-facing rules', () => {
     }
   });
 
-  it('reads one part by index and refuses an out-of-range part', () => {
+  it('reads one part by index and refuses an out-of-range part', async () => {
     const bytes = docxBytes();
-    const part = host.readPart(bytes, 2, { maxTextChars: 1000 });
+    const part = await host.readPart(bytes, 2, { maxTextChars: 1000 });
     expect(part.ok).toBe(true);
     if (part.ok) expect(part.text).toContain('Body under second.');
-    const missing = host.readPart(bytes, 99, { maxTextChars: 1000 });
+    const missing = await host.readPart(bytes, 99, { maxTextChars: 1000 });
     expect(missing.ok).toBe(false);
     if (!missing.ok) expect(missing.reason).toBe('damaged');
   });
 
-  it('refuses a part over the per-part cap with the exact size', () => {
-    const result = host.readPart(docxBytes(), 1, { maxTextChars: 3 });
+  it('refuses a part over the per-part cap with the exact size', async () => {
+    const result = await host.readPart(docxBytes(), 1, { maxTextChars: 3 });
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.reason).toBe('too-large');
   });
 
-  it('builds the map alone without reading the text', () => {
-    const result = host.map(xlsxBytes());
+  it('builds the map alone without reading the text', async () => {
+    const result = await host.map(xlsxBytes());
     expect(result.ok).toBe(true);
     if (result.ok) expect(result.map.map((entry) => entry.label)).toEqual(['Sales', 'Costs']);
   });
 
-  it('classifies a non-document failure exactly', () => {
-    const result = host.read(new Uint8Array([0x00, 0x01, 0x02]), { maxTextChars: 100 });
+  it('classifies a non-document failure exactly', async () => {
+    const result = await host.read(new Uint8Array([0x00, 0x01, 0x02]), { maxTextChars: 100 });
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.reason).toBe('unsupported');
   });

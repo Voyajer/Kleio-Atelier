@@ -19,6 +19,9 @@
   },
   "dependencies": {
     "@kleio/protocol": "workspace:*",
+    "fast-xml-parser": "^5.12.2",
+    "fflate": "^0.8.4",
+    "pdfjs-dist": "^6.5.438",
     "zod": "^4.6.7"
   },
   "devDependencies": {

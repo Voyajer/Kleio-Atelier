@@ -100,8 +100,9 @@ export interface DocumentLimits {
 
 /**
  * The document-extraction interface (one interface in core, implemented in
- * the host). Every method is synchronous by contract (the tool call drives
- * it; a bounded parse is not a workload that needs async), and every method
+ * the host). Every method is ASYNC by contract (4C fix item 3: the parsing
+ * runs in the host's worker, so a slow or hostile file is killed at the time
+ * limit there; the PDF parse is async through pdf.js), and every method
  * honours the limits in `limits` — a bad file returns a classified failure,
  * it never hangs or crashes.
  *
@@ -124,7 +125,7 @@ export interface DocumentHost {
   read(
     bytes: Uint8Array,
     options: { maxTextChars: number; part?: number },
-  ): DocumentFullResult | DocumentFailure;
+  ): Promise<DocumentFullResult | DocumentFailure>;
   /**
    * Read ONE part (a map entry) of a document: a PDF page, a docx heading
    * range, a sheet, a slide with its notes. `part` is the 1-based index
@@ -134,7 +135,7 @@ export interface DocumentHost {
     bytes: Uint8Array,
     part: number,
     options: { maxTextChars: number },
-  ): DocumentPartResult | DocumentFailure;
+  ): Promise<DocumentPartResult | DocumentFailure>;
   /**
    * Build the map alone (the "big document" path: the caller wants the
    * structure first, then parts on request). Cheap by contract — it reads
@@ -143,5 +144,5 @@ export interface DocumentHost {
    */
   map(
     bytes: Uint8Array,
-  ): { ok: true; kind: DocumentKind; map: DocumentMapEntry[] } | DocumentFailure;
+  ): Promise<{ ok: true; kind: DocumentKind; map: DocumentMapEntry[] } | DocumentFailure>;
 }

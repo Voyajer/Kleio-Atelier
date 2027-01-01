@@ -120,15 +120,16 @@ function renderTables(tables: DocumentTable[] | undefined): string[] | undefined
  * Read a whole document: the full text when it fits the cap, the map when
  * it does not (item 2's rule). `maxTextChars` is the caller's cap (from
  * {@link documentResultCharCap}); `undefined` means no budget is known and
- * the extractor's own limits decide.
+ * the extractor's own limits decide. ASYNC (4C fix item 3: the host parses
+ * in its worker).
  */
-export function readDocument(
+export async function readDocument(
   host: DocumentHost,
   bytes: Uint8Array,
   options: { maxTextChars?: number | undefined } = {},
-): DocumentReadResult | DocumentReadFailure {
+): Promise<DocumentReadResult | DocumentReadFailure> {
   const maxTextChars = options.maxTextChars ?? Number.MAX_SAFE_INTEGER;
-  const result = host.read(bytes, { maxTextChars });
+  const result = await host.read(bytes, { maxTextChars });
   if (!result.ok) return { ok: false, reason: result.reason, message: result.message };
   const limits = host.limits();
   return {
@@ -149,16 +150,16 @@ export function readDocument(
 /**
  * Read ONE part of a document (a map entry): a PDF page, a docx heading
  * range, a sheet, a slide with its notes. The part index is the 1-based
- * number from the map the caller already has.
+ * number from the map the caller already has. ASYNC (4C fix item 3).
  */
-export function readDocumentPart(
+export async function readDocumentPart(
   host: DocumentHost,
   bytes: Uint8Array,
   part: number,
   options: { maxTextChars?: number | undefined } = {},
-): DocumentPartReadResult | DocumentReadFailure {
+): Promise<DocumentPartReadResult | DocumentReadFailure> {
   const maxTextChars = options.maxTextChars ?? Number.MAX_SAFE_INTEGER;
-  const result = host.readPart(bytes, part, { maxTextChars });
+  const result = await host.readPart(bytes, part, { maxTextChars });
   if (!result.ok) return { ok: false, reason: result.reason, message: result.message };
   return {
     ok: true,
@@ -172,15 +173,16 @@ export function readDocumentPart(
 /**
  * Build the map alone (the "big document" path without reading everything):
  * the structural parts of the file (the PDF page tree, the docx headings,
- * the xlsx sheet list, the pptx slide titles).
+ * the xlsx sheet list, the pptx slide titles). ASYNC (4C fix item 3).
  */
-export function mapDocument(
+export async function mapDocument(
   host: DocumentHost,
   bytes: Uint8Array,
-):
+): Promise<
   | { ok: true; kind: string; map: Array<{ part: number; label: string; sizeChars?: number }> }
-  | DocumentReadFailure {
-  const result = host.map(bytes);
+  | DocumentReadFailure
+> {
+  const result = await host.map(bytes);
   if (!result.ok) return { ok: false, reason: result.reason, message: result.message };
   return { ok: true, kind: result.kind, map: result.map };
 }

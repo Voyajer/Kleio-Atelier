@@ -1,11 +1,15 @@
 /**
- * Stage 4c item 1: the built-in document extractor — the core-side logic
- * that turns bytes into text, a map, tables and comments.
+ * Stage 4c item 1 + 4C FIX item 2: the document extractor — the core-side
+ * LOGIC that turns bytes into text, a map, tables and comments.
  *
- * The HOST (`apps/desktop/src/core-host/node-document-host.ts`) injects the
- * one thing core cannot do itself: decompression (`node:zlib`). Everything
- * else — the ZIP container walk, the PDF parse, the XML readers — is pure
- * JavaScript in core (decision 008: no Node lib in core).
+ * The parsing itself now runs on ESTABLISHED, MAINTAINED LIBRARIES (the
+ * 4C fix item-2 rule): `fflate` for the ZIP containers (the hand-written
+ * central-directory walk is gone), `pdfjs-dist` for PDF (the hand-written
+ * object scan is gone — it failed on every real PDF), `fast-xml-parser` for
+ * the office XML (the hand-written walker is gone). All three are pinned in
+ * the lockfile. The hand-written code that remains is the FORMAT LOGIC on
+ * top of those libraries: which parts a kind needs, the map/parts rules,
+ * the table rendering, the caps.
  *
  * The extractors are READ-ONLY by construction: no macro is run, no script
  * is executed, no remote reference is fetched (the stage's rule). Tables
@@ -15,18 +19,17 @@
  * file-size cap, the decompressed-size cap and the time budget; every read
  * is bounded, and a bad file returns a classified failure with the exact
  * reason — encrypted, no text, damaged, too large, unsupported, timeout.
+ *
+ * The PDF parse is ASYNC (pdf.js is async by contract); everything else is
+ * sync. `extractDocument` returns the sync result or a Promise for PDF —
+ * the host (and the worker seam, item 3) awaits it.
  */
 
-import {
-  decodeUtf8,
-  odfKindFromMimetype,
-  sniffDocument,
-  zipReadEntry,
-  type DocumentKind,
-} from './detect.js';
+import { decodeUtf8, readZipEntries, sniffDocument, type DocumentKind } from './detect.js';
 import { parsePdf, pdfMap, type PdfPageText } from './pdf.js';
 import {
   allElements,
+  findElement,
   headingMap,
   parseXml,
   readDocxComments,
@@ -42,6 +45,7 @@ import {
   readXlsxSheet,
   readXlsxSheets,
   readXlsxSharedStrings,
+  type XmlElement,
 } from './xml.js';
 import type {
   DocumentComment,
@@ -51,20 +55,13 @@ import type {
   DocumentTable,
 } from './types.js';
 
-/** The inflate the host injects (node:zlib), capped by the caller. */
-export type InflateFn = (
-  deflateBytes: Uint8Array,
-  maxBytes: number,
-) => { ok: true; value: Uint8Array } | { ok: false; reason: string };
-
-/** The extractor's options: the limits and the injected decompressor. */
+/** The extractor's options: the limits (the decompression is fflate's, in
+ *  the host's worker — the injected-inflate seam is gone, 4C fix item 2). */
 export interface ExtractorOptions {
   /** The maximum decompressed size in bytes (the stage's limit). */
   maxDecompressedBytes: number;
   /** The maximum parse time in milliseconds (the stage's limit). */
   maxTimeMs: number;
-  /** The injected inflate (node:zlib lives in the host). */
-  inflate: InflateFn;
   /** Read the clock (injected so core stays pure of Node APIs). */
   now: () => number;
 }
@@ -105,53 +102,56 @@ function resolveZipPath(baseDir: string, target: string): string {
   return stack.join('/');
 }
 
-/** Classify a zip read failure into a document failure. */
-function zipFailure(reason: string, kind: DocumentKind): DocumentFailure {
-  if (reason === 'encrypted') {
+/**
+ * The whole ZIP container's parts, read ONCE per extract call with fflate
+ * (the maintained reader — the hand-written central-directory walk is gone,
+ * 4C fix item 2). Every part is decompressed with the decompressed-size cap
+ * enforced through fflate's filter (an entry over the cap is refused BEFORE
+ * its bytes are allocated — the bomb rule). A corrupt or crafted container
+ * is a classified failure, never a hang.
+ */
+function readContainer(
+  bytes: Uint8Array,
+  options: ExtractorOptions,
+): { ok: true; entries: Map<string, Uint8Array> } | DocumentFailure {
+  // The whole container's parts, not just the classifier's markers: the
+  // extractors read comments, rels, sheet parts and notes beyond the
+  // markers. fflate's listing carries only the entries the filter accepts,
+  // so the listing accepts every part under the cap — a bomb is dropped
+  // BEFORE its bytes are allocated, and every other part is listed and read.
+  const read = readZipEntries(bytes, undefined, options.maxDecompressedBytes);
+  if (!read.ok) {
+    if (read.reason.startsWith('unsupported-method')) {
+      return {
+        ok: false,
+        reason: 'unsupported',
+        message: `the file uses a compression method Kleio does not support (${read.reason})`,
+      };
+    }
     return {
       ok: false,
-      reason: 'encrypted',
-      message: `the ${kind} file is encrypted (password-protected); Kleio reads only unencrypted documents`,
+      reason: 'damaged',
+      message: `the ZIP container is damaged or truncated (${read.reason})`,
     };
   }
-  if (reason === 'too-large') {
-    return {
-      ok: false,
-      reason: 'too-large',
-      message: `a part of the ${kind} file decompresses past the size limit; it is refused`,
-    };
-  }
-  if (reason.startsWith('unsupported-method')) {
-    return {
-      ok: false,
-      reason: 'unsupported',
-      message: `the ${kind} file uses a compression method Kleio does not built in (${reason})`,
-    };
-  }
-  return {
-    ok: false,
-    reason: 'damaged',
-    message: `the ${kind} file is damaged or truncated (ZIP read failed: ${reason})`,
-  };
-}
-
-/** Read the ODF mimetype entry and resolve the exact ODF kind. */
-function odfKind(bytes: Uint8Array, options: ExtractorOptions): DocumentKind | undefined {
-  const entry = zipReadEntry(bytes, 'mimetype', options.inflate, 4096);
-  if (!entry.ok) return undefined;
-  return odfKindFromMimetype(decodeUtf8(entry.value).trim());
+  return { ok: true, entries: read.entries };
 }
 
 /** The text of a zip entry, or a failure. */
 function readEntryText(
-  bytes: Uint8Array,
+  entries: Map<string, Uint8Array>,
   name: string,
   kind: DocumentKind,
-  options: ExtractorOptions,
 ): { ok: true; value: string } | DocumentFailure {
-  const entry = zipReadEntry(bytes, name, options.inflate, options.maxDecompressedBytes);
-  if (!entry.ok) return zipFailure(entry.reason, kind);
-  return { ok: true, value: decodeUtf8(entry.value) };
+  const entry = entries.get(name);
+  if (entry === undefined) {
+    return {
+      ok: false,
+      reason: 'damaged',
+      message: `the ${kind} file is damaged: its part ${name} is missing`,
+    };
+  }
+  return { ok: true, value: decodeUtf8(entry) };
 }
 
 /** Render one table as a text table (aligned columns, pipe separators). */
@@ -179,39 +179,24 @@ export function renderTextTable(table: DocumentTable): string {
 /**
  * Extract a whole document. Returns the text, the map, the tables, the
  * comments and the per-part texts; a classified failure when the document
- * cannot be read (the reason is said exactly).
+ * cannot be read (the reason is said exactly). The PDF branch is ASYNC
+ * (pdf.js is async by contract); every other branch is sync.
  */
 export function extractDocument(
   bytes: Uint8Array,
   options: ExtractorOptions,
-): ExtractedDocument | DocumentFailure {
+): ExtractedDocument | DocumentFailure | Promise<ExtractedDocument | DocumentFailure> {
   const sniffed = sniffDocument(bytes);
-  const isZip =
-    bytes.length >= 4 &&
-    bytes[0] === 0x50 &&
-    bytes[1] === 0x4b &&
-    bytes[2] === 0x03 &&
-    bytes[3] === 0x04;
 
-  // An ODF container: the sniff marks it `unknown-binary` because the subtype
-  // lives in the `mimetype` entry's CONTENT, not its name. Resolve it here
-  // (before refusing) so odt/ods/odp are read instead of refused.
-  if (
-    isZip &&
-    (!sniffed.ok || (sniffed.kind !== 'docx' && sniffed.kind !== 'xlsx' && sniffed.kind !== 'pptx'))
-  ) {
-    const resolved = odfKind(bytes, options);
-    if (resolved !== undefined) {
-      return extractByKind(resolved, bytes, options, timedOutFactory(options));
-    }
-    if (!sniffed.ok) {
-      return {
-        ok: false,
-        reason: 'unsupported',
-        message:
-          'the file is a ZIP container Kleio does not recognise as docx, xlsx, pptx, odt, ods or odp',
-      };
-    }
+  // A plain ZIP archive (the 4C fix's `plain-zip`): not a document — said
+  // exactly, never guessed at.
+  if (sniffed.ok && sniffed.kind === 'plain-zip') {
+    return {
+      ok: false,
+      reason: 'unsupported',
+      message:
+        'the file is a ZIP archive, not a document Kleio reads (Kleio does not read plain ZIP archives yet)',
+    };
   }
 
   if (!sniffed.ok) {
@@ -222,7 +207,30 @@ export function extractDocument(
         'the file is not a document Kleio can read (it is not plain text, CSV, PDF, docx, xlsx, pptx, odt, ods or odp — identified by content, not extension)',
     };
   }
-  return extractByKind(sniffed.kind, bytes, options, timedOutFactory(options));
+
+  // The PDF branch: async (pdf.js).
+  if (sniffed.kind === 'pdf') {
+    return extractPdf(bytes, timedOutFactory(options));
+  }
+
+  // Plain text and CSV are NOT containers: the bytes ARE the document.
+  if (sniffed.kind === 'plain-text' || sniffed.kind === 'csv') {
+    const text = decodeUtf8(bytes);
+    return {
+      kind: sniffed.kind,
+      text,
+      map: [],
+      tables: sniffed.kind === 'csv' ? [{ rows: parseCsv(text) }] : [],
+      comments: [],
+      parts: [text],
+    };
+  }
+
+  // The container branches: the ZIP is read ONCE (fflate), then the parts.
+  const container = readContainer(bytes, options);
+  if (!container.ok) return container;
+  const kind = sniffed.kind;
+  return extractByKind(kind, container.entries, timedOutFactory(options));
 }
 
 /** The time-budget factory: a fresh deadline per extract call. */
@@ -231,33 +239,40 @@ function timedOutFactory(options: ExtractorOptions): () => boolean {
   return () => options.now() - started > options.maxTimeMs;
 }
 
-/** Dispatch one resolved kind to its extractor. */
+/** Dispatch one resolved kind to its extractor (the PDF branch is async). */
 function extractByKind(
   kind: DocumentKind,
-  bytes: Uint8Array,
-  options: ExtractorOptions,
+  entries: Map<string, Uint8Array>,
   timedOut: () => boolean,
-): ExtractedDocument | DocumentFailure {
+): ExtractedDocument | DocumentFailure | Promise<ExtractedDocument | DocumentFailure> {
   switch (kind) {
     case 'pdf':
-      return extractPdf(bytes, options, timedOut);
-    case 'docx':
-      return extractDocx(bytes, options, timedOut);
-    case 'xlsx':
-      return extractXlsx(bytes, options, timedOut);
-    case 'pptx':
-      return extractPptx(bytes, options, timedOut);
-    case 'odt':
-      return extractOdt(bytes, options, timedOut);
-    case 'ods':
-      return extractOds(bytes, options, timedOut);
-    case 'odp':
-      return extractOdp(bytes, options, timedOut);
-    case 'csv':
-    case 'plain-text': {
-      const text = decodeUtf8(bytes);
+      // Unreachable through `extractDocument` (the PDF branch returns above);
+      // kept honest: the PDF extractor takes bytes, not entries.
       return {
-        kind,
+        ok: false,
+        reason: 'damaged',
+        message: 'the PDF branch does not read a ZIP container',
+      };
+    case 'docx':
+      return extractDocx(entries, timedOut);
+    case 'xlsx':
+      return extractXlsx(entries, timedOut);
+    case 'pptx':
+      return extractPptx(entries, timedOut);
+    case 'odt':
+      return extractOdt(entries, timedOut);
+    case 'ods':
+      return extractOds(entries, timedOut);
+    case 'odp':
+      return extractOdp(entries, timedOut);
+    case 'csv':
+    case 'plain-text':
+    case 'plain-zip': {
+      // `plain-zip` never reaches here (refused above); the others decode.
+      const text = decodeUtf8(entries.get('') ?? new Uint8Array());
+      return {
+        kind: kind === 'plain-zip' ? 'plain-text' : kind,
         text,
         map: [],
         tables: kind === 'csv' ? [{ rows: parseCsv(text) }] : [],
@@ -330,18 +345,12 @@ export function parseCsv(text: string): string[][] {
   return rows;
 }
 
-/** The PDF branch: parse, map, per-page parts. */
-function extractPdf(
+/** The PDF branch: parse (async, pdf.js), map, per-page parts. */
+async function extractPdf(
   bytes: Uint8Array,
-  options: ExtractorOptions,
   timedOut: () => boolean,
-): ExtractedDocument | DocumentFailure {
-  const parsed = parsePdf(bytes, {
-    maxDecompressedBytes: options.maxDecompressedBytes,
-    inflate: options.inflate,
-    deadlineMs: 0,
-    timedOut,
-  });
+): Promise<ExtractedDocument | DocumentFailure> {
+  const parsed = await parsePdf(bytes, { timedOut });
   if (!parsed.ok)
     return {
       ok: false,
@@ -361,11 +370,10 @@ function extractPdf(
 
 /** The docx branch: paragraphs (headings map), tables, comments. */
 function extractDocx(
-  bytes: Uint8Array,
-  options: ExtractorOptions,
+  entries: Map<string, Uint8Array>,
   timedOut: () => boolean,
 ): ExtractedDocument | DocumentFailure {
-  const document = readEntryText(bytes, 'word/document.xml', 'docx', options);
+  const document = readEntryText(entries, 'word/document.xml', 'docx');
   if (!document.ok) return document;
   if (timedOut())
     return { ok: false, reason: 'timeout', message: 'the docx parse exceeded its time limit' };
@@ -375,13 +383,8 @@ function extractDocx(
   }
   // Comments: optional part.
   let comments: DocumentComment[] = [];
-  const commentsEntry = zipReadEntry(
-    bytes,
-    'word/comments.xml',
-    options.inflate,
-    options.maxDecompressedBytes,
-  );
-  if (commentsEntry.ok) comments = readDocxComments(decodeUtf8(commentsEntry.value));
+  const commentsEntry = entries.get('word/comments.xml');
+  if (commentsEntry !== undefined) comments = readDocxComments(decodeUtf8(commentsEntry));
   const tables = readDocxTables(document.value);
   // The map: headings (item 2's "headings").
   const map = headingMap(paragraphs.paragraphs);
@@ -412,13 +415,61 @@ function extractDocx(
   };
 }
 
+/**
+ * Trim a sheet's rows: empty trailing cells of every row are dropped, and
+ * columns that are empty in EVERY row are dropped (the 4C fix item-2 rule —
+ * real spreadsheets carry styled-but-empty cells and whole empty columns).
+ */
+export function trimSheet(rows: string[][]): string[][] {
+  // Drop trailing empty cells per row.
+  const trimmed = rows.map((row) => {
+    const out = [...row];
+    while (out.length > 0 && (out[out.length - 1] ?? '').trim().length === 0) out.pop();
+    return out;
+  });
+  // Drop columns empty in every row.
+  const width = Math.max(0, ...trimmed.map((row) => row.length));
+  const keep: number[] = [];
+  for (let column = 0; column < width; column += 1) {
+    const used = trimmed.some((row) => (row[column] ?? '').trim().length > 0);
+    if (used) keep.push(column);
+  }
+  return trimmed.map((row) => keep.map((column) => row[column] ?? ''));
+}
+
+/**
+ * A cell's text from an xlsx `<c>` element: the saved value when there is
+ * one; a FORMULA with no saved result shows the FORMULA (the 4C fix
+ * item-2 rule — openpyxl and friends write `<f>B3*C3</f><v></v>` with an
+ * empty `<v>`, and a blank there is a lie).
+ */
+function xlsxCellText(cell: XmlElement, shared: readonly string[]): string {
+  const type = cell.attributes['t'];
+  const valueElement = findElement(cell, 'v');
+  const raw = valueElement?.text ?? '';
+  if (type === 's') {
+    // A shared-string index.
+    const index = Number.parseInt(raw, 10);
+    return Number.isFinite(index) ? (shared[index] ?? '') : '';
+  }
+  if (type === 'inlineStr') {
+    return allElements(cell, 't')
+      .map((element) => element.text)
+      .join('');
+  }
+  if (raw.length > 0) return raw;
+  // No saved value: a formula shows itself, never a blank.
+  const formula = findElement(cell, 'f');
+  if (formula !== undefined && formula.text.trim().length > 0) return `=${formula.text.trim()}`;
+  return '';
+}
+
 /** The xlsx branch: one part per sheet (the map lists sheet names and sizes). */
 function extractXlsx(
-  bytes: Uint8Array,
-  options: ExtractorOptions,
+  entries: Map<string, Uint8Array>,
   timedOut: () => boolean,
 ): ExtractedDocument | DocumentFailure {
-  const workbook = readEntryText(bytes, 'xl/workbook.xml', 'xlsx', options);
+  const workbook = readEntryText(entries, 'xl/workbook.xml', 'xlsx');
   if (!workbook.ok) return workbook;
   if (timedOut())
     return { ok: false, reason: 'timeout', message: 'the xlsx parse exceeded its time limit' };
@@ -428,23 +479,13 @@ function extractXlsx(
   }
   // The shared strings (optional part).
   let shared: string[] = [];
-  const sharedEntry = zipReadEntry(
-    bytes,
-    'xl/sharedStrings.xml',
-    options.inflate,
-    options.maxDecompressedBytes,
-  );
-  if (sharedEntry.ok) shared = readXlsxSharedStrings(decodeUtf8(sharedEntry.value));
+  const sharedEntry = entries.get('xl/sharedStrings.xml');
+  if (sharedEntry !== undefined) shared = readXlsxSharedStrings(decodeUtf8(sharedEntry));
   // The workbook rels map r:id → sheet part (optional; fall back to order).
-  const relsEntry = zipReadEntry(
-    bytes,
-    'xl/_rels/workbook.xml.rels',
-    options.inflate,
-    options.maxDecompressedBytes,
-  );
   const relTargets = new Map<string, string>();
-  if (relsEntry.ok) {
-    const parsed = parseXml(decodeUtf8(relsEntry.value));
+  const relsEntry = entries.get('xl/_rels/workbook.xml.rels');
+  if (relsEntry !== undefined) {
+    const parsed = parseXml(decodeUtf8(relsEntry));
     if (parsed.ok) {
       for (const rel of allElements(parsed.root, 'Relationship')) {
         const id = rel.attributes['Id'];
@@ -470,9 +511,9 @@ function extractXlsx(
       target !== undefined
         ? `xl/${target.replace(/^\/?xl\//, '').replace(/^\/+/, '')}`
         : `xl/worksheets/sheet${String(index)}.xml`;
-    const sheetEntry = readEntryText(bytes, partName, 'xlsx', options);
+    const sheetEntry = readEntryText(entries, partName, 'xlsx');
     if (!sheetEntry.ok) return sheetEntry;
-    const rows = readXlsxSheet(sheetEntry.value, shared);
+    const rows = trimSheet(readXlsxSheet(sheetEntry.value, shared, xlsxCellText));
     const text = rows.map((row) => row.join('\t')).join('\n');
     parts.push(text);
     map.push({ part: index, label: sheet.name, sizeChars: text.length });
@@ -490,23 +531,23 @@ function extractXlsx(
 
 /** The pptx branch: one part per slide (title + text + notes). */
 function extractPptx(
-  bytes: Uint8Array,
-  options: ExtractorOptions,
+  entries: Map<string, Uint8Array>,
   timedOut: () => boolean,
 ): ExtractedDocument | DocumentFailure {
-  const presentation = readEntryText(bytes, 'ppt/presentation.xml', 'pptx', options);
+  const presentation = readEntryText(entries, 'ppt/presentation.xml', 'pptx');
   if (!presentation.ok) return presentation;
   if (timedOut())
     return { ok: false, reason: 'timeout', message: 'the pptx parse exceeded its time limit' };
   // The slide list: the rels of the presentation part, in order.
-  const relsEntry = zipReadEntry(
-    bytes,
-    'ppt/_rels/presentation.xml.rels',
-    options.inflate,
-    options.maxDecompressedBytes,
-  );
-  if (!relsEntry.ok) return zipFailure(relsEntry.reason, 'pptx');
-  const rels = parseXml(decodeUtf8(relsEntry.value));
+  const relsEntry = entries.get('ppt/_rels/presentation.xml.rels');
+  if (relsEntry === undefined) {
+    return {
+      ok: false,
+      reason: 'damaged',
+      message: 'the pptx is damaged: its relationship part is missing',
+    };
+  }
+  const rels = parseXml(decodeUtf8(relsEntry));
   if (!rels.ok)
     return { ok: false, reason: 'damaged', message: `the pptx is damaged: ${rels.message}` };
   const slideTargets: string[] = [];
@@ -533,30 +574,24 @@ function extractPptx(
         message: `the pptx parse exceeded its time limit after ${String(index - 1)} slides`,
       };
     const partName = `ppt/${target.replace(/^\/?ppt\//, '').replace(/^\/+/, '')}`;
-    const slideEntry = readEntryText(bytes, partName, 'pptx', options);
+    const slideEntry = readEntryText(entries, partName, 'pptx');
     if (!slideEntry.ok) return slideEntry;
     const slide = readPptxSlide(slideEntry.value);
     // The notes: the slide's rels point at the notes part, with a target
     // RELATIVE to the slide's directory (e.g. `../notesSlides/notesSlide1.xml`
     // from `ppt/slides/` resolves to `ppt/notesSlides/notesSlide1.xml`).
     let notes = '';
-    const slideRels = zipReadEntry(
-      bytes,
-      `ppt/slides/_rels/${partName.split('/').pop() ?? ''}.rels`,
-      options.inflate,
-      options.maxDecompressedBytes,
-    );
-    if (slideRels.ok) {
-      const parsed = parseXml(decodeUtf8(slideRels.value));
+    const slideRels = entries.get(`ppt/slides/_rels/${partName.split('/').pop() ?? ''}.rels`);
+    if (slideRels !== undefined) {
+      const parsed = parseXml(decodeUtf8(slideRels));
       if (parsed.ok) {
         for (const rel of allElements(parsed.root, 'Relationship')) {
           const target2 = rel.attributes['Target'] ?? '';
           if (/notesSlides\/notesSlide\d+\.xml$/.test(target2)) {
             const notesEntry = readEntryText(
-              bytes,
+              entries,
               resolveZipPath('ppt/slides', target2),
               'pptx',
-              options,
             );
             if (notesEntry.ok) notes = readPptxNotes(notesEntry.value);
             break;
@@ -586,11 +621,10 @@ function extractPptx(
 
 /** The odt branch: paragraphs (headings map), tables, annotations. */
 function extractOdt(
-  bytes: Uint8Array,
-  options: ExtractorOptions,
+  entries: Map<string, Uint8Array>,
   timedOut: () => boolean,
 ): ExtractedDocument | DocumentFailure {
-  const content = readEntryText(bytes, 'content.xml', 'odt', options);
+  const content = readEntryText(entries, 'content.xml', 'odt');
   if (!content.ok) return content;
   if (timedOut())
     return { ok: false, reason: 'timeout', message: 'the odt parse exceeded its time limit' };
@@ -634,13 +668,12 @@ function extractOdt(
   };
 }
 
-/** The ods branch: one part per sheet. */
+/** The ods branch: one part per sheet (empty cells and columns trimmed). */
 function extractOds(
-  bytes: Uint8Array,
-  options: ExtractorOptions,
+  entries: Map<string, Uint8Array>,
   timedOut: () => boolean,
 ): ExtractedDocument | DocumentFailure {
-  const content = readEntryText(bytes, 'content.xml', 'ods', options);
+  const content = readEntryText(entries, 'content.xml', 'ods');
   if (!content.ok) return content;
   if (timedOut())
     return { ok: false, reason: 'timeout', message: 'the ods parse exceeded its time limit' };
@@ -660,10 +693,11 @@ function extractOds(
         reason: 'timeout',
         message: `the ods parse exceeded its time limit after ${String(index - 1)} sheets`,
       };
-    const text = sheet.rows.map((row) => row.join('\t')).join('\n');
+    const rows = trimSheet(sheet.rows);
+    const text = rows.map((row) => row.join('\t')).join('\n');
     parts.push(text);
     map.push({ part: index, label: sheet.name, sizeChars: text.length });
-    tables.push({ label: sheet.name, rows: sheet.rows });
+    tables.push({ label: sheet.name, rows });
   }
   return {
     kind: 'ods',
@@ -677,11 +711,10 @@ function extractOds(
 
 /** The odp branch: one part per slide (title + text + notes). */
 function extractOdp(
-  bytes: Uint8Array,
-  options: ExtractorOptions,
+  entries: Map<string, Uint8Array>,
   timedOut: () => boolean,
 ): ExtractedDocument | DocumentFailure {
-  const content = readEntryText(bytes, 'content.xml', 'odp', options);
+  const content = readEntryText(entries, 'content.xml', 'odp');
   if (!content.ok) return content;
   if (timedOut())
     return { ok: false, reason: 'timeout', message: 'the odp parse exceeded its time limit' };
@@ -724,10 +757,16 @@ function extractOdp(
   };
 }
 
+/** Await an extract result that may be a Promise (the PDF branch). */
+async function awaitExtracted(
+  result: ExtractedDocument | DocumentFailure | Promise<ExtractedDocument | DocumentFailure>,
+): Promise<ExtractedDocument | DocumentFailure> {
+  return await result;
+}
+
 /**
- * Build the core-side `DocumentHost` from the injected inflate and clock.
- * The host (desktop) calls this with `node:zlib`'s inflate; unit tests call
- * it with a fixture inflate.
+ * Build the core-side `DocumentHost` from the limits and clock. The host
+ * (desktop) calls this inside its worker; unit tests call it directly.
  */
 export function createDocumentExtractor(options: ExtractorOptions): DocumentHost {
   const limits = {
@@ -737,8 +776,8 @@ export function createDocumentExtractor(options: ExtractorOptions): DocumentHost
   };
   return {
     limits: () => limits,
-    read(bytes, readOptions) {
-      const extracted = extractDocument(bytes, options);
+    async read(bytes, readOptions) {
+      const extracted = await awaitExtracted(extractDocument(bytes, options));
       if (!('kind' in extracted)) return extracted;
       // Item 2's rule, decided by the CALLER's cap: the full text fits the
       // cap → the whole document; it does not → the map, parts on request.
@@ -763,8 +802,8 @@ export function createDocumentExtractor(options: ExtractorOptions): DocumentHost
         ...(extracted.comments.length > 0 ? { comments: extracted.comments } : {}),
       };
     },
-    readPart(bytes, part, partOptions) {
-      const extracted = extractDocument(bytes, options);
+    async readPart(bytes, part, partOptions) {
+      const extracted = await awaitExtracted(extractDocument(bytes, options));
       if (!('kind' in extracted)) return extracted;
       const index = part - 1;
       const text = extracted.parts[index];
@@ -784,8 +823,8 @@ export function createDocumentExtractor(options: ExtractorOptions): DocumentHost
       }
       return { ok: true, text };
     },
-    map(bytes) {
-      const extracted = extractDocument(bytes, options);
+    async map(bytes) {
+      const extracted = await awaitExtracted(extractDocument(bytes, options));
       if (!('kind' in extracted)) return extracted;
       return { ok: true, kind: extracted.kind, map: extracted.map };
     },

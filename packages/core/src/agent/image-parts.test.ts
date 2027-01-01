@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { deflateRawSync, inflateRawSync } from 'node:zlib';
+import { deflateSync } from 'node:zlib';
 
 import type { ChatMessage } from '@kleio/protocol';
 import { createDocumentExtractor } from '../documents/extract.js';
@@ -37,19 +37,19 @@ function visionOptions(
 }
 
 describe('bytesToBase64 / attachmentDataUrl (stage 3c item 4)', () => {
-  it('encodes the empty bytes as the empty data URL', () => {
+  it('encodes the empty bytes as the empty data URL', async () => {
     expect(bytesToBase64(new Uint8Array())).toBe('');
     expect(attachmentDataUrl('image/png', new Uint8Array())).toBe('data:image/png;base64,');
   });
 
-  it('encodes known byte triples exactly (RFC 4648)', () => {
+  it('encodes known byte triples exactly (RFC 4648)', async () => {
     // 'M' 'a' 'n' -> TWFu ; 'M' 'a' -> TWE= ; 'M' -> Tw==
     expect(bytesToBase64(new Uint8Array([77, 97, 110]))).toBe('TWFu');
     expect(bytesToBase64(new Uint8Array([77, 97]))).toBe('TWE=');
     expect(bytesToBase64(new Uint8Array([77]))).toBe('TQ==');
   });
 
-  it('round-trips every byte value through the data URL', () => {
+  it('round-trips every byte value through the data URL', async () => {
     const all = new Uint8Array(256);
     for (let i = 0; i < 256; i += 1) all[i] = i;
     const url = attachmentDataUrl('image/png', all);
@@ -80,8 +80,8 @@ describe('toWireMessagesWithToolImages: user images (stage 3c item 4)', () => {
     attachments: [{ name: 'a.png', mime: 'image/png', size: PNG_BYTES.length, hash: 'h1' }],
   };
 
-  it('vision on: one multimodal message, text first then the image_url part', () => {
-    const [message] = toWireMessagesWithToolImages(
+  it('vision on: one multimodal message, text first then the image_url part', async () => {
+    const [message] = await toWireMessagesWithToolImages(
       userWithImage,
       visionOptions({ 'a.png': PNG_BYTES }),
     );
@@ -97,8 +97,8 @@ describe('toWireMessagesWithToolImages: user images (stage 3c item 4)', () => {
     expect(parts[1]?.image_url?.url).toBe(attachmentDataUrl('image/png', PNG_BYTES));
   });
 
-  it('an image-only send (no text) is one message with just the image part', () => {
-    const [message] = toWireMessagesWithToolImages(
+  it('an image-only send (no text) is one message with just the image part', async () => {
+    const [message] = await toWireMessagesWithToolImages(
       { role: 'user', content: '', attachments: userWithImage.attachments },
       visionOptions({ 'a.png': PNG_BYTES }),
     );
@@ -107,17 +107,17 @@ describe('toWireMessagesWithToolImages: user images (stage 3c item 4)', () => {
     expect(parts[0]?.type).toBe('image_url');
   });
 
-  it('vision off: the text rides alone, no image part at all', () => {
-    const [message] = toWireMessagesWithToolImages(userWithImage, { vision: false });
+  it('vision off: the text rides alone, no image part at all', async () => {
+    const [message] = await toWireMessagesWithToolImages(userWithImage, { vision: false });
     expect(message?.content).toBe('what is this?');
   });
 
-  it('an unreadable attachment is dropped fail-closed: the text still rides', () => {
-    const [message] = toWireMessagesWithToolImages(userWithImage, visionOptions({}));
+  it('an unreadable attachment is dropped fail-closed: the text still rides', async () => {
+    const [message] = await toWireMessagesWithToolImages(userWithImage, visionOptions({}));
     expect(message?.content).toBe('what is this?');
   });
 
-  it('one unreadable among readable: the readable one rides, the rest drop', () => {
+  it('one unreadable among readable: the readable one rides, the rest drop', async () => {
     const two: ChatMessage = {
       role: 'user',
       content: 'two',
@@ -126,15 +126,18 @@ describe('toWireMessagesWithToolImages: user images (stage 3c item 4)', () => {
         { name: 'missing.png', mime: 'image/png', size: 8, hash: 'h2' },
       ],
     };
-    const [message] = toWireMessagesWithToolImages(two, visionOptions({ 'a.png': PNG_BYTES }));
+    const [message] = await toWireMessagesWithToolImages(
+      two,
+      visionOptions({ 'a.png': PNG_BYTES }),
+    );
     const parts = message?.content as Array<{ type: string; image_url?: { url: string } }>;
     expect(parts).toHaveLength(2);
     expect(parts[0]).toEqual({ type: 'text', text: 'two' });
     expect(parts[1]?.type).toBe('image_url');
   });
 
-  it('no reader injected: the text rides alone (the in-memory/test path)', () => {
-    const [message] = toWireMessagesWithToolImages(userWithImage, { vision: true });
+  it('no reader injected: the text rides alone (the in-memory/test path)', async () => {
+    const [message] = await toWireMessagesWithToolImages(userWithImage, { vision: true });
     expect(message?.content).toBe('what is this?');
   });
 });
@@ -148,8 +151,8 @@ describe('toWireMessagesWithToolImages: tool images (decision 045)', () => {
     toolImages: [{ name: 'pic.png', mime: 'image/png', size: 8, hash: 'h1', callId: 'call-1' }],
   };
 
-  it('the tool message stays text-only; the image is a marked user message after it', () => {
-    const messages = toWireMessagesWithToolImages(
+  it('the tool message stays text-only; the image is a marked user message after it', async () => {
+    const messages = await toWireMessagesWithToolImages(
       toolWithImage,
       visionOptions({ 'pic.png': PNG_BYTES }),
     );
@@ -172,20 +175,20 @@ describe('toWireMessagesWithToolImages: tool images (decision 045)', () => {
     expect(parts[1]?.image_url?.url).toBe(attachmentDataUrl('image/png', PNG_BYTES));
   });
 
-  it('vision off: the tool message rides text-only, no image message', () => {
-    const messages = toWireMessagesWithToolImages(toolWithImage, { vision: false });
+  it('vision off: the tool message rides text-only, no image message', async () => {
+    const messages = await toWireMessagesWithToolImages(toolWithImage, { vision: false });
     expect(messages).toHaveLength(1);
     expect(messages[0]?.role).toBe('tool');
     expect(messages[0]?.content).toBe('Image attached (image/png, 8 bytes)');
   });
 
-  it('an unreadable tool image is dropped fail-closed: only the text-only tool message', () => {
-    const messages = toWireMessagesWithToolImages(toolWithImage, visionOptions({}));
+  it('an unreadable tool image is dropped fail-closed: only the text-only tool message', async () => {
+    const messages = await toWireMessagesWithToolImages(toolWithImage, visionOptions({}));
     expect(messages).toHaveLength(1);
     expect(messages[0]?.role).toBe('tool');
   });
 
-  it('the marker line leads the image message and nothing else forges it', () => {
+  it('the marker line leads the image message and nothing else forges it', async () => {
     const message = toolImageUserMessage('data:image/png;base64,AA');
     expect(message.role).toBe('user');
     const parts = message.content as Array<{ type: string; text?: string }>;
@@ -195,7 +198,7 @@ describe('toWireMessagesWithToolImages: tool images (decision 045)', () => {
 });
 
 describe('toWireMessages: the array conversion (stage 3c item 4)', () => {
-  it('maps messages 1:1 except tool images, which expand; order preserved', () => {
+  it('maps messages 1:1 except tool images, which expand; order preserved', async () => {
     const history: ChatMessage[] = [
       { role: 'system', content: 'you are Kleio' },
       {
@@ -222,7 +225,7 @@ describe('toWireMessages: the array conversion (stage 3c item 4)', () => {
         toolImages: [{ name: 'pic.png', mime: 'image/png', size: 8, hash: 'h1', callId: 'call-1' }],
       },
     ];
-    const messages = toWireMessages(history, visionOptions({ 'pic.png': PNG_BYTES }));
+    const messages = await toWireMessages(history, visionOptions({ 'pic.png': PNG_BYTES }));
     expect(messages).toHaveLength(5);
     expect(messages[0]?.role).toBe('system');
     expect(messages[0]?.content).toBe('you are Kleio');
@@ -234,18 +237,18 @@ describe('toWireMessages: the array conversion (stage 3c item 4)', () => {
     expect(getFirstImageUrl(messages[4] as WireMessage)).toBeDefined();
   });
 
-  it('no wire options: the exact pre-3c shape — plain strings, 1:1', () => {
+  it('no wire options: the exact pre-3c shape — plain strings, 1:1', async () => {
     const history: ChatMessage[] = [
       { role: 'user', content: 'hi' },
       { role: 'assistant', content: 'hello' },
     ];
-    const messages = toWireMessages(history, { vision: false });
+    const messages = await toWireMessages(history, { vision: false });
     expect(messages).toHaveLength(2);
     expect(messages[0]?.content).toBe('hi');
     expect(messages[1]?.content).toBe('hello');
   });
 
-  it('fix item 2: TWO tool calls that both return images keep the step together', () => {
+  it('fix item 2: TWO tool calls that both return images keep the step together', async () => {
     // The bug: expanding each tool message in place produced
     // tool,user,tool,user — the second tool result was wedged between the
     // first step's result and its image. The rule: every tool result of one
@@ -285,7 +288,7 @@ describe('toWireMessages: the array conversion (stage 3c item 4)', () => {
         toolImages: [{ name: 'b.png', mime: 'image/png', size: 8, hash: 'h2', callId: 'call-2' }],
       },
     ];
-    const messages = toWireMessages(
+    const messages = await toWireMessages(
       history,
       visionOptions({ 'a.png': PNG_BYTES, 'b.png': PNG_BYTES }),
     );
@@ -303,7 +306,7 @@ describe('toWireMessages: the array conversion (stage 3c item 4)', () => {
     expect(getFirstImageUrl(messages[6] as WireMessage)).toBeDefined();
   });
 
-  it('fix item 2: an approval note between tool results does not split the step', () => {
+  it('fix item 2: an approval note between tool results does not split the step', async () => {
     const history: ChatMessage[] = [
       { role: 'user', content: 'go' },
       {
@@ -324,7 +327,7 @@ describe('toWireMessages: the array conversion (stage 3c item 4)', () => {
       { role: 'user', content: 'approved: go ahead' },
       { role: 'tool', content: 'done', tool_call_id: 'call-2', name: 'echo' },
     ];
-    const messages = toWireMessages(history, visionOptions({ 'a.png': PNG_BYTES }));
+    const messages = await toWireMessages(history, visionOptions({ 'a.png': PNG_BYTES }));
     // The note rides with the step's image messages, AFTER the last tool
     // result (the note is a user message, not a tool result — it never
     // splits the step). Both tool results stay consecutive.
@@ -349,14 +352,6 @@ describe('document attachments (stage 4c item 3)', () => {
   const documents: DocumentHost = createDocumentExtractor({
     maxDecompressedBytes: 64 * 1024 * 1024,
     maxTimeMs: 10_000,
-    inflate: (bytes, maxBytes) => {
-      try {
-        const out = inflateRawSync(Buffer.from(bytes), { maxOutputLength: maxBytes });
-        return { ok: true as const, value: new Uint8Array(out) };
-      } catch {
-        return { ok: false as const, reason: 'too-large' as const };
-      }
-    },
     now: () => Date.now(),
   });
 
@@ -370,7 +365,7 @@ describe('document attachments (stage 4c item 3)', () => {
       encoder.encode('3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>\nendobj\n'),
     );
     const stream = encoder.encode(`BT /F1 12 Tf 72 720 Td (${pageText}) Tj ET`);
-    const deflated = new Uint8Array(deflateRawSync(Buffer.from(stream)));
+    const deflated = new Uint8Array(deflateSync(Buffer.from(stream)));
     linear.push(
       encoder.encode(
         `4 0 obj\n<< /Filter /FlateDecode /Length ${String(deflated.length)} >>\nstream\n`,
@@ -401,13 +396,13 @@ describe('document attachments (stage 4c item 3)', () => {
     };
   }
 
-  it('a small document rides as its FULL text, marked as file content', () => {
+  it('a small document rides as its FULL text, marked as file content', async () => {
     const message: ChatMessage = {
       role: 'user',
       content: 'what does this say?',
       attachments: [pdfRef],
     };
-    const [wire] = toWireMessagesWithToolImages(message, docOptions({ 'doc.pdf': PDF }));
+    const [wire] = await toWireMessagesWithToolImages(message, docOptions({ 'doc.pdf': PDF }));
     expect(wire?.role).toBe('user');
     expect(Array.isArray(wire?.content)).toBe(true);
     const parts = wire?.content as Array<{ type: string; text?: string }>;
@@ -419,11 +414,11 @@ describe('document attachments (stage 4c item 3)', () => {
     expect(parts.some((part) => part.type === 'image_url')).toBe(false);
   });
 
-  it('a big document rides as its MAP with the part hint (no new approval needed)', () => {
+  it('a big document rides as its MAP with the part hint (no new approval needed)', async () => {
     const big = pdfBytes('x'.repeat(4000));
     const bigRef = { name: 'big.pdf', mime: 'application/pdf', size: big.length, hash: 'h-big' };
     const message: ChatMessage = { role: 'user', content: 'summarise', attachments: [bigRef] };
-    const [wire] = toWireMessagesWithToolImages(message, {
+    const [wire] = await toWireMessagesWithToolImages(message, {
       ...docOptions({ 'big.pdf': big }),
       documentMaxTextChars: 10, // force the map path
     });
@@ -435,21 +430,21 @@ describe('document attachments (stage 4c item 3)', () => {
     expect(mapPart?.text).toContain('no new approval');
   });
 
-  it('an unreadable document attachment is dropped fail-closed: the text rides', () => {
+  it('an unreadable document attachment is dropped fail-closed: the text rides', async () => {
     const message: ChatMessage = {
       role: 'user',
       content: 'read it',
       attachments: [pdfRef],
     };
-    const [wire] = toWireMessagesWithToolImages(message, docOptions({}));
+    const [wire] = await toWireMessagesWithToolImages(message, docOptions({}));
     expect(wire?.content).toBe('read it');
   });
 
-  it('a document attachment needs NO vision: vision off still expands it', () => {
+  it('a document attachment needs NO vision: vision off still expands it', async () => {
     // The gate rule (item 3): a document-only send never hits the no-vision
     // marker — the wire builder expands the document to text regardless.
     const message: ChatMessage = { role: 'user', content: 'go', attachments: [pdfRef] };
-    const [wire] = toWireMessagesWithToolImages(message, {
+    const [wire] = await toWireMessagesWithToolImages(message, {
       ...docOptions({ 'doc.pdf': PDF }),
       vision: false,
     });
@@ -457,27 +452,30 @@ describe('document attachments (stage 4c item 3)', () => {
     expect(parts.some((part) => part.text?.includes('Hello from the attached PDF'))).toBe(true);
   });
 
-  it('an image attachment still rides as image_url when vision is on', () => {
+  it('an image attachment still rides as image_url when vision is on', async () => {
     const message: ChatMessage = {
       role: 'user',
       content: 'look',
       attachments: [{ name: 'a.png', mime: 'image/png', size: PNG_BYTES.length, hash: 'h1' }],
     };
-    const [wire] = toWireMessagesWithToolImages(message, visionOptions({ 'a.png': PNG_BYTES }));
+    const [wire] = await toWireMessagesWithToolImages(
+      message,
+      visionOptions({ 'a.png': PNG_BYTES }),
+    );
     const parts = wire?.content as Array<{ type: string }>;
     expect(parts[1]?.type).toBe('image_url');
   });
 
-  it('no documents host injected: the document attachment drops, text rides', () => {
+  it('no documents host injected: the document attachment drops, text rides', async () => {
     const message: ChatMessage = { role: 'user', content: 'read', attachments: [pdfRef] };
-    const [wire] = toWireMessagesWithToolImages(message, { vision: false });
+    const [wire] = await toWireMessagesWithToolImages(message, { vision: false });
     expect(wire?.content).toBe('read');
   });
 
-  it('documentAttachmentBlocks reports an unreadable document honestly', () => {
+  it('documentAttachmentBlocks reports an unreadable document honestly', async () => {
     // Empty bytes sniff as plain text with no text: the extractor says so —
     // the block carries the exact reason, never a crash.
-    const blocks = documentAttachmentBlocks(
+    const blocks = await documentAttachmentBlocks(
       { vision: false, chatId: 'chat-1', readAttachmentBytes: () => new Uint8Array(), documents },
       { name: 'empty.txt', size: 0 },
     );

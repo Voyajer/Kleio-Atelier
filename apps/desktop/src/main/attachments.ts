@@ -78,6 +78,7 @@ export const DOCUMENT_KIND_MIMES: Readonly<Record<DocumentKind, string>> = {
   odp: 'application/vnd.oasis.opendocument.presentation',
   csv: 'text/csv',
   'plain-text': 'text/plain',
+  'plain-zip': 'application/zip',
 };
 
 /** The file extension the stored name carries for a document kind. */
@@ -91,6 +92,7 @@ const DOCUMENT_KIND_EXTENSIONS: Readonly<Record<DocumentKind, string>> = {
   odp: '.odp',
   csv: '.csv',
   'plain-text': '.txt',
+  'plain-zip': '.zip',
 };
 
 /** One sniffed attachment: an image (with optional dimensions) or a document. */

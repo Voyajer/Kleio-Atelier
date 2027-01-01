@@ -1,11 +1,12 @@
 /**
- * Stage 4c item 1: the built-in OOXML / ODF text extractor.
+ * Stage 4c item 1 + 4C FIX item 2: the OOXML / ODF text readers, now built
+ * on `fast-xml-parser` (the maintained XML parser) instead of the
+ * hand-written walker.
  *
- * Pure-JavaScript readers over the XML parts of the office formats, with no
- * external library: a small, bounded, non-validating XML walker (the parts
- * are machine-written and small; a full XML parser is not needed to pull
- * text out of `<w:t>`, `<a:t>`, `<text:p>` elements) and the format-specific
- * readers on top.
+ * The hand-written walker failed on real files: LibreOffice and python-docx
+ * write parts the walker's assumptions did not cover (attribute namespaces,
+ * self-closing tags with prefixes, CDATA). `fast-xml-parser` is the
+ * established, maintained implementation; it is pinned in the lockfile.
  *
  * Formats: docx (WordprocessingML), xlsx (SpreadsheetML), pptx
  * (PresentationML), odt, ods, odp (OpenDocument). Documents are only READ:
@@ -16,11 +17,17 @@
  * comments.xml`, odt `meta:annotation`/`office:annotation`) and slide notes
  * (pptx notes slides, odp presentation notes). Tables come back as text
  * tables (item 2's rule): docx `<w:tbl>`, xlsx sheets, odp tables.
+ *
+ * The local-name convention is kept: tag and attribute names are stored
+ * WITHOUT their namespace prefix (`w:t` → `t`, `text:style-name` →
+ * `style:name`), which is what every reader below matches on.
  */
+
+import { XMLParser } from 'fast-xml-parser';
 
 import type { DocumentComment, DocumentMapEntry, DocumentTable } from './types.js';
 
-/** One XML element, as the walker stores it. */
+/** One XML element, as the reader stores it. */
 export interface XmlElement {
   /** The tag name (local name, namespace prefix stripped). */
   name: string;
@@ -32,171 +39,198 @@ export interface XmlElement {
   text: string;
 }
 
+/** fast-xml-parser's node shape (preserveOrder mode), narrowed. */
+interface FxpNode {
+  [key: string]: unknown;
+}
+
 /**
- * Walk an XML document into elements. Bounded by the input size (the caller
- * caps the decompressed size) and by a depth limit — a crafted deeply nested
- * document cannot blow the stack (the stage's "a bad file cannot freeze or
- * crash Kleio" rule). Malformed XML is refused honestly (`damaged`), never
- * guessed.
+ * A well-formedness check over the raw text: `undefined` when the document
+ * is well-formed, the damage reason otherwise. The tag stack: `<name>`
+ * pushes, `</name>` pops the same name, `<name/>` is self-closing, and
+ * `<?…?>`, `<!…>` (comment / DOCTYPE / CDATA) are skipped. The check is
+ * bounded by the input size (the caller caps the decompressed size).
+ */
+function malformedXml(source: string): string | undefined {
+  const stack: string[] = [];
+  let i = 0;
+  while (i < source.length) {
+    const open = source.indexOf('<', i);
+    if (open === -1) break;
+    // Text before the tag: fine.
+    i = open;
+    if (source.startsWith('<!--', i)) {
+      const end = source.indexOf('-->', i + 4);
+      if (end === -1) return 'a comment is not closed';
+      i = end + 3;
+      continue;
+    }
+    if (source.startsWith('<![CDATA[', i)) {
+      const end = source.indexOf(']]>', i + 9);
+      if (end === -1) return 'a CDATA section is not closed';
+      i = end + 3;
+      continue;
+    }
+    if (source.startsWith('<?', i)) {
+      const end = source.indexOf('?>', i + 2);
+      if (end === -1) return 'a processing instruction is not closed';
+      i = end + 2;
+      continue;
+    }
+    if (source.startsWith('<!', i)) {
+      // DOCTYPE (possibly with an internal subset): skip to its `>`.
+      let depth = 1;
+      let j = i + 2;
+      while (j < source.length && depth > 0) {
+        if (source[j] === '<') depth += 1;
+        if (source[j] === '>') depth -= 1;
+        j += 1;
+      }
+      if (depth > 0) return 'a declaration is not closed';
+      i = j;
+      continue;
+    }
+    // An element tag: read its name and whether it closes with `/>`.
+    const tagEnd = source.indexOf('>', i);
+    if (tagEnd === -1) return 'a tag is not closed';
+    const tag = source.slice(i + 1, tagEnd);
+    const selfClosing = tag.endsWith('/');
+    const nameMatch = /^\/?([A-Za-z_][\w.:-]*)/.exec(tag);
+    const name = nameMatch?.[1];
+    if (name === undefined) return 'a tag has an invalid name';
+    if (tag.startsWith('/')) {
+      // A closing tag.
+      const expected = stack.pop();
+      if (expected !== name) {
+        return expected === undefined
+          ? `the closing tag </${name}> has no matching open tag`
+          : `</${name}> does not match the open tag <${expected}>`;
+      }
+    } else if (!selfClosing) {
+      stack.push(name);
+    }
+    i = tagEnd + 1;
+  }
+  if (stack.length > 0) {
+    return `<${stack[stack.length - 1] ?? '?'}> is never closed`;
+  }
+  return undefined;
+}
+
+/**
+ * Walk an XML document into elements, using fast-xml-parser's preserveOrder
+ * mode (the maintained parser; the hand-written walker is gone, 4C fix
+ * item 2). Bounded by the input size (the caller caps the decompressed size)
+ * and by a depth limit — a crafted deeply nested document cannot blow the
+ * stack (the stage's "a bad file cannot freeze or crash Kleio" rule).
+ * Malformed XML is refused honestly (`damaged`), never guessed.
  */
 export function parseXml(
   source: string,
   maxDepth = 200,
 ): { ok: true; root: XmlElement } | { ok: false; message: string } {
-  const stack: XmlElement[] = [];
-  let root: XmlElement | undefined;
-  let depth = 0;
-  let i = 0;
-  const length = source.length;
-
-  const pushText = (value: string): void => {
-    const top = stack[stack.length - 1];
-    if (top !== undefined) top.text += value;
-  };
-
-  while (i < length) {
-    const char = source[i];
-    if (char !== '<') {
-      // Text node: read until the next `<`.
-      let end = source.indexOf('<', i);
-      if (end === -1) end = length;
-      pushText(decodeXmlEntities(source.slice(i, end)));
-      i = end;
-      continue;
-    }
-    // A markup construct.
-    if (source.startsWith('<!--', i)) {
-      const end = source.indexOf('-->', i);
-      i = end === -1 ? length : end + 3;
-      continue;
-    }
-    if (source.startsWith('<?', i)) {
-      const end = source.indexOf('?>', i);
-      i = end === -1 ? length : end + 2;
-      continue;
-    }
-    if (source.startsWith('<!', i)) {
-      // A DOCTYPE or other declaration: skip to the matching `>`.
-      let end = source.indexOf('>', i);
-      if (end === -1) end = length;
-      i = end + 1;
-      continue;
-    }
-    if (source.startsWith('</', i)) {
-      const end = source.indexOf('>', i);
-      if (end === -1)
-        return { ok: false, message: 'the XML is damaged: an end tag is never closed' };
-      const name = localName(source.slice(i + 2, end));
-      // Pop until the matching element (a mismatched close is damaged XML).
-      let popped = false;
-      while (stack.length > 0) {
-        const top = stack.pop();
-        if (top === undefined) break;
-        if (top.name === name) {
-          popped = true;
-          break;
-        }
-      }
-      if (!popped) {
-        return {
-          ok: false,
-          message: `the XML is damaged: </${name}> closes an element that was never opened`,
-        };
-      }
-      depth -= 1;
-      i = end + 1;
-      continue;
-    }
-    // An open tag: read to the matching `>`, honouring quoted attribute values.
-    let end = i + 1;
-    let quote: string | undefined;
-    while (end < length) {
-      const current = source[end];
-      if (quote !== undefined) {
-        if (current === quote) quote = undefined;
-      } else if (current === '"' || current === "'") {
-        quote = current;
-      } else if (current === '>') {
-        break;
-      }
-      end += 1;
-    }
-    if (end >= length) {
-      return { ok: false, message: 'the XML is damaged: a start tag is never closed' };
-    }
-    const tagText = source.slice(i + 1, end);
-    const selfClose = tagText.endsWith('/');
-    const attrText = selfClose ? tagText.slice(0, -1) : tagText;
-    const nameMatch = /^([^\s/>]+)/.exec(attrText);
-    if (nameMatch === null) {
-      return { ok: false, message: 'the XML is damaged: a start tag has no name' };
-    }
-    const name = localName(nameMatch[1] ?? '');
-    const attributes: Record<string, string> = {};
-    const attrPattern = /([^\s=/>]+)\s*=\s*("([^"]*)"|'([^']*)')/g;
-    for (const match of attrText.matchAll(attrPattern)) {
-      const key = localName(match[1] ?? '');
-      const value = match[3] ?? match[4] ?? '';
-      attributes[key] = decodeXmlEntities(value);
-    }
-    const element: XmlElement = { name, attributes, children: [], text: '' };
-    if (stack.length === 0) {
-      if (root !== undefined) {
-        return { ok: false, message: 'the XML is damaged: more than one root element' };
-      }
-      root = element;
-    } else {
-      const top = stack[stack.length - 1];
-      if (top !== undefined) top.children.push(element);
-    }
-    if (!selfClose) {
-      depth += 1;
-      if (depth > maxDepth) {
-        return {
-          ok: false,
-          message: `the XML is too deeply nested (over ${String(maxDepth)} levels) — it is damaged or crafted`,
-        };
-      }
-      stack.push(element);
-    }
-    i = end + 1;
+  // Well-formedness check BEFORE the parse: fast-xml-parser tolerates an
+  // unclosed tag (it reads what it can), and a damaged part must be refused
+  // honestly, never guessed at. The check is a tag-name stack over the raw
+  // text: every `<name>` pushes, every `</name>` must pop the SAME name,
+  // self-closing `<name/>` and declarations/comments/PIs/CDATA/DOCTYPE are
+  // skipped, and the stack must be empty at the end.
+  const malformed = malformedXml(source);
+  if (malformed !== undefined) return { ok: false, message: `the XML is damaged: ${malformed}` };
+  let parsed: FxpNode[];
+  try {
+    const parser = new XMLParser({
+      preserveOrder: true,
+      ignoreAttributes: false,
+      // Values are read as written: a spreadsheet cell's `1` must stay
+      // `"1"`, never become the number 1 (the readers compare strings).
+      parseTagValue: false,
+      parseAttributeValue: false,
+      trimValues: false,
+      // A DOCTYPE with an external entity is never fetched (read-only rule).
+      processEntities: false,
+      maxNestedTags: maxDepth,
+    });
+    parsed = parser.parse(source) as FxpNode[];
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return { ok: false, message: `the XML is damaged: ${message}` };
   }
-  if (stack.length > 0) {
-    return { ok: false, message: 'the XML is damaged: elements are never closed' };
-  }
-  if (root === undefined) {
+  if (!Array.isArray(parsed) || parsed.length === 0) {
     return { ok: false, message: 'the XML is empty — it has no root element' };
   }
-  return { ok: true, root };
+  // The first node is the root element.
+  const rootEntry = parsed[0];
+  if (rootEntry === undefined || typeof rootEntry !== 'object') {
+    return { ok: false, message: 'the XML is damaged: the root is not an element' };
+  }
+  const rootName = Object.keys(rootEntry)[0];
+  if (rootName === undefined || rootName === ':?xml' || rootName.startsWith('?xml')) {
+    // An XML declaration node: the root is the next element node.
+    const second = parsed[1];
+    if (second === undefined || typeof second !== 'object') {
+      return { ok: false, message: 'the XML is empty — it has no root element' };
+    }
+    const secondName = Object.keys(second)[0];
+    if (secondName === undefined) {
+      return { ok: false, message: 'the XML is damaged: the root is not an element' };
+    }
+    return { ok: true, root: convertNode(secondName, second[secondName]) };
+  }
+  return { ok: true, root: convertNode(rootName, rootEntry[rootName]) };
+}
+
+/** Convert one fast-xml-parser preserveOrder node into an XmlElement. */
+function convertNode(name: string, value: unknown): XmlElement {
+  const element: XmlElement = { name: localName(name), attributes: {}, children: [], text: '' };
+  if (!Array.isArray(value)) {
+    // A text-only node (should not happen in preserveOrder mode).
+    if (typeof value === 'string') element.text = value;
+    return element;
+  }
+  for (const item of value) {
+    if (item === null || typeof item !== 'object') continue;
+    // One item can carry the element name AND the `:@` attribute map
+    // (e.g. `{"w:pStyle": [], ":@": {"@_w:val": "Heading1"}}`). The `:@`
+    // map belongs to the element the OTHER key names, so the item is
+    // split: the attribute map is collected FIRST, then the child element
+    // is created with it.
+    const attrs = item[':@'];
+    const attrMap: Record<string, string> = {};
+    if (attrs !== null && typeof attrs === 'object' && !Array.isArray(attrs)) {
+      // fast-xml-parser prefixes every attribute key with `@_`
+      // (e.g. `@_w:val` for `w:val`): strip it, then the namespace prefix,
+      // so `w:val` → `val` (the readers' convention).
+      for (const [attrName, attrValue] of Object.entries(attrs as Record<string, unknown>)) {
+        const bare = attrName.startsWith('@_') ? attrName.slice(2) : attrName;
+        attrMap[localName(bare)] = typeof attrValue === 'string' ? attrValue : String(attrValue);
+      }
+    }
+    for (const key of Object.keys(item)) {
+      if (key === ':@') continue; // collected above
+      if (key === '#text') {
+        // A text node.
+        const text = item[key];
+        if (typeof text === 'string') element.text += text;
+        continue;
+      }
+      if (key.startsWith(':?')) continue; // an XML declaration / PI
+      if (key.startsWith(':!')) continue; // a comment / CDATA / DOCTYPE
+      // A child element: it carries this item's attribute map.
+      const child = convertNode(key, item[key]);
+      for (const [attrName, attrValue] of Object.entries(attrMap)) {
+        child.attributes[attrName] = attrValue;
+      }
+      element.children.push(child);
+    }
+  }
+  return element;
 }
 
 /** Strip a namespace prefix from a tag or attribute name. */
 function localName(name: string): string {
   const colon = name.indexOf(':');
   return colon === -1 ? name : name.slice(colon + 1);
-}
-
-/** Decode the five XML entities plus numeric references. */
-function decodeXmlEntities(value: string): string {
-  const amp = String.fromCharCode(38);
-  const lt = String.fromCharCode(60);
-  const gt = String.fromCharCode(62);
-  const quot = String.fromCharCode(34);
-  const apose = String.fromCharCode(39);
-  return value
-    .replaceAll(`${amp}lt;`, lt)
-    .replaceAll(`${amp}gt;`, gt)
-    .replaceAll(`${amp}amp;`, amp)
-    .replaceAll(`${amp}quot;`, quot)
-    .replaceAll(`${amp}apos;`, apose)
-    .replace(/&#(\d+);/g, (_all, code: string) => {
-      const parsed = Number.parseInt(code, 10);
-      return Number.isFinite(parsed) ? String.fromCodePoint(parsed) : '';
-    })
-    .replace(/&#x([0-9a-fA-F]+);/g, (_all, code: string) => {
-      const parsed = Number.parseInt(code, 16);
-      return Number.isFinite(parsed) ? String.fromCodePoint(parsed) : '';
-    });
 }
 
 /** Every descendant element with the given local name, in document order. */
@@ -325,30 +359,24 @@ export function readXlsxSharedStrings(xml: string): string[] {
   );
 }
 
-/** Read one xlsx sheet part (`xl/worksheets/sheetN.xml`) into rows. */
-export function readXlsxSheet(xml: string, shared: readonly string[]): string[][] {
+/**
+ * Read one xlsx sheet part (`xl/worksheets/sheetN.xml`) into rows. The cell
+ * text rule (value / inline string / shared string / formula-without-saved-
+ * result shows the formula) is injected by the caller (`xlsxCellText` in
+ * extract.ts) so this module stays a pure reader.
+ */
+export function readXlsxSheet(
+  xml: string,
+  shared: readonly string[],
+  cellText: (cell: XmlElement, shared: readonly string[]) => string,
+): string[][] {
   const parsed = parseXml(xml);
   if (!parsed.ok) return [];
   const rows: string[][] = [];
   for (const row of allElements(parsed.root, 'row')) {
     const cells: string[] = [];
     for (const cell of allElements(row, 'c')) {
-      const type = cell.attributes['t'];
-      const valueElement = allElements(cell, 'v')[0];
-      const raw = valueElement?.text ?? '';
-      if (type === 's') {
-        // A shared-string index.
-        const index = Number.parseInt(raw, 10);
-        cells.push(Number.isFinite(index) ? (shared[index] ?? '') : '');
-      } else if (type === 'inlineStr') {
-        cells.push(
-          allElements(cell, 't')
-            .map((element) => element.text)
-            .join(''),
-        );
-      } else {
-        cells.push(raw);
-      }
+      cells.push(cellText(cell, shared));
     }
     rows.push(cells);
   }

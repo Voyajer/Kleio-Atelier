@@ -1,90 +1,29 @@
-import { deflateRawSync } from 'node:zlib';
+import { zipSync } from 'fflate';
 
 import { describe, expect, it } from 'vitest';
 
-import { decodeUtf8, odfKindFromMimetype, sniffDocument, zipReadEntry } from './detect.js';
+import {
+  decodeUtf8,
+  odfKindFromMimetype,
+  readZipEntries,
+  sniffDocument,
+  zipContainerKind,
+  zipEntryNames,
+} from './detect.js';
 
-/** Build a ZIP container (store or deflate) from entries — a test fixture. */
+/** Build a ZIP container (store or deflate) from entries with fflate — the
+ *  maintained writer (4C fix item 2). Real CRC-32s: the reader verifies
+ *  them, so a fixture must carry the true ones. */
 function buildZip(
   entries: Array<{ name: string; data: Uint8Array; deflate?: boolean }>,
 ): Uint8Array {
-  const chunks: Uint8Array[] = [];
-  const central: Uint8Array[] = [];
-  let offset = 0;
+  const files: Record<string, [Uint8Array, { level: 0 | 6 }]> = {};
   for (const entry of entries) {
-    const nameBytes = new TextEncoder().encode(entry.name);
-    const data =
-      entry.deflate === true ? new Uint8Array(deflateRawSync(Buffer.from(entry.data))) : entry.data;
-    const method = entry.deflate === true ? 8 : 0;
-    // Local file header.
-    const local = new Uint8Array(30 + nameBytes.length);
-    const localView = new DataView(local.buffer);
-    localView.setUint32(0, 0x04034b50, true);
-    localView.setUint16(4, 20, true); // version needed
-    localView.setUint16(6, 0, true); // flags
-    localView.setUint16(8, method, true);
-    localView.setUint16(10, 0, true); // time
-    localView.setUint16(12, 0, true); // date
-    // crc32: not verified by the reader; a fixed value keeps the fixture small.
-    localView.setUint32(14, 0, true);
-    localView.setUint32(18, data.length, true); // compressed size
-    localView.setUint32(22, data.length, true); // uncompressed size
-    localView.setUint16(26, nameBytes.length, true);
-    localView.setUint16(28, 0, true); // extra length
-    local.set(nameBytes, 30);
-    chunks.push(local, data);
-    // Central directory header.
-    const centralHeader = new Uint8Array(46 + nameBytes.length);
-    const centralView = new DataView(centralHeader.buffer);
-    centralView.setUint32(0, 0x02014b50, true);
-    centralView.setUint16(4, 20, true);
-    centralView.setUint16(6, 20, true);
-    centralView.setUint16(8, 0, true);
-    centralView.setUint16(10, method, true);
-    centralView.setUint32(20, data.length, true);
-    centralView.setUint32(24, 0, true); // crc
-    centralView.setUint16(28, nameBytes.length, true);
-    centralView.setUint32(42, offset, true);
-    centralHeader.set(nameBytes, 46);
-    central.push(centralHeader);
-    offset += local.length + data.length;
+    files[entry.name] =
+      entry.deflate === true ? [entry.data, { level: 6 as const }] : [entry.data, { level: 0 }];
   }
-  const centralSize = central.reduce((sum, chunk) => sum + chunk.length, 0);
-  const eocd = new Uint8Array(22);
-  const eocdView = new DataView(eocd.buffer);
-  eocdView.setUint32(0, 0x06054b50, true);
-  eocdView.setUint16(8, entries.length, true);
-  eocdView.setUint16(10, entries.length, true);
-  eocdView.setUint32(12, centralSize, true);
-  eocdView.setUint32(16, offset, true);
-  return concatBytes([...chunks, ...central, eocd]);
+  return zipSync(files);
 }
-
-function concatBytes(chunks: Uint8Array[]): Uint8Array {
-  const total = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    out.set(chunk, offset);
-    offset += chunk.length;
-  }
-  return out;
-}
-
-/** A real deflate for the inflate callback (node:zlib in tests). */
-const testInflate = (bytes: Uint8Array, maxBytes: number) => {
-  try {
-    const { inflateRawSync } = require('node:zlib') as typeof import('node:zlib');
-    const out = inflateRawSync(Buffer.from(bytes), { maxOutputLength: maxBytes, finishFlush: 3 });
-    return { ok: true as const, value: new Uint8Array(out) };
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    return {
-      ok: false as const,
-      reason: /too small|ENOBUFS|buffer/i.test(message) ? 'too-large' : `corrupt:${message}`,
-    };
-  }
-};
 
 describe('sniffDocument', () => {
   it('detects PDF by the %PDF- header', () => {
@@ -92,31 +31,49 @@ describe('sniffDocument', () => {
     expect(sniffDocument(bytes)).toEqual({ ok: true, kind: 'pdf' });
   });
 
-  it('detects docx by the first ZIP entry (word/)', () => {
-    const zip = buildZip([{ name: 'word/document.xml', data: new TextEncoder().encode('<x/>') }]);
+  it('detects docx by its CONTENT (the marker part exists), not the entry order', () => {
+    // The 4C fix's rule: LibreOffice writes _rels/.rels first, so the FIRST
+    // entry is NOT word/document.xml — the marker part must still classify.
+    const zip = buildZip([
+      { name: '_rels/.rels', data: new TextEncoder().encode('<x/>') },
+      { name: 'word/document.xml', data: new TextEncoder().encode('<x/>') },
+    ]);
     expect(sniffDocument(zip)).toEqual({ ok: true, kind: 'docx' });
   });
 
-  it('detects xlsx by the first ZIP entry (xl/)', () => {
-    const zip = buildZip([{ name: 'xl/workbook.xml', data: new TextEncoder().encode('<x/>') }]);
+  it('detects xlsx by the xl/workbook.xml marker part', () => {
+    const zip = buildZip([
+      { name: 'docProps/app.xml', data: new TextEncoder().encode('<x/>') },
+      { name: 'xl/workbook.xml', data: new TextEncoder().encode('<x/>') },
+    ]);
     expect(sniffDocument(zip)).toEqual({ ok: true, kind: 'xlsx' });
   });
 
-  it('detects pptx by the first ZIP entry (ppt/)', () => {
+  it('detects pptx by the ppt/presentation.xml marker part', () => {
     const zip = buildZip([
+      { name: 'docProps/core.xml', data: new TextEncoder().encode('<x/>') },
       { name: 'ppt/presentation.xml', data: new TextEncoder().encode('<x/>') },
     ]);
     expect(sniffDocument(zip)).toEqual({ ok: true, kind: 'pptx' });
   });
 
-  it('does not classify a mimetype-only ZIP (ODF subtype needs the content)', () => {
+  it('classifies an ODF ZIP by the stored mimetype entry content', () => {
     const zip = buildZip([
       {
         name: 'mimetype',
         data: new TextEncoder().encode('application/vnd.oasis.opendocument.text'),
       },
+      { name: 'content.xml', data: new TextEncoder().encode('<x/>') },
     ]);
-    expect(sniffDocument(zip)).toEqual({ ok: false, reason: 'unknown-binary' });
+    expect(sniffDocument(zip)).toEqual({ ok: true, kind: 'odt' });
+  });
+
+  it('a ZIP with no marker part and no mimetype is a plain-zip, never guessed', () => {
+    const zip = buildZip([
+      { name: 'notes.txt', data: new TextEncoder().encode('hello') },
+      { name: 'data.bin', data: new Uint8Array([1, 2, 3]) },
+    ]);
+    expect(sniffDocument(zip)).toEqual({ ok: true, kind: 'plain-zip' });
   });
 
   it('classifies plain text and CSV by content', () => {
@@ -150,49 +107,88 @@ describe('odfKindFromMimetype', () => {
   });
 });
 
-describe('zipReadEntry', () => {
-  it('reads a stored entry', () => {
+describe('zipEntryNames + readZipEntries + zipContainerKind (the fflate container path)', () => {
+  it('lists the marker parts of a container', () => {
     const zip = buildZip([
       { name: 'a.txt', data: new TextEncoder().encode('hello') },
-      { name: 'b.txt', data: new TextEncoder().encode('world') },
+      { name: 'word/document.xml', data: new TextEncoder().encode('<x/>') },
     ]);
-    const result = zipReadEntry(zip, 'b.txt', testInflate, 1024);
-    expect(result.ok).toBe(true);
-    if (result.ok) expect(new TextDecoder().decode(result.value)).toBe('world');
+    expect(zipEntryNames(zip)).toEqual(['word/document.xml']);
   });
 
-  it('reads a deflated entry', () => {
+  it('returns undefined for a corrupt container', () => {
+    // PK header, then nothing a ZIP reader can use.
+    const bytes = new TextEncoder().encode('PK\x03\x04' + 'x'.repeat(500));
+    expect(zipEntryNames(bytes)).toBeUndefined();
+  });
+
+  it('reads a stored entry and a deflated entry, capped per entry', () => {
     const zip = buildZip([
+      { name: 'a.txt', data: new TextEncoder().encode('hello') },
       { name: 'big.txt', data: new TextEncoder().encode('x'.repeat(5000)), deflate: true },
     ]);
-    const result = zipReadEntry(zip, 'big.txt', testInflate, 1024 * 1024);
+    const result = readZipEntries(zip, ['a.txt', 'big.txt'], 1024 * 1024);
     expect(result.ok).toBe(true);
-    if (result.ok) expect(result.value.length).toBe(5000);
+    if (result.ok) {
+      expect(new TextDecoder().decode(result.entries.get('a.txt') ?? new Uint8Array())).toBe(
+        'hello',
+      );
+      expect(result.entries.get('big.txt')?.length).toBe(5000);
+    }
   });
 
-  it('refuses an entry over the decompressed cap', () => {
+  it('a missing part is simply absent from the result', () => {
+    const zip = buildZip([{ name: 'a.txt', data: new TextEncoder().encode('x') }]);
+    const result = readZipEntries(zip, ['missing.txt'], 1024);
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(result.entries.size).toBe(0);
+  });
+
+  it('an entry over the cap is refused before its bytes are allocated', () => {
     const zip = buildZip([
       { name: 'bomb.txt', data: new TextEncoder().encode('y'.repeat(100_000)), deflate: true },
     ]);
-    const result = zipReadEntry(zip, 'bomb.txt', testInflate, 1024);
-    expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.reason).toBe('too-large');
+    const result = readZipEntries(zip, ['bomb.txt'], 1024);
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(result.entries.has('bomb.txt')).toBe(false);
   });
 
-  it('returns not-found for a missing entry', () => {
+  it('zipContainerKind prefers the OOXML markers, then the mimetype, else plain-zip', () => {
+    expect(zipContainerKind(new Map([['word/document.xml', new Uint8Array()]]))).toBe('docx');
+    expect(
+      zipContainerKind(
+        new Map([
+          ['mimetype', new TextEncoder().encode('application/vnd.oasis.opendocument.text')],
+        ]),
+      ),
+    ).toBe('odt');
+    expect(zipContainerKind(new Map([['notes.txt', new Uint8Array()]]))).toBe('plain-zip');
+  });
+
+  it('an unsupported compression method is reported honestly', () => {
     const zip = buildZip([{ name: 'a.txt', data: new TextEncoder().encode('x') }]);
-    const result = zipReadEntry(zip, 'missing.txt', testInflate, 1024);
+    // Corrupt the method byte in both headers to 99 (unsupported): the read
+    // must classify, not crash.
+    const corrupted = new Uint8Array(zip);
+    for (let i = 0; i + 8 < corrupted.length; i += 1) {
+      // local header method is at offset 8 after a PK\x03\x04 signature.
+      if (corrupted[i] === 0x50 && corrupted[i + 1] === 0x4b && corrupted[i + 2] === 0x03) {
+        corrupted[i + 8] = 99;
+      }
+      if (corrupted[i] === 0x50 && corrupted[i + 1] === 0x4b && corrupted[i + 2] === 0x01) {
+        corrupted[i + 10] = 99;
+      }
+    }
+    const result = readZipEntries(corrupted, ['a.txt'], 1024);
     expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.reason).toBe('not-found');
   });
 
   it('does not hang on a crafted file with the signature buried deep', () => {
     // A file with no valid central directory and a PK\x03\x04 far inside:
-    // the bounded scan gives up quickly instead of scanning megabytes.
+    // the reader gives up quickly instead of scanning megabytes.
     const bytes = new Uint8Array(200_000);
     bytes.set([0x50, 0x4b, 0x03, 0x04], 150_000);
-    const result = zipReadEntry(bytes, 'x', testInflate, 1024);
-    expect(result.ok).toBe(false);
+    expect(zipEntryNames(bytes)).toBeUndefined();
   });
 });
 

@@ -932,7 +932,10 @@ async function runModelStep(
   // event keep the structured KLEIO form (attachments / toolImages refs),
   // and only the bytes-to-data-URL expansion lives on the wire. No wire
   // options means the exact pre-3c shape: plain string content, 1:1.
-  const wireMessages: WireMessage[] = toWireMessages(messages, options.wire ?? { vision: false });
+  const wireMessages: WireMessage[] = await toWireMessages(
+    messages,
+    options.wire ?? { vision: false },
+  );
   try {
     const stream = client.stream(
       {

@@ -1,29 +1,38 @@
 /**
- * Stage 4c item 1: document-type detection BY CONTENT, never by extension
- * (the stage's rule, echoing stage 3c's image rule: a file named `notes.txt`
- * that carries ZIP bytes is a docx, not text).
+ * Stage 4c item 1 + 4C FIX item 2: document-type detection BY CONTENT,
+ * never by extension (the stage's rule, echoing stage 3c's image rule: a
+ * file named `notes.txt` that carries ZIP bytes is a docx, not text).
  *
- * The formats of stage 4c: plain text, code and Markdown (the fallback when
- * the content is plain text), CSV, PDF, docx, xlsx, pptx, odt, ods, odp.
+ * The formats: plain text, code and Markdown (the fallback when the content
+ * is plain text), CSV, PDF, docx, xlsx, pptx, odt, ods, odp.
  *
  * Detection rules (all pure byte checks, no I/O):
  *  - PDF: the `%PDF-` header.
- *  - docx / xlsx / pptx / odt / ods / odp: all OOXML and ODF formats are ZIP
- *    containers (`PK\x03\x04`), so the first ENTRY NAME inside the ZIP
- *    decides: `word/` → docx, `xl/` → xlsx, `ppt/` → pptx,
- *    `mimetype` containing `opendocument.text` → odt, `.spreadsheet` → ods,
- *    `.presentation` → odp. The sniff reads only what it needs (the first
- *    bytes plus, for a ZIP, enough of the central directory scan to find the
- *    first entry name — the local file header is at a known small offset in
- *    every file these formats produce, but the scan is bounded so a crafted
- *    file cannot make it run long).
+ *  - OOXML (docx / xlsx / pptx): a ZIP container classified BY ITS CONTENTS
+ *    — the 4C FIX item-2 rule. The old sniff classified by the FIRST ENTRY
+ *    NAME, which broke on real files: LibreOffice writes `_rels/.rels` or
+ *    `docProps/…` first, so a real docx sniffed as `unknown`. The fix reads
+ *    the ZIP's CENTRAL DIRECTORY (fflate's `unzipSync`, the maintained
+ *    reader) and classifies by which parts EXIST:
+ *      `word/document.xml`   → docx
+ *      `xl/workbook.xml`     → xlsx
+ *      `ppt/presentation.xml`→ pptx
+ *    A ZIP with none of these is NOT guessed at: it is `plain-zip` (a real
+ *    archive, not a document — the caller refuses honestly, saying ZIP).
+ *  - ODF (odt / ods / odp): a ZIP whose stored `mimetype` entry carries the
+ *    subtype (`opendocument.text` → odt, `.spreadsheet` → ods,
+ *    `.presentation` → odp). The mimetype is read from the central
+ *    directory + entry bytes (bounded), never from the entry ORDER.
  *  - Everything else: `plain-text` when the bytes decode as utf8 text with
  *    no NUL bytes and no control characters beyond the usual whitespace;
  *    `unknown` otherwise (the caller then refuses honestly — an unrecognised
  *    binary is never guessed at).
  */
 
-/** The document kinds stage 4c reads. */
+import { unzipSync } from 'fflate';
+
+/** The document kinds stage 4c reads (+ the 4C fix's `plain-zip`: a real ZIP
+ *  archive that is not one of the office containers). */
 export const DOCUMENT_KINDS = [
   'pdf',
   'docx',
@@ -34,6 +43,7 @@ export const DOCUMENT_KINDS = [
   'odp',
   'csv',
   'plain-text',
+  'plain-zip',
 ] as const;
 
 export type DocumentKind = (typeof DOCUMENT_KINDS)[number];
@@ -41,6 +51,70 @@ export type DocumentKind = (typeof DOCUMENT_KINDS)[number];
 /** The result of a content sniff: a kind, or `unknown` when nothing matched. */
 export type SniffedDocument =
   { ok: true; kind: DocumentKind } | { ok: false; reason: 'unknown-binary' };
+
+/** A ZIP part's name → its (uncompressed) bytes, as the classifier needs. */
+export type ZipEntries = ReadonlyMap<string, Uint8Array>;
+
+/**
+ * List a ZIP container's entry names with fflate (the maintained reader).
+ * fflate's listing only carries the entries the filter ACCEPTS, so the
+ * filter accepts exactly the classifier's marker parts (the OOXML markers
+ * and the ODF `mimetype`) — the parts whose existence decides the kind.
+ * fflate reports `originalSize` as 0 for entries it has not decompressed
+ * yet, so a size cap here would reject every real marker (the bomb rule
+ * lives in `readZipEntries`, which caps the actual reads). Returns the
+ * names, or `undefined` for a corrupt or crafted container (the caller then
+ * refuses honestly, never guesses).
+ */
+export function zipEntryNames(bytes: Uint8Array): string[] | undefined {
+  const wanted = new Set<string>([...OOXML_MARKERS.map((marker) => marker.part), 'mimetype']);
+  try {
+    const listing = unzipSync(bytes, { filter: (file) => wanted.has(file.name) });
+    return Object.keys(listing);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Read the ZIP parts with fflate, capped: when `wanted` is given, only those
+ * parts are decompressed; otherwise every part is. Each entry's uncompressed
+ * size is checked against `maxBytesPerEntry` in the filter (a bomb is refused
+ * BEFORE its bytes are allocated). Returns the parts that exist (a missing
+ * part is simply absent — the caller decides what a missing part means), or
+ * a classified reason (`corrupt` / `unsupported-method`).
+ */
+export function readZipEntries(
+  bytes: Uint8Array,
+  wanted: readonly string[] | undefined,
+  maxBytesPerEntry: number,
+): { ok: true; entries: Map<string, Uint8Array> } | { ok: false; reason: string } {
+  const wantedSet = wanted === undefined ? undefined : new Set(wanted);
+  try {
+    const unzipped = unzipSync(bytes, {
+      filter: (file) => {
+        if (wantedSet !== undefined && !wantedSet.has(file.name)) return false;
+        if (file.compression !== 0 && file.compression !== 8) {
+          throw new Error(`unsupported-method:${String(file.compression)}`);
+        }
+        // An entry over the cap is dropped BEFORE its bytes are allocated:
+        // the bomb rule (the filter runs before the inflate).
+        return file.originalSize <= maxBytesPerEntry;
+      },
+    });
+    // fflate verifies each entry's CRC-32 on decompression (a corrupted or
+    // truncated part is a `corrupt` failure, never wrong bytes). An entry
+    // over the cap is silently dropped by the filter — the caller decides
+    // what a missing part means.
+    const entries = new Map<string, Uint8Array>();
+    for (const [name, data] of Object.entries(unzipped)) entries.set(name, data);
+    return { ok: true, entries };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (message.startsWith('unsupported-method:')) return { ok: false, reason: message };
+    return { ok: false, reason: `corrupt:${message}` };
+  }
+}
 
 /** Read one byte of a buffer, or undefined when past the end. */
 function byteAt(bytes: Uint8Array, index: number): number | undefined {
@@ -52,201 +126,9 @@ function matches(bytes: Uint8Array, offset: number, signature: readonly number[]
   return signature.every((value, index) => byteAt(bytes, offset + index) === value);
 }
 
-/** ASCII string of bytes at `offset` (lossy for anything non-ASCII). */
-function ascii(bytes: Uint8Array, offset: number, length: number): string {
-  let out = '';
-  for (let i = offset; i < offset + length && i < bytes.length; i += 1) {
-    const value = bytes[i];
-    if (value === undefined) break;
-    out += String.fromCharCode(value);
-  }
-  return out;
-}
-
-/** A ZIP central-directory file header: `PK\x01\x02`. */
-const ZIP_CENTRAL_HEADER: readonly number[] = [0x50, 0x4b, 0x01, 0x02];
-
-/** A ZIP end-of-central-directory record: `PK\x05\x06`. */
-const ZIP_EOCD: readonly number[] = [0x50, 0x4b, 0x05, 0x06];
-
-/** Little-endian 32-bit read at `offset`. */
-function le32(bytes: Uint8Array, offset: number): number | undefined {
-  const a = byteAt(bytes, offset);
-  const b = byteAt(bytes, offset + 1);
-  const c = byteAt(bytes, offset + 2);
-  const d = byteAt(bytes, offset + 3);
-  if (a === undefined || b === undefined || c === undefined || d === undefined) return undefined;
-  return (a | (b << 8) | (c << 16) | (d << 24)) >>> 0;
-}
-
-/** Little-endian 16-bit read at `offset`. */
-function le16(bytes: Uint8Array, offset: number): number | undefined {
-  const a = byteAt(bytes, offset);
-  const b = byteAt(bytes, offset + 1);
-  if (a === undefined || b === undefined) return undefined;
-  return a | (b << 8);
-}
-
 /**
- * The maximum window the ZIP first-entry scan looks at. A ZIP's first local
- * file header starts at offset 0 for every normal producer (docx, xlsx,
- * pptx, ODF all write `mimetype` or a part first), and even a self-extracting
- * stub prefix stays small; 64 KiB covers every realistic case and bounds the
- * scan so a crafted file cannot make it run long (the stage's "a bad file
- * cannot freeze or crash Kleio" rule).
- */
-const ZIP_SCAN_WINDOW_BYTES = 64 * 1024;
-
-/**
- * Find the name of the FIRST entry of a ZIP container. The scan is BOUNDED
- * (the stage's "a bad file cannot freeze or crash Kleio" rule): only the
- * first `ZIP_SCAN_WINDOW_BYTES` are looked at, so a crafted file with the
- * signature buried megabytes deep costs a bounded scan, not a hang.
- *
- * Returns undefined when no local file header is found in the window (a
- * corrupt or crafted ZIP — the caller then refuses honestly).
- *
- * A local file header: `PK\x03\x04`, then 26 header bytes, then the
- * two length fields (name length, extra length) — the name follows.
- */
-function zipFirstEntryName(bytes: Uint8Array): string | undefined {
-  const limit = Math.min(bytes.length, ZIP_SCAN_WINDOW_BYTES);
-  for (let offset = 0; offset + 30 <= limit; offset += 1) {
-    if (!matches(bytes, offset, [0x50, 0x4b, 0x03, 0x04])) continue;
-    const nameLength = bytes[offset + 26];
-    const extraLength = bytes[offset + 27];
-    if (nameLength === undefined || extraLength === undefined) continue;
-    if (nameLength === 0) continue;
-    const start = offset + 30;
-    const end = start + nameLength;
-    if (end > bytes.length) return undefined;
-    return ascii(bytes, start, nameLength);
-  }
-  return undefined;
-}
-
-/**
- * Find the ZIP entry whose name is `wanted` and return its stored bytes,
- * decompressed. Used for the ODF `mimetype` entry (the subtype lives in the
- * entry's CONTENT, not its name) and for reading the small XML parts the
- * extractors need.
- *
- * The scan uses the CENTRAL DIRECTORY when the end-of-central-directory
- * record is inside the window (the normal case for a file we just read):
- * every entry's name and its local-header offset are listed there, so the
- * wanted entry is found by name in one pass. When the record is NOT in the
- * window (a truncated or streamed ZIP) the scan falls back to the local
- * headers within the bounded window.
- *
- * Compression: stored (0) is copied; deflate (8) is inflated with the
- * injected `inflate` (the host supplies `node:zlib`); anything else is a
- * refusal (`encrypted` or `unsupported-method`), never guessed.
- *
- * The decompressed size is capped by the caller through `maxBytes`: a
- * decompression bomb (a 40 KB entry inflating to gigabytes) is refused
- * BEFORE the cap is crossed — the inflate callback counts and aborts past
- * the cap (the stage's decompressed-size limit).
- */
-export function zipReadEntry(
-  bytes: Uint8Array,
-  wanted: string,
-  inflate: (
-    deflateBytes: Uint8Array,
-    maxBytes: number,
-  ) => { ok: true; value: Uint8Array } | { ok: false; reason: string },
-  maxBytes: number,
-): { ok: true; value: Uint8Array } | { ok: false; reason: string } {
-  // ---- Pass 1: the central directory (normal case). ----
-  const eocd = findEocd(bytes);
-  if (eocd !== undefined) {
-    const entryCount: number | undefined = le16(bytes, eocd + 10);
-    let offset: number | undefined = le32(bytes, eocd + 16);
-    if (entryCount !== undefined && offset !== undefined) {
-      for (let i = 0; i < entryCount && offset !== undefined; i += 1) {
-        if (offset + 46 > bytes.length) break;
-        if (!matches(bytes, offset, ZIP_CENTRAL_HEADER)) break;
-        const flags: number = le16(bytes, offset + 8) ?? 0;
-        const method: number = le16(bytes, offset + 10) ?? 0;
-        const compressedSize: number = le32(bytes, offset + 20) ?? 0;
-        const localOffset: number | undefined = le32(bytes, offset + 42);
-        const nameLength: number = le16(bytes, offset + 28) ?? 0;
-        const extraLength: number = le16(bytes, offset + 30) ?? 0;
-        const commentLength: number = le16(bytes, offset + 32) ?? 0;
-        const name = ascii(bytes, offset + 46, nameLength);
-        offset = offset + 46 + nameLength + extraLength + commentLength;
-        if (name !== wanted) continue;
-        // Encrypted: bit 0 of the general-purpose flag.
-        if ((flags & 0x0001) !== 0) return { ok: false, reason: 'encrypted' };
-        if (method !== 0 && method !== 8) {
-          return { ok: false, reason: `unsupported-method:${String(method)}` };
-        }
-        // Read the local header to find the data start (name/extra lengths
-        // can differ between the central and the local record).
-        if (localOffset === undefined || localOffset + 30 > bytes.length) {
-          return { ok: false, reason: 'corrupt' };
-        }
-        if (!matches(bytes, localOffset, [0x50, 0x4b, 0x03, 0x04])) {
-          return { ok: false, reason: 'corrupt' };
-        }
-        const localNameLength: number = le16(bytes, localOffset + 26) ?? 0;
-        const localExtraLength: number = le16(bytes, localOffset + 28) ?? 0;
-        const dataStart = localOffset + 30 + localNameLength + localExtraLength;
-        const dataEnd = dataStart + compressedSize;
-        if (dataEnd > bytes.length) return { ok: false, reason: 'corrupt' };
-        const data = bytes.subarray(dataStart, dataEnd);
-        if (method === 0) {
-          if (data.length > maxBytes) return { ok: false, reason: 'too-large' };
-          return { ok: true, value: new Uint8Array(data) };
-        }
-        return inflate(data, maxBytes);
-      }
-    }
-  }
-
-  // ---- Pass 2: bounded local-header scan (truncated/streamed ZIP). ----
-  const limit = Math.min(bytes.length, ZIP_SCAN_WINDOW_BYTES);
-  for (let offset = 0; offset + 30 <= limit; offset += 1) {
-    if (!matches(bytes, offset, [0x50, 0x4b, 0x03, 0x04])) continue;
-    const flags: number = le16(bytes, offset + 6) ?? 0;
-    const method: number = le16(bytes, offset + 8) ?? 0;
-    const nameLength: number = le16(bytes, offset + 26) ?? 0;
-    const extraLength: number = le16(bytes, offset + 28) ?? 0;
-    const name = ascii(bytes, offset + 30, nameLength);
-    if (name !== wanted) continue;
-    if ((flags & 0x0001) !== 0) return { ok: false, reason: 'encrypted' };
-    if (method !== 0 && method !== 8) {
-      return { ok: false, reason: `unsupported-method:${String(method)}` };
-    }
-    // Data size: the central directory knows it; the local header's
-    // compressed-size field is 0 for a streamed entry, so take whatever the
-    // window allows and let the decompressor/cap decide.
-    const dataStart = offset + 30 + nameLength + extraLength;
-    const data = bytes.subarray(dataStart);
-    if (method === 0) {
-      if (data.length > maxBytes) return { ok: false, reason: 'too-large' };
-      return { ok: true, value: new Uint8Array(data) };
-    }
-    return inflate(data, maxBytes);
-  }
-  return { ok: false, reason: 'not-found' };
-}
-
-/** Find the end-of-central-directory record within the LAST 64 KiB (bounded). */
-function findEocd(bytes: Uint8Array): number | undefined {
-  const start = Math.max(0, bytes.length - ZIP_SCAN_WINDOW_BYTES);
-  for (let offset = bytes.length - 22; offset >= start; offset -= 1) {
-    if (matches(bytes, offset, ZIP_EOCD)) return offset;
-  }
-  return undefined;
-}
-
-/**
- * The ODF subtype from the `mimetype` entry's content is read by the caller
- * (it needs the file, not just the name); here the ZIP path classifies by
- * the first entry NAME alone, with the ODF `mimetype` entry resolved by the
- * caller through the extractor. For the sniff, an ODF container is told
- * apart by its first entry being `mimetype` — the subtype then comes from
- * the extracted mimetype content (see `odfKindFromMimetype`).
+ * The ODF subtype from the `mimetype` entry's content. The entry's bytes are
+ * read by the caller (it needs the file); this maps the content to a kind.
  */
 export function odfKindFromMimetype(mimetype: string): DocumentKind | undefined {
   if (mimetype.includes('opendocument.text')) return 'odt';
@@ -255,12 +137,34 @@ export function odfKindFromMimetype(mimetype: string): DocumentKind | undefined 
   return undefined;
 }
 
-/** Classify a ZIP container by its first entry name (OOXML) — undefined when unknown. */
-function zipContainerKind(firstEntry: string): DocumentKind | undefined {
-  if (firstEntry.startsWith('word/')) return 'docx';
-  if (firstEntry.startsWith('xl/')) return 'xlsx';
-  if (firstEntry.startsWith('ppt/')) return 'pptx';
-  return undefined;
+/** The OOXML marker parts: which of these EXIST decides the kind — the
+ *  4C FIX item-2 rule (contents, never the first entry's order). */
+const OOXML_MARKERS: ReadonlyArray<{ part: string; kind: DocumentKind }> = [
+  { part: 'word/document.xml', kind: 'docx' },
+  { part: 'xl/workbook.xml', kind: 'xlsx' },
+  { part: 'ppt/presentation.xml', kind: 'pptx' },
+];
+
+/**
+ * Classify a ZIP container BY ITS CONTENTS: the first marker part that
+ * exists wins (a container carries exactly one of these in practice); when
+ * none exists but a stored `mimetype` entry resolves an ODF subtype, that
+ * subtype wins; otherwise the ZIP is a plain archive (`plain-zip`) — a real
+ * ZIP, honestly named, never guessed as a document.
+ *
+ * `entries` is the central-directory listing (name → uncompressed bytes for
+ * the small parts this needs; the caller passes what it read).
+ */
+export function zipContainerKind(entries: ZipEntries): DocumentKind | 'plain-zip' {
+  for (const marker of OOXML_MARKERS) {
+    if (entries.has(marker.part)) return marker.kind;
+  }
+  const mimetype = entries.get('mimetype');
+  if (mimetype !== undefined) {
+    const kind = odfKindFromMimetype(decodeUtf8(mimetype).trim());
+    if (kind !== undefined) return kind;
+  }
+  return 'plain-zip';
 }
 
 /**
@@ -307,30 +211,52 @@ function looksLikeCsv(text: string): boolean {
 
 /**
  * Sniff a document kind from the bytes. The sniff is pure: it looks at the
- * content only, never at a name. `bytes` may be the whole file or a prefix
- * (the ZIP scan is bounded, and the PDF/text checks need only the head) —
- * pass at least the first 512 bytes when you have them.
+ * content only, never at a name.
+ *
+ * The ZIP path reads the container with fflate's `unzipSync` (the
+ * maintained ZIP reader — the hand-written central-directory scan is gone,
+ * 4C FIX item 2) and classifies BY CONTENT: which marker parts exist
+ * (`word/document.xml`, `xl/workbook.xml`, `ppt/presentation.xml`) and, for
+ * ODF, the stored `mimetype` entry's content. A ZIP with none of these is
+ * `plain-zip` — a real archive, not a document.
+ *
+ * `maxUnzipBytes` caps what the sniff will decompress while listing the
+ * container (the ODF `mimetype` is the only part whose CONTENT it reads;
+ * the marker parts are matched by NAME, so a bomb in an unlisted part is
+ * never touched here — the extractor caps its own reads).
  */
-export function sniffDocument(bytes: Uint8Array): SniffedDocument {
+export function sniffDocument(
+  bytes: Uint8Array,
+  options: { maxUnzipBytes?: number } = {},
+): SniffedDocument {
   // PDF: `%PDF-`.
   if (matches(bytes, 0, [0x25, 0x50, 0x44, 0x46, 0x2d])) return { ok: true, kind: 'pdf' };
-  // ZIP containers: OOXML and ODF.
+  // ZIP containers: OOXML and ODF (and plain archives).
   if (matches(bytes, 0, [0x50, 0x4b, 0x03, 0x04])) {
-    const first = zipFirstEntryName(bytes);
-    if (first !== undefined) {
-      const kind = zipContainerKind(first);
-      if (kind !== undefined) return { ok: true, kind };
-      if (first === 'mimetype') {
-        // ODF: the subtype lives in the mimetype entry's CONTENT, which the
-        // caller reads through the extractor; the sniff marks it as an ODF
-        // container only when the name says so, and the extractor resolves
-        // the exact subtype. For the sniff result, an ODF container whose
-        // subtype cannot be resolved is `unknown` — the caller refuses
-        // honestly rather than guessing.
-        return { ok: false, reason: 'unknown-binary' };
+    const cap = options.maxUnzipBytes ?? 4096;
+    // The directory listing: the classifier's marker parts (their names
+    // decide the kind; nothing else is decompressed here).
+    const names = zipEntryNames(bytes);
+    if (names === undefined) {
+      // A corrupt or crafted ZIP: refused honestly, never guessed.
+      return { ok: false, reason: 'unknown-binary' };
+    }
+    const entries = new Map<string, Uint8Array>();
+    // The OOXML markers: matched by NAME against the listing.
+    for (const name of names) {
+      if (OOXML_MARKERS.some((marker) => marker.part === name)) entries.set(name, new Uint8Array());
+    }
+    // The ODF subtype: the `mimetype` entry's CONTENT, read capped — a bomb
+    // in it is refused before its bytes are allocated.
+    if (names.includes('mimetype')) {
+      const read = readZipEntries(bytes, ['mimetype'], cap);
+      if (read.ok) {
+        const mimetype = read.entries.get('mimetype');
+        if (mimetype !== undefined) entries.set('mimetype', mimetype);
       }
     }
-    return { ok: false, reason: 'unknown-binary' };
+    const kind = zipContainerKind(entries);
+    return { ok: true, kind };
   }
   // Plain text (utf8, no control junk): text, CSV when it reads like one.
   if (looksLikeText(bytes)) {

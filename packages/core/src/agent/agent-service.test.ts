@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 import { once } from 'node:events';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { inflateRawSync } from 'node:zlib';
 import { createDocumentExtractor } from '../documents/extract.js';
 import type { Database, SqlRow, SqlStatement, SqlValue } from '../store/database.js';
 import {
@@ -5316,14 +5315,6 @@ describe('slash commands handled by the core (stage 3b item 9)', () => {
         documents: createDocumentExtractor({
           maxDecompressedBytes: 64 * 1024 * 1024,
           maxTimeMs: 10_000,
-          inflate: (bytes, maxBytes) => {
-            try {
-              const out = inflateRawSync(Buffer.from(bytes), { maxOutputLength: maxBytes });
-              return { ok: true as const, value: new Uint8Array(out) };
-            } catch {
-              return { ok: false as const, reason: 'too-large' as const };
-            }
-          },
           now: () => Date.now(),
         }),
       });

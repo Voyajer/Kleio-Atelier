@@ -39,7 +39,7 @@
 
 import { describe, expect, it } from 'vitest';
 import { createHash } from 'node:crypto';
-import { deflateRawSync, inflateRawSync } from 'node:zlib';
+import { zipSync, strToU8 } from 'fflate';
 import type { CoreEvent } from '@kleio/protocol';
 import { coreEventSchema } from '@kleio/protocol';
 
@@ -1850,91 +1850,23 @@ describe('image-handling security (stage 3c item 7)', () => {
 describe('file_read — documents (stage 4c items 2 + 4)', () => {
   /** A minimal document host over the real extractor (the test double of the desktop host). */
   function testDocumentHost(): DocumentHost {
-    const testInflate = (bytes: Uint8Array, maxBytes: number) => {
-      try {
-        const out = inflateRawSync(Buffer.from(bytes), {
-          maxOutputLength: maxBytes,
-          finishFlush: 3,
-        });
-        return { ok: true as const, value: new Uint8Array(out) };
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        return {
-          ok: false as const,
-          reason: /too small|ENOBUFS|buffer/i.test(message) ? 'too-large' : `corrupt:${message}`,
-        };
-      }
-    };
     return createDocumentExtractor({
       maxDecompressedBytes: 1024 * 1024,
       maxTimeMs: 1000,
-      inflate: testInflate,
       now: () => Date.now(),
     });
   }
 
   /** A minimal docx fixture (ZIP with a document part carrying two headings). */
   function docxBytes(): Uint8Array {
-    const entries = [
-      {
-        name: 'word/document.xml',
-        data: new TextEncoder().encode(
-          '<?xml version="1.0"?><w:document><w:body>' +
-            '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>First heading</w:t></w:r></w:p>' +
-            '<w:p><w:r><w:t>Body under first.</w:t></w:r></w:p>' +
-            '<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>Second heading</w:t></w:r></w:p>' +
-            '<w:p><w:r><w:t>Body under second.</w:t></w:r></w:p>' +
-            '</w:body></w:document>',
-        ),
-      },
-    ];
-    const chunks: Uint8Array[] = [];
-    const central: Uint8Array[] = [];
-    let offset = 0;
-    for (const entry of entries) {
-      const nameBytes = new TextEncoder().encode(entry.name);
-      const data = new Uint8Array(deflateRawSync(Buffer.from(entry.data)));
-      const local = new Uint8Array(30 + nameBytes.length);
-      const localView = new DataView(local.buffer);
-      localView.setUint32(0, 0x04034b50, true);
-      localView.setUint16(4, 20, true);
-      localView.setUint16(6, 0, true);
-      localView.setUint16(8, 8, true);
-      localView.setUint32(18, data.length, true);
-      localView.setUint32(22, data.length, true);
-      localView.setUint16(26, nameBytes.length, true);
-      local.set(nameBytes, 30);
-      chunks.push(local, data);
-      const centralHeader = new Uint8Array(46 + nameBytes.length);
-      const centralView = new DataView(centralHeader.buffer);
-      centralView.setUint32(0, 0x02014b50, true);
-      centralView.setUint16(4, 20, true);
-      centralView.setUint16(6, 20, true);
-      centralView.setUint16(10, 8, true);
-      centralView.setUint32(20, data.length, true);
-      centralView.setUint16(28, nameBytes.length, true);
-      centralView.setUint32(42, offset, true);
-      centralHeader.set(nameBytes, 46);
-      central.push(centralHeader);
-      offset += local.length + data.length;
-    }
-    const centralSize = central.reduce((sum, chunk) => sum + chunk.length, 0);
-    const eocd = new Uint8Array(22);
-    const eocdView = new DataView(eocd.buffer);
-    eocdView.setUint32(0, 0x06054b50, true);
-    eocdView.setUint16(8, entries.length, true);
-    eocdView.setUint16(10, entries.length, true);
-    eocdView.setUint32(12, centralSize, true);
-    eocdView.setUint32(16, offset, true);
-    const all = [...chunks, ...central, eocd];
-    const total = all.reduce((sum, chunk) => sum + chunk.length, 0);
-    const out = new Uint8Array(total);
-    let off = 0;
-    for (const chunk of all) {
-      out.set(chunk, off);
-      off += chunk.length;
-    }
-    return out;
+    const documentXml =
+      '<?xml version="1.0"?><w:document><w:body>' +
+      '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>First heading</w:t></w:r></w:p>' +
+      '<w:p><w:r><w:t>Body under first.</w:t></w:r></w:p>' +
+      '<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>Second heading</w:t></w:r></w:p>' +
+      '<w:p><w:r><w:t>Body under second.</w:t></w:r></w:p>' +
+      '</w:body></w:document>';
+    return zipSync({ 'word/document.xml': [strToU8(documentXml), { level: 6 as const }] });
   }
 
   it('a small document returns its FULL text, marked as file content', async () => {

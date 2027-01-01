@@ -483,12 +483,12 @@ function runImageRead(
  * most `DOCUMENT_MAX_BYTES`), so an over-cap document is refused with an
  * honest number, never half-read.
  */
-function runDocumentRead(
+async function runDocumentRead(
   deps: FileToolDeps,
   input: FileReadInputWithPart,
   realPath: string,
   ctx: ToolContext,
-): ToolRunResult | undefined {
+): Promise<ToolRunResult | undefined> {
   const documents = deps.documents;
   if (documents === undefined) return undefined;
 
@@ -524,7 +524,9 @@ function runDocumentRead(
 
   // A part request: one map entry of a document the model already read.
   if (input.part !== undefined) {
-    const partResult = readDocumentPart(documents, read.value.bytes, input.part, { maxTextChars });
+    const partResult = await readDocumentPart(documents, read.value.bytes, input.part, {
+      maxTextChars,
+    });
     if (!partResult.ok) return refusalText(partResult.message);
     return {
       path: input.path,
@@ -539,7 +541,7 @@ function runDocumentRead(
     };
   }
 
-  const result = readDocument(documents, read.value.bytes, { maxTextChars });
+  const result = await readDocument(documents, read.value.bytes, { maxTextChars });
   if (!result.ok) return refusalText(result.message);
   if (result.complete) {
     return {
@@ -580,11 +582,11 @@ function runDocumentRead(
  * over the cap returns the cap's worth of text plus the hint, never the whole
  * file (the task's rule).
  */
-function runFileRead(
+async function runFileRead(
   deps: FileToolDeps,
   input: FileReadInputWithPart,
   ctx: ToolContext,
-): ToolRunResult {
+): Promise<ToolRunResult> {
   // Stage 2c item 6 (decision 018(h)): resolve the path against the chat's
   // working folder BEFORE any fs call — a relative path means "inside this
   // chat's folder", an absolute path is untouched.
@@ -597,7 +599,7 @@ function runFileRead(
   // Stage 4c items 2 + 4: document files are detected by CONTENT (never
   // extension) and handled by the document branch — the same text/map the
   // attachment path returns, under the same approval as any file_read.
-  const document = runDocumentRead(deps, input, realPath, ctx);
+  const document = await runDocumentRead(deps, input, realPath, ctx);
   if (document !== undefined) return document;
 
   // Stage 3c item 5: image files are detected by CONTENT (never extension)
@@ -917,7 +919,7 @@ export function createFileTools(options: FileToolsOptions): {
       };
     },
     async run(input: FileReadInputWithPart, ctx: ToolContext): Promise<ToolRunResult> {
-      return runFileRead(deps, input, ctx);
+      return await runFileRead(deps, input, ctx);
     },
   });
 

@@ -114,17 +114,19 @@ function isDocumentMime(mime: string): boolean {
  * Returns `undefined` when the bytes cannot be read (fail-closed: the block
  * is dropped, the message text still rides).
  */
-export function documentAttachmentBlocks(
+export async function documentAttachmentBlocks(
   options: ToWireMessagesOptions,
   attachment: { name: string; size: number },
-): string[] | undefined {
+): Promise<string[] | undefined> {
   const { documents, readAttachmentBytes, chatId } = options;
   if (documents === undefined || readAttachmentBytes === undefined || chatId === undefined) {
     return undefined;
   }
   const bytes = readAttachmentBytes(chatId, attachment.name);
   if (bytes === undefined) return undefined;
-  const result = readDocument(documents, bytes, { maxTextChars: options.documentMaxTextChars });
+  const result = await readDocument(documents, bytes, {
+    maxTextChars: options.documentMaxTextChars,
+  });
   if (!result.ok) {
     // The exact reason, said honestly (the stage's rule).
     return [
@@ -173,10 +175,10 @@ export function toolImageUserMessage(dataUrl: string): WireMessage {
  * base64 data URL, only when the model has the vision flag. When vision is off,
  * image attachments are NOT sent (the text rides alone).
  */
-export function toWireMessagesWithToolImages(
+export async function toWireMessagesWithToolImages(
   message: ChatMessage,
   options: ToWireMessagesOptions,
-): WireMessage[] {
+): Promise<WireMessage[]> {
   const { vision, readAttachmentBytes, chatId } = options;
 
   // The stored KLEIO fields ride on the wire message for the client (and the
@@ -210,7 +212,7 @@ export function toWireMessagesWithToolImages(
   // The user's own text is ALWAYS part[0] — the document blocks follow.
   const documentBlocks: string[] = [];
   for (const attachment of documentRefs) {
-    const blocks = documentAttachmentBlocks(options, attachment);
+    const blocks = await documentAttachmentBlocks(options, attachment);
     if (blocks !== undefined) documentBlocks.push(...blocks);
   }
   if (documentBlocks.length > 0) {
@@ -295,10 +297,10 @@ export function toWireMessagesWithToolImages(
  * NOT split the step; only the next assistant message or a non-tool,
  * non-note message does).
  */
-export function toWireMessages(
+export async function toWireMessages(
   messages: ChatMessage[],
   options: ToWireMessagesOptions,
-): WireMessage[] {
+): Promise<WireMessage[]> {
   const out: WireMessage[] = [];
   /** The image messages of the step being built, flushed after its last result. */
   let pendingImages: WireMessage[] = [];
@@ -315,12 +317,12 @@ export function toWireMessages(
     if (message.role === 'assistant' && message.tool_calls !== undefined) {
       flushStepImages();
       inToolStep = true;
-      out.push(...toWireMessagesWithToolImages(message, options));
+      out.push(...(await toWireMessagesWithToolImages(message, options)));
       continue;
     }
     // A tool result: keep the step's results together, queue its images.
     if (message.role === 'tool' && inToolStep) {
-      const wire = toWireMessagesWithToolImages(message, options);
+      const wire = await toWireMessagesWithToolImages(message, options);
       const textOnly = wire.filter((entry) => entry.role !== 'user');
       const images = wire.filter((entry) => entry.role === 'user');
       out.push(...textOnly);
@@ -332,13 +334,13 @@ export function toWireMessages(
     // tool results stay consecutive and the note lands after the last one,
     // exactly where the wire rule allows a user message to sit.
     if (message.role === 'user' && inToolStep) {
-      pendingImages.push(...toWireMessagesWithToolImages(message, options));
+      pendingImages.push(...(await toWireMessagesWithToolImages(message, options)));
       continue;
     }
     // Anything else ends the step (or was never inside one): flush first.
     flushStepImages();
     inToolStep = false;
-    out.push(...toWireMessagesWithToolImages(message, options));
+    out.push(...(await toWireMessagesWithToolImages(message, options)));
   }
   flushStepImages();
   return out;

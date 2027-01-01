@@ -217,19 +217,22 @@ export {
   DOCUMENT_KINDS,
   decodeUtf8,
   odfKindFromMimetype,
+  readZipEntries,
   sniffDocument,
-  zipReadEntry,
+  zipContainerKind,
+  zipEntryNames,
   type DocumentKind,
   type SniffedDocument,
+  type ZipEntries,
 } from './documents/detect.js';
 export {
   createDocumentExtractor,
   extractDocument,
   parseCsv,
   renderTextTable,
+  trimSheet,
   type ExtractedDocument,
   type ExtractorOptions,
-  type InflateFn,
 } from './documents/extract.js';
 export {
   DOCUMENT_MAX_BYTES,
@@ -244,12 +247,7 @@ export {
   type DocumentReadFailure,
   type DocumentReadResult,
 } from './documents/read-document.js';
-export {
-  extractStreamText,
-  parsePdf,
-  pdfMap,
-  type PdfPageText,
-} from './documents/pdf.js';
+export { parsePdf, pdfMap, type PdfPageText, type PdfParseOptions } from './documents/pdf.js';
 export {
   allElements,
   findElement,
