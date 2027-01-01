@@ -1568,3 +1568,161 @@ describe('runTurn item 2: the step rides the deltas and the tool lines', () => {
     );
   });
 });
+
+/**
+ * Stage 4b item 3: the context budget prunes the REQUEST copy to fit, before
+ * every model step — the stored history keeps everything. These tests drive
+ * the real `runTurn` with a tiny budget and assert on the EXACT requests the
+ * fake model received (the wire shape the server would see).
+ */
+describe('runTurn context budget (stage 4b item 3)', () => {
+  /** A real registry with an echo tool that never asks (approval: 'never'). */
+  function echoRegistry(): ReturnType<typeof createToolRegistry> {
+    const approvals = createApprovals({
+      emit: () => undefined,
+      agentId: 'main',
+      scheduleTimer: () => undefined,
+      cancelTimer: () => undefined,
+      minTimeoutMs: 1,
+    });
+    return createToolRegistry({
+      tools: [
+        defineTool({
+          name: 'echo',
+          description: 'Echo the given text back',
+          input: z.object({ text: z.string().min(1) }),
+          approval: 'never',
+          async run(input: { text: string }) {
+            return input.text;
+          },
+        }),
+      ],
+      approvals,
+      chatId: 'chat-1',
+      agentId: 'main',
+      timeoutMs: 2000,
+    });
+  }
+
+  it('drops an OLD image from the request when the budget forces it, and the history keeps it', async () => {
+    const client = createFakeModel({ textChunks: ['ok'] });
+    const attachment = {
+      name: 'old.png',
+      mime: 'image/png' as const,
+      size: 1024,
+      hash: 'abc123',
+    };
+    const history = createInMemoryHistory([
+      { role: 'user', content: 'old message', attachments: [attachment] },
+      { role: 'assistant', content: 'old reply' },
+      { role: 'user', content: 'latest' },
+    ]);
+    // A budget small enough that the image (765 tokens) cannot fit, with
+    // zero reserves so the limit is the whole size.
+    await runTurn({
+      client,
+      history,
+      model: 'fake-model',
+      ...base,
+      sink: silentSink(),
+      signal: new AbortController().signal,
+      contextBudget: { size: 100, replyReserve: 0, largeToolResultReserve: 0 },
+    });
+
+    const sent = client.requests[0]?.messages ?? [];
+    // The image is gone from the request: no message carries the attachment.
+    const sentWithAttachment = sent.filter(
+      (message) => message.attachments !== undefined && message.attachments.length > 0,
+    );
+    expect(sentWithAttachment).toHaveLength(0);
+    // The latest turn is untouched: the latest user message still rides.
+    expect(sent.some((message) => message.role === 'user' && message.content === 'latest')).toBe(
+      true,
+    );
+    // The STORED history keeps the attachment — only the request was pruned.
+    const stored = history.snapshot();
+    const storedWithAttachment = stored.filter(
+      (message) => message.attachments !== undefined && message.attachments.length > 0,
+    );
+    expect(storedWithAttachment).toHaveLength(1);
+  });
+
+  it('shortens an OLD tool output in the request when the budget forces it', async () => {
+    const longOutput = 'x'.repeat(4000);
+    const client = createFakeModel({
+      steps: [
+        { toolCalls: [{ id: 'c1', name: 'echo', arguments: '{"text":"hi"}' }] },
+        { textChunks: ['done'] },
+      ],
+    });
+    // Pre-seed the history with an OLD tool step whose result is huge, so the
+    // FIRST request of this turn already carries the over-budget output.
+    const history = createInMemoryHistory([
+      { role: 'user', content: 'q' },
+      {
+        role: 'assistant',
+        content: '',
+        tool_calls: [
+          { id: 'old-call', type: 'function', function: { name: 'echo', arguments: '{}' } },
+        ],
+      },
+      { role: 'tool', content: longOutput, tool_call_id: 'old-call', name: 'echo' },
+      { role: 'assistant', content: 'old answer' },
+      { role: 'user', content: 'latest' },
+    ]);
+    await runTurn({
+      client,
+      history,
+      model: 'fake-model',
+      tools: echoRegistry(),
+      ...base,
+      sink: silentSink(),
+      signal: new AbortController().signal,
+      // The limit must be under the 1000-token output but over the rest.
+      contextBudget: { size: 400, replyReserve: 0, largeToolResultReserve: 0 },
+    });
+
+    const sent = client.requests[0]?.messages ?? [];
+    // The old tool result was shortened: no tool message carries the full 4000 chars.
+    const toolMessages = sent.filter((message) => message.role === 'tool');
+    for (const message of toolMessages) {
+      const content = typeof message.content === 'string' ? message.content : '';
+      expect(content.length).toBeLessThan(longOutput.length);
+    }
+    // The STORED history keeps the full output.
+    const storedTool = history
+      .snapshot()
+      .find((message) => message.role === 'tool' && message.tool_call_id === 'old-call');
+    expect(storedTool?.content).toBe(longOutput);
+  });
+
+  it('never prunes when no budget is passed (the honest no-estimate case)', async () => {
+    const client = createFakeModel({ textChunks: ['ok'] });
+    const attachment = {
+      name: 'old.png',
+      mime: 'image/png' as const,
+      size: 1024,
+      hash: 'abc123',
+    };
+    const history = createInMemoryHistory([
+      { role: 'user', content: 'old', attachments: [attachment] },
+      { role: 'assistant', content: 'reply' },
+      { role: 'user', content: 'latest' },
+    ]);
+    await runTurn({
+      client,
+      history,
+      model: 'fake-model',
+      ...base,
+      sink: silentSink(),
+      signal: new AbortController().signal,
+      // No contextBudget: nothing is pruned.
+    });
+
+    const sent = client.requests[0]?.messages ?? [];
+    const sentWithAttachment = sent.filter(
+      (message) => message.attachments !== undefined && message.attachments.length > 0,
+    );
+    expect(sentWithAttachment).toHaveLength(1);
+  });
+});

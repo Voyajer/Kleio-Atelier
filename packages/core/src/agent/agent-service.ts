@@ -5,6 +5,7 @@ import {
   DEFAULT_SYSTEM_PROMPT,
   commandSchema,
   connectionConfigSchema,
+  effectiveContextSize,
   ruleSchema,
   type CoreEvent,
   type DetectedCapabilities,
@@ -156,6 +157,7 @@ import {
   type LoopDetectionConfig,
 } from './loop-detection-integration.js';
 import { runTurn, type RunTurnOptions } from './run-turn.js';
+import { contextBudgetFor } from './context-budget.js';
 import {
   createToolRegistry,
   defineTool,
@@ -2366,6 +2368,7 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     | 'loopConfig'
     | 'wire'
     | 'preserveThinking'
+    | 'contextBudget'
   > => ({
     client: clientFor(config),
     history: chat.history,
@@ -2440,6 +2443,19 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     preserveThinking: preserveReasoningFor(
       config.modelProfiles ?? options.modelProfiles,
       config.model,
+    ),
+    // Stage 4b item 3: the context budget for this request. The EFFECTIVE
+    // size (decision 005): the manual override when the user typed one,
+    // otherwise the detected size. When NEITHER is known there is nothing to
+    // estimate against, so the budget is absent and NOTHING is pruned (the
+    // honest "cannot estimate against nothing" case). The reply reserve is
+    // the config's `maxOutputTokens` when set, else the module default; the
+    // large-tool-result reserve is a constant. Pins arrive with item 5's
+    // panel and are read from the chat's stored pins (none yet).
+    contextBudget: contextBudgetFor(
+      effectiveContextSize(config, state.detectedContextSize),
+      config.maxOutputTokens,
+      undefined,
     ),
   });
 

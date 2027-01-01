@@ -15,6 +15,7 @@ import type { Guidance } from './guidance.js';
 import { toWireMessages, type ToWireMessagesOptions } from './image-parts.js';
 import { isAttachmentMime, type ToolImageRefPart } from '../store/parts.js';
 import { normaliseRequestMessages } from './request-shape.js';
+import { pruneToFit, type ContextBudget } from './context-budget.js';
 import type { ToolCall, ToolCallResult, ToolRegistry } from '../tools/tools.js';
 import { noteMessageBody } from '../tools/note-marker.js';
 import { toolCallSummary } from '../tools/tool-summary.js';
@@ -164,6 +165,15 @@ export interface RunTurnOptions {
    * plain string content, the exact pre-3c shape.
    */
   wire?: ToWireMessagesOptions;
+  /**
+   * Stage 4b item 3: the context budget for this turn. When present, the
+   * request copy is pruned to fit (old images dropped first, then old tool
+   * outputs shortened) before EVERY model step — the conversation grows with
+   * each tool phase, so the check re-runs per step. Absent means no budget:
+   * nothing is pruned (the honest "cannot estimate against nothing" case).
+   * The STORED history is never touched — only the request copy.
+   */
+  contextBudget?: ContextBudget;
   /**
    * Stage 4 item 1: the resolved preserve-reasoning setting for this turn.
    * Passed straight to the model client as `preserveThinking` /
@@ -1288,6 +1298,13 @@ export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
   // Same order as before the extraction: the request is built first, so a
   // failure while snapshotting the history cannot emit a streaming status.
   let messages = initialMessages(history, options.systemLayers ?? [], options.instructions);
+  // Stage 4b item 3: prune the REQUEST copy to fit the context budget before
+  // the first model step. The stored history is never touched — only this
+  // request copy. A budget of undefined means no pruning (the honest
+  // "cannot estimate against nothing" case).
+  if (options.contextBudget !== undefined) {
+    messages = pruneToFit(messages, options.contextBudget).messages;
+  }
   const output: TurnOutput = {
     text: '',
     reasoning: '',
@@ -1370,6 +1387,12 @@ export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
       toolCallHistory,
       loopConfig: options.loopConfig ?? DEFAULT_LOOP_DETECTION_CONFIG,
     };
+    // Stage 4b item 3: the conversation grew since the last step (tool
+    // results, guidance). Re-check the budget before EVERY model call, not
+    // just the first — the request copy is the only thing pruned.
+    if (options.contextBudget !== undefined) {
+      messages = pruneToFit(messages, options.contextBudget).messages;
+    }
     const stepFailure = await runModelStep(stepOptions, events, messages, output, step);
     // Item 2 (fix pass): capture the step's own reasoning and usage before
     // the next step resets the output (a pure-tool step clears them, and the

@@ -6229,3 +6229,144 @@ describe('the save-without-asking setting (stage 4a item 2)', () => {
     }
   });
 });
+
+/**
+ * Stage 4b item 3: the effective context size (decision 005 — a manual
+ * override wins over the detection) is what the request is budgeted against.
+ * These tests drive the real service with a tiny manual size and assert on
+ * the EXACT request the fake model received: the old image is gone from the
+ * wire while the stored history keeps it.
+ */
+describe('context budget from the effective size (stage 4b item 3)', () => {
+  const connection = {
+    provider: { id: 'p', name: 'p', type: 'openai-compatible' as const, baseUrl: 'http://x/v1' },
+    model: 'm',
+  };
+
+  it('a tiny MANUAL size prunes the old image from the request; the history keeps it', async () => {
+    // The chat model must HAVE vision for an image send to go through at all
+    // (the no-vision path refuses the send before any request is built).
+    const client = createFakeModel({ textChunks: ['ok'], capabilities: { vision: true } });
+    const events: CoreEvent[] = [];
+    const service = createAgentService({
+      emit: (event) => events.push(event),
+      createClient: () => client,
+    });
+    // The manual override is the effective size (decision 005).
+    await service.handle({
+      ...base,
+      type: 'set-connection',
+      config: { ...connection, contextSizeOverride: 100 },
+    });
+    // An old user message carrying an image, then the latest turn.
+    const ref = {
+      name: 'photo.png',
+      mime: 'image/png' as const,
+      size: 1234,
+      hash: 'a'.repeat(64),
+      width: 64,
+      height: 32,
+    };
+    await service.handle({
+      ...base,
+      type: 'send-message',
+      text: 'old message',
+      attachments: [ref],
+    });
+    await service.handle({ ...base, type: 'send-message', text: 'latest' });
+
+    // The LAST request: the image is gone from the wire (the budget forced
+    // the drop), but the stored history keeps the attachment.
+    const lastRequest = client.requests[client.requests.length - 1];
+    const sentWithAttachment = (lastRequest?.messages ?? []).filter(
+      (message) => message.attachments !== undefined && message.attachments.length > 0,
+    );
+    expect(sentWithAttachment).toHaveLength(0);
+    // The latest turn is untouched.
+    expect(
+      (lastRequest?.messages ?? []).some(
+        (message) => message.role === 'user' && message.content === 'latest',
+      ),
+    ).toBe(true);
+    // The STORED history keeps the attachment — only the request was pruned.
+    // (No database: the in-memory history is the store, and `get-state`
+    // reports its snapshot, attachments included.)
+    const state = await service.handle({ ...base, type: 'get-state' });
+    const stored = asState(state).history;
+    const storedWithAttachment = stored.filter(
+      (message) => message.attachments !== undefined && message.attachments.length > 0,
+    );
+    expect(storedWithAttachment).toHaveLength(1);
+  });
+
+  it('the DETECTED size is the fallback when there is no manual override', async () => {
+    // Vision on so the image send goes through at all (stage 3c item 6).
+    const client = createFakeModel({
+      textChunks: ['ok'],
+      contextSize: 100,
+      capabilities: { vision: true },
+    });
+    const events: CoreEvent[] = [];
+    const service = createAgentService({
+      emit: (event) => events.push(event),
+      createClient: () => client,
+    });
+    // No override: the detection (100) is the effective size.
+    await service.handle({ ...base, type: 'set-connection', config: connection });
+    const ref = {
+      name: 'photo.png',
+      mime: 'image/png' as const,
+      size: 1234,
+      hash: 'a'.repeat(64),
+      width: 64,
+      height: 32,
+    };
+    await service.handle({
+      ...base,
+      type: 'send-message',
+      text: 'old message',
+      attachments: [ref],
+    });
+    await service.handle({ ...base, type: 'send-message', text: 'latest' });
+
+    const lastRequest = client.requests[client.requests.length - 1];
+    const sentWithAttachment = (lastRequest?.messages ?? []).filter(
+      (message) => message.attachments !== undefined && message.attachments.length > 0,
+    );
+    expect(sentWithAttachment).toHaveLength(0);
+  });
+
+  it('prunes NOTHING when there is no size at all (no override, no detection)', async () => {
+    // Vision on so the image send goes through at all (stage 3c item 6).
+    const client = createFakeModel({ textChunks: ['ok'], capabilities: { vision: true } });
+    const events: CoreEvent[] = [];
+    const service = createAgentService({
+      emit: (event) => events.push(event),
+      createClient: () => client,
+    });
+    // No override and no detection: nothing to estimate against, so the
+    // request rides as-is (the honest "cannot estimate against nothing").
+    await service.handle({ ...base, type: 'set-connection', config: connection });
+    const ref = {
+      name: 'photo.png',
+      mime: 'image/png' as const,
+      size: 1234,
+      hash: 'a'.repeat(64),
+      width: 64,
+      height: 32,
+    };
+    await service.handle({
+      ...base,
+      type: 'send-message',
+      text: 'old message',
+      attachments: [ref],
+    });
+    await service.handle({ ...base, type: 'send-message', text: 'latest' });
+
+    const lastRequest = client.requests[client.requests.length - 1];
+    const sentWithAttachment = (lastRequest?.messages ?? []).filter(
+      (message) => message.attachments !== undefined && message.attachments.length > 0,
+    );
+    expect(sentWithAttachment).toHaveLength(1);
+  });
+});
