@@ -285,13 +285,14 @@ describe('A3: the next model request stays valid after any deletion (decision 04
     // Delete the MIDDLE user message ("second").
     const middleUser = before.find((row) => row.role === 'user' && textOf(row) === 'second');
     expect(middleUser).toBeDefined();
-    const result = await h.store.deleteMessage(middleUser!.id);
+    if (middleUser === undefined) throw new Error('the middle user message is missing');
+    const result = await h.store.deleteMessage(middleUser.id);
     expect(result.ok).toBe(true);
 
     // Stored rows: only the addressed row is gone; the rest is untouched.
     const after = storedRows(h.db);
     expect(after).toHaveLength(5);
-    expect(after.some((row) => row.id === middleUser!.id)).toBe(false);
+    expect(after.some((row) => row.id === middleUser.id)).toBe(false);
     // Every row that was NOT the addressed one is still there, unchanged.
     const remainingTexts = after.map(textOf);
     expect(remainingTexts).toContain('first');

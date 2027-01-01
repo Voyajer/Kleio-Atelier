@@ -16,6 +16,7 @@ import { toWireMessages, type ToWireMessagesOptions } from './image-parts.js';
 import { isAttachmentMime, type ToolImageRefPart } from '../store/parts.js';
 import { normaliseRequestMessages } from './request-shape.js';
 import { pruneToFit, type ContextBudget } from './context-budget.js';
+import { applySummaryToMessages, safeCutIndex, type SummaryAnswer } from './compaction.js';
 import type { ToolCall, ToolCallResult, ToolRegistry } from '../tools/tools.js';
 import { noteMessageBody } from '../tools/note-marker.js';
 import { toolCallSummary } from '../tools/tool-summary.js';
@@ -84,6 +85,40 @@ export const TOOL_LOOP_NOTICE = 'Stopped a repeating tool call.';
 
 /** Default step limit (DESIGN.md §5 / STAGE-2.md item 2: `maxSteps = 50`). */
 export const DEFAULT_MAX_STEPS = 50;
+
+/**
+ * Stage 4b item 4: the summary compaction for one turn. The turn asks the
+ * caller for a summary of the oldest messages when the budget says the
+ * request still does not fit after pruning; the caller may answer with a
+ * STORED summary (no model call) or ask the model (`summarise`). The result
+ * replaces the covered messages in the REQUEST copy only — the stored
+ * history is never touched.
+ */
+export interface TurnCompaction {
+  /**
+   * The stored summary to reuse when it is still usable (every covered row
+   * still present in the request). Absent means no stored summary.
+   */
+  stored?: { summary: string; coveredRowIds: readonly string[] };
+  /**
+   * Ask the caller's model for a summary of `covered` (the oldest messages,
+   * up to the cut). Resolves `{ok: true, summary}` on success, `{ok: false}`
+   * on failure — the turn then rides UNCOMPACTED and reports the failure
+   * through `onCompactionFailure`. Never throws.
+   */
+  summarise(covered: ChatMessage[]): Promise<SummaryAnswer>;
+  /**
+   * Report that a summarising call failed (the plain "could not summarise"
+   * notice). Absent means the caller reports it elsewhere (the service does).
+   */
+  onCompactionFailure?: (problem: string) => void;
+  /**
+   * Announce that a compaction happened (the stored summary was reused, or a
+   * fresh one was stored). The service uses it to write the short chat note
+   * where the compaction happened. Absent means no note.
+   */
+  onCompacted?: (info: { summary: string; reused: boolean }) => void;
+}
 
 export interface RunTurnOptions {
   client: ModelClient;
@@ -174,6 +209,17 @@ export interface RunTurnOptions {
    * The STORED history is never touched — only the request copy.
    */
   contextBudget?: ContextBudget;
+  /**
+   * Stage 4b item 4: the summary compaction for this turn. When present and
+   * the budget says the request still does not fit AFTER pruning, the OLDEST
+   * messages (up to the latest turn) are summarised with `client` and the
+   * summary rides IN PLACE of the covered messages, after the system layers,
+   * labelled as a record (compaction.ts). The STORED history is never
+   * touched — only the request copy. A failed summarising call is reported
+   * through `onCompactionFailure` and the request rides UNCOMPACTED (the
+   * history stays as-is). Absent means no compaction: pruning alone applies.
+   */
+  compaction?: TurnCompaction;
   /**
    * Stage 4 item 1: the resolved preserve-reasoning setting for this turn.
    * Passed straight to the model client as `preserveThinking` /
@@ -408,6 +454,92 @@ function initialMessages(history: History, layers: string[], instructions?: stri
     trimmedMessages.unshift({ role: 'system', content: instructions });
   }
   return trimmedMessages;
+}
+
+/**
+ * Stage 4b item 4: apply the summary compaction to the request copy when the
+ * budget says the request still does not fit AFTER pruning.
+ *
+ * The order (DESIGN.md "Compaction"): drop old screenshots, shorten old tool
+ * output (pruneToFit already did that), THEN summarise. The covered range is
+ * everything before the latest turn; the summary rides AFTER the system
+ * layers in place of the covered messages, labelled as a record.
+ *
+ * A stored summary is reused WITHOUT a model call when it is still usable
+ * (every covered row still present in the request). Otherwise the caller's
+ * `summarise` asks the model; on failure the request rides UNCOMPACTED and
+ * the failure is reported through `onCompactionFailure` — the history stays
+ * as-is, exactly like the pruning path.
+ *
+ * Returns the (possibly compaction-applied) messages. The input array is
+ * never mutated.
+ */
+async function applyCompaction(
+  messages: ChatMessage[],
+  budget: ContextBudget,
+  compaction: TurnCompaction,
+): Promise<ChatMessage[]> {
+  const pruned = pruneToFit(messages, budget);
+  if (!pruned.stillOverBudget) return pruned.messages;
+
+  // A stored summary: reuse it when every covered row is still present.
+  const stored = compaction.stored;
+  if (stored !== undefined && stored.coveredRowIds.length > 0) {
+    const replaced = applySummaryToMessages(pruned.messages, stored.summary, stored.coveredRowIds);
+    if (replaced !== undefined) {
+      compaction.onCompacted?.({ summary: stored.summary, reused: true });
+      return replaced;
+    }
+    // The stored summary is stale (a covered row is gone): fall through to
+    // a fresh summarising call — the caller discards the stale row.
+  }
+
+  // A fresh summary: the oldest messages up to the cut (never the latest
+  // turn). Nothing safe to cover means nothing to summarise.
+  const cut = safeCutIndex(pruned.messages);
+  if (cut === undefined) return pruned.messages;
+  const covered = coveredSlice(pruned.messages, cut);
+  if (covered.length === 0) return pruned.messages;
+
+  const answer = await compaction.summarise(covered);
+  if (!answer.ok) {
+    // Failure: say so plainly (the caller reports it) and ride uncompacted.
+    compaction.onCompactionFailure?.(
+      'Could not summarise the older conversation — it is unchanged.',
+    );
+    return pruned.messages;
+  }
+  const replaced = applySummaryToMessages(
+    pruned.messages,
+    answer.summary,
+    coveredRowIdsOf(covered),
+  );
+  if (replaced === undefined) return pruned.messages;
+  compaction.onCompacted?.({ summary: answer.summary, reused: false });
+  return replaced;
+}
+
+/**
+ * The covered slice: every message strictly BEFORE the cut index (the cut is
+ * exclusive — the message AT the cut starts the latest turn and is never
+ * covered).
+ */
+function coveredSlice(messages: readonly ChatMessage[], cut: number): ChatMessage[] {
+  return messages.slice(0, cut);
+}
+
+/**
+ * The row ids of a covered slice. A message with no row id (the in-memory
+ * path) contributes none — `applySummaryToMessages` then refuses to replace
+ * anything, which is exactly the "nothing is addressable, nothing is
+ * replaced" rule.
+ */
+function coveredRowIdsOf(covered: readonly ChatMessage[]): string[] {
+  const ids: string[] = [];
+  for (const message of covered) {
+    if (message.rowId !== undefined) ids.push(message.rowId);
+  }
+  return ids;
 }
 
 /**
@@ -1302,8 +1434,14 @@ export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
   // the first model step. The stored history is never touched — only this
   // request copy. A budget of undefined means no pruning (the honest
   // "cannot estimate against nothing" case).
+  // Stage 4b item 4: when the budget says the request still does not fit
+  // AFTER pruning and a compaction is configured, the oldest messages are
+  // summarised (the request copy only — the stored history is never touched).
   if (options.contextBudget !== undefined) {
-    messages = pruneToFit(messages, options.contextBudget).messages;
+    messages =
+      options.compaction !== undefined
+        ? await applyCompaction(messages, options.contextBudget, options.compaction)
+        : pruneToFit(messages, options.contextBudget).messages;
   }
   const output: TurnOutput = {
     text: '',
@@ -1390,6 +1528,11 @@ export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
     // Stage 4b item 3: the conversation grew since the last step (tool
     // results, guidance). Re-check the budget before EVERY model call, not
     // just the first — the request copy is the only thing pruned.
+    // Stage 4b item 4: only PRUNE per step. The compaction decision (reuse a
+    // stored summary or ask for a fresh one) belongs to the pre-loop call
+    // above: re-running it per step would re-summarise a request that is
+    // already compacted (the covered rows are gone, so the stored summary can
+    // no longer be reused and a fresh call fires every step).
     if (options.contextBudget !== undefined) {
       messages = pruneToFit(messages, options.contextBudget).messages;
     }

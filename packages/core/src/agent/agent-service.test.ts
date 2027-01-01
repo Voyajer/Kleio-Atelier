@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { once } from 'node:events';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import type { Database, SqlValue } from '../store/database.js';
+import type { Database, SqlRow, SqlStatement, SqlValue } from '../store/database.js';
 import {
   APPROVAL_TIMEOUT_DEFAULT_SECONDS,
   DEFAULT_SYSTEM_PROMPT,
@@ -19,10 +19,16 @@ import {
   DEFAULT_AGENT_SYSTEM_PROMPT,
   systemPromptLayersFor,
 } from './agent-service.js';
-import { createFakeModel, type FakeModelOptions } from './fake-model.js';
+import {
+  createFakeModel,
+  type FakeModel,
+  type FakeModelOptions,
+  type RecordedRequest,
+} from './fake-model.js';
 import { getTextContent, hasImageParts, ModelError, type WireMessage } from '../model/client.js';
 import { createApprovals } from '../approvals/approvals.js';
 import { NOTE_MARKER_LINE } from '../tools/note-marker.js';
+import { SUMMARY_MARKER_LINE } from './compaction.js';
 import { toConnectionConfig, toPersistedConfig } from '../settings/settings-store.js';
 import type { PtyHost } from '../terminal/pty-host.js';
 import type { FsHost } from '../tools/fs-host.js';
@@ -6368,5 +6374,522 @@ describe('context budget from the effective size (stage 4b item 3)', () => {
       (message) => message.attachments !== undefined && message.attachments.length > 0,
     );
     expect(sentWithAttachment).toHaveLength(1);
+  });
+});
+
+/**
+ * Stage 4b item 4: summary compaction. A tiny manual size forces the
+ * compaction path (pruning alone cannot fit); the fake model's `utilitySteps`
+ * answer the summary call. These tests drive the real service over a fake
+ * database that holds real message rows and a `chat_summaries` table, and
+ * assert on the EXACT request the fake model received plus the stored summary.
+ */
+describe('summary compaction (stage 4b item 4)', () => {
+  const connection = {
+    provider: { id: 'p', name: 'p', type: 'openai-compatible' as const, baseUrl: 'http://x/v1' },
+    model: 'm',
+  };
+
+  /** One stored message row the fake database answers from. */
+  interface CompactionMessageRow {
+    id: string;
+    chat_id: string;
+    seq: number;
+    role: string;
+    parts_json: string;
+  }
+
+  /** One stored summary row (`chat_summaries`, migration 15). */
+  interface SummaryRow {
+    chat_id: string;
+    covered_seq: number;
+    summary: string;
+    created_at: number;
+  }
+
+  /**
+   * A service over a fake database holding REAL message rows and a
+   * `chat_summaries` table. The fake implements exactly the statements the
+   * compaction path issues (history reads/writes, the summary store, the
+   * covered-row reads, the edit/delete writes); anything else is an honest
+   * no-op, so a test can never pass by accident.
+   */
+  function compactionSetup(
+    options: {
+      utilitySteps?: Array<{ textChunks: string[] }>;
+      failWith?: ModelError;
+      /**
+       * A custom client (the failure test wraps the fake so only the SUMMARY
+       * call fails — the fake's `failWith` would also break the main stream,
+       * and a turn that errors never reaches the compaction path).
+       */
+      client?: FakeModel;
+    } = {},
+  ) {
+    const events: CoreEvent[] = [];
+    const messageRows: CompactionMessageRow[] = [];
+    const summaryRows: SummaryRow[] = [];
+    let nextMessageId = 0;
+    const client =
+      options.client ??
+      createFakeModel({
+        textChunks: ['reply'],
+        ...(options.utilitySteps !== undefined ? { utilitySteps: options.utilitySteps } : {}),
+        ...(options.failWith !== undefined ? { failWith: options.failWith } : {}),
+      });
+    const db: Database = {
+      prepare(sql: string): SqlStatement {
+        const normalised = sql.trim().replace(/\s+/g, ' ');
+        // The history's next sequence number.
+        if (/^SELECT COALESCE\(MAX\(seq\)/.test(normalised)) {
+          return {
+            run: () => ({ changes: 0, lastInsertRowid: 0 }),
+            get: () => ({
+              seq: messageRows.length === 0 ? -1 : Math.max(...messageRows.map((m) => m.seq)),
+            }),
+            all: () => [],
+          };
+        }
+        // The history's message INSERT.
+        if (/^INSERT INTO messages/.test(normalised)) {
+          return {
+            run: (...params: SqlValue[]) => {
+              const [id, chatId, seq, role, , , , , , parts] = params;
+              messageRows.push({
+                id: String(id ?? `msg-${nextMessageId++}`),
+                chat_id: String(chatId ?? ''),
+                seq: typeof seq === 'number' ? seq : 0,
+                role: String(role ?? ''),
+                parts_json: typeof parts === 'string' ? parts : '',
+              });
+              return { changes: 1, lastInsertRowid: 0 };
+            },
+            get: () => undefined,
+            all: () => [],
+          };
+        }
+        // The MODEL read (stage 4b item 4): id, role, parts_json.
+        if (/^SELECT id, role, parts_json FROM messages/.test(normalised)) {
+          return {
+            run: () => ({ changes: 0, lastInsertRowid: 0 }),
+            get: () => undefined,
+            all: (...params: SqlValue[]) => {
+              const [chatId] = params;
+              return messageRows
+                .filter((m) => m.chat_id === chatId)
+                .sort((a, b) => a.seq - b.seq)
+                .map((m) => ({ id: m.id, role: m.role, parts_json: m.parts_json }));
+            },
+          };
+        }
+        // The covered-row reads of the summary store.
+        if (/^SELECT id FROM messages WHERE chat_id = \? AND seq <= \?/.test(normalised)) {
+          return {
+            run: () => ({ changes: 0, lastInsertRowid: 0 }),
+            get: () => undefined,
+            all: (...params: SqlValue[]) => {
+              const [chatId, coveredSeq] = params;
+              return messageRows
+                .filter((m) => m.chat_id === chatId && m.seq <= (coveredSeq as number))
+                .sort((a, b) => a.seq - b.seq)
+                .map((m) => ({ id: m.id }));
+            },
+          };
+        }
+        if (/^SELECT id FROM messages WHERE chat_id = \?$/.test(normalised)) {
+          return {
+            run: () => ({ changes: 0, lastInsertRowid: 0 }),
+            get: () => undefined,
+            all: (...params: SqlValue[]) => {
+              const [chatId] = params;
+              return messageRows.filter((m) => m.chat_id === chatId).map((m) => ({ id: m.id }));
+            },
+          };
+        }
+        // The covered seq of one row (the summary store's covered_seq).
+        if (/^SELECT seq FROM messages WHERE id = \? AND chat_id = \?/.test(normalised)) {
+          return {
+            run: () => ({ changes: 0, lastInsertRowid: 0 }),
+            get: (...params: SqlValue[]) => {
+              const [messageId, chatId] = params;
+              const row = messageRows.find((m) => m.id === messageId && m.chat_id === chatId);
+              return row === undefined ? undefined : { seq: row.seq };
+            },
+            all: () => [],
+          };
+        }
+        // The newest row of a role (the compaction note's row id).
+        if (/^SELECT id FROM messages WHERE chat_id = \? AND role = \?/.test(normalised)) {
+          return {
+            run: () => ({ changes: 0, lastInsertRowid: 0 }),
+            get: (...params: SqlValue[]) => {
+              const [chatId, role] = params;
+              const rows = messageRows
+                .filter((m) => m.chat_id === chatId && m.role === role)
+                .sort((a, b) => b.seq - a.seq);
+              const first = rows[0];
+              return first === undefined ? undefined : { id: first.id };
+            },
+            all: () => [],
+          };
+        }
+        // The summary store: read / write / discard.
+        if (
+          /^SELECT chat_id, covered_seq, summary, created_at FROM chat_summaries/.test(normalised)
+        ) {
+          return {
+            run: () => ({ changes: 0, lastInsertRowid: 0 }),
+            get: (...params: SqlValue[]) => {
+              const [chatId] = params;
+              return summaryRows.find((r) => r.chat_id === chatId) as SqlRow | undefined;
+            },
+            all: () => [],
+          };
+        }
+        if (/^INSERT INTO chat_summaries/.test(normalised)) {
+          return {
+            run: (...params: SqlValue[]) => {
+              const [chatId, coveredSeq, summary, createdAt] = params;
+              const existing = summaryRows.find((r) => r.chat_id === chatId);
+              if (existing !== undefined) {
+                existing.covered_seq = typeof coveredSeq === 'number' ? coveredSeq : 0;
+                existing.summary = typeof summary === 'string' ? summary : '';
+                existing.created_at = typeof createdAt === 'number' ? createdAt : 0;
+              } else {
+                summaryRows.push({
+                  chat_id: String(chatId ?? ''),
+                  covered_seq: typeof coveredSeq === 'number' ? coveredSeq : 0,
+                  summary: typeof summary === 'string' ? summary : '',
+                  created_at: typeof createdAt === 'number' ? createdAt : 0,
+                });
+              }
+              return { changes: 1, lastInsertRowid: 0 };
+            },
+            get: () => undefined,
+            all: () => [],
+          };
+        }
+        if (/^DELETE FROM chat_summaries/.test(normalised)) {
+          return {
+            run: (...params: SqlValue[]) => {
+              const [chatId] = params;
+              const before = summaryRows.length;
+              for (let index = summaryRows.length - 1; index >= 0; index -= 1) {
+                if (summaryRows[index]?.chat_id === chatId) summaryRows.splice(index, 1);
+              }
+              return { changes: before - summaryRows.length, lastInsertRowid: 0 };
+            },
+            get: () => undefined,
+            all: () => [],
+          };
+        }
+        // The edit path: resolve the row, rewrite it, drop everything after.
+        if (
+          /^SELECT id, seq, role, parts_json FROM messages WHERE id = \? AND chat_id = \?/.test(
+            normalised,
+          )
+        ) {
+          return {
+            run: () => ({ changes: 0, lastInsertRowid: 0 }),
+            get: (...params: SqlValue[]) => {
+              const [messageId, chatId] = params;
+              const row = messageRows.find((m) => m.id === messageId && m.chat_id === chatId);
+              if (row === undefined) return undefined;
+              return { id: row.id, seq: row.seq, role: row.role, parts_json: row.parts_json };
+            },
+            all: () => [],
+          };
+        }
+        if (/^UPDATE messages SET parts_json = \? WHERE id = \?/.test(normalised)) {
+          return {
+            run: (...params: SqlValue[]) => {
+              const [parts, messageId] = params;
+              const row = messageRows.find((m) => m.id === messageId);
+              if (row !== undefined && typeof parts === 'string') row.parts_json = parts;
+              return { changes: row === undefined ? 0 : 1, lastInsertRowid: 0 };
+            },
+            get: () => undefined,
+            all: () => [],
+          };
+        }
+        if (/^DELETE FROM messages WHERE chat_id = \? AND seq > \?/.test(normalised)) {
+          return {
+            run: (...params: SqlValue[]) => {
+              const [chatId, seq] = params;
+              const before = messageRows.length;
+              for (let index = messageRows.length - 1; index >= 0; index -= 1) {
+                const row = messageRows[index];
+                if (row !== undefined && row.chat_id === chatId && row.seq > (seq as number)) {
+                  messageRows.splice(index, 1);
+                }
+              }
+              return { changes: before - messageRows.length, lastInsertRowid: 0 };
+            },
+            get: () => undefined,
+            all: () => [],
+          };
+        }
+        // The delete path: the full row list and the per-id deletes.
+        if (
+          /^SELECT id, seq, role, parts_json, is_active, parent_id, markdown_toggle FROM messages/.test(
+            normalised,
+          )
+        ) {
+          return {
+            run: () => ({ changes: 0, lastInsertRowid: 0 }),
+            get: () => undefined,
+            all: (...params: SqlValue[]) => {
+              const [chatId] = params;
+              return messageRows
+                .filter((m) => m.chat_id === chatId)
+                .sort((a, b) => a.seq - b.seq)
+                .map((m) => ({
+                  id: m.id,
+                  seq: m.seq,
+                  role: m.role,
+                  parts_json: m.parts_json,
+                  is_active: null,
+                  parent_id: null,
+                  markdown_toggle: null,
+                }));
+            },
+          };
+        }
+        if (/^DELETE FROM messages WHERE id = \? AND chat_id = \?/.test(normalised)) {
+          return {
+            run: (...params: SqlValue[]) => {
+              const [messageId, chatId] = params;
+              const before = messageRows.length;
+              for (let index = messageRows.length - 1; index >= 0; index -= 1) {
+                const row = messageRows[index];
+                if (row?.id === messageId && row?.chat_id === chatId) {
+                  messageRows.splice(index, 1);
+                }
+              }
+              return { changes: before - messageRows.length, lastInsertRowid: 0 };
+            },
+            get: () => undefined,
+            all: () => [],
+          };
+        }
+        // Fallback: an honest no-op for any statement this path does not use.
+        return {
+          run: () => ({ changes: 0, lastInsertRowid: 0 }),
+          get: () => undefined,
+          all: () => [],
+        };
+      },
+      exec: () => {},
+      transaction: <T>(body: () => T) => body(),
+      close: () => {},
+    };
+    const service = createAgentService({
+      emit: (event) => events.push(event),
+      createClient: () => client,
+      database: db,
+    });
+    return { service, client, events, messageRows, summaryRows };
+  }
+
+  /** The messages of one recorded request, as {role, content} pairs. */
+  function requestMessages(
+    request: { messages?: WireMessage[] } | undefined,
+  ): Array<{ role: string; content: string }> {
+    return (request?.messages ?? []).map((message) => ({
+      role: message.role,
+      content: typeof message.content === 'string' ? message.content : '',
+    }));
+  }
+
+  it('a tiny size replaces the covered messages with a summary; the history keeps them', async () => {
+    const { service, client, summaryRows } = compactionSetup({
+      utilitySteps: [{ textChunks: ['the summary'] }],
+    });
+    await service.handle({
+      ...base,
+      type: 'set-connection',
+      config: { ...connection, contextSizeOverride: 300 },
+    });
+    // Turn 1: the oldest turn (it will be covered by the summary).
+    await service.handle({ ...base, type: 'send-message', text: 'old question' });
+    // Turn 2: the latest turn (never covered).
+    await service.handle({ ...base, type: 'send-message', text: 'latest' });
+
+    // The LAST request carries the summary (the marker + the text) and the
+    // latest turn, and the covered "old question" is gone from the wire.
+    const lastRequest = client.requests[client.requests.length - 1];
+    const messages = requestMessages(lastRequest);
+    expect(messages.some((message) => message.content.includes(SUMMARY_MARKER_LINE))).toBe(true);
+    expect(messages.some((message) => message.content.includes('the summary'))).toBe(true);
+    expect(messages.some((message) => message.content === 'latest')).toBe(true);
+    expect(messages.some((message) => message.content.includes('old question'))).toBe(false);
+
+    // The summary is stored beside the history (one row per chat).
+    expect(summaryRows).toHaveLength(1);
+    expect(summaryRows[0]?.summary).toBe('the summary');
+
+    // The STORED history keeps the old message — only the request was compacted.
+    const state = await service.handle({ ...base, type: 'get-state' });
+    const stored = asState(state).history;
+    expect(stored.some((message) => message.content.includes('old question'))).toBe(true);
+  });
+
+  it('a stored summary is REUSED on the next turn without a second summary call', async () => {
+    const { service, client, summaryRows } = compactionSetup({
+      utilitySteps: [{ textChunks: ['the summary'] }],
+    });
+    await service.handle({
+      ...base,
+      type: 'set-connection',
+      config: { ...connection, contextSizeOverride: 300 },
+    });
+    await service.handle({ ...base, type: 'send-message', text: 'old question' });
+    await service.handle({ ...base, type: 'send-message', text: 'latest' });
+    // The first turn made exactly ONE utility call (the summary).
+    const utilityCalls = () =>
+      client.requests.filter((request: RecordedRequest) => requestMessages(request).length === 2);
+    expect(utilityCalls()).toHaveLength(1);
+
+    // A THIRD turn: still over budget, but the stored summary is reused.
+    await service.handle({ ...base, type: 'send-message', text: 'even later' });
+    // No SECOND summary call: the stored one rides in place of the covered rows.
+    expect(utilityCalls()).toHaveLength(1);
+    // Exactly ONE stored summary row (the reuse replaced nothing, saved nothing new).
+    expect(summaryRows).toHaveLength(1);
+    // The latest request still carries the summary and the newest turn.
+    const lastRequest = client.requests[client.requests.length - 1];
+    const messages = requestMessages(lastRequest);
+    expect(messages.some((message) => message.content.includes(SUMMARY_MARKER_LINE))).toBe(true);
+    expect(messages.some((message) => message.content === 'even later')).toBe(true);
+  });
+
+  it('a failed summary call leaves the request uncompacted and says so', async () => {
+    // The fake's `failWith` would break the MAIN stream too, so the turn would
+    // error before ever reaching the compaction path. This wrapper fails ONLY
+    // the utility (summary) call — the chat turns stream normally.
+    const inner = createFakeModel({ textChunks: ['reply'] });
+    const failing: FakeModel = {
+      ...inner,
+      async *stream(
+        request: Parameters<FakeModel['stream']>[0],
+        signal: AbortSignal,
+      ): AsyncGenerator<
+        ReturnType<typeof inner.stream> extends AsyncGenerator<infer T> ? T : never,
+        undefined
+      > {
+        const isUtility =
+          request.messages.length === 2 &&
+          request.messages[0]?.role === 'system' &&
+          request.messages[1]?.role === 'user' &&
+          request.tools === undefined;
+        if (isUtility) {
+          // The summary call fails: the reader's `for await` sees the throw and
+          // `requestSummary` resolves `{ok: false}` (it never throws).
+          yield { kind: 'text', text: '' };
+          throw new ModelError('server-unreachable', 'boom');
+        }
+        yield* inner.stream(request, signal);
+      },
+    };
+    const { service, client, summaryRows, events } = compactionSetup({ client: failing });
+    await service.handle({
+      ...base,
+      type: 'set-connection',
+      config: { ...connection, contextSizeOverride: 300 },
+    });
+    await service.handle({ ...base, type: 'send-message', text: 'old question' });
+    await service.handle({ ...base, type: 'send-message', text: 'latest' });
+
+    // Nothing is stored, and the last request rides UNCOMPACTED: no summary
+    // marker, the covered text still on the wire.
+    expect(summaryRows).toHaveLength(0);
+    const lastRequest = client.requests[client.requests.length - 1];
+    const messages = requestMessages(lastRequest);
+    expect(messages.some((message) => message.content.includes(SUMMARY_MARKER_LINE))).toBe(false);
+    expect(messages.some((message) => message.content.includes('old question'))).toBe(true);
+    // The failure is reported plainly through a note event.
+    expect(
+      events.some(
+        (event) =>
+          event.type === 'message-completed' &&
+          event.message.role === 'local_note' &&
+          event.message.content.includes('Could not summarise'),
+      ),
+    ).toBe(true);
+  });
+
+  it('/compact on a short conversation says there is nothing to compact', async () => {
+    const { service, summaryRows } = compactionSetup({
+      utilitySteps: [{ textChunks: ['the summary'] }],
+    });
+    await service.handle({ ...base, type: 'send-message', text: 'only one turn' });
+    const result = await service.handle({ ...base, type: 'send-message', text: '/compact' });
+    expect(result.ok).toBe(true);
+    // Nothing was stored — the conversation is too short to cover.
+    expect(summaryRows).toHaveLength(0);
+  });
+
+  it('/compact on a long conversation stores the summary and answers', async () => {
+    const { service, summaryRows } = compactionSetup({
+      utilitySteps: [{ textChunks: ['the summary'] }],
+    });
+    await service.handle({ ...base, type: 'send-message', text: 'old question' });
+    await service.handle({ ...base, type: 'send-message', text: 'latest' });
+    const result = await service.handle({ ...base, type: 'send-message', text: '/compact' });
+    expect(result.ok).toBe(true);
+    // The summary is stored beside the history.
+    expect(summaryRows).toHaveLength(1);
+    expect(summaryRows[0]?.summary).toBe('the summary');
+  });
+
+  it('deleting a covered message discards the stored summary', async () => {
+    const { service, summaryRows, messageRows } = compactionSetup({
+      utilitySteps: [{ textChunks: ['the summary'] }],
+    });
+    await service.handle({ ...base, type: 'send-message', text: 'old question' });
+    await service.handle({ ...base, type: 'send-message', text: 'latest' });
+    await service.handle({ ...base, type: 'send-message', text: '/compact' });
+    expect(summaryRows).toHaveLength(1);
+
+    // The covered row (the old question, seq 0) is deleted.
+    const coveredId = messageRows.find((row) => row.seq === 0)?.id;
+    expect(coveredId).toBeDefined();
+    const result = await service.handle({
+      ...base,
+      type: 'delete-message',
+      messageId: coveredId ?? '',
+    });
+    expect(result.ok).toBe(true);
+    // The summary is discarded — the messages it summarised are gone.
+    expect(summaryRows).toHaveLength(0);
+  });
+
+  it('editing a covered message keeps the summary (the row survives; staleness is the fresh-summary path)', async () => {
+    const { service, summaryRows, messageRows } = compactionSetup({
+      utilitySteps: [{ textChunks: ['the summary'] }],
+    });
+    await service.handle({ ...base, type: 'send-message', text: 'old question' });
+    await service.handle({ ...base, type: 'send-message', text: 'latest' });
+    await service.handle({ ...base, type: 'send-message', text: '/compact' });
+    expect(summaryRows).toHaveLength(1);
+
+    // The covered row (the old question, seq 0) is edited. The edit rewrites
+    // the row's CONTENT but the row itself SURVIVES — its id is unchanged.
+    const coveredId = messageRows.find((row) => row.seq === 0)?.id;
+    expect(coveredId).toBeDefined();
+    const result = await service.handle({
+      ...base,
+      type: 'edit-message',
+      messageId: coveredId ?? '',
+      content: 'a different question',
+    });
+    expect(result.ok).toBe(true);
+    // The summary is KEPT: the discard rule is about covered rows that are
+    // GONE (deleted), not rows that changed. An edited covered row still
+    // covers the same message; a summary that no longer matches the content
+    // is stale in the other sense, and the fresh-summary path replaces it on
+    // the next compaction (the stored summary is reused only while every
+    // covered row is still present — which it is).
+    expect(summaryRows).toHaveLength(1);
   });
 });

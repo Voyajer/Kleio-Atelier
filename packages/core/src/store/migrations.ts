@@ -15,7 +15,7 @@
 import type { Database } from './database.js';
 
 /** The schema version this build of Kleio writes. Bump it with a new migration. */
-export const SCHEMA_VERSION = 14;
+export const SCHEMA_VERSION = 15;
 
 /**
  * Why opening a database failed. The codes are distinct on purpose: a
@@ -486,6 +486,32 @@ export const MIGRATIONS: Migration[] = [
       // restart because it lives ON the row.
       db.exec(`
         ALTER TABLE messages ADD COLUMN incomplete_cause TEXT;
+      `);
+    },
+  },
+  {
+    version: 15,
+    up(db) {
+      // Stage 4b item 4: the summary compaction store and the context pins.
+      //
+      // `chat_summaries` holds the summary of the messages a chat compacted,
+      // STORED BESIDE the history (DESIGN.md: "It changes only what is sent;
+      // keep the full history and store the summary beside it"). The full
+      // history never changes; the summary is a RECORD the next request sends
+      // in place of the covered messages, after the system layers. One row per
+      // chat (the latest summary), keyed by chat id.
+      //
+      // `chats.context_pinned_json` holds the pins the context panel (item 5)
+      // stores: a JSON array of {rowId?, callId?, attachmentName?} entries —
+      // items that survive pruning and summarising. NULL means no pins.
+      db.exec(`
+        CREATE TABLE chat_summaries (
+          chat_id TEXT PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE,
+          covered_seq INTEGER NOT NULL,
+          summary TEXT NOT NULL,
+          created_at INTEGER NOT NULL
+        );
+        ALTER TABLE chats ADD COLUMN context_pinned_json TEXT;
       `);
     },
   },

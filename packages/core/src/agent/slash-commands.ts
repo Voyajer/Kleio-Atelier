@@ -54,6 +54,13 @@ export type SlashCommandResult =
    * the stored boolean and reports the new state.
    */
   | { kind: 'toggle-memory-off' }
+  /**
+   * Stage 4b item 4: `/compact` summarises the conversation NOW, regardless
+   * of the context budget. Same seam as the toggles: the handler signals,
+   * the agent-service runs the compaction (store the summary beside the
+   * history, leave the short note) and reports what happened.
+   */
+  | { kind: 'compact' }
   | { kind: 'not-available'; name: string; stage: string };
 
 export interface SlashCommand {
@@ -194,7 +201,8 @@ export const slashCommands: SlashCommand[] = [
     name: 'compact',
     description: 'Compact the conversation context',
     stage: '4',
-    implemented: false,
+    implemented: true,
+    handler: () => ({ kind: 'compact' }),
   },
   {
     name: 'agents',

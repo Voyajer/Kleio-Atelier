@@ -60,6 +60,7 @@ import {
   type DismissQueuedApprovalCommand,
   type TrashChatCommand,
   type AttachmentRef,
+  type ChatMessage,
 } from '@kleio/protocol';
 
 import {
@@ -156,8 +157,22 @@ import {
   DEFAULT_LOOP_DETECTION_CONFIG,
   type LoopDetectionConfig,
 } from './loop-detection-integration.js';
-import { runTurn, type RunTurnOptions } from './run-turn.js';
+import { runTurn, type RunTurnOptions, type TurnCompaction } from './run-turn.js';
 import { contextBudgetFor } from './context-budget.js';
+import {
+  requestSummary,
+  safeCutIndex,
+  summarySystemPrompt,
+  summaryTranscriptText,
+  type SummaryAnswer,
+} from './compaction.js';
+import {
+  coveredRowIdsFor,
+  discardSummary,
+  discardSummaryIfCoveredGone,
+  getSummary,
+  saveSummary,
+} from '../store/chat-summaries.js';
 import {
   createToolRegistry,
   defineTool,
@@ -1559,6 +1574,127 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
   };
 
   /**
+   * Stage 4b item 4: the summary compaction seam. The turn asks for a
+   * summary when the budget says the request still does not fit AFTER
+   * pruning. The stored summary (when there is one and it is still usable)
+   * is reused WITHOUT a model call; otherwise the chat's model (the utility
+   * model when one is set, like the title flow) is asked, and the result is
+   * stored BESIDE the history (chat_summaries) so later requests reuse it.
+   *
+   * The covered row ids are read at turn start (the same capture rule as the
+   * core facts): a summary whose covered rows are gone by the time the turn
+   * asks is stale — the fresh call replaces it, and the service discards the
+   * stale row before saving the new one (the discard check runs on the
+   * CURRENT rows at save time, so an edit/delete during the turn cannot be
+   * missed).
+   */
+  const compactionForChat = (chatId: string): TurnCompaction | undefined => {
+    const db = options.database;
+    if (db === undefined) return undefined;
+    const stored = getSummary(db, chatId);
+    const storedCovered =
+      stored !== undefined ? coveredRowIdsFor(db, chatId, stored.coveredSeq) : [];
+    const summaryClient = () => {
+      const utility = config.utilityModel;
+      const clientCfg: ConnectionConfig =
+        utility !== undefined ? { provider: utility.provider, model: utility.model } : config;
+      return clientFor(clientCfg);
+    };
+    const summaryModel = (): string => config.utilityModel?.model ?? config.model;
+    return {
+      ...(stored !== undefined && storedCovered.length > 0
+        ? { stored: { summary: stored.summary, coveredRowIds: storedCovered } }
+        : {}),
+      summarise: async (covered: ChatMessage[]): Promise<SummaryAnswer> => {
+        const answer = await requestSummary(
+          summaryClient(),
+          {
+            system: summarySystemPrompt(),
+            transcript: summaryTranscriptText(covered),
+            model: summaryModel(),
+          },
+          new AbortController().signal,
+        );
+        if (!answer.ok) return answer;
+        // Store the summary beside the history. The covered seq is the highest
+        // seq of the covered slice's rows — the rows the turn will replace.
+        const coveredSeq = coveredSeqOfRows(db, chatId, covered);
+        if (coveredSeq === undefined) return { ok: false };
+        // A stale stored summary (a covered row was edited or deleted while
+        // the turn ran) is discarded BEFORE the new one is saved: the latest
+        // summary is the only one that rides.
+        if (stored !== undefined) discardSummary(db, chatId);
+        saveSummary(db, chatId, coveredSeq, answer.summary, now());
+        // The note where the compaction happened: the summary rides as a
+        // local_note (shown, never sent) so the user can see what happened
+        // and expand it.
+        emitCompactionNote(chatId, answer.summary);
+        return answer;
+      },
+      onCompacted: (info) => {
+        // A REUSED summary gets no fresh note — the first compaction already
+        // left one, and a note per request would spam the chat. A fresh one
+        // was noted by `summarise` above; this hook exists for the reuse path
+        // to stay quiet (the turn's own behaviour is unchanged either way).
+        void info;
+      },
+      onCompactionFailure: (problem) => {
+        // A failed summarising call: say so plainly, keep the history as-is.
+        // The notice rides as a local_note (shown, never sent) so the user
+        // sees it without a model round-trip.
+        emitCompactionNote(chatId, problem);
+      },
+    };
+  };
+
+  /**
+   * The highest `seq` among the covered slice's rows, read from the messages
+   * table. The covered messages carry their `rowId` (the DB history stamps
+   * one on every message it returns); undefined when the slice carries no
+   * row ids (the in-memory path — nothing is stored, nothing is covered).
+   */
+  const coveredSeqOfRows = (
+    db: Database,
+    chatId: string,
+    covered: ChatMessage[],
+  ): number | undefined => {
+    let maxSeq: number | undefined;
+    for (const message of covered) {
+      if (message.rowId === undefined) continue;
+      const row = db
+        .prepare(`SELECT seq FROM messages WHERE id = ? AND chat_id = ?`)
+        .get(message.rowId, chatId);
+      const seq = row?.seq;
+      if (typeof seq !== 'number') continue;
+      if (maxSeq === undefined || seq > maxSeq) maxSeq = seq;
+    }
+    return maxSeq;
+  };
+
+  /**
+   * The short chat note where a compaction happened: the summary (or the
+   * failure) rides as a local_note — shown in the chat, never sent to the
+   * model (the same rule as every slash reply note). The summary is stored
+   * separately (chat_summaries); the note is the human-facing record.
+   */
+  const emitCompactionNote = (chatId: string, text: string): void => {
+    chatState(chatId).history.append({ role: 'local_note', content: text });
+    const noteRowId =
+      options.database !== undefined
+        ? latestRowIdFor(options.database, chatId, 'local_note')
+        : undefined;
+    emitFor(chatId, {
+      type: 'message-completed',
+      message: {
+        id: `compaction-${chatId}-${Date.now()}`,
+        role: 'local_note',
+        content: text,
+        ...(noteRowId !== undefined ? { rowId: noteRowId } : {}),
+      },
+    });
+  };
+
+  /**
    * Stage 3a item 6: the `regenerate-title` command handler.
    *
    * Fix pass item 7 (decision 035 amendment): a TYPED title no longer refuses
@@ -2480,6 +2616,12 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     const partial =
       options.database !== undefined ? createPartialWriter({ history: chat.history }) : undefined;
 
+    // Stage 4b item 4: the summary compaction for this turn. Built per turn
+    // (the stored summary is read fresh: a compaction that landed during the
+    // turn is seen by the next one). Undefined without a database — the
+    // in-memory path has nothing to store a summary in.
+    const compaction = compactionForChat(chatId);
+
     const result = await runTurn({
       ...sharedRunTurnOptions(chatId, chat, turnId),
       messageId,
@@ -2488,6 +2630,7 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       sink: chat.sink,
       signal: controller.signal,
       ...(partial !== undefined ? { partial } : {}),
+      ...(compaction !== undefined ? { compaction } : {}),
     });
 
     chat.controller = null;
@@ -2863,7 +3006,7 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
    * the text as normal. Returns a `bad-request` carrying the marker; the text
    * is never stored or sent here.
    */
-  const handleSlashText = (chatId: string, text: string): CommandResult => {
+  const handleSlashText = async (chatId: string, text: string): Promise<CommandResult> => {
     const dispatch = dispatchSlashCommand(text);
     if (dispatch.kind === 'not-a-command') {
       return { ok: false, code: 'bad-request', message: '__NOT_A_SLASH_COMMAND__' };
@@ -2918,7 +3061,10 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
   };
 
   /** Carry out one resolved slash-command result. */
-  const applySlashResult = (chatId: string, result: SlashCommandResult): CommandResult => {
+  const applySlashResult = async (
+    chatId: string,
+    result: SlashCommandResult,
+  ): Promise<CommandResult> => {
     const slashMessageId = (): string => `slash-${chatId}-${Date.now()}`;
     switch (result.kind) {
       case 'reply':
@@ -3055,7 +3201,50 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         emitSlashReply(chatId, text);
         return { ok: true };
       }
+      case 'compact': {
+        // Stage 4b item 4: `/compact` summarises the conversation NOW,
+        // regardless of the budget. The compaction seam (compactionForChat)
+        // stores the summary beside the history and leaves the short note;
+        // this case reports what happened back as the reply. A chat with no
+        // database has nothing to store in — the command says so plainly.
+        const db = options.database;
+        if (db === undefined) {
+          emitSlashReply(chatId, 'Nothing to compact — this chat has no stored history yet.');
+          return { ok: true };
+        }
+        const chat = chatState(chatId);
+        const compaction = compactionForChat(chatId);
+        if (compaction === undefined) {
+          emitSlashReply(chatId, 'Nothing to compact — this chat has no stored history yet.');
+          return { ok: true };
+        }
+        const covered = coveredSliceForCompact(chat.history.snapshot());
+        if (covered === undefined) {
+          emitSlashReply(chatId, 'Nothing to compact yet — the conversation is too short.');
+          return { ok: true };
+        }
+        const answer = await compaction.summarise(covered);
+        if (!answer.ok) {
+          // A failed summarising call: say so plainly, history stays as-is.
+          emitSlashReply(chatId, 'Could not summarise the older conversation — it is unchanged.');
+          return { ok: true };
+        }
+        emitSlashReply(chatId, 'Compacted: the older messages are summarised beside the history.');
+        return { ok: true };
+      }
     }
+  };
+
+  /**
+   * The oldest messages of a snapshot for an on-demand `/compact`: the same
+   * cut the turn's compaction uses (`safeCutIndex` — everything before the
+   * latest turn), or undefined when there is nothing safe to cover.
+   */
+  const coveredSliceForCompact = (snapshot: ChatMessage[]): ChatMessage[] | undefined => {
+    const cut = safeCutIndex(snapshot);
+    if (cut === undefined) return undefined;
+    const covered = snapshot.slice(0, cut);
+    return covered.length > 0 ? covered : undefined;
   };
 
   /**
@@ -4270,7 +4459,7 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
           // turn-closing events while a turn is in flight, so the toggle does
           // not end the running reply. It still stores the state and emits
           // chats-changed (the header chip rides that event).
-          return handleSlashText(chatId, cmd.text);
+          return await handleSlashText(chatId, cmd.text);
         }
         if (dispatch.kind === 'unknown') {
           // The UI must confirm before an unknown `/…` is sent as text.
@@ -4544,6 +4733,16 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
 
   const handleEditMessage = (command: EditMessageCommand): CommandResult => {
     if (options.database === undefined) return noDatabaseResult();
+    // Stage 4b item 4: the covered rows BEFORE the edit. An edit rewrites the
+    // addressed row's content but the row SURVIVES (its id is unchanged), so
+    // the discard check below (covered rows that are GONE) keeps the summary —
+    // an edited covered row still covers the same message. The check is here
+    // anyway for the delete-from-here-style removals the edit path can trigger.
+    const storedBeforeEdit = getSummary(options.database, command.chatId);
+    const coveredBeforeEdit =
+      storedBeforeEdit !== undefined
+        ? coveredRowIdsFor(options.database, command.chatId, storedBeforeEdit.coveredSeq)
+        : [];
     const ok = editMessageById(
       options.database,
       command.chatId,
@@ -4551,12 +4750,21 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       command.content,
     );
     if (!ok) return unknownMessageIdResult();
+    discardSummaryIfCoveredGone(options.database, command.chatId, coveredBeforeEdit);
     emitChatsChanged(command.chatId, 'activity');
     return { ok: true };
   };
 
   const handleDeleteMessage = (command: DeleteMessageCommand): CommandResult => {
     if (options.database === undefined) return noDatabaseResult();
+    // Stage 4b item 4: the covered rows BEFORE the delete — a summary whose
+    // covered rows are gone is stale and is discarded (the messages it
+    // summarised are no longer there to be summarised).
+    const storedBeforeDelete = getSummary(options.database, command.chatId);
+    const coveredBeforeDelete =
+      storedBeforeDelete !== undefined
+        ? coveredRowIdsFor(options.database, command.chatId, storedBeforeDelete.coveredSeq)
+        : [];
     // Decision 044: delete ONE message (plus its tool step / swipe group).
     // `removedToolCalls` rides the result so the UI's confirmation can say
     // honestly that deleting does NOT undo anything on the computer.
@@ -4583,17 +4791,26 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         }
       }
     }
+    discardSummaryIfCoveredGone(options.database, command.chatId, coveredBeforeDelete);
     emitChatsChanged(command.chatId, 'activity');
     return { ok: true, ...(removed.removedToolCalls ? { removedToolCalls: true } : {}) };
   };
 
   const handleDeleteFromHere = (command: DeleteFromHereCommand): CommandResult => {
     if (options.database === undefined) return noDatabaseResult();
+    // Stage 4b item 4: the covered rows BEFORE the delete — a summary whose
+    // covered rows are gone is stale and is discarded.
+    const storedBeforeCut = getSummary(options.database, command.chatId);
+    const coveredBeforeCut =
+      storedBeforeCut !== undefined
+        ? coveredRowIdsFor(options.database, command.chatId, storedBeforeCut.coveredSeq)
+        : [];
     // Decision 044: "Delete from here" — the old delete-message behaviour
     // (the addressed message and everything after it), with its own command
     // and confirmation.
     const removed = deleteFromHereById(options.database, command.chatId, command.messageId);
     if (!removed) return unknownMessageIdResult();
+    discardSummaryIfCoveredGone(options.database, command.chatId, coveredBeforeCut);
     emitChatsChanged(command.chatId, 'activity');
     return { ok: true };
   };

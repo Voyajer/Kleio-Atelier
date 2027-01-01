@@ -203,9 +203,16 @@ export function createDbHistory(
     snapshot(): ChatMessage[] {
       // Filter out local_note messages (shown in UI, never sent to model)
       // and non-active swipe candidates (only the active candidate is sent to the model)
+      //
+      // Stage 4b item 4: the read also carries the stored row id, so the
+      // request copy the turn builds can address the covered messages (the
+      // compaction replaces exactly those rows by id). The id NEVER rides to
+      // the wire — `toModelMessages` strips `rowId` before the request — so
+      // this changes nothing the model sees; it makes the model view the same
+      // addressable conversation the UI view is (decision 043).
       const rows = db
         .prepare(
-          `SELECT role, parts_json FROM messages
+          `SELECT id, role, parts_json FROM messages
            WHERE chat_id = ?
              AND (role != 'local_note')
              AND (is_active IS NULL OR is_active = 1)
@@ -215,13 +222,16 @@ export function createDbHistory(
       const keepReasoning = preserveReasoning();
       const messages: ChatMessage[] = [];
       for (const row of rows) {
+        const id = row.id;
         const role = row.role;
         const partsJson = row.parts_json;
-        if (typeof role !== 'string' || typeof partsJson !== 'string') continue;
+        if (typeof id !== 'string' || typeof role !== 'string' || typeof partsJson !== 'string') {
+          continue;
+        }
         const parts = parseParts(partsJson);
         if (parts === undefined) continue;
         const message = messageFromParts(role, parts, keepReasoning);
-        if (message !== undefined) messages.push(message);
+        if (message !== undefined) messages.push({ ...message, rowId: id });
       }
       return messages;
     },

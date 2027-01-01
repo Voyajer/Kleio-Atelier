@@ -184,11 +184,14 @@ describe('pruneToFit (stage 4b item 3)', () => {
     ];
     // One assistant message with TWO calls, two results. The step must be
     // dropped WHOLE (both results + the assistant message) or kept whole.
+    // The two-call assistant message (the input's assistant message with TWO
+    // calls). Built explicitly — no non-null assertion, no optional spread.
     const result = pruneToFit(
       [
         ...input.slice(0, 2),
         {
-          ...input[2]!,
+          role: 'assistant',
+          content: '',
           tool_calls: [
             { id: 'call-1', type: 'function', function: { name: 'echo', arguments: '{}' } },
             { id: 'call-2', type: 'function', function: { name: 'echo', arguments: '{}' } },

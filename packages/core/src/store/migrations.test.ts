@@ -95,6 +95,10 @@ describe('store/migrations', () => {
     for (const table of ['chats', 'messages', 'approvals', 'rules']) {
       expect(db.createdTables()).toContain(table);
     }
+    // Stage 4b item 4: the summary store (chat_summaries) and the context
+    // pins column (chats.context_pinned_json) exist too — migration 15.
+    expect(db.createdTables()).toContain('chat_summaries');
+    expect(db.statements.join('\n')).toContain('context_pinned_json');
     // FTS5 indexes exist.
     expect(db.statements.join('\n')).toContain('fts5');
   });

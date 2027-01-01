@@ -116,8 +116,11 @@ function calledIds(message: ChatMessage): Set<string> {
  * The index of the first message of the LATEST turn: the last user message.
  * Everything from there on is protected (the latest turn is never touched).
  * `system` messages before it are protected too (the layers).
+ *
+ * Exported for the compaction module (stage 4b item 4), which covers the
+ * same "never touch the latest turn" rule when it summarises.
  */
-function latestTurnStart(messages: readonly ChatMessage[]): number {
+export function latestTurnStart(messages: readonly ChatMessage[]): number {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index];
     if (message !== undefined && message.role === 'user') return index;

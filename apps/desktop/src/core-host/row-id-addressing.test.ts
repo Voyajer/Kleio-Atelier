@@ -1140,17 +1140,24 @@ describe('row-id addressing on a realistic chat (stage 3b fix pass item 2)', () 
     expect(noteRow).toBeDefined();
     expect(uiNotes[0]?.rowId).toBe(noteRow!.id);
 
-    // The MODEL read (snapshot) excludes local_note entirely — and carries no
-    // rowId at all, so the model can never be pointed at a row.
+    // The MODEL read (snapshot) excludes local_note entirely. Stage 4b item 4:
+    // it ALSO carries the stored row id now (the request copy the turn builds
+    // must be able to address the covered messages for compaction) — but the id
+    // never rides to the wire (`toModelMessages` strips it, decision 043).
     const history = createDbHistory(h.db, CHAT_ID);
     const modelView = history.snapshot();
     expect(modelView.some((message) => message.role === 'local_note')).toBe(false);
-    expect(modelView.some((message) => message.rowId !== undefined)).toBe(false);
+    // Every model-view message carries the stored row id of a real row.
+    const modelRows = storedRows(h.db);
+    for (const message of modelView) {
+      expect(message.rowId).toBeDefined();
+      expect(modelRows.some((row) => row.id === message.rowId)).toBe(true);
+    }
 
     assertNoOrphans(h.db);
   });
 
-  it('the model view never carries a rowId and the UI view always does', async () => {
+  it('the model view carries the stored row id and the UI view always does', async () => {
     const h = harness({});
     await connect(h);
     await sendAndSettle(h, 'hello');
@@ -1163,14 +1170,17 @@ describe('row-id addressing on a realistic chat (stage 3b fix pass item 2)', () 
     const modelView = history.snapshot();
     const uiView = snapshotForUi.call(history);
 
-    // The model view: no row ids, no local notes.
+    // The model view: the stored row id on every message (stage 4b item 4), no
+    // local notes.
+    const rows = storedRows(h.db);
+    expect(modelView.length).toBeGreaterThan(0);
     for (const message of modelView) {
-      expect(message.rowId).toBeUndefined();
+      expect(message.rowId).toBeDefined();
+      expect(rows.some((row) => row.id === message.rowId)).toBe(true);
     }
     expect(modelView.some((message) => message.role === 'local_note')).toBe(false);
 
     // The UI view: every message carries the stored row id of a real row.
-    const rows = storedRows(h.db);
     expect(uiView.length).toBeGreaterThan(0);
     for (const message of uiView) {
       expect(message.rowId).toBeDefined();

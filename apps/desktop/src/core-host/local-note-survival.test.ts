@@ -613,12 +613,12 @@ describe('item 3: local_note survives restart and chat switch, never reaches the
         request.messages.some((message) => message.role === 'local_note'),
         `request #${index} carried a local_note role`,
       ).toBe(false);
-      // No stored message carries a rowId on the wire (toModelMessages strips
-      // it before the request — decision 043).
-      expect(
-        request.messages.some((message) => message.rowId !== undefined),
-        `request #${index} carried a rowId`,
-      ).toBe(false);
+      // Stage 4b item 4: the model read now carries the stored row id so the
+      // request copy can address covered messages for compaction. The id rides
+      // the INTERNAL request the fake records; the real client strips it in
+      // toModelMessages before the wire (decision 043, pinned in
+      // packages/protocol/src/protocol.test.ts). The note must stay off both
+      // paths — no local_note role, no note text (asserted below).
       // The note's TEXT appears in no request message (content strings and
       // the tool-call argument strings alike).
       for (const message of request.messages) {
@@ -627,11 +627,14 @@ describe('item 3: local_note survives restart and chat switch, never reaches the
       }
     }
 
-    // And the model view itself: no note, no rowIds (the separate reads).
+    // And the model view itself: no note. Stage 4b item 4: the model view ALSO
+    // carries the stored row id now (the request copy must be able to address
+    // the covered messages for compaction) — but the id never rides to the
+    // wire (`toModelMessages` strips it, decision 043), which the loop above
+    // already proved for every request body.
     const history = createDbHistory(h.db, CHAT_ID);
     const modelView = history.snapshot();
     expect(modelView.some((message) => message.role === 'local_note')).toBe(false);
-    expect(modelView.some((message) => message.rowId !== undefined)).toBe(false);
 
     assertNoOrphans(h.db, CHAT_ID);
   });
@@ -662,13 +665,14 @@ describe('item 3: local_note survives restart and chat switch, never reaches the
     if (snapshotForUi === undefined) throw new Error('the DB history must implement snapshotForUi');
 
     // READ 1 — the MODEL view: excludes local_note AND inactive candidates,
-    // carries NO rowId on any message.
+    // and (stage 4b item 4) carries the stored row id on every message — the
+    // request copy the turn builds addresses the covered messages by id.
     const modelView = history.snapshot();
     expect(modelView.some((message) => message.role === 'local_note')).toBe(false);
-    expect(modelView.some((message) => message.rowId !== undefined)).toBe(false);
     // The inactive candidate is not in the model view either: its row id is a
-    // real stored row, and the model view's messages all have no rowId, so the
-    // check is structural — count the assistant rows instead.
+    // real stored row, so the check is structural — count the assistant rows
+    // instead (the model view's messages carry row ids, so the id check would
+    // not distinguish the inactive row from a kept one).
     const activeAssistantIds = new Set(
       rows
         .filter((row) => row.role === 'assistant' && (row.isActive === null || row.isActive === 1))
@@ -676,6 +680,9 @@ describe('item 3: local_note survives restart and chat switch, never reaches the
     );
     expect(activeAssistantIds.has(inactiveRow.id)).toBe(false);
     expect(modelView.length).toBeGreaterThan(0);
+    for (const message of modelView) {
+      expect(message.rowId).toBeDefined();
+    }
 
     // READ 2 — the UI view: INCLUDES local_note, carries a rowId on EVERY row,
     // and its row ids are exactly the snapshot-visible stored rows (active
