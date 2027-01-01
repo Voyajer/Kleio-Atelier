@@ -213,6 +213,63 @@ export type {
   FsStat,
 } from './tools/fs-host.js';
 export { sniffImageMime, SNIFFED_IMAGE_MIMES, type SniffedMime } from './tools/image-detect.js';
+export {
+  DOCUMENT_KINDS,
+  decodeUtf8,
+  odfKindFromMimetype,
+  sniffDocument,
+  zipReadEntry,
+  type DocumentKind,
+  type SniffedDocument,
+} from './documents/detect.js';
+export {
+  createDocumentExtractor,
+  extractDocument,
+  parseCsv,
+  renderTextTable,
+  type ExtractedDocument,
+  type ExtractorOptions,
+  type InflateFn,
+} from './documents/extract.js';
+export {
+  extractStreamText,
+  parsePdf,
+  pdfMap,
+  type PdfPageText,
+} from './documents/pdf.js';
+export {
+  allElements,
+  findElement,
+  headingMap,
+  parseXml,
+  readDocxComments,
+  readDocxParagraphs,
+  readDocxTables,
+  readOdpSlides,
+  readOdsSheets,
+  readOdtComments,
+  readOdtParagraphs,
+  readOdtTables,
+  readPptxNotes,
+  readPptxSlide,
+  readXlsxSheet,
+  readXlsxSheets,
+  readXlsxSharedStrings,
+  type DocxParagraph,
+  type PptxSlide,
+  type XmlElement,
+  type XlsxSheet,
+} from './documents/xml.js';
+export type {
+  DocumentComment,
+  DocumentFailure,
+  DocumentFullResult,
+  DocumentHost,
+  DocumentLimits,
+  DocumentMapEntry,
+  DocumentPartResult,
+  DocumentTable,
+} from './documents/types.js';
 export { NOTE_MARKER_LINE, noteMessageBody, stripNoteMarker } from './tools/note-marker.js';
 export { isUntrustedEnvelope, untrustedEnvelope } from './tools/envelope.js';
 export {
