@@ -160,31 +160,78 @@ export function summaryMessageText(summary: string): string {
 }
 
 /**
- * The last index that is safe to cover: everything BEFORE it stays out of
- * the request; everything from it on rides as the latest turn. The latest
- * turn starts at the LAST user message (`latestTurnStart`), so the safe cut
- * is one before it — but never before the first user message (a cut there
- * would cover nothing).
+ * The index the covered slice ends at: everything BEFORE it is covered by
+ * the summary; everything from it on rides (stage 4b fix pass item 1).
+ *
+ * The rule:
+ *
+ * - The CURRENT turn is never summarised: it starts at the last user message
+ *   (`latestTurnStart`) and the cut is at or before it.
+ * - The PREVIOUS EXCHANGE rides WORD FOR WORD after the summary and is NOT
+ *   part of it: the last user message before the current one and everything
+ *   that answered it (reply, tool calls, results, reasoning). So the cut is
+ *   AT THE PREVIOUS EXCHANGE'S START — everything older is summarised. (The
+ *   old behaviour cut at the latest turn's start, swallowing the previous
+ *   exchange into the summary — the user's own words from one turn ago were
+ *   summarised away.)
+ * - A tool call is NEVER split from its result: the cut sits BEFORE the
+ *   first assistant message that carries tool calls in the kept region, so
+ *   the whole step (the call and every result answering it) stays on the
+ *   kept side. An old cut landed between a call and its result and orphaned
+ *   one half on the wire.
+ *
+ * The kept region is grown BACKWARD from the current turn: it starts at the
+ * previous exchange's user message, or — when that exchange opens with a
+ * tool step — before the step, so the step is never split from its results.
  *
  * Returns undefined when there is nothing safe to cover (fewer than two
- * user messages, or the conversation is one turn).
+ * user messages, or the coverable region would be empty).
  */
 export function safeCutIndex(messages: readonly ChatMessage[]): number | undefined {
   const latestStart = latestTurnStart(messages);
   if (latestStart <= 0) return undefined;
-  let firstUser = -1;
-  for (let index = 0; index < messages.length; index += 1) {
-    if (messages[index]?.role === 'user') {
-      firstUser = index;
-      break;
+  // The previous exchange's user message: the LAST user message before the
+  // current turn (strictly before `latestStart`).
+  let previousUser = -1;
+  for (let index = 0; index < latestStart; index += 1) {
+    if (messages[index]?.role === 'user') previousUser = index;
+  }
+  if (previousUser <= 0) return undefined;
+  // Grow the kept region backward over any tool step that opens it: a
+  // `tool` result whose `tool_call_id` answers a call on the assistant
+  // message just before it drags that message into the kept region, so the
+  // call and its result are never split by the cut.
+  let cut = previousUser;
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (let index = cut - 1; index >= 1; index -= 1) {
+      const message = messages[index];
+      const before = messages[index - 1];
+      if (message === undefined || before === undefined) break;
+      const answersCall =
+        message.role === 'tool' &&
+        message.tool_call_id !== undefined &&
+        before.role === 'assistant' &&
+        before.tool_calls !== undefined &&
+        before.tool_calls.some((call) => call.id === message.tool_call_id);
+      if (!answersCall) break;
+      cut = index - 1;
+      grew = true;
     }
   }
-  if (firstUser < 0) return undefined;
-  // Cover everything strictly before the latest turn, and only when there is
-  // at least one message before it that is not the latest turn's own user
-  // message (the cut is exclusive: the covered slice ends before it).
-  const cut = latestStart - 1;
-  return cut > firstUser ? cut : undefined;
+  // The covered region must hold at least one non-system message: cutting at
+  // or before the first message would cover nothing but the layers, and a
+  // summary of nothing is no summary. (A cut AT index 1 can only happen when
+  // the backward growth dragged a tool step to the very front — there the
+  // covered region is the layers alone, nothing to summarise.)
+  if (cut <= 1) return undefined;
+  let coveredMessages = 0;
+  for (let index = 0; index < cut; index += 1) {
+    if (messages[index]?.role !== 'system') coveredMessages += 1;
+  }
+  if (coveredMessages === 0) return undefined;
+  return cut;
 }
 
 /**

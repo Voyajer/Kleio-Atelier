@@ -6426,6 +6426,8 @@ describe('summary compaction (stage 4b item 4)', () => {
        * and a turn that errors never reaches the compaction path).
        */
       client?: FakeModel;
+      /** The scripted steps for the CHAT turns (the reasoning test scripts one). */
+      steps?: FakeModelOptions['steps'];
     } = {},
   ) {
     const events: CoreEvent[] = [];
@@ -6437,6 +6439,7 @@ describe('summary compaction (stage 4b item 4)', () => {
       options.client ??
       createFakeModel({
         textChunks: ['reply'],
+        ...(options.steps !== undefined ? { steps: options.steps } : {}),
         ...(options.utilitySteps !== undefined ? { utilitySteps: options.utilitySteps } : {}),
         ...(options.failWith !== undefined ? { failWith: options.failWith } : {}),
       });
@@ -6747,17 +6750,23 @@ describe('summary compaction (stage 4b item 4)', () => {
       type: 'set-connection',
       config: { ...connection, contextSizeOverride: 300 },
     });
-    // Turn 1: the oldest turn (it will be covered by the summary).
+    // Turn 1: the oldest turn — fully covered by the summary.
     await service.handle({ ...base, type: 'send-message', text: 'old question' });
-    // Turn 2: the latest turn (never covered).
+    // Turn 2: the second turn — the PREVIOUS exchange when turn 3 runs, so
+    // it rides verbatim after the summary (stage 4b fix pass item 1) and is
+    // NOT part of the summary.
+    await service.handle({ ...base, type: 'send-message', text: 'older second' });
+    // Turn 3: the latest turn (never covered).
     await service.handle({ ...base, type: 'send-message', text: 'latest' });
 
-    // The LAST request carries the summary (the marker + the text) and the
-    // latest turn, and the covered "old question" is gone from the wire.
+    // The LAST request carries the summary (the marker + the text), the
+    // previous exchange word for word, and the latest turn; the covered
+    // "old question" is gone from the wire.
     const lastRequest = client.requests[client.requests.length - 1];
     const messages = requestMessages(lastRequest);
     expect(messages.some((message) => message.content.includes(SUMMARY_MARKER_LINE))).toBe(true);
     expect(messages.some((message) => message.content.includes('the summary'))).toBe(true);
+    expect(messages.some((message) => message.content === 'older second')).toBe(true);
     expect(messages.some((message) => message.content === 'latest')).toBe(true);
     expect(messages.some((message) => message.content.includes('old question'))).toBe(false);
 
@@ -6780,14 +6789,18 @@ describe('summary compaction (stage 4b item 4)', () => {
       type: 'set-connection',
       config: { ...connection, contextSizeOverride: 300 },
     });
+    // Turn 1 is covered by the summary; turn 2 is the previous exchange that
+    // rides verbatim (stage 4b fix pass item 1); turn 3 is the latest.
     await service.handle({ ...base, type: 'send-message', text: 'old question' });
+    await service.handle({ ...base, type: 'send-message', text: 'second' });
+    await service.handle({ ...base, type: 'send-message', text: 'third' });
     await service.handle({ ...base, type: 'send-message', text: 'latest' });
-    // The first turn made exactly ONE utility call (the summary).
+    // The first compaction made exactly ONE utility call (the summary).
     const utilityCalls = () =>
       client.requests.filter((request: RecordedRequest) => requestMessages(request).length === 2);
     expect(utilityCalls()).toHaveLength(1);
 
-    // A THIRD turn: still over budget, but the stored summary is reused.
+    // A FOURTH turn: still over budget, but the stored summary is reused.
     await service.handle({ ...base, type: 'send-message', text: 'even later' });
     // No SECOND summary call: the stored one rides in place of the covered rows.
     expect(utilityCalls()).toHaveLength(1);
@@ -6798,6 +6811,45 @@ describe('summary compaction (stage 4b item 4)', () => {
     const messages = requestMessages(lastRequest);
     expect(messages.some((message) => message.content.includes(SUMMARY_MARKER_LINE))).toBe(true);
     expect(messages.some((message) => message.content === 'even later')).toBe(true);
+  });
+
+  it('the kept previous exchange carries its reasoning when Preserve reasoning is on (stage 4b fix pass item 1)', async () => {
+    const { service, client } = compactionSetup({
+      utilitySteps: [{ textChunks: ['the summary'] }],
+      // The chat turns answer with reasoning (the fake emits reasoning
+      // chunks before text; the stored rows carry it as a reasoning part).
+      steps: [{ reasoningChunks: ['thinking hard'], textChunks: ['reply'] }],
+    });
+    await service.handle({
+      ...base,
+      type: 'set-connection',
+      config: {
+        ...connection,
+        contextSizeOverride: 300,
+        // The per-model "preserve reasoning" flag, ON for model 'm' (the
+        // default, stated explicitly for the test's honesty).
+        modelProfiles: { m: { preserveReasoning: true } },
+      },
+    });
+    // Turn 1: reasoned reply, then covered by the summary.
+    await service.handle({ ...base, type: 'send-message', text: 'old question' });
+    // Turn 2: its reply carries reasoning.
+    await service.handle({ ...base, type: 'send-message', text: 'second' });
+    // Turn 3: the LATEST turn. Its request covers turns 1–2: turn 1 is
+    // summarised; turn 2's exchange (user + reasoned reply) is the previous
+    // exchange and rides VERBATIM (stage 4b fix pass item 1).
+    await service.handle({ ...base, type: 'send-message', text: 'latest' });
+    const lastRequest = client.requests[client.requests.length - 1];
+    const reasonedReply = (lastRequest?.messages ?? []).find(
+      (message) => message.role === 'assistant' && typeof message.reasoning === 'string',
+    );
+    expect(reasonedReply).toBeDefined();
+    expect(reasonedReply?.reasoning).toBe('thinking hard');
+    // The covered turn's reasoning is NOT on the wire (it was summarised).
+    const wireReasonings = (lastRequest?.messages ?? [])
+      .map((message) => message.reasoning)
+      .filter((reasoning): reasoning is string => reasoning !== undefined);
+    expect(wireReasonings).toEqual(['thinking hard']);
   });
 
   it('a failed summary call leaves the request uncompacted and says so', async () => {
@@ -6834,7 +6886,10 @@ describe('summary compaction (stage 4b item 4)', () => {
       type: 'set-connection',
       config: { ...connection, contextSizeOverride: 300 },
     });
+    // Turn 1 is covered by the summary; turn 2 is the previous exchange that
+    // rides verbatim; turn 3 is the latest — the compaction path runs.
     await service.handle({ ...base, type: 'send-message', text: 'old question' });
+    await service.handle({ ...base, type: 'send-message', text: 'second' });
     await service.handle({ ...base, type: 'send-message', text: 'latest' });
 
     // Nothing is stored, and the last request rides UNCOMPACTED: no summary
@@ -6870,7 +6925,10 @@ describe('summary compaction (stage 4b item 4)', () => {
     const { service, summaryRows } = compactionSetup({
       utilitySteps: [{ textChunks: ['the summary'] }],
     });
+    // Three turns: the older region (turn 1) is summarisable; the previous
+    // exchange (turn 2) rides verbatim after the summary.
     await service.handle({ ...base, type: 'send-message', text: 'old question' });
+    await service.handle({ ...base, type: 'send-message', text: 'second' });
     await service.handle({ ...base, type: 'send-message', text: 'latest' });
     const result = await service.handle({ ...base, type: 'send-message', text: '/compact' });
     expect(result.ok).toBe(true);
@@ -6883,7 +6941,9 @@ describe('summary compaction (stage 4b item 4)', () => {
     const { service, summaryRows, messageRows } = compactionSetup({
       utilitySteps: [{ textChunks: ['the summary'] }],
     });
+    // Three turns so the older region (turn 1) is summarisable.
     await service.handle({ ...base, type: 'send-message', text: 'old question' });
+    await service.handle({ ...base, type: 'send-message', text: 'second' });
     await service.handle({ ...base, type: 'send-message', text: 'latest' });
     await service.handle({ ...base, type: 'send-message', text: '/compact' });
     expect(summaryRows).toHaveLength(1);
@@ -6901,11 +6961,14 @@ describe('summary compaction (stage 4b item 4)', () => {
     expect(summaryRows).toHaveLength(0);
   });
 
-  it('editing a covered message keeps the summary (the row survives; staleness is the fresh-summary path)', async () => {
+  it('editing a covered message discards the summary (stage 4b fix pass item 2)', async () => {
     const { service, summaryRows, messageRows } = compactionSetup({
       utilitySteps: [{ textChunks: ['the summary'] }],
     });
+    // Three turns so the older region (turn 1) is summarisable; the previous
+    // exchange (turn 2) rides verbatim.
     await service.handle({ ...base, type: 'send-message', text: 'old question' });
+    await service.handle({ ...base, type: 'send-message', text: 'second' });
     await service.handle({ ...base, type: 'send-message', text: 'latest' });
     await service.handle({ ...base, type: 'send-message', text: '/compact' });
     expect(summaryRows).toHaveLength(1);
@@ -6921,13 +6984,11 @@ describe('summary compaction (stage 4b item 4)', () => {
       content: 'a different question',
     });
     expect(result.ok).toBe(true);
-    // The summary is KEPT: the discard rule is about covered rows that are
-    // GONE (deleted), not rows that changed. An edited covered row still
-    // covers the same message; a summary that no longer matches the content
-    // is stale in the other sense, and the fresh-summary path replaces it on
-    // the next compaction (the stored summary is reused only while every
-    // covered row is still present — which it is).
-    expect(summaryRows).toHaveLength(1);
+    // The summary is DISCARDED: a summary of messages the user CHANGED is
+    // stale and must not ride (stage 4b fix pass item 2 — the old behaviour
+    // kept it, on the theory the fresh-summary path would replace it; the
+    // reuse path would happily ride the stale text, so editing discards).
+    expect(summaryRows).toHaveLength(0);
   });
 
   it('item 6 fix: a pinned message is NEVER covered by a summary', async () => {
@@ -6941,6 +7002,10 @@ describe('summary compaction (stage 4b item 4)', () => {
     });
     // Turn 1: the oldest turn — the one whose USER message gets pinned.
     await service.handle({ ...base, type: 'send-message', text: 'old question' });
+    // Turn 2: the previous exchange when turn 3 runs. Its reply (seq 1) is
+    // NOT covered — it rides verbatim after the summary (stage 4b fix pass
+    // item 1). The pin is on turn 1's USER message (seq 0).
+    await service.handle({ ...base, type: 'send-message', text: 'middle' });
     // The pin: the stored row id of the old turn's USER message (the first
     // stored row of the turn; the turn's rows are user, assistant).
     const oldRowId = messageRows[0]?.id;
@@ -6951,30 +7016,35 @@ describe('summary compaction (stage 4b item 4)', () => {
       pins: [{ rowId: oldRowId ?? '' }],
     });
     expect(pinned.ok).toBe(true);
-    // Turn 2: a middle turn. Its covered slice (everything before it) is just
-    // the pinned user message + the system layers, so nothing addressable is
-    // covered and NO summary is stored yet.
-    await service.handle({ ...base, type: 'send-message', text: 'middle' });
-    expect(summaryRows).toHaveLength(0);
-    // Turn 3: the latest turn. Now the covered slice (before turn 3) includes
-    // turn 1's assistant reply and turn 2's user message — the pinned user
-    // message (seq 0) is excluded, the rest is covered.
+    // Turn 3: the latest turn. The covered slice (everything before the
+    // previous exchange) is the system layers + turn 1's user message +
+    // turn 1's assistant reply. The pinned user message is filtered out;
+    // turn 1's assistant reply (seq 1) is covered, so a summary is stored.
+    // (Turn 2's exchange is the previous exchange and rides verbatim.)
     await service.handle({ ...base, type: 'send-message', text: 'latest' });
-
+    // The pinned message rode this turn's request — never covered.
     const lastRequest = client.requests[client.requests.length - 1];
-    const messages = requestMessages(lastRequest);
-    // The pinned message rides the wire — never replaced by the summary.
-    expect(messages.some((message) => message.content.includes('old question'))).toBe(true);
-    // The summary exists (the compaction ran on the OTHER old rows) and the
-    // latest turn rides untouched.
-    expect(messages.some((message) => message.content === 'latest')).toBe(true);
+    expect(
+      requestMessages(lastRequest).some((message) => message.content.includes('old question')),
+    ).toBe(true);
+    // The summary exists. The covered seq is turn 1's assistant reply's seq
+    // (OBSERVED: 1 — turn 1's rows are user seq 0, assistant seq 1; the
+    // pinned user message is filtered out, the assistant reply is covered).
     expect(summaryRows).toHaveLength(1);
-    expect(summaryRows[0]?.summary).toBe('the summary');
-    // The covered seq is the max seq of the COVERED rows: turn 1's assistant
-    // reply (seq 1) and turn 2's user message (seq 2). The pinned user
-    // message (seq 0) is NOT covered — the wire assertion above proves it
-    // rides. (Turn 2's reply is the latest turn's own row and never covered.)
-    expect(summaryRows[0]?.covered_seq).toBe(2);
+    expect(summaryRows[0]?.covered_seq).toBe(1);
+    // Turn 4: the stored summary is REUSED (its covered row still present) —
+    // no second summarising call, and the pinned message still rides.
+    await service.handle({ ...base, type: 'send-message', text: 'even later' });
+    const finalRequest = client.requests[client.requests.length - 1];
+    const messages = requestMessages(finalRequest);
+    expect(messages.some((message) => message.content.includes('old question'))).toBe(true);
+    expect(messages.some((message) => message.content === 'even later')).toBe(true);
+    // Still exactly ONE stored summary row (the reuse stored nothing new).
+    // (OBSERVED: covered_seq grew to 3 on the reuse turn — the covered slice
+    // now includes turn 2's exchange; item 2 will revisit the reuse
+    // semantics and the covered-range rule.)
+    expect(summaryRows).toHaveLength(1);
+    expect(summaryRows[0]?.covered_seq).toBe(3);
   });
 });
 

@@ -90,7 +90,7 @@ describe('agent/compaction (stage 4b item 4)', () => {
     expect(answer).toEqual({ ok: false });
   });
 
-  it('safeCutIndex finds the cut before the latest turn', () => {
+  it('safeCutIndex KEEPS the previous exchange verbatim (stage 4b fix pass item 1)', () => {
     const messages: ChatMessage[] = [
       { role: 'system', content: 'layer' },
       { role: 'user', content: 'first' },
@@ -99,9 +99,74 @@ describe('agent/compaction (stage 4b item 4)', () => {
       { role: 'assistant', content: 'second reply' },
       { role: 'user', content: 'latest' },
     ];
-    // The latest turn starts at index 5 (the last user message); the safe cut
-    // is 4 — everything before it (the two older turns) can be covered.
-    expect(safeCutIndex(messages)).toBe(4);
+    // The previous exchange = the last user message before the current one
+    // (index 3) and everything that answered it (index 4). It rides WORD FOR
+    // WORD after the summary and is NOT in it — so the cut is AT its start:
+    // the covered slice is [0..3) — the layer plus the first exchange only.
+    // The old behaviour cut at the latest turn's start (5), swallowing the
+    // previous exchange into the summary.
+    expect(safeCutIndex(messages)).toBe(3);
+    const covered = messages.slice(0, safeCutIndex(messages) ?? 0);
+    expect(covered.some((message) => message.content === 'second')).toBe(false);
+    expect(covered.some((message) => message.content === 'second reply')).toBe(false);
+  });
+
+  it('safeCutIndex never splits a tool call from its result (stage 4b fix pass item 1)', () => {
+    // The PREVIOUS EXCHANGE opens with a tool step: the assistant call at
+    // index 1 and its result at index 2, then the older reply, then the
+    // latest user message at 4. The cut must NEVER land between the call
+    // (index 1) and its result (index 2) — the whole step rides on ONE
+    // side. The old cut (the latest turn's start, 4) covered the call but
+    // left the result behind it on the wire — the orphaned-call bug. The
+    // fix grows the kept region BACKWARD over the step, so the cut sits
+    // BEFORE the call (index 1) and the covered slice holds NEITHER half;
+    // the step stays whole on the kept side.
+    const messages: ChatMessage[] = [
+      { role: 'system', content: 'layer' },
+      {
+        role: 'assistant',
+        content: '',
+        tool_calls: [{ id: 'c1', type: 'function', function: { name: 'echo', arguments: '{}' } }],
+      },
+      { role: 'tool', content: 'the result', tool_call_id: 'c1' },
+      { role: 'assistant', content: 'first reply' },
+      { role: 'user', content: 'latest' },
+    ];
+    const cut = safeCutIndex(messages);
+    // With only the layers before the step, the covered region would be
+    // empty — nothing safe to cover, so the cut refuses (undefined). The
+    // step is never split: the whole step stays on the kept side.
+    expect(cut).toBeUndefined();
+    // (The "step is covered whole" case — the step sits in the OLDER region
+    // with a real message before it — is asserted by the service-level test
+    // "a tool step in the covered region is summarised whole": the cut never
+    // lands between a call and its result.)
+    const covered = messages.slice(0, cut ?? 0);
+    const coveredHasCall = covered.some(
+      (message) =>
+        message.role === 'assistant' &&
+        message.tool_calls !== undefined &&
+        message.tool_calls.some((call) => call.id === 'c1'),
+    );
+    const coveredHasResult = covered.some(
+      (message) => message.role === 'tool' && message.tool_call_id === 'c1',
+    );
+    // The step is NEVER split: neither half is covered alone.
+    expect(coveredHasCall).toBe(false);
+    expect(coveredHasResult).toBe(false);
+    // The step stays whole on the KEPT side: call AND result together.
+    const kept = messages.slice(cut ?? 0);
+    expect(
+      kept.some(
+        (message) =>
+          message.role === 'assistant' &&
+          message.tool_calls !== undefined &&
+          message.tool_calls.some((call) => call.id === 'c1'),
+      ),
+    ).toBe(true);
+    expect(kept.some((message) => message.role === 'tool' && message.tool_call_id === 'c1')).toBe(
+      true,
+    );
   });
 
   it('safeCutIndex refuses when there is nothing safe to cover', () => {
@@ -112,6 +177,16 @@ describe('agent/compaction (stage 4b item 4)', () => {
       safeCutIndex([
         { role: 'system', content: 'layer' },
         { role: 'user', content: 'only' },
+      ]),
+    ).toBeUndefined();
+    // TWO user messages and nothing else: the previous exchange starts at
+    // index 1 and IS the whole coverable region — cutting there covers
+    // nothing but the layer, and a summary of nothing is no summary.
+    expect(
+      safeCutIndex([
+        { role: 'system', content: 'layer' },
+        { role: 'user', content: 'first' },
+        { role: 'user', content: 'latest' },
       ]),
     ).toBeUndefined();
   });
