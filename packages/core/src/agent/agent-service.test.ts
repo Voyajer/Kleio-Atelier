@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { once } from 'node:events';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { inflateRawSync } from 'node:zlib';
+import { createDocumentExtractor } from '../documents/extract.js';
 import type { Database, SqlRow, SqlStatement, SqlValue } from '../store/database.js';
 import {
   APPROVAL_TIMEOUT_DEFAULT_SECONDS,
@@ -5297,6 +5299,45 @@ describe('slash commands handled by the core (stage 3b item 9)', () => {
         expect(result.ok).toBe(true);
         expect(sentAnImage(client)).toBe(true);
       });
+    });
+
+    /**
+     * Stage 4c item 3: a DOCUMENT attachment never triggers the no-vision
+     * gate — it rides as text (the wire builder expands it), so a send that
+     * carries only documents reaches a no-vision model without the marker.
+     */
+    it('a document-only send reaches a no-vision model without the marker (stage 4c item 3)', async () => {
+      const events: CoreEvent[] = [];
+      const client = createFakeModel({ textChunks: ['ok'], capabilities: { vision: false } });
+      const service = createAgentService({
+        emit: (event) => events.push(event),
+        createClient: () => client,
+        readAttachmentBytes: () => new TextEncoder().encode('%PDF-1.4\n'),
+        documents: createDocumentExtractor({
+          maxDecompressedBytes: 64 * 1024 * 1024,
+          maxTimeMs: 10_000,
+          inflate: (bytes, maxBytes) => {
+            try {
+              const out = inflateRawSync(Buffer.from(bytes), { maxOutputLength: maxBytes });
+              return { ok: true as const, value: new Uint8Array(out) };
+            } catch {
+              return { ok: false as const, reason: 'too-large' as const };
+            }
+          },
+          now: () => Date.now(),
+        }),
+      });
+      const result = await service.handle({
+        ...base,
+        type: 'send-message',
+        text: 'read the attached file',
+        attachments: [{ name: 'doc.pdf', mime: 'application/pdf', size: 10, hash: 'h-doc' }],
+      });
+      // The send is NOT refused with the no-vision marker: the document
+      // rides as text, so the model needs no vision.
+      expect(result.ok).toBe(true);
+      const state = asState(await service.handle({ ...base, type: 'get-state' }));
+      expect(state.history.some((message) => message.role === 'user')).toBe(true);
     });
   });
 });

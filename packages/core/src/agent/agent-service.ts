@@ -125,7 +125,7 @@ import {
   resolveCapabilities,
   type ModelProfiles,
 } from '../store/model-profiles.js';
-import { parseParts } from '../store/parts.js';
+import { isAttachmentMime, parseParts } from '../store/parts.js';
 import { createPartialWriter } from '../store/partial-writer.js';
 import {
   incompleteIndices,
@@ -163,6 +163,7 @@ import {
 } from './loop-detection-integration.js';
 import { initialMessages, runTurn, type RunTurnOptions, type TurnCompaction } from './run-turn.js';
 import { contextBudgetFor, estimateMessageTokens } from './context-budget.js';
+import { documentResultCharCap } from '../documents/read-document.js';
 import {
   addContextRemovalForRow,
   contextRemovalsFor,
@@ -2701,7 +2702,9 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     // wins over the server's detection; absent means "the user has not
     // said" — fail-closed, images are NOT sent). The attachment bytes are
     // read through the injected reader; a chat with no reader sends text
-    // only.
+    // only. Stage 4c item 3: the document host and the budget-derived text
+    // cap ride along, so a DOCUMENT attachment expands to its text/map
+    // (marked as file content, not instructions) — no vision flag needed.
     wire: {
       vision:
         resolveCapabilities(profilesForCapabilities(), config.model, state.detectedCapabilities)
@@ -2709,6 +2712,13 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       ...(options.readAttachmentBytes !== undefined
         ? { readAttachmentBytes: options.readAttachmentBytes }
         : {}),
+      ...(options.documents !== undefined ? { documents: options.documents } : {}),
+      documentMaxTextChars: documentResultCharCap(
+        contextBudgetFor(
+          effectiveContextSize(config, state.detectedContextSize),
+          config.maxOutputTokens,
+        ),
+      ),
       chatId,
     },
     // Stage 4 item 1: the resolved preserve-reasoning setting rides every
@@ -2833,7 +2843,14 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     // stored (a retry is exempt — the user already decided). When a vision
     // model is configured, the images are described through it instead and
     // the description rides as a labelled text part.
-    if (!isRetry && replayedAttachments.length > 0) {
+    //
+    // Stage 4c item 3: DOCUMENT attachments never trigger this gate — they
+    // ride as text (the wire builder expands them), so they need no vision.
+    // The gate only fires when at least one attachment is an IMAGE.
+    const hasImageAttachment = replayedAttachments.some((attachment) =>
+      isAttachmentMime(attachment.mime),
+    );
+    if (!isRetry && hasImageAttachment) {
       // Item 1: re-probe BEFORE refusing — the model may have loaded since the
       // last probe. The re-probe does NOT publish its state (a failed re-probe
       // must not wipe the state the chat is using) and a re-probe that FAILED

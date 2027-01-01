@@ -33,6 +33,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 import { connectionConfigSchema, type ConnectionConfig } from '@kleio/protocol';
+import { sniffDocument, type DocumentKind } from '@kleio/core';
 
 /**
  * The DEFAULT attachment size cap (stage 3c item 2): 20 MB. This is the
@@ -57,10 +58,45 @@ export function attachmentCapBytes(config: ConnectionConfig | undefined): number
   return maxMb === undefined ? ATTACHMENT_MAX_BYTES : maxMb * MB;
 }
 
-/** The image types Kleio accepts (stage 3c item 2), by sniffed MIME. */
+/** The image types Kleio accepted for attachments (stage 3c item 2), by sniffed MIME. */
 export const ATTACHMENT_MIMES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'] as const;
 
 export type AttachmentMime = (typeof ATTACHMENT_MIMES)[number];
+
+/**
+ * Stage 4c item 3: the MIME the content sniffer reports for a DOCUMENT kind.
+ * The type is still identified by CONTENT, never the extension — the main
+ * process sniffs with the same `sniffDocument` the core's file_read uses.
+ */
+export const DOCUMENT_KIND_MIMES: Readonly<Record<DocumentKind, string>> = {
+  pdf: 'application/pdf',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  odt: 'application/vnd.oasis.opendocument.text',
+  ods: 'application/vnd.oasis.opendocument.spreadsheet',
+  odp: 'application/vnd.oasis.opendocument.presentation',
+  csv: 'text/csv',
+  'plain-text': 'text/plain',
+};
+
+/** The file extension the stored name carries for a document kind. */
+const DOCUMENT_KIND_EXTENSIONS: Readonly<Record<DocumentKind, string>> = {
+  pdf: '.pdf',
+  docx: '.docx',
+  xlsx: '.xlsx',
+  pptx: '.pptx',
+  odt: '.odt',
+  ods: '.ods',
+  odp: '.odp',
+  csv: '.csv',
+  'plain-text': '.txt',
+};
+
+/** One sniffed attachment: an image (with optional dimensions) or a document. */
+export type SniffedAttachment =
+  | ({ kind: 'image' } & SniffedImage)
+  | { kind: 'document'; mime: string; documentKind: DocumentKind };
 
 /** One sniffed image: the MIME, and the dimensions when the format carries them. */
 export interface SniffedImage {
@@ -72,7 +108,12 @@ export interface SniffedImage {
 /** The stored reference (mirrors the protocol's `attachmentRefSchema`). */
 export interface SaveAttachmentRef {
   name: string;
-  mime: AttachmentMime;
+  /**
+   * The type sniffed from the content: one of the four image types, or a
+   * document type (`application/pdf`, the OOXML/ODF types, `text/csv`,
+   * `text/plain`, …) — stage 4c item 3 widened user attachments to documents.
+   */
+  mime: string;
   size: number;
   hash: string;
   width?: number;
@@ -236,6 +277,26 @@ export function sniffImage(bytes: Uint8Array): SniffedImage | undefined {
 }
 
 /**
+ * Stage 4c item 3: sniff ONE attachment by content — an image first (the
+ * four accepted types), then a document (the core's `sniffDocument`: PDF,
+ * docx/xlsx/pptx, odt/ods/odp, CSV, plain text). Returns undefined for
+ * anything Kleio does not accept (an unrecognised binary is never guessed).
+ */
+export function sniffAttachment(bytes: Uint8Array): SniffedAttachment | undefined {
+  const image = sniffImage(bytes);
+  if (image !== undefined) return { kind: 'image', ...image };
+  const document = sniffDocument(bytes);
+  if (document.ok) {
+    return {
+      kind: 'document',
+      mime: DOCUMENT_KIND_MIMES[document.kind],
+      documentKind: document.kind,
+    };
+  }
+  return undefined;
+}
+
+/**
  * Sanitize a file name (stage 3c item 2: "sanitize file names"). The stored
  * name is always `<sanitized-stem><ext>`:
  *  - control characters, path separators and `..` never survive;
@@ -245,7 +306,11 @@ export function sniffImage(bytes: Uint8Array): SniffedImage | undefined {
  *  - an empty or junk stem falls back to `image`.
  * The result is safe to join under the chat's attachments folder.
  */
-export function sanitizeFileName(raw: string | undefined, mime: AttachmentMime): string {
+export function sanitizeFileName(
+  raw: string | undefined,
+  mime: AttachmentMime | string,
+  documentKind?: DocumentKind,
+): string {
   const ext =
     mime === 'image/png'
       ? '.png'
@@ -253,7 +318,11 @@ export function sanitizeFileName(raw: string | undefined, mime: AttachmentMime):
         ? '.jpg'
         : mime === 'image/webp'
           ? '.webp'
-          : '.gif';
+          : mime === 'image/gif'
+            ? '.gif'
+            : documentKind !== undefined
+              ? DOCUMENT_KIND_EXTENSIONS[documentKind]
+              : '.bin';
   const cleaned = (raw ?? '')
     .replace(/[/\\]/g, '-')
     .replace(/\.\./g, '-')
@@ -315,7 +384,7 @@ export async function saveAttachment(
     return {
       ok: false,
       code: 'too-large',
-      message: `Image is too large (${String(bytes.length)} bytes). The limit is ${String(cap)} bytes (${String(Math.round(cap / MB))} MB).`,
+      message: `File is too large (${String(bytes.length)} bytes). The limit is ${String(cap)} bytes (${String(Math.round(cap / MB))} MB).`,
     };
   }
   if (bytes.length === 0) {
@@ -323,29 +392,34 @@ export async function saveAttachment(
   }
 
   // 2. The type is sniffed from the CONTENT, never the name (stage 3c
-  //    item 7: image files are untrusted data).
-  const sniffed = sniffImage(bytes);
+  //    item 7: attachment files are untrusted data). Stage 4c item 3: the
+  //    sniff now covers DOCUMENTS too — an image, a PDF, an Office file,
+  //    a CSV or plain text is accepted; anything else is refused.
+  const sniffed = sniffAttachment(bytes);
   if (sniffed === undefined) {
     return {
       ok: false,
       code: 'unsupported',
-      message: 'Unsupported image type. Kleio accepts PNG, JPEG, WebP and GIF.',
+      message:
+        'Unsupported file type. Kleio accepts images (PNG, JPEG, WebP, GIF) and documents (PDF, Word, Excel, PowerPoint, ODF, CSV, plain text).',
     };
   }
 
   // 3. The stored name and reference. The name is UNIQUE BY CONTENT: every
   //    paste is "image.png", so the stored name carries the sha256 of the
-  //    bytes — two different images can never overwrite each other, and
+  //    bytes — two different files can never overwrite each other, and
   //    identical bytes share ONE file (same name, same bytes, written once).
   const hash = hashBytes(bytes);
-  const name = uniqueStoredName(sanitizeFileName(fileName, sniffed.mime), hash);
+  const mime = sniffed.kind === 'image' ? sniffed.mime : sniffed.mime;
+  const documentKind = sniffed.kind === 'document' ? sniffed.documentKind : undefined;
+  const name = uniqueStoredName(sanitizeFileName(fileName, mime, documentKind), hash);
   const ref: SaveAttachmentRef = {
     name,
-    mime: sniffed.mime,
+    mime,
     size: bytes.length,
     hash,
-    ...(sniffed.width !== undefined ? { width: sniffed.width } : {}),
-    ...(sniffed.height !== undefined ? { height: sniffed.height } : {}),
+    ...(sniffed.kind === 'image' && sniffed.width !== undefined ? { width: sniffed.width } : {}),
+    ...(sniffed.kind === 'image' && sniffed.height !== undefined ? { height: sniffed.height } : {}),
   };
 
   // 4. Write under `<data>/attachments/<chat id>/`. Identical bytes already
@@ -392,12 +466,15 @@ export async function readAttachment(
   const path = join(attachmentDataDir(), 'attachments', sanitizeChatFolder(chatId), safeName);
   try {
     const bytes = new Uint8Array(await readFile(path));
-    const sniffed = sniffImage(bytes);
+    // Stage 4c item 3: the read-back sniffs images AND documents (the
+    // thumbnail path only renders images; the document path reads the bytes
+    // through the core's wire builder, which expands them to text).
+    const sniffed = sniffAttachment(bytes);
     if (sniffed === undefined) {
       return {
         ok: false,
         code: 'unsupported',
-        message: 'The stored file is not an image Kleio accepts.',
+        message: 'The stored file is not a type Kleio accepts.',
       };
     }
     return {
@@ -408,8 +485,12 @@ export async function readAttachment(
         mime: sniffed.mime,
         size: bytes.length,
         hash: hashBytes(bytes),
-        ...(sniffed.width !== undefined ? { width: sniffed.width } : {}),
-        ...(sniffed.height !== undefined ? { height: sniffed.height } : {}),
+        ...(sniffed.kind === 'image' && sniffed.width !== undefined
+          ? { width: sniffed.width }
+          : {}),
+        ...(sniffed.kind === 'image' && sniffed.height !== undefined
+          ? { height: sniffed.height }
+          : {}),
       },
     };
   } catch {

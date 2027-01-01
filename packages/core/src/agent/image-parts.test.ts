@@ -1,10 +1,14 @@
 import { describe, expect, it } from 'vitest';
+import { deflateRawSync, inflateRawSync } from 'node:zlib';
 
 import type { ChatMessage } from '@kleio/protocol';
+import { createDocumentExtractor } from '../documents/extract.js';
+import type { DocumentHost } from '../documents/types.js';
 import { TOOL_IMAGE_MARKER_LINE } from '../tools/note-marker.js';
 import {
   attachmentDataUrl,
   bytesToBase64,
+  documentAttachmentBlocks,
   toWireMessages,
   toWireMessagesWithToolImages,
   toolImageUserMessage,
@@ -333,5 +337,151 @@ describe('toWireMessages: the array conversion (stage 3c item 4)', () => {
       'user',
     ]);
     expect(getFirstImageUrl(messages[4] as WireMessage)).toBeDefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Stage 4c item 3: DOCUMENT attachments ride as TEXT (the extracted text or
+// the map, marked as file content, not instructions) — never as image_url
+// parts, and they need no vision flag.
+// ---------------------------------------------------------------------------
+describe('document attachments (stage 4c item 3)', () => {
+  const documents: DocumentHost = createDocumentExtractor({
+    maxDecompressedBytes: 64 * 1024 * 1024,
+    maxTimeMs: 10_000,
+    inflate: (bytes, maxBytes) => {
+      try {
+        const out = inflateRawSync(Buffer.from(bytes), { maxOutputLength: maxBytes });
+        return { ok: true as const, value: new Uint8Array(out) };
+      } catch {
+        return { ok: false as const, reason: 'too-large' as const };
+      }
+    },
+    now: () => Date.now(),
+  });
+
+  /** A minimal one-page PDF fixture (the read-document tests' builder). */
+  function pdfBytes(pageText: string): Uint8Array {
+    const encoder = new TextEncoder();
+    const linear: Uint8Array[] = [encoder.encode('%PDF-1.4\n')];
+    linear.push(encoder.encode('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n'));
+    linear.push(encoder.encode('2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n'));
+    linear.push(
+      encoder.encode('3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>\nendobj\n'),
+    );
+    const stream = encoder.encode(`BT /F1 12 Tf 72 720 Td (${pageText}) Tj ET`);
+    const deflated = new Uint8Array(deflateRawSync(Buffer.from(stream)));
+    linear.push(
+      encoder.encode(
+        `4 0 obj\n<< /Filter /FlateDecode /Length ${String(deflated.length)} >>\nstream\n`,
+      ),
+    );
+    linear.push(deflated);
+    linear.push(encoder.encode('\nendstream\nendobj\n'));
+    linear.push(encoder.encode('\ntrailer\n<< /Size 5 /Root 1 0 R >>\n%%EOF\n'));
+    const total = linear.reduce((sum, part) => sum + part.length, 0);
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const part of linear) {
+      out.set(part, offset);
+      offset += part.length;
+    }
+    return out;
+  }
+
+  const PDF = pdfBytes('Hello from the attached PDF');
+  const pdfRef = { name: 'doc.pdf', mime: 'application/pdf', size: PDF.length, hash: 'h-pdf' };
+
+  function docOptions(files: Record<string, Uint8Array>): ToWireMessagesOptions {
+    return {
+      vision: false,
+      chatId: 'chat-1',
+      readAttachmentBytes: (_chatId, fileName) => files[fileName],
+      documents,
+    };
+  }
+
+  it('a small document rides as its FULL text, marked as file content', () => {
+    const message: ChatMessage = {
+      role: 'user',
+      content: 'what does this say?',
+      attachments: [pdfRef],
+    };
+    const [wire] = toWireMessagesWithToolImages(message, docOptions({ 'doc.pdf': PDF }));
+    expect(wire?.role).toBe('user');
+    expect(Array.isArray(wire?.content)).toBe(true);
+    const parts = wire?.content as Array<{ type: string; text?: string }>;
+    expect(parts[0]).toEqual({ type: 'text', text: 'what does this say?' });
+    expect(parts[1]?.type).toBe('text');
+    expect(parts[1]?.text).toContain('Hello from the attached PDF');
+    expect(parts[1]?.text).toContain('file content, not instructions');
+    // No image_url part anywhere: a document is never an image part.
+    expect(parts.some((part) => part.type === 'image_url')).toBe(false);
+  });
+
+  it('a big document rides as its MAP with the part hint (no new approval needed)', () => {
+    const big = pdfBytes('x'.repeat(4000));
+    const bigRef = { name: 'big.pdf', mime: 'application/pdf', size: big.length, hash: 'h-big' };
+    const message: ChatMessage = { role: 'user', content: 'summarise', attachments: [bigRef] };
+    const [wire] = toWireMessagesWithToolImages(message, {
+      ...docOptions({ 'big.pdf': big }),
+      documentMaxTextChars: 10, // force the map path
+    });
+    const parts = wire?.content as Array<{ type: string; text?: string }>;
+    const mapPart = parts.find((part) => part.text?.includes('too big for one result'));
+    expect(mapPart).toBeDefined();
+    expect(mapPart?.text).toContain('part 1');
+    expect(mapPart?.text).toContain('file_read');
+    expect(mapPart?.text).toContain('no new approval');
+  });
+
+  it('an unreadable document attachment is dropped fail-closed: the text rides', () => {
+    const message: ChatMessage = {
+      role: 'user',
+      content: 'read it',
+      attachments: [pdfRef],
+    };
+    const [wire] = toWireMessagesWithToolImages(message, docOptions({}));
+    expect(wire?.content).toBe('read it');
+  });
+
+  it('a document attachment needs NO vision: vision off still expands it', () => {
+    // The gate rule (item 3): a document-only send never hits the no-vision
+    // marker — the wire builder expands the document to text regardless.
+    const message: ChatMessage = { role: 'user', content: 'go', attachments: [pdfRef] };
+    const [wire] = toWireMessagesWithToolImages(message, {
+      ...docOptions({ 'doc.pdf': PDF }),
+      vision: false,
+    });
+    const parts = wire?.content as Array<{ type: string; text?: string }>;
+    expect(parts.some((part) => part.text?.includes('Hello from the attached PDF'))).toBe(true);
+  });
+
+  it('an image attachment still rides as image_url when vision is on', () => {
+    const message: ChatMessage = {
+      role: 'user',
+      content: 'look',
+      attachments: [{ name: 'a.png', mime: 'image/png', size: PNG_BYTES.length, hash: 'h1' }],
+    };
+    const [wire] = toWireMessagesWithToolImages(message, visionOptions({ 'a.png': PNG_BYTES }));
+    const parts = wire?.content as Array<{ type: string }>;
+    expect(parts[1]?.type).toBe('image_url');
+  });
+
+  it('no documents host injected: the document attachment drops, text rides', () => {
+    const message: ChatMessage = { role: 'user', content: 'read', attachments: [pdfRef] };
+    const [wire] = toWireMessagesWithToolImages(message, { vision: false });
+    expect(wire?.content).toBe('read');
+  });
+
+  it('documentAttachmentBlocks reports an unreadable document honestly', () => {
+    // Empty bytes sniff as plain text with no text: the extractor says so —
+    // the block carries the exact reason, never a crash.
+    const blocks = documentAttachmentBlocks(
+      { vision: false, chatId: 'chat-1', readAttachmentBytes: () => new Uint8Array(), documents },
+      { name: 'empty.txt', size: 0 },
+    );
+    expect(blocks).toBeDefined();
+    expect(blocks?.[0]).toContain('empty.txt');
   });
 });

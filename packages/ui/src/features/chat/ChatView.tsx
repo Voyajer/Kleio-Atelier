@@ -12,11 +12,12 @@ import type { ChatStateWire, ConnectionConfig, SwipeGroup } from '@kleio/protoco
 
 import { capabilityBadges } from '../settings/SettingsForm.js';
 
-import type {
-  AttachmentRefUi,
-  ChatStoreState,
-  ToolCallUi,
-  UiMessage,
+import {
+  isImageAttachment,
+  type AttachmentRefUi,
+  type ChatStoreState,
+  type ToolCallUi,
+  type UiMessage,
 } from '../../state/chat-store.js';
 import { ApprovalBanner } from './ApprovalBanner.js';
 import { MarkdownRenderer, hasMarkdown } from './MarkdownRenderer.js';
@@ -285,8 +286,40 @@ export interface ChatViewProps {
  * the larger view (a modal overlay with the same data URL); Escape or a
  * click on the overlay closes it. Absent `read` (no shell surface) renders
  * an inert chip with the file name instead — honest absence, never a guess.
+ *
+ * Stage 4c item 3: a DOCUMENT attachment renders as a chip (name + type +
+ * size) instead of a thumbnail — there is no image to show, and the model
+ * reads the document's text/map through the core's wire path.
  */
 function AttachmentThumbnail({
+  ref: attachment,
+  chatId,
+  read,
+}: {
+  ref: AttachmentRefUi;
+  chatId: string | undefined;
+  read:
+    | ((
+        name: string,
+      ) => Promise<{ ok: true; dataUrl: string } | { ok: false; code: string; message: string }>)
+    | undefined;
+}): React.ReactNode {
+  if (!isImageAttachment(attachment)) {
+    // Stage 4c item 3: a document chip — name, type and size, no image.
+    return (
+      <span
+        className="attachment-thumb attachment-thumb-document"
+        data-testid={`attachment-document-${attachment.name}`}
+        title={`${attachment.mime}, ${String(attachment.size)} bytes`}
+      >
+        {attachment.name}
+      </span>
+    );
+  }
+  return <ImageAttachmentThumbnail ref={attachment} chatId={chatId} read={read} />;
+}
+
+function ImageAttachmentThumbnail({
   ref: attachment,
   chatId,
   read,
@@ -1444,7 +1477,17 @@ function firstApprovalMessageId(
  *
  * Honest absence: without a shell surface (or before the bytes arrive) the chip
  * falls back to the inert name chip — a real chip, never a broken image.
+ *
+ * Stage 4c item 3: a DOCUMENT chip shows the ORIGINAL name plus the sniffed
+ * type and the size (name / type / size) — there is no image to read back.
  */
+/** Format a byte count for the chip (honest, plain: "1.2 MB", "345 KB"). */
+function formatBytes(size: number): string {
+  if (size < 1024) return `${String(size)} B`;
+  if (size < 1024 * 1024) return `${String(Math.round(size / 1024))} KB`;
+  return `${String(Math.round((size / (1024 * 1024)) * 10) / 10)} MB`;
+}
+
 function PendingAttachmentChip({
   ref: attachment,
   chatId,
@@ -1484,6 +1527,24 @@ function PendingAttachmentChip({
       ×
     </button>
   );
+
+  // Stage 4c item 3: a DOCUMENT chip shows name, type and size (no image to
+  // read back — the document's text/map rides the core's wire path).
+  if (!isImageAttachment(attachment)) {
+    return (
+      <span
+        className="attachment-chip attachment-chip-document"
+        data-testid={`attachment-chip-${attachment.name}`}
+        title={`${attachment.mime}, ${String(attachment.size)} bytes`}
+      >
+        <span className="attachment-chip-name">{originalName}</span>
+        <span className="attachment-chip-meta">
+          {attachment.mime} · {formatBytes(attachment.size)}
+        </span>
+        {removeButton}
+      </span>
+    );
+  }
 
   if (read === undefined || chatId === undefined || dataUrl === undefined) {
     // No shell surface, or the bytes have not arrived yet: the honest inert
@@ -1633,15 +1694,19 @@ function ComposerFooter({
             type="button"
             className="attach"
             data-testid="attach-button"
-            aria-label="Attach an image"
+            aria-label="Attach a file"
             onClick={() => fileInputRef.current?.click()}
           >
             📎
           </button>
+          {/* Stage 4c item 3: the picker accepts images AND documents. The
+              accept list is a HINT only — the main process sniffs the bytes
+              and refuses anything it does not accept, so a lying extension
+              is refused there (the stage 3c item 7 rule). */}
           <input
             ref={fileInputRef}
             type="file"
-            accept="image/png,image/jpeg,image/webp,image/gif"
+            accept="image/png,image/jpeg,image/webp,image/gif,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.openxmlformats-officedocument.presentationml.presentation,application/vnd.oasis.opendocument.text,application/vnd.oasis.opendocument.spreadsheet,application/vnd.oasis.opendocument.presentation,text/csv,text/plain"
             multiple
             data-testid="attach-input"
             hidden
@@ -1935,9 +2000,11 @@ export function ChatView({
   );
 
   /**
-   * Stage 3c item 2: the paste handler. A paste carrying image data goes to
-   * the main process through `saveImage`; a paste with no image data (plain
-   * text) falls through to the browser's default paste.
+   * Stage 3c item 2: the paste handler. A paste carrying FILE data (an image
+   * or, stage 4c item 3, a document) goes to the main process through
+   * `saveImage`; a paste with no file data (plain text) falls through to the
+   * browser's default paste. The main process sniffs the bytes and refuses
+   * anything it does not accept, so the paste never guesses a type.
    */
   const handlePaste = useCallback(
     (event: React.ClipboardEvent): void => {
@@ -1947,7 +2014,9 @@ export function ChatView({
       let found = false;
       for (let i = 0; i < items.length; i += 1) {
         const item = items[i];
-        if (item === undefined || item.kind !== 'file' || !item.type.startsWith('image/')) continue;
+        // Stage 4c item 3: a FILE item of ANY type is a candidate — the
+        // main process sniffs the bytes and refuses what it cannot accept.
+        if (item === undefined || item.kind !== 'file') continue;
         const file = item.getAsFile();
         if (file === null) continue;
         found = true;

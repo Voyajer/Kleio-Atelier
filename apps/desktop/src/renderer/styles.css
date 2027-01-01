@@ -2734,6 +2734,25 @@ button.danger {
   white-space: nowrap;
 }
 
+/* Stage 4c item 3: the document chip — name plus the sniffed type and the
+   size (there is no image to show). The meta line sits under the name. */
+.attachment-chip-document {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 5px 6px 5px 10px;
+  border-radius: 10px;
+}
+
+.attachment-chip-meta {
+  color: var(--muted);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 200px;
+}
+
 .attachment-chip-remove {
   flex-shrink: 0;
   background: none;
@@ -2802,6 +2821,24 @@ button.danger {
   border-radius: 8px;
   color: var(--muted);
   font-size: 12px;
+}
+
+/* Stage 4c item 3: the document chip in a bubble — the file name plus the
+   sniffed type and size as the tooltip (no image to show). */
+.attachment-thumb-document {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel-2);
+  color: var(--text);
+  font-size: 12px;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: default;
 }
 
 .attachment-thumb-loading {

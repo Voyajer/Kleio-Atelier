@@ -23,6 +23,7 @@ import {
   sanitizeChatFolder,
   sanitizeFileName,
   saveAttachment,
+  sniffAttachment,
   sniffImage,
   uniqueStoredName,
 } from './attachments.js';
@@ -273,11 +274,15 @@ describe('saveAttachment (stage 3c item 2)', () => {
     if (!result.ok) expect(result.code).toBe('unsupported');
   });
 
-  it('refuses a file that merely claims to be an image', async () => {
+  it('a file that merely claims to be an image is NOT an image: it saves as text/plain', async () => {
+    // Stage 4c item 3: the sniff is from the CONTENT, so "PNG!" is plain
+    // text — accepted as a document, never as a fake image. The type is
+    // what the bytes say, whatever the name claims (the stage 3c item 7
+    // rule survives: a lying name can never make Kleio treat bytes as an
+    // image they are not).
     const result = await saveAttachment('chat-1', new TextEncoder().encode('PNG!'), 'fake.png');
-    expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.code).toBe('unsupported');
-    expect(existsSync(join(dir, 'attachments', 'chat-1', 'fake.png'))).toBe(false);
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(result.ref.mime).toBe('text/plain');
   });
 
   it('sniffs the type from the bytes even when the name lies', async () => {
@@ -486,5 +491,76 @@ describe('attachmentDataDir (stage 3c item 2)', () => {
     } finally {
       if (previous !== undefined) process.env.KLEIO_DATA_DIR = previous;
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Stage 4c item 3: DOCUMENT attachments. The save path sniffs images AND
+// documents by content; the stored reference carries the sniffed document
+// mime; the read-back path accepts both.
+// ---------------------------------------------------------------------------
+describe('document attachments (stage 4c item 3)', () => {
+  /** A minimal PDF (the %PDF- header is all the sniff needs). */
+  function tinyPdf(): Uint8Array {
+    return new TextEncoder().encode('%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n');
+  }
+
+  it('sniffAttachment recognises an image and a document', () => {
+    expect(sniffAttachment(tinyPng())?.kind).toBe('image');
+    expect(sniffAttachment(tinyPdf())?.kind).toBe('document');
+    expect(sniffAttachment(new Uint8Array([1, 2, 3]))).toBeUndefined();
+  });
+
+  it('sniffAttachment reports the document mime the sniffer produced', () => {
+    const sniffed = sniffAttachment(tinyPdf());
+    expect(sniffed?.kind).toBe('document');
+    if (sniffed?.kind === 'document') {
+      expect(sniffed.mime).toBe('application/pdf');
+      expect(sniffed.documentKind).toBe('pdf');
+    }
+  });
+
+  it('saves a PDF under the data dir with the sniffed document mime', async () => {
+    const result = await saveAttachment('chat-1', tinyPdf(), 'report.pdf');
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.ref.mime).toBe('application/pdf');
+    expect(result.ref.name).toContain('.pdf');
+    expect(result.ref.size).toBe(tinyPdf().length);
+    expect(existsSync(join(dir, 'attachments', 'chat-1', result.ref.name))).toBe(true);
+  });
+
+  it('saves plain text with the text/plain mime', async () => {
+    const result = await saveAttachment('chat-1', new TextEncoder().encode('hello\n'), 'note.txt');
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.ref.mime).toBe('text/plain');
+  });
+
+  it('refuses a file that is neither an image nor a document', async () => {
+    const result = await saveAttachment(
+      'chat-1',
+      new Uint8Array([0x00, 0x01, 0x02, 0x03]),
+      'x.bin',
+    );
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.code).toBe('unsupported');
+  });
+
+  it('reads a stored document back and re-sniffs it', async () => {
+    const saved = await saveAttachment('chat-1', tinyPdf(), 'round.pdf');
+    expect(saved.ok).toBe(true);
+    if (!saved.ok) return;
+    const result = await readAttachment('chat-1', saved.ref.name);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.ref.mime).toBe('application/pdf');
+      expect(Buffer.from(result.bytes).equals(Buffer.from(tinyPdf()))).toBe(true);
+    }
+  });
+
+  it('sanitizeFileName derives the document extension from the sniffed kind', () => {
+    expect(sanitizeFileName('report', 'application/pdf', 'pdf')).toBe('report.pdf');
+    expect(sanitizeFileName('notes', 'text/plain', 'plain-text')).toBe('notes.txt');
   });
 });

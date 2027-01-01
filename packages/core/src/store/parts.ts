@@ -102,26 +102,43 @@ export interface ApprovalNotePart {
 }
 
 /**
- * The image types Kleio accepts (stage 3c item 2), by sniffed MIME. The
- * parser narrows `mime` to this union so a stored part can never carry a
- * type the wire schema would reject.
+ * The image types Kleio accepted for attachments (stage 3c item 2), by
+ * sniffed MIME. Stage 4c item 3 widened USER attachments to documents, so
+ * the stored-part parser accepts any non-empty mime with a `/` (the wire
+ * schema's rule); this union stays the image set for the tool-image path
+ * (`tool_image_ref` keeps its image-only type) and for `isAttachmentMime`.
  */
 export const ATTACHMENT_MIMES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'] as const;
 
 export type AttachmentMime = (typeof ATTACHMENT_MIMES)[number];
 
-/** Is `value` an accepted attachment MIME? */
+/** Is `value` one of the four accepted IMAGE attachment MIMEs? */
 export function isAttachmentMime(value: unknown): value is AttachmentMime {
   return typeof value === 'string' && (ATTACHMENT_MIMES as readonly string[]).includes(value);
 }
 
-/** An attachment reference (stage 3c item 2). */
+/**
+ * Is `value` an accepted attachment MIME for a USER attachment (stage 4c
+ * item 3: an image type OR a document type the content sniffer produced)?
+ * The rule mirrors the protocol's `attachmentMimeSchema`: non-empty with a
+ * `/` (a type/subtype), so a stored part can never carry a type the wire
+ * schema would reject.
+ */
+export function isStoredAttachmentMime(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.includes('/');
+}
+
+/** An attachment reference (stage 3c item 2; stage 4c item 3 widened it to documents). */
 export interface AttachmentRefPart {
   kind: 'attachment_ref';
   /** The attachment's stored file name under the chat's attachments folder. */
   name: string;
-  /** The type sniffed from the file's CONTENT (never the extension). */
-  mime: AttachmentMime;
+  /**
+   * The type sniffed from the file's CONTENT (never the extension): one of
+   * the four image types, or a document type (`application/pdf`, the OOXML/
+   * ODF types, `text/csv`, `text/plain`, …) — any `type/subtype`.
+   */
+  mime: string;
   size: number;
   /** sha256 of the file bytes. */
   hash: string;
@@ -287,7 +304,7 @@ function asAttachmentRefPart(record: Record<string, unknown>): AttachmentRefPart
   const hash = record.hash;
   if (
     typeof name !== 'string' ||
-    !isAttachmentMime(mime) ||
+    !isStoredAttachmentMime(mime) ||
     typeof size !== 'number' ||
     typeof hash !== 'string'
   ) {

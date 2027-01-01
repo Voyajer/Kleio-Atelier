@@ -4402,6 +4402,115 @@ describe('ChatView: no-vision prompt (stage 3c item 6)', () => {
 // Without a shell attachment surface (a headless host, a test), the bubble
 // cannot read the bytes back — so it renders the honest inert chip with the
 // file name, NEVER a broken image or a guess (the absence is visible).
+/**
+ * Stage 4c item 3: document attachments. The composer accepts documents
+ * (not only images): paste and drop save through the bridge, the queued
+ * chip shows name/type/size instead of an image thumbnail, the sent
+ * message carries a document chip (no lightbox), and the attach picker
+ * offers the document types too.
+ */
+describe('ChatView: document attachments (stage 4c item 3)', () => {
+  afterEach(cleanup);
+
+  const pdfRef = {
+    name: 'report.pdf',
+    mime: 'application/pdf',
+    size: 2048,
+    hash: 'def456',
+  };
+
+  /** A fake bridge for documents: the view must never read bytes back as
+   *  a data URL — a document has no thumbnail to render. */
+  function documentBridge(
+    store: ReturnType<typeof setup>['store'],
+    overrides: Partial<{
+      save: (
+        bytes: Uint8Array,
+        fileName: string | undefined,
+      ) => Promise<{ ok: true; ref: typeof pdfRef } | { ok: false; code: string; message: string }>;
+    }> = {},
+  ) {
+    const saved: Array<{ bytes: Uint8Array; fileName: string | undefined }> = [];
+    return {
+      chatId: 'chat-1',
+      save:
+        overrides.save ??
+        ((bytes: Uint8Array, fileName: string | undefined) => {
+          saved.push({ bytes, fileName });
+          return Promise.resolve({ ok: true, ref: pdfRef });
+        }),
+      read: () => Promise.resolve({ ok: false as const, code: 'not-found', message: 'no bytes' }),
+      add: (added: typeof pdfRef) => store.addPendingAttachment(added),
+      remove: (name: string) => store.removePendingAttachment(name),
+      saved,
+    };
+  }
+
+  it('paste of a PDF file saves through the bridge and queues the document chip', async () => {
+    const { store } = setup();
+    const bridge = documentBridge(store);
+    renderChat(store, { attachments: bridge });
+
+    const file = new File([new Uint8Array([1, 2, 3])], 'report.pdf', { type: 'application/pdf' });
+    const dataTransfer = {
+      items: [{ kind: 'file', type: 'application/pdf', getAsFile: () => file }],
+    };
+    fireEvent.paste(screen.getByTestId('composer'), { clipboardData: dataTransfer });
+
+    await waitFor(() => expect(screen.getByTestId('attachment-chips')).toBeTruthy());
+    expect(bridge.saved).toHaveLength(1);
+    expect(bridge.saved[0]?.fileName).toBe('report.pdf');
+    expect(screen.getByTestId('attachment-chip-report.pdf')).toBeTruthy();
+  });
+
+  it('the queued document chip shows name, type and size, and no image', async () => {
+    const { store } = setup();
+    const bridge = documentBridge(store);
+    renderChat(store, { attachments: bridge });
+    store.addPendingAttachment(pdfRef);
+
+    await waitFor(() => expect(screen.getByTestId('attachment-chip-report.pdf')).toBeTruthy());
+    const chip = screen.getByTestId('attachment-chip-report.pdf');
+    // Name and the "type · size" meta ride the chip itself (no bytes read
+    // back — the document path never fetches a data URL).
+    expect(chip.textContent).toContain('report.pdf');
+    expect(chip.textContent).toContain('application/pdf');
+    expect(chip.querySelector('img')).toBeNull();
+    expect(screen.queryByTestId('attachment-thumb-report.pdf')).toBeNull();
+  });
+
+  it('a sent document message renders its document chip, never a thumbnail or lightbox', async () => {
+    const { store } = setup({ replyChunks: ['ok'], rowIds: ['row-user'] });
+    const bridge = documentBridge(store);
+    const onSend = (text: string): void => void store.send(text);
+    renderChat(store, { onSend, attachments: bridge });
+
+    store.addPendingAttachment(pdfRef);
+    fireEvent.change(screen.getByTestId('composer'), { target: { value: 'look' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+
+    await waitFor(() => expect(screen.getByTestId('attachment-document-report.pdf')).toBeTruthy());
+    const chip = screen.getByTestId('attachment-document-report.pdf');
+    expect(chip.textContent).toContain('report.pdf');
+    // The message path never reads bytes back for a document: no image,
+    // no lightbox, no broken thumbnail.
+    expect(chip.querySelector('img')).toBeNull();
+    expect(screen.queryByTestId('attachment-thumb-report.pdf')).toBeNull();
+    expect(screen.queryByTestId('attachment-lightbox-report.pdf')).toBeNull();
+  });
+
+  it('the attach picker offers the document types too', () => {
+    const { store } = setup();
+    const bridge = documentBridge(store);
+    renderChat(store, { attachments: bridge });
+
+    const input = screen.getByTestId('attach-input') as HTMLInputElement;
+    expect(input.accept).toContain('application/pdf');
+    expect(input.accept).toContain('text/csv');
+    expect(input.accept).toContain('image/png');
+  });
+});
+
 describe('ChatView: attachments without a shell surface (stage 3c item 2)', () => {
   afterEach(cleanup);
   it('renders the inert chip from the message attachments alone', async () => {

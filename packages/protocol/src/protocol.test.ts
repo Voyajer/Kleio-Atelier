@@ -198,13 +198,16 @@ describe('commands', () => {
     }
   });
 
-  it('rejects an attachment reference with a bad mime', () => {
+  it('rejects an attachment reference with a mime that is not a type', () => {
+    // Stage 4c item 3: user attachments carry any content-sniffed type
+    // (documents included), so the wire mime is validated as a MIME type —
+    // it must contain a slash. A bare word is refused.
     expect(() =>
       commandSchema.parse({
         ...base,
         type: 'send-message',
         text: 'look',
-        attachments: [{ name: 'x.txt', mime: 'text/plain', size: 1, hash: 'h' }],
+        attachments: [{ name: 'x.txt', mime: 'plain', size: 1, hash: 'h' }],
       }),
     ).toThrow();
   });

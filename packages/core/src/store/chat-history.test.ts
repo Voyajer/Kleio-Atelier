@@ -550,11 +550,12 @@ describe('attachment references (stage 3c item 2)', () => {
     expect('attachments' in (message ?? {})).toBe(false);
   });
 
-  it('the parser rejects an attachment part with a bad mime', () => {
+  it('the parser rejects an attachment part with a mime that is not a type', () => {
+    // Stage 4c item 3 widened the stored mime: a stored reference may be any
+    // content-sniffed type (documents included), so the parser only rejects
+    // a mime that is not a MIME type at all — anything with a slash is kept.
     const parts = parseParts(
-      JSON.stringify([
-        { kind: 'attachment_ref', name: 'a.png', mime: 'image/bmp', size: 1, hash: 'h' },
-      ]),
+      JSON.stringify([{ kind: 'attachment_ref', name: 'a.png', mime: 'bmp', size: 1, hash: 'h' }]),
     );
     expect(parts).toBeUndefined();
   });

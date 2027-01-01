@@ -59,19 +59,51 @@ export const chatToolCallSchema = z.object({
  * Stage 3c item 2: one attachment reference — the main process saved the file
  * under `<data>/attachments/<chat id>/` and returns exactly this. `name` is
  * the SANITIZED stored file name (never a user-controlled path); `mime` is
- * the type sniffed from the file's CONTENT (PNG/JPEG/WebP/GIF), not the
- * extension the file arrived with; `hash` is the sha256 of the stored bytes
- * (hex); `width`/`height` are the sniffed dimensions, absent when the format
+ * the type sniffed from the file's CONTENT (never the extension the file
+ * arrived with); `hash` is the sha256 of the stored bytes (hex);
+ * `width`/`height` are the sniffed dimensions, absent when the format
  * carries none.
+ *
+ * Stage 4c item 3: the accepted formats widened from images to DOCUMENTS.
+ * The image mimes stay a fixed enum; a document mime is any other string the
+ * content sniffer produced (`application/pdf`, the OOXML/ODF types,
+ * `text/csv`, `text/plain`, …) — the type is still identified by CONTENT,
+ * never the extension. `toolImageRefSchema` keeps the image-only enum (a
+ * tool image is an image, nothing else).
  *
  * Lives here (not in commands.ts) because the stored history references it
  * too: a user message's `attachments` field and the `attachment_ref` part
  * are the SAME shape, and the wire message carries it so the UI can render
- * the thumbnail again after a restart.
+ * the chip again after a restart.
  */
+/** The image types stage 3c accepted (the fixed enum, kept for tool images). */
+export const IMAGE_ATTACHMENT_MIMES = [
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+] as const;
+
+/**
+ * One attachment MIME: an image type, or a document type the sniffer
+ * produced. The schema accepts any non-empty string; the UI branches on
+ * whether it is one of the four image types.
+ */
+export const attachmentMimeSchema = z
+  .string()
+  .min(1)
+  .refine(
+    (value) => (IMAGE_ATTACHMENT_MIMES as readonly string[]).includes(value) || value.includes('/'),
+    {
+      message: 'mime must be an image type or a document type (type/subtype)',
+    },
+  );
+
+export type AttachmentMimeWire = z.infer<typeof attachmentMimeSchema>;
+
 export const attachmentRefSchema = z.object({
   name: z.string().min(1),
-  mime: z.enum(['image/png', 'image/jpeg', 'image/webp', 'image/gif']),
+  mime: attachmentMimeSchema,
   size: z.number().int().min(0),
   hash: z.string().min(1),
   width: z.number().int().positive().optional(),
@@ -86,8 +118,18 @@ export type AttachmentRef = z.infer<typeof attachmentRefSchema>;
  * Lives on a tool message's wire shape so the stored history keeps the
  * structured form (the `tool_image_ref` part) and the request builder turns
  * it into the marked user-role image message (decision 045).
+ *
+ * Stage 4c item 3: a TOOL image stays image-only — the widened mime on
+ * `attachmentRefSchema` is for USER attachments (documents), never tool
+ * output, so this schema keeps the four-image enum.
  */
-export const toolImageRefSchema = attachmentRefSchema.extend({
+export const toolImageRefSchema = z.object({
+  name: z.string().min(1),
+  mime: z.enum(IMAGE_ATTACHMENT_MIMES),
+  size: z.number().int().min(0),
+  hash: z.string().min(1),
+  width: z.number().int().positive().optional(),
+  height: z.number().int().positive().optional(),
   callId: z.string().min(1),
 });
 

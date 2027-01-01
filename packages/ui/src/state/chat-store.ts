@@ -202,14 +202,33 @@ function restoredToolNote(output: string): string | undefined {
  * protocol's `attachmentRefSchema` (the main process produces it, the core
  * stores it as an `attachment_ref` part). The UI renders an inline thumbnail
  * from it and sends it on `send-message`; it never writes files.
+ *
+ * Stage 4c item 3: the mime widened from the four image types to ANY
+ * accepted type — an image type, or a document type (`application/pdf`, the
+ * OOXML/ODF types, `text/csv`, `text/plain`, …). The chip renders an image
+ * thumbnail for the four image types and a document chip (name + type +
+ * size) for everything else.
  */
 export interface AttachmentRefUi {
   name: string;
-  mime: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif';
+  mime: string;
   size: number;
   hash: string;
   width?: number;
   height?: number;
+}
+
+/** The four image attachment types (the ones the chip renders as thumbnails). */
+export const IMAGE_ATTACHMENT_MIMES_UI: readonly string[] = [
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+];
+
+/** Is this attachment reference an IMAGE (the chip renders a thumbnail)? */
+export function isImageAttachment(ref: AttachmentRefUi): boolean {
+  return IMAGE_ATTACHMENT_MIMES_UI.includes(ref.mime);
 }
 
 /** One message as the chat view shows it. */
