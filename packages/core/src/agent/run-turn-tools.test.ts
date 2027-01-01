@@ -16,7 +16,12 @@ import {
 } from '../tools/tools.js';
 import { NOTE_MARKER_LINE } from '../tools/note-marker.js';
 import { isUntrustedEnvelope } from '../tools/envelope.js';
-import { BRAKE_SKIPPED_TEXT, INVALID_ARGS_BRAKE_NOTICE, runTurn } from './run-turn.js';
+import {
+  BRAKE_SKIPPED_TEXT,
+  INVALID_ARGS_BRAKE_NOTICE,
+  TOOL_LOOP_SKIPPED_TEXT,
+  runTurn,
+} from './run-turn.js';
 import { getTextContent, type StreamUsage, type WireMessage } from '../model/client.js';
 
 /** The text of a wire message (string or concatenated text parts). */
@@ -2651,5 +2656,207 @@ describe('one assistant message per step (stage 2h fix pass item 3)', () => {
     expect(snapshot[4]?.role).toBe('tool');
     expect(snapshot[4]?.tool_call_id).toBe('c2');
     expect(snapshot[5]).toMatchObject({ role: 'assistant', content: 'Final response.' });
+  });
+});
+
+/**
+ * Stage 4b item 1: every ANNOUNCED tool call ends with a finished event.
+ *
+ * The calls are announced (`tool-call-started`) the moment the stream
+ * delivers them, so a call that is then SKIPPED — by the repeated-call stop,
+ * the invalid-arguments brake, the user's Stop, or an error — must still get
+ * a `tool-call-finished` saying it was not run. Without it the row stays
+ * `pending` forever on screen. These tests cover all four skip paths.
+ */
+describe('skipped tool calls still emit a finished event (stage 4b item 1)', () => {
+  /** Every announced call has exactly one finished event; returns the finished list. */
+  function assertNoDanglingRows(events: CoreEvent[]): void {
+    const started = events.filter((event) => event.type === 'tool-call-started');
+    const finished = events.filter((event) => event.type === 'tool-call-finished');
+    expect(finished).toHaveLength(started.length);
+    const startedIds = started.map((event) =>
+      event.type === 'tool-call-started' ? event.callId : '',
+    );
+    const finishedIds = finished.map((event) =>
+      event.type === 'tool-call-finished' ? event.callId : '',
+    );
+    expect([...finishedIds].sort()).toEqual([...startedIds].sort());
+  }
+
+  it('path 1 — the repeated-call stop: the skipped calls get not-run finished events', async () => {
+    const { registry, approvals } = registryFor([echoTool()]);
+    // Three steps, each asking the SAME echo call: the third is the one the
+    // tool-loop detector skips (identical results, identical arguments).
+    const client = createFakeModel({
+      steps: [
+        { toolCalls: [{ id: 'c1', name: 'echo', arguments: '{"text":"again"}' }] },
+        { toolCalls: [{ id: 'c2', name: 'echo', arguments: '{"text":"again"}' }] },
+        { toolCalls: [{ id: 'c3', name: 'echo', arguments: '{"text":"again"}' }] },
+        { textChunks: ['Never reached.'] },
+      ],
+    });
+    const { events, sink } = collector();
+    const running = runTurn({
+      client,
+      history: createInMemoryHistory([{ role: 'user', content: 'go' }]),
+      model: 'fake-model',
+      tools: registry,
+      ...base,
+      sink,
+      signal: new AbortController().signal,
+    });
+    for (let i = 0; i < 10; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      for (const request of approvals.pending()) {
+        approvals.answer(request.requestId, 'user', 'approve');
+      }
+    }
+    const result = await running;
+    expect(result).toBe('tool-loop');
+
+    assertNoDanglingRows(events);
+    // The skipped call's finished event says it was not run, with the loop text.
+    const skippedFinished = events.filter(
+      (event) =>
+        event.type === 'tool-call-finished' &&
+        event.status === 'not-run' &&
+        event.output === TOOL_LOOP_SKIPPED_TEXT,
+    );
+    expect(skippedFinished).toHaveLength(1);
+    if (skippedFinished[0]?.type !== 'tool-call-finished') throw new Error('unreachable');
+    expect(skippedFinished[0].callId).toBe('c3');
+  });
+
+  it('path 2 — the invalid-arguments brake: the brake-skipped calls get not-run finished events', async () => {
+    const { registry } = registryFor([echoTool()]);
+    // Step 1 asks a VALID call (approved, ok) and a SECOND call that will be
+    // the brake-skipped one; steps 2 and 3 are malformed (the brake count);
+    // step 3's malformed call trips the brake, so step 1's second call is
+    // announced but never reached... — instead the honest shape: the brake
+    // skips the calls AFTER the tripping one, which this scenario produces by
+    // asking TWO calls in the tripping step (the first trips the brake on its
+    // third consecutive invalid result, the second is brake-skipped).
+    const client = createFakeModel({
+      steps: [
+        {
+          toolCalls: [{ id: 'c1', name: 'echo', arguments: '{not json', malformedArguments: true }],
+        },
+        {
+          toolCalls: [
+            { id: 'c2', name: 'echo', arguments: '{also not json', malformedArguments: true },
+          ],
+        },
+        {
+          toolCalls: [
+            { id: 'c3', name: 'echo', arguments: '{still not json', malformedArguments: true },
+            { id: 'c4', name: 'echo', arguments: '{"text":"never reached"}' },
+          ],
+        },
+        { textChunks: ['Never reached.'] },
+      ],
+    });
+    const { events, sink } = collector();
+    const result = await runTurn({
+      client,
+      history: createInMemoryHistory([{ role: 'user', content: 'go' }]),
+      model: 'fake-model',
+      tools: registry,
+      ...base,
+      sink,
+      signal: new AbortController().signal,
+    });
+    expect(result).toBe('invalid-arguments-brake');
+
+    assertNoDanglingRows(events);
+    // The brake-skipped call got its finished event with the brake text.
+    const brakeFinished = events.filter(
+      (event) =>
+        event.type === 'tool-call-finished' &&
+        event.status === 'not-run' &&
+        event.output === BRAKE_SKIPPED_TEXT,
+    );
+    expect(brakeFinished).toHaveLength(1);
+    if (brakeFinished[0]?.type !== 'tool-call-finished') throw new Error('unreachable');
+    expect(brakeFinished[0].callId).toBe('c4');
+  });
+
+  it('path 3 — the user stop: the never-reached calls get not-run finished events', async () => {
+    const controller = new AbortController();
+    const { registry } = registryFor([echoTool()]);
+    const client = createFakeModel({
+      steps: [
+        {
+          toolCalls: [
+            { id: 'call-a', name: 'echo', arguments: '{"text":"aaa"}' },
+            { id: 'call-b', name: 'echo', arguments: '{"text":"bbb"}' },
+          ],
+        },
+        { textChunks: ['never reached'] },
+      ],
+    });
+    const { events, sink } = collector();
+    const running = runTurn({
+      client,
+      history: createInMemoryHistory([{ role: 'user', content: 'go' }]),
+      model: 'fake-model',
+      tools: registry,
+      ...base,
+      sink,
+      signal: controller.signal,
+    });
+    // Wait until call-a is inside its approval wait, then stop. call-b is the
+    // never-reached call: the loop never gets to it.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    controller.abort();
+    const result = await running;
+    expect(result).toBe('stopped');
+
+    assertNoDanglingRows(events);
+    // The never-reached call got its finished event with the stop text.
+    const stoppedFinished = events.filter(
+      (event) =>
+        event.type === 'tool-call-finished' &&
+        event.status === 'not-run' &&
+        event.output === 'Not run: the user stopped.',
+    );
+    expect(stoppedFinished).toHaveLength(1);
+    if (stoppedFinished[0]?.type !== 'tool-call-finished') throw new Error('unreachable');
+    expect(stoppedFinished[0].callId).toBe('call-b');
+  });
+
+  it('path 4 — an error: the announced calls that never ran get not-run finished events', async () => {
+    // A throw escaping `tools.run` with NO abort: the phase ends as an error.
+    // The throwing call and every call after it were announced but never
+    // ran — each must still get a finished event saying it was not run.
+    const throwing = registryWithThrowingRun(new Set(['call-a']));
+    const client = createFakeModel({
+      steps: [
+        {
+          toolCalls: [
+            { id: 'call-a', name: 'echo', arguments: '{"text":"aaa"}' },
+            { id: 'call-b', name: 'echo', arguments: '{"text":"bbb"}' },
+          ],
+        },
+        { textChunks: ['never reached'] },
+      ],
+    });
+    const { events, sink } = collector();
+    const result = await runTurn({
+      client,
+      history: createInMemoryHistory([{ role: 'user', content: 'go' }]),
+      model: 'fake-model',
+      tools: throwing,
+      ...base,
+      sink,
+      signal: new AbortController().signal,
+    });
+    expect(result).toBe('error');
+
+    assertNoDanglingRows(events);
+    // Both announced calls closed as not-run (the throw killed the phase).
+    const notRun = events.filter(
+      (event) => event.type === 'tool-call-finished' && event.status === 'not-run',
+    );
+    expect(notRun).toHaveLength(2);
   });
 });

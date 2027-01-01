@@ -1027,9 +1027,24 @@ async function runToolPhase(
         // records nothing, pinned by its own test.
         const call = output.toolCalls[index];
         if (call !== undefined) {
+          // Stage 4b item 1: the throwing call was announced too, so its row
+          // gets the finished event that says it was not run — otherwise the
+          // row stays pending forever.
+          const throwCallSpec: ToolCall = {
+            id: callId,
+            name: call.name,
+            arguments: call.arguments,
+            ...(call.malformedArguments ? { malformedArguments: true } : {}),
+          };
+          events.toolCallFinished(throwCallSpec, {
+            callId,
+            toolName: call.name,
+            status: 'not-run',
+            output: STOPPED_TEXT,
+          });
           messages.push(buildSkippedToolMessage(index, call, step));
         }
-        recordSkippedToolCalls(messages, output, step, index + 1);
+        recordSkippedToolCalls(messages, output, step, index + 1, events);
         recordPhaseMessages(history, messages, phaseMeta('incomplete'));
         return { messages, result: 'stopped', ran: true };
       }
@@ -1039,6 +1054,19 @@ async function runToolPhase(
       // for the phase (the buffer is discarded — the model phase's "an error
       // stores nothing" rule), and the phase returns `'error'` so `runTurn`
       // breaks out of the loop instead of making another model call.
+      //
+      // Stage 4b item 1: the phase still ENDS the announced calls that never
+      // ran — this one included — with a finished event saying so. The
+      // history stays unrecorded (the pinned "an error stores nothing" rule
+      // is about the model's view of the conversation, not the UI's rows);
+      // the events close the rows so none stays pending.
+      events.toolCallFinished(callSpec, {
+        callId,
+        toolName: call.name,
+        status: 'not-run',
+        output: STOPPED_TEXT,
+      });
+      recordSkippedToolCalls(messages, output, step, index + 1, events);
       phaseError = true;
       break;
     }
@@ -1051,7 +1079,17 @@ async function runToolPhase(
     if (brake.record(call.name, result.status)) {
       // Stage 3D item 3: record the brake result so the detector's next-step
       // check pairs the call with its result (same rule as the normal path).
-      return finishBrakePhase(messages, output, callSpec, result, step, index, history, phaseMeta);
+      return finishBrakePhase(
+        messages,
+        output,
+        callSpec,
+        result,
+        step,
+        index,
+        history,
+        events,
+        phaseMeta,
+      );
     }
 
     // (b) The tool's own text, marked as untrusted data, goes back as a
@@ -1079,7 +1117,11 @@ async function runToolPhase(
       // fix 1: no orphaned tool_call ids). The current call DID reach
       // `tools.run` and got the registry's own stop text, so it is not
       // skipped and gets no duplicate here.
-      recordSkippedToolCalls(messages, output, step, index + 1);
+      //
+      // Stage 4b item 1: each skipped call also emits its finished event —
+      // it was announced when the stream delivered it, so without this its
+      // row stays pending forever.
+      recordSkippedToolCalls(messages, output, step, index + 1, events);
       recordPhaseMessages(history, messages, phaseMeta('incomplete'));
       return { messages, result: 'stopped', ran: true };
     }
@@ -1110,6 +1152,10 @@ async function runToolPhase(
  * brake's "not run" result, the whole phase is recorded so no tool_call id is
  * orphaned in the history, and the turn ends as a normal stop-with-notice.
  * Extracted from `runToolPhase` for cognitive complexity.
+ *
+ * Stage 4b item 1: the skipped calls also emit their finished events — they
+ * were announced when the stream delivered them, so without this their rows
+ * stay pending forever.
  */
 function finishBrakePhase(
   messages: ChatMessage[],
@@ -1119,14 +1165,11 @@ function finishBrakePhase(
   step: number,
   index: number,
   history: History,
+  events: TurnEvents,
   phaseMeta: (status: 'complete' | 'incomplete') => HistoryAppendMeta,
 ): { messages: ChatMessage[]; result: TurnResult; ran: boolean } {
   messages.push(buildToolResultMessage(callSpec, result));
-  for (let skipped = index + 1; skipped < output.toolCalls.length; skipped += 1) {
-    const skippedCall = output.toolCalls[skipped];
-    if (skippedCall === undefined) continue;
-    messages.push(buildSkippedToolMessage(skipped, skippedCall, step, BRAKE_SKIPPED_TEXT));
-  }
+  recordSkippedToolCalls(messages, output, step, index + 1, events, BRAKE_SKIPPED_TEXT);
   recordPhaseMessages(history, messages, phaseMeta('complete'));
   return { messages, result: 'invalid-arguments-brake', ran: true };
 }
@@ -1139,17 +1182,37 @@ function finishBrakePhase(
  * message, in order (stage 2b fix 1). The messages are pushed onto the
  * buffered phase only — the caller's `recordPhaseMessages` persists the
  * whole buffer, so appending here too would double-record them.
+ *
+ * Stage 4b item 1: each skipped call ALSO emits its `tool-call-finished`
+ * event. The call was already announced (`tool-call-started` when the stream
+ * delivered it), so without this its row stays `pending` forever on screen —
+ * the row must end with a finished event saying it was not run.
  */
 function recordSkippedToolCalls(
   messages: ChatMessage[],
   output: TurnOutput,
   step: number,
   fromIndex: number,
+  events: TurnEvents,
+  text: string = STOPPED_TEXT,
 ): void {
   for (let index = fromIndex; index < output.toolCalls.length; index += 1) {
     const call = output.toolCalls[index];
     if (call === undefined) continue;
-    messages.push(buildSkippedToolMessage(index, call, step));
+    const callId = turnScopedId(step, index, call.id);
+    const callSpec: ToolCall = {
+      id: callId,
+      name: call.name,
+      arguments: call.arguments,
+      ...(call.malformedArguments ? { malformedArguments: true } : {}),
+    };
+    events.toolCallFinished(callSpec, {
+      callId,
+      toolName: call.name,
+      status: 'not-run',
+      output: text,
+    });
+    messages.push(buildSkippedToolMessage(index, call, step, text));
   }
 }
 
@@ -1399,13 +1462,10 @@ export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
       const phaseMessages: ChatMessage[] = [
         buildAssistantToolCallsMessage(output, step, preCallText),
       ];
-      for (let skipped = 0; skipped < output.toolCalls.length; skipped += 1) {
-        const skippedCall = output.toolCalls[skipped];
-        if (skippedCall === undefined) continue;
-        phaseMessages.push(
-          buildSkippedToolMessage(skipped, skippedCall, step, TOOL_LOOP_SKIPPED_TEXT),
-        );
-      }
+      // Stage 4b item 1: every skipped call also emits its finished event —
+      // the calls were announced when the stream delivered them, so without
+      // this their rows stay pending forever.
+      recordSkippedToolCalls(phaseMessages, output, step, 0, events, TOOL_LOOP_SKIPPED_TEXT);
       recordPhaseMessages(history, phaseMessages, {
         ...(options.turnId !== undefined ? { turnId: options.turnId } : {}),
         step,
