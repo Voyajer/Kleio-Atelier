@@ -12,7 +12,7 @@
  * the sidebar width and scrolls on its own.
  */
 import { afterEach, describe, expect, it } from 'vitest';
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type { ChatInfo, Command, CommandResult } from '@kleio/protocol';
 
 import { App } from './App.js';
@@ -210,7 +210,7 @@ describe('App: the sidebar tabs (stage 4 follow-up)', () => {
   });
 });
 
-describe('App: the context panel (stage 4b item 5)', () => {
+describe('App: the context panel (stage 4b fix pass item 4)', () => {
   afterEach(cleanup);
 
   it('the header button opens the context panel; clicking again closes it', async () => {
@@ -232,14 +232,36 @@ describe('App: the context panel (stage 4b item 5)', () => {
     });
   });
 
-  it('the context panel shares the right-hand slot with the terminal: opening one closes the other', async () => {
+  it('the context button works while the terminal is open and REPLACES it', async () => {
     const store = storeWithMemories();
     const { container } = render(<App store={store} />);
     await waitFor(() => {
       expect(screen.getByTestId('open-terminal')).toBeTruthy();
       expect(screen.getByTestId('open-context')).toBeTruthy();
     });
-    // Open the context FIRST: the panel shows (the terminal is not involved).
+    // Open the terminal FIRST.
+    screen.getByTestId('open-terminal').click();
+    await waitFor(() => {
+      expect(container.querySelector('.terminal-view')).toBeTruthy();
+    });
+    // The context button WORKS while the terminal is open: the panel opens
+    // and REPLACES the terminal (the panel wins the slot).
+    screen.getByTestId('open-context').click();
+    await waitFor(() => {
+      expect(screen.getByTestId('context-view')).toBeTruthy();
+    });
+    // The terminal is gone — the context replaced it.
+    expect(container.querySelector('.terminal-view')).toBeNull();
+  });
+
+  it('opening the terminal while the context is open closes the context (the slot is one at a time)', async () => {
+    const store = storeWithMemories();
+    const { container } = render(<App store={store} />);
+    await waitFor(() => {
+      expect(screen.getByTestId('open-terminal')).toBeTruthy();
+      expect(screen.getByTestId('open-context')).toBeTruthy();
+    });
+    // Open the context FIRST.
     screen.getByTestId('open-context').click();
     await waitFor(() => {
       expect(screen.getByTestId('context-view')).toBeTruthy();
@@ -252,5 +274,24 @@ describe('App: the context panel (stage 4b item 5)', () => {
     });
     // The context closed when the terminal opened.
     expect(screen.queryByTestId('context-view')).toBeNull();
+  });
+
+  it('typing /context opens the panel (the core still answers the usage text)', async () => {
+    const store = storeWithMemories();
+    render(<App store={store} />);
+    await waitFor(() => {
+      expect(screen.getByTestId('composer')).toBeTruthy();
+    });
+    // The panel is NOT there before the command.
+    expect(screen.queryByTestId('context-view')).toBeNull();
+    // The trailing space matches the autocomplete's own shape (selecting
+    // `/context` from the menu fills `/context `), so Enter submits rather
+    // than completing.
+    const input = screen.getByTestId('composer') as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: '/context ' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await waitFor(() => {
+      expect(screen.getByTestId('context-view')).toBeTruthy();
+    });
   });
 });

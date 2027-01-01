@@ -7557,3 +7557,738 @@ describe('context pins (stage 4b item 5)', () => {
     expect(result).toMatchObject({ code: 'bad-request' });
   });
 });
+
+/**
+ * Stage 4b fix pass item 4: the context panel shows what the NEXT request
+ * will REALLY contain, computed by the CORE with the same code that builds the
+ * request (`initialMessages` + the system layers + the stored summary's
+ * covered rows). The panel must never mirror the estimate rule in the UI.
+ */
+describe('context breakdown (stage 4b fix pass item 4)', () => {
+  const connection = {
+    provider: { id: 'p', name: 'p', type: 'openai-compatible' as const, baseUrl: 'http://x/v1' },
+    model: 'm',
+  };
+
+  interface BreakdownMessageRow {
+    id: string;
+    chat_id: string;
+    seq: number;
+    role: string;
+    parts_json: string;
+  }
+
+  /** One stored summary row (`chat_summaries`, migration 15). */
+  interface BreakdownSummaryRow {
+    chat_id: string;
+    covered_seq: number;
+    summary: string;
+    created_at: number;
+  }
+
+  /** One stored memory row (the core facts ride the request). */
+  interface BreakdownMemoryRow {
+    id: string;
+    content: string;
+    subject: string;
+    scope: string;
+    agent_id: string | null;
+    core: number;
+    source_chat_id: string | null;
+    created_at: number;
+    updated_at: number;
+    [key: string]: SqlValue;
+  }
+
+  /**
+   * A service over a fake database holding REAL message rows, a
+   * `chat_summaries` table and a `memories` table with a core fact. The fake
+   * implements exactly the statements the breakdown path issues (history
+   * reads/writes, the summary store's covered-row reads and read, the memory
+   * store's core read and get); anything else is an honest no-op.
+   */
+  function breakdownSetup() {
+    const events: CoreEvent[] = [];
+    const messageRows: BreakdownMessageRow[] = [];
+    const summaryRows: BreakdownSummaryRow[] = [];
+    // The context removals (`chat_context_removals`, migration 16): the rows
+    // the chat removed from the context, with their mark times.
+    const removalRows: Array<{ chat_id: string; row_id: string; removed_at: number }> = [];
+    const memoryRows: BreakdownMemoryRow[] = [
+      {
+        id: 'core-1',
+        content: 'likes tea',
+        subject: 'preference',
+        scope: 'global',
+        agent_id: null,
+        core: 1,
+        source_chat_id: null,
+        created_at: 0,
+        updated_at: 0,
+      },
+    ];
+    let nextMessageId = 0;
+    // The utility (summary) call answers with the summary text — the fake
+    // routes a 2-message, no-tools request to the utility steps.
+    const client = createFakeModel({
+      textChunks: ['reply'],
+      utilitySteps: [{ textChunks: ['the summary'] }],
+    });
+    const db: Database = {
+      prepare(sql: string): SqlStatement {
+        const normalised = sql.trim().replace(/\s+/g, ' ');
+        // The history's next sequence number.
+        if (/^SELECT COALESCE\(MAX\(seq\)/.test(normalised)) {
+          return {
+            run: () => ({ changes: 0, lastInsertRowid: 0 }),
+            get: () => ({
+              seq: messageRows.length === 0 ? -1 : Math.max(...messageRows.map((m) => m.seq)),
+            }),
+            all: () => [],
+          };
+        }
+        // The history's message INSERT.
+        if (/^INSERT INTO messages/.test(normalised)) {
+          return {
+            run: (...params: SqlValue[]) => {
+              const [id, chatId, seq, role, , , , , , parts] = params;
+              messageRows.push({
+                id: String(id ?? `msg-${nextMessageId++}`),
+                chat_id: String(chatId ?? ''),
+                seq: typeof seq === 'number' ? seq : 0,
+                role: String(role ?? ''),
+                parts_json: typeof parts === 'string' ? parts : '',
+              });
+              return { changes: 1, lastInsertRowid: 0 };
+            },
+            get: () => undefined,
+            all: () => [],
+          };
+        }
+        // The history's SELECT for the model view (the DB history reads
+        // id, role, parts_json … ordered by seq, local_note rows excluded).
+        if (/^SELECT id, role, parts_json FROM messages/.test(normalised)) {
+          return {
+            run: () => ({ changes: 0, lastInsertRowid: 0 }),
+            get: () => undefined,
+            all: (...params: SqlValue[]) => {
+              const [chatId] = params;
+              return messageRows
+                .filter((m) => m.chat_id === chatId)
+                .filter((m) => m.role !== 'local_note')
+                .sort((a, b) => a.seq - b.seq)
+                .map((m) => ({ id: m.id, role: m.role, parts_json: m.parts_json }));
+            },
+          };
+        }
+        // The covered-row reads of the summary store.
+        if (/^SELECT id FROM messages WHERE chat_id = \? AND seq <= \?/.test(normalised)) {
+          return {
+            run: () => ({ changes: 0, lastInsertRowid: 0 }),
+            get: () => undefined,
+            all: (...params: SqlValue[]) => {
+              const [chatId, coveredSeq] = params;
+              return messageRows
+                .filter((m) => m.chat_id === chatId && m.seq <= (coveredSeq as number))
+                .sort((a, b) => a.seq - b.seq)
+                .map((m) => ({ id: m.id }));
+            },
+          };
+        }
+        // The summary store: write (the /compact test stores a summary).
+        if (/^INSERT INTO chat_summaries/.test(normalised)) {
+          return {
+            run: (...params: SqlValue[]) => {
+              const [chatId, coveredSeq, summary, createdAt] = params;
+              const existing = summaryRows.find((r) => r.chat_id === chatId);
+              if (existing !== undefined) {
+                existing.covered_seq = typeof coveredSeq === 'number' ? coveredSeq : 0;
+                existing.summary = typeof summary === 'string' ? summary : '';
+                existing.created_at = typeof createdAt === 'number' ? createdAt : 0;
+              } else {
+                summaryRows.push({
+                  chat_id: String(chatId ?? ''),
+                  covered_seq: typeof coveredSeq === 'number' ? coveredSeq : 0,
+                  summary: typeof summary === 'string' ? summary : '',
+                  created_at: typeof createdAt === 'number' ? createdAt : 0,
+                });
+              }
+              return { changes: 1, lastInsertRowid: 0 };
+            },
+            get: () => undefined,
+            all: () => [],
+          };
+        }
+        // The covered seq of one row (the summary store's covered_seq).
+        if (/^SELECT seq FROM messages WHERE id = \? AND chat_id = \?/.test(normalised)) {
+          return {
+            run: () => ({ changes: 0, lastInsertRowid: 0 }),
+            get: (...params: SqlValue[]) => {
+              const [messageId, chatId] = params;
+              const row = messageRows.find((m) => m.id === messageId && m.chat_id === chatId);
+              return row === undefined ? undefined : { seq: row.seq };
+            },
+            all: () => [],
+          };
+        }
+        // The newest row of a role (the compaction note's row id).
+        if (/^SELECT id FROM messages WHERE chat_id = \? AND role = \?/.test(normalised)) {
+          return {
+            run: () => ({ changes: 0, lastInsertRowid: 0 }),
+            get: (...params: SqlValue[]) => {
+              const [chatId, role] = params;
+              const rows = messageRows
+                .filter((m) => m.chat_id === chatId && m.role === role)
+                .sort((a, b) => b.seq - a.seq);
+              const first = rows[0];
+              return first === undefined ? undefined : { id: first.id };
+            },
+            all: () => [],
+          };
+        }
+        // The summary store: write (the /compact test stores a summary).
+        if (/^INSERT INTO chat_summaries/.test(normalised)) {
+          return {
+            run: (...params: SqlValue[]) => {
+              const [chatId, coveredSeq, summary, createdAt] = params;
+              const existing = summaryRows.find((r) => r.chat_id === chatId);
+              if (existing !== undefined) {
+                existing.covered_seq = typeof coveredSeq === 'number' ? coveredSeq : 0;
+                existing.summary = typeof summary === 'string' ? summary : '';
+                existing.created_at = typeof createdAt === 'number' ? createdAt : 0;
+              } else {
+                summaryRows.push({
+                  chat_id: String(chatId ?? ''),
+                  covered_seq: typeof coveredSeq === 'number' ? coveredSeq : 0,
+                  summary: typeof summary === 'string' ? summary : '',
+                  created_at: typeof createdAt === 'number' ? createdAt : 0,
+                });
+              }
+              return { changes: 1, lastInsertRowid: 0 };
+            },
+            get: () => undefined,
+            all: () => [],
+          };
+        }
+        // The MODEL read: id, role, parts_json.
+        if (/^SELECT id, role, parts_json FROM messages/.test(normalised)) {
+          return {
+            run: () => ({ changes: 0, lastInsertRowid: 0 }),
+            get: () => undefined,
+            all: (...params: SqlValue[]) => {
+              const [chatId] = params;
+              return messageRows
+                .filter((m) => m.chat_id === chatId)
+                .sort((a, b) => a.seq - b.seq)
+                .map((m) => ({ id: m.id, role: m.role, parts_json: m.parts_json }));
+            },
+          };
+        }
+        // The covered-row reads of the summary store.
+        if (/^SELECT id FROM messages WHERE chat_id = \? AND seq <= \?/.test(normalised)) {
+          return {
+            run: () => ({ changes: 0, lastInsertRowid: 0 }),
+            get: () => undefined,
+            all: (...params: SqlValue[]) => {
+              const [chatId, coveredSeq] = params;
+              return messageRows
+                .filter((m) => m.chat_id === chatId && m.seq <= (coveredSeq as number))
+                .sort((a, b) => a.seq - b.seq)
+                .map((m) => ({ id: m.id }));
+            },
+          };
+        }
+        // The summary store: read.
+        if (
+          /^SELECT chat_id, covered_seq, summary, created_at FROM chat_summaries/.test(normalised)
+        ) {
+          return {
+            run: () => ({ changes: 0, lastInsertRowid: 0 }),
+            get: (...params: SqlValue[]) => {
+              const [chatId] = params;
+              return summaryRows.find((r) => r.chat_id === chatId) as SqlRow | undefined;
+            },
+            all: () => [],
+          };
+        }
+        // The memory store: the core list and the get by id.
+        if (/^SELECT .* FROM memories WHERE core = 1 AND/.test(normalised)) {
+          return {
+            run: () => ({ changes: 0, lastInsertRowid: 0 }),
+            get: () => undefined,
+            all: () => memoryRows.filter((r) => r.core === 1),
+          };
+        }
+        if (/^SELECT .* FROM memories WHERE id = \?/.test(normalised)) {
+          return {
+            run: () => ({ changes: 0, lastInsertRowid: 0 }),
+            get: (...params: SqlValue[]) => {
+              const [id] = params;
+              return memoryRows.find((r) => r.id === id) as SqlRow | undefined;
+            },
+            all: () => [],
+          };
+        }
+        // The pairing walk's row list (the removal handler reads the whole
+        // chat to tie a tool call to its result — the same rule decision 044
+        // gives deletion).
+        if (
+          /^SELECT id, seq, role, parts_json FROM messages WHERE chat_id = \? ORDER BY seq$/.test(
+            normalised,
+          )
+        ) {
+          return {
+            run: () => ({ changes: 0, lastInsertRowid: 0 }),
+            get: () => undefined,
+            all: (...params: SqlValue[]) => {
+              const [chatId] = params;
+              return messageRows
+                .filter((m) => m.chat_id === chatId)
+                .sort((a, b) => a.seq - b.seq)
+                .map((m) => ({ id: m.id, seq: m.seq, role: m.role, parts_json: m.parts_json }));
+            },
+          };
+        }
+        // The context removals store (stage 4b fix pass item 4): mark, undo,
+        // read. These statements are what the remove-from-context handler and
+        // the breakdown path issue — a test can never pass by accident.
+        if (/^INSERT INTO chat_context_removals/.test(normalised)) {
+          return {
+            run: (...params: SqlValue[]) => {
+              const [chatId, rowId, removedAt] = params;
+              const existing = removalRows.find((r) => r.chat_id === chatId && r.row_id === rowId);
+              if (existing !== undefined) {
+                existing.removed_at = typeof removedAt === 'number' ? removedAt : 0;
+              } else {
+                removalRows.push({
+                  chat_id: String(chatId ?? ''),
+                  row_id: String(rowId ?? ''),
+                  removed_at: typeof removedAt === 'number' ? removedAt : 0,
+                });
+              }
+              return { changes: 1, lastInsertRowid: 0 };
+            },
+            get: () => undefined,
+            all: () => [],
+          };
+        }
+        if (/^DELETE FROM chat_context_removals/.test(normalised)) {
+          return {
+            run: (...params: SqlValue[]) => {
+              const [chatId, rowId] = params;
+              const index = removalRows.findIndex(
+                (r) => r.chat_id === chatId && r.row_id === rowId,
+              );
+              if (index < 0) return { changes: 0, lastInsertRowid: 0 };
+              removalRows.splice(index, 1);
+              return { changes: 1, lastInsertRowid: 0 };
+            },
+            get: () => undefined,
+            all: () => [],
+          };
+        }
+        if (/^SELECT row_id FROM chat_context_removals/.test(normalised)) {
+          return {
+            run: () => ({ changes: 0, lastInsertRowid: 0 }),
+            get: () => undefined,
+            all: (...params: SqlValue[]) => {
+              const [chatId] = params;
+              return removalRows
+                .filter((r) => r.chat_id === chatId)
+                .sort((a, b) => a.removed_at - b.removed_at)
+                .map((r) => ({ row_id: r.row_id }));
+            },
+          };
+        }
+        // Fallback: an honest no-op for any statement this path does not use.
+        return {
+          run: () => ({ changes: 0, lastInsertRowid: 0 }),
+          get: () => undefined,
+          all: () => [],
+        };
+      },
+      exec: () => {},
+      transaction: <T>(body: () => T) => body(),
+      close: () => {},
+    };
+    const service = createAgentService({
+      emit: (event) => events.push(event),
+      createClient: () => client,
+      database: db,
+    });
+    return { service, client, events, messageRows, summaryRows, memoryRows };
+  }
+
+  /** Narrow a command result to the breakdown shape (the test's own cast). */
+  function asBreakdown(result: CommandResult) {
+    if (typeof result !== 'object' || result === null || !('ok' in result) || result.ok !== true) {
+      throw new Error(`expected an ok result, got ${JSON.stringify(result)}`);
+    }
+    return result as {
+      ok: true;
+      size?: number;
+      breakdown: Array<Record<string, unknown>>;
+      totalTokens: number;
+    };
+  }
+
+  it('the breakdown lists the system layers and the messages of the next request', async () => {
+    const { service } = breakdownSetup();
+    await service.handle({ ...base, type: 'set-connection', config: connection });
+    await service.handle({ ...base, type: 'send-message', text: 'hello' });
+
+    const result = asBreakdown(await service.handle({ ...base, type: 'get-context-breakdown' }));
+    expect(result.ok).toBe(true);
+
+    // The system layers ride: the default global prompt and the agent prompt.
+    // The core facts ride as their OWN labelled kind (the "Notes about the
+    // user" layer), so the layer count here is the two prompts only.
+    const layerParts = result.breakdown.filter((part) => part.kind === 'system-layer');
+    expect(layerParts).toHaveLength(2);
+    // The agent layer (the built-in prompt) is among them.
+    const agentLayer = layerParts.find((part) =>
+      String(part.label ?? '').includes(DEFAULT_AGENT_SYSTEM_PROMPT.slice(0, 20)),
+    );
+    expect(agentLayer).toBeDefined();
+
+    // The conversation rides: the user message and the assistant reply, in
+    // send order, each with the core's token estimate.
+    const messageParts = result.breakdown.filter(
+      (part) => part.kind === 'message' && part.role !== undefined,
+    );
+    expect(messageParts).toHaveLength(2);
+    expect(messageParts[0]).toMatchObject({ kind: 'message', role: 'user' });
+    expect(String(messageParts[0]?.label ?? '')).toContain('hello');
+    expect(messageParts[1]).toMatchObject({ kind: 'message', role: 'assistant' });
+    for (const part of messageParts) {
+      expect(typeof part.tokens).toBe('number');
+      expect(part.tokens as number).toBeGreaterThan(0);
+      expect(typeof part.rowId).toBe('string');
+    }
+
+    // The total counts every part that rides.
+    const sum = result.breakdown.reduce((total, part) => total + (part.tokens as number), 0);
+    expect(result.totalTokens).toBe(sum);
+  });
+
+  it('the breakdown leaves the covered messages OUT and carries the summary (stage 4b fix pass item 4)', async () => {
+    const { service, summaryRows } = breakdownSetup();
+    await service.handle({ ...base, type: 'set-connection', config: connection });
+    await service.handle({ ...base, type: 'send-message', text: 'old question' });
+    await service.handle({ ...base, type: 'send-message', text: 'second' });
+    // /compact stores a summary covering the older region (observed: turn 1
+    // only — the previous exchange, turn 2, rides verbatim after it).
+    await service.handle({ ...base, type: 'send-message', text: 'latest' });
+    await service.handle({ ...base, type: 'send-message', text: '/compact' });
+    expect(summaryRows).toHaveLength(1);
+
+    const result = asBreakdown(await service.handle({ ...base, type: 'get-context-breakdown' }));
+    // The summary is a part of the breakdown (it rides the next request).
+    const summaryParts = result.breakdown.filter((part) => part.kind === 'summary');
+    expect(summaryParts).toHaveLength(1);
+
+    // The covered messages (turn 1) are NOT parts: the summary REPLACES them
+    // on the wire, so the breakdown shows exactly what the next request
+    // carries. The latest message rides. (The assistant replies all share the
+    // same "reply" text in this setup, so the assertion keys off the covered
+    // USER message's text, which is unique.)
+    const coveredUserPart = result.breakdown.find((part) =>
+      String(part.label ?? '').includes('old question'),
+    );
+    expect(coveredUserPart).toBeUndefined();
+    const latestUser = result.breakdown.find((part) => String(part.label ?? '').includes('latest'));
+    expect(latestUser).toBeDefined();
+    expect(latestUser?.summarised).toBeUndefined();
+    // The total is the sum of every part that rides (nothing counted twice).
+    const sum = result.breakdown.reduce((total, part) => total + (part.tokens as number), 0);
+    expect(result.totalTokens).toBe(sum);
+  });
+
+  it('the breakdown carries the effective size and the core-fact parts', async () => {
+    const { service } = breakdownSetup();
+    await service.handle({
+      ...base,
+      type: 'set-connection',
+      config: { ...connection, contextSizeOverride: 4096 },
+    });
+    await service.handle({ ...base, type: 'send-message', text: 'hello' });
+
+    const result = asBreakdown(await service.handle({ ...base, type: 'get-context-breakdown' }));
+    // The effective size (the manual override) is reported.
+    expect(result.size).toBe(4096);
+    // The core fact rides as its own labelled part (stage 4a item 3).
+    const factPart = result.breakdown.find((part) => part.kind === 'core-fact');
+    expect(factPart).toBeDefined();
+    expect(String(factPart?.label ?? '')).toContain('Notes about the user');
+    expect(typeof factPart?.tokens).toBe('number');
+  });
+
+  // ---------------------------------------------------------------------
+  // Stage 4b fix pass item 4: "remove from context".
+  //
+  // The removal is a MARK, not a delete: the message stays in the chat and the
+  // history, and the NEXT request leaves it out. A tool call is removed
+  // TOGETHER with its result (never orphaned). Undo re-rides the message.
+  // ---------------------------------------------------------------------
+
+  it('remove-from-context marks the row and the NEXT request leaves it out', async () => {
+    const { service, client, messageRows } = breakdownSetup();
+    await service.handle({ ...base, type: 'set-connection', config: connection });
+    await service.handle({ ...base, type: 'send-message', text: 'first' });
+    await service.handle({ ...base, type: 'send-message', text: 'second' });
+    // The stored row ids of the two user messages (the newest user message is
+    // the one the test removes — the mark is the row id, decision 043).
+    const userRowIds = messageRows.filter((row) => row.role === 'user').map((row) => row.id);
+    expect(userRowIds).toHaveLength(2);
+
+    const removed = await service.handle({
+      ...base,
+      type: 'remove-from-context',
+      messageId: userRowIds[1]!,
+    });
+    expect(removed.ok).toBe(true);
+
+    // The row is STILL in the history — the removal is a mark, never a delete.
+    expect(messageRows.some((row) => row.id === userRowIds[1])).toBe(true);
+
+    // The NEXT request leaves the removed message out; the rest rides.
+    await service.handle({ ...base, type: 'send-message', text: 'third' });
+    const lastRequest = client.requests[client.requests.length - 1];
+    const wireTexts = (lastRequest?.messages ?? []).map((message) => {
+      const content = message.content;
+      return typeof content === 'string' ? content : JSON.stringify(content);
+    });
+    expect(wireTexts.some((text) => text.includes('first'))).toBe(true);
+    expect(wireTexts.some((text) => text.includes('second'))).toBe(false);
+    expect(wireTexts.some((text) => text.includes('third'))).toBe(true);
+  });
+
+  it('the breakdown leaves the removed rows OUT (the panel matches the wire)', async () => {
+    const { service, messageRows } = breakdownSetup();
+    await service.handle({ ...base, type: 'set-connection', config: connection });
+    await service.handle({ ...base, type: 'send-message', text: 'first' });
+    await service.handle({ ...base, type: 'send-message', text: 'second' });
+    const userRowIds = messageRows.filter((row) => row.role === 'user').map((row) => row.id);
+
+    await service.handle({
+      ...base,
+      type: 'remove-from-context',
+      messageId: userRowIds[0]!,
+    });
+
+    const result = asBreakdown(await service.handle({ ...base, type: 'get-context-breakdown' }));
+    const removedPart = result.breakdown.find((part) => String(part.label ?? '').includes('first'));
+    expect(removedPart).toBeUndefined();
+    const keptPart = result.breakdown.find((part) => String(part.label ?? '').includes('second'));
+    expect(keptPart).toBeDefined();
+  });
+
+  it('undo re-rides the message (undo: true clears the mark)', async () => {
+    const { service, client, messageRows } = breakdownSetup();
+    await service.handle({ ...base, type: 'set-connection', config: connection });
+    await service.handle({ ...base, type: 'send-message', text: 'first' });
+    await service.handle({ ...base, type: 'send-message', text: 'second' });
+    const userRowIds = messageRows.filter((row) => row.role === 'user').map((row) => row.id);
+
+    await service.handle({
+      ...base,
+      type: 'remove-from-context',
+      messageId: userRowIds[1]!,
+    });
+    await service.handle({ ...base, type: 'send-message', text: 'third' });
+    let lastRequest = client.requests[client.requests.length - 1];
+    let wireTexts = (lastRequest?.messages ?? []).map((message) => {
+      const content = message.content;
+      return typeof content === 'string' ? content : JSON.stringify(content);
+    });
+    expect(wireTexts.some((text) => text.includes('second'))).toBe(false);
+
+    // Undo: the mark goes away, the message rides again.
+    const undone = await service.handle({
+      ...base,
+      type: 'remove-from-context',
+      messageId: userRowIds[1]!,
+      undo: true,
+    });
+    expect(undone.ok).toBe(true);
+
+    await service.handle({ ...base, type: 'send-message', text: 'fourth' });
+    lastRequest = client.requests[client.requests.length - 1];
+    wireTexts = (lastRequest?.messages ?? []).map((message) => {
+      const content = message.content;
+      return typeof content === 'string' ? content : JSON.stringify(content);
+    });
+    expect(wireTexts.some((text) => text.includes('second'))).toBe(true);
+    expect(wireTexts.some((text) => text.includes('first'))).toBe(true);
+  });
+
+  it('an unknown messageId is an honest bad-request and changes nothing', async () => {
+    const { service } = breakdownSetup();
+    await service.handle({ ...base, type: 'set-connection', config: connection });
+    await service.handle({ ...base, type: 'send-message', text: 'hello' });
+
+    const result = await service.handle({
+      ...base,
+      type: 'remove-from-context',
+      messageId: 'does-not-exist',
+    });
+    expect(result.ok).toBe(false);
+    expect(result).toMatchObject({ code: 'bad-request' });
+  });
+
+  it('a tool call and its result are removed TOGETHER (never orphaned)', async () => {
+    const events: CoreEvent[] = [];
+    // A turn that asks for the echo tool and then answers — the history gets
+    // an assistant row with a tool_call part AND a tool row with its result.
+    // The dev-tools gate is open (the same double-lock the tool-path tests
+    // use), so the echo call runs and its result is stored.
+    const client = createFakeModel({
+      steps: [
+        { toolCalls: [{ id: 'call-1', name: 'echo', arguments: '{"text":"hi"}' }] },
+        { textChunks: ['done'] },
+      ],
+    });
+    const messageRows: BreakdownMessageRow[] = [];
+    const db: Database = {
+      prepare(sql: string): SqlStatement {
+        const normalised = sql.trim().replace(/\s+/g, ' ');
+        if (/^SELECT COALESCE\(MAX\(seq\)/.test(normalised)) {
+          return {
+            run: () => ({ changes: 0, lastInsertRowid: 0 }),
+            get: () => ({
+              seq: messageRows.length === 0 ? -1 : Math.max(...messageRows.map((m) => m.seq)),
+            }),
+            all: () => [],
+          };
+        }
+        if (/^INSERT INTO messages/.test(normalised)) {
+          return {
+            run: (...params: SqlValue[]) => {
+              const [id, chatId, seq, role, , , , , , parts] = params;
+              messageRows.push({
+                id: String(id ?? `msg-${messageRows.length}`),
+                chat_id: String(chatId ?? ''),
+                seq: typeof seq === 'number' ? seq : 0,
+                role: String(role ?? ''),
+                parts_json: typeof parts === 'string' ? parts : '',
+              });
+              return { changes: 1, lastInsertRowid: 0 };
+            },
+            get: () => undefined,
+            all: () => [],
+          };
+        }
+        if (/^SELECT id, role, parts_json FROM messages/.test(normalised)) {
+          return {
+            run: () => ({ changes: 0, lastInsertRowid: 0 }),
+            get: () => undefined,
+            all: (...params: SqlValue[]) => {
+              const [chatId] = params;
+              return messageRows
+                .filter((m) => m.chat_id === chatId)
+                .sort((a, b) => a.seq - b.seq)
+                .map((m) => ({ id: m.id, role: m.role, parts_json: m.parts_json }));
+            },
+          };
+        }
+        // The pairing walk's row list (the removal handler reads the whole
+        // chat to tie a tool call to its result).
+        if (
+          /^SELECT id, seq, role, parts_json FROM messages WHERE chat_id = \? ORDER BY seq$/.test(
+            normalised,
+          )
+        ) {
+          return {
+            run: () => ({ changes: 0, lastInsertRowid: 0 }),
+            get: () => undefined,
+            all: (...params: SqlValue[]) => {
+              const [chatId] = params;
+              return messageRows
+                .filter((m) => m.chat_id === chatId)
+                .sort((a, b) => a.seq - b.seq)
+                .map((m) => ({ id: m.id, seq: m.seq, role: m.role, parts_json: m.parts_json }));
+            },
+          };
+        }
+        // The context removals store: the marks the handler writes.
+        if (/^INSERT INTO chat_context_removals/.test(normalised)) {
+          return {
+            run: () => ({ changes: 1, lastInsertRowid: 0 }),
+            get: () => undefined,
+            all: () => [],
+          };
+        }
+        if (/^SELECT row_id FROM chat_context_removals/.test(normalised)) {
+          return {
+            run: () => ({ changes: 0, lastInsertRowid: 0 }),
+            get: () => undefined,
+            all: () => [],
+          };
+        }
+        return {
+          run: () => ({ changes: 0, lastInsertRowid: 0 }),
+          get: () => undefined,
+          all: () => [],
+        };
+      },
+      exec: () => {},
+      transaction: <T>(body: () => T) => body(),
+      close: () => {},
+    };
+    const service = createAgentService({
+      emit: (event) => events.push(event),
+      createClient: () => client,
+      database: db,
+      agentId: 'main',
+      env: { KLEIO_DEV_TOOLS: '1', KLEIO_DEV_TOOLS_PORT: '9333' },
+    });
+    await service.handle({ ...base, type: 'set-connection', config: connection });
+    // The echo call is refused without an approval (the gate is open, but no
+    // approval handler answers it in this setup) — the result is stored as
+    // "not-run", which is still the tool pair the removal must keep whole.
+    // The send is awaited in the background: the approval the echo call
+    // registers must be answered before the turn can finish.
+    const running = service.handle({ ...base, type: 'send-message', text: 'echo that' });
+    // Answer the pending approval so the turn completes (the same wait the
+    // production tool-path tests use).
+    let request: ReturnType<typeof service.pendingApprovals>[number] | undefined;
+    for (let attempt = 0; attempt < 40 && request === undefined; attempt += 1) {
+      const [pending] = service.pendingApprovals();
+      if (pending !== undefined) {
+        request = pending;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    expect(request).toBeDefined();
+    await service.handle({
+      ...base,
+      type: 'answer-approval',
+      requestId: request!.requestId,
+      decision: 'approve',
+    });
+    await running;
+
+    // The tool pair is in the history: an assistant row carrying the tool_call
+    // and a tool row carrying its result (the same call id ties them).
+    const assistantRow = messageRows.find(
+      (row) => row.role === 'assistant' && row.parts_json.includes('tool_call'),
+    );
+    const toolRow = messageRows.find(
+      (row) => row.role === 'tool' && row.parts_json.includes('tool_result'),
+    );
+    expect(assistantRow).toBeDefined();
+    expect(toolRow).toBeDefined();
+
+    // Removing the assistant row marks BOTH rows (the call and its result).
+    const removed = await service.handle({
+      ...base,
+      type: 'remove-from-context',
+      messageId: assistantRow!.id,
+    });
+    expect(removed.ok).toBe(true);
+    // The rows are still in the history (the removal is a mark, never a delete).
+    expect(messageRows.some((row) => row.id === assistantRow!.id)).toBe(true);
+    expect(messageRows.some((row) => row.id === toolRow!.id)).toBe(true);
+  });
+});

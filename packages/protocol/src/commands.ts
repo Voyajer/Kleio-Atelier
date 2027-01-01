@@ -7,7 +7,7 @@ import {
   persistedConfigSchema,
   settingsLoadProblemSchema,
 } from './connection.js';
-import { agentIdSchema, chatIdSchema } from './ids.js';
+import { agentIdSchema, chatIdSchema, messageIdSchema } from './ids.js';
 import { attachmentRefSchema, chatMessageSchema, contextPinSchema } from './messages.js';
 
 /**
@@ -1161,6 +1161,37 @@ export const setContextPinsCommandSchema = commandBaseSchema.extend({
   pins: z.array(contextPinSchema),
 });
 
+/**
+ * Stage 4b fix pass item 4: ask the core for the breakdown of what the NEXT
+ * model request will REALLY contain. The core computes it with the SAME code
+ * that builds the request (the system layers, the core facts, the summary,
+ * the messages, the tool results, the attachments and the total), so the
+ * context panel can never drift from the wire. No payload: the chat is the
+ * one in the command base.
+ */
+export const getContextBreakdownCommandSchema = commandBaseSchema.extend({
+  type: z.literal('get-context-breakdown'),
+});
+
+/**
+ * Stage 4b fix pass item 4: remove ONE message from what the NEXT request
+ * carries WITHOUT deleting it from the history (the context panel's
+ * "remove from context"). The removal is a MARK, not a delete: the message
+ * stays in the chat and the history, and a tool call is removed TOGETHER
+ * with its result (never orphaned). The command is undoable — the panel
+ * offers an Undo that re-rides the message.
+ */
+export const removeFromContextCommandSchema = commandBaseSchema.extend({
+  type: z.literal('remove-from-context'),
+  /** The stored row id of the message to remove from the context. */
+  messageId: messageIdSchema,
+  /**
+   * Undo the removal: the message rides the next request again. Absent (or
+   * false) means "remove"; true means "put it back".
+   */
+  undo: z.boolean().optional(),
+});
+
 export const commandSchema = z.discriminatedUnion('type', [
   sendMessageCommandSchema,
   listChatsCommandSchema,
@@ -1221,6 +1252,10 @@ export const commandSchema = z.discriminatedUnion('type', [
   setMarkdownToggleCommandSchema,
   // Stage 4b item 5: the context panel's pins.
   setContextPinsCommandSchema,
+  // Stage 4b fix pass item 4: the core-computed next-request breakdown.
+  getContextBreakdownCommandSchema,
+  // Stage 4b fix pass item 4: remove one message from the context (undoable).
+  removeFromContextCommandSchema,
 ]);
 
 export type Command = z.infer<typeof commandSchema>;
@@ -1259,6 +1294,8 @@ export type ExportChatCommand = z.infer<typeof exportChatCommandSchema>;
 export type SwipeRegenerateCommand = z.infer<typeof swipeRegenerateCommandSchema>;
 export type SwipeSwitchCommand = z.infer<typeof swipeSwitchCommandSchema>;
 export type SetContextPinsCommand = z.infer<typeof setContextPinsCommandSchema>;
+export type GetContextBreakdownCommand = z.infer<typeof getContextBreakdownCommandSchema>;
+export type RemoveFromContextCommand = z.infer<typeof removeFromContextCommandSchema>;
 export type ChatInfo = z.infer<typeof chatInfoSchema>;
 export type ListChatsCommand = z.infer<typeof listChatsCommandSchema>;
 export type CreateChatCommand = z.infer<typeof createChatCommandSchema>;

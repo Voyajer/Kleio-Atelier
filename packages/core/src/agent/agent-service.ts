@@ -40,6 +40,7 @@ import {
   type SwipeGroup,
   type SetMarkdownToggleCommand,
   type SetContextPinsCommand,
+  type RemoveFromContextCommand,
   type TerminalInputCommand,
   type TerminalListCommand,
   type TerminalReadCommand,
@@ -62,6 +63,8 @@ import {
   type TrashChatCommand,
   type AttachmentRef,
   type ChatMessage,
+  type ContextBreakdownResult,
+  type ContextBreakdownPart,
 } from '@kleio/protocol';
 
 import {
@@ -158,11 +161,17 @@ import {
   DEFAULT_LOOP_DETECTION_CONFIG,
   type LoopDetectionConfig,
 } from './loop-detection-integration.js';
-import { runTurn, type RunTurnOptions, type TurnCompaction } from './run-turn.js';
-import { contextBudgetFor } from './context-budget.js';
+import { initialMessages, runTurn, type RunTurnOptions, type TurnCompaction } from './run-turn.js';
+import { contextBudgetFor, estimateMessageTokens } from './context-budget.js';
+import {
+  addContextRemovalForRow,
+  contextRemovalsFor,
+  removeContextRemovalForRow,
+} from '../store/context-removals.js';
 import {
   requestSummary,
   safeCutIndex,
+  summaryMessageText,
   summarySystemPrompt,
   summaryTranscriptText,
   type SummaryAnswer,
@@ -1656,6 +1665,110 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
   };
 
   /**
+   * Stage 4b fix pass item 4: the breakdown of what the NEXT model request
+   * will REALLY contain, computed with the SAME code that builds the request
+   * (`initialMessages` + the system layers + the stored summary's covered
+   * rows). The context panel renders this instead of mirroring the estimate
+   * rule in the UI, so the panel's numbers and the wire never drift.
+   *
+   * The breakdown reports the parts in send order: the system layers, the
+   * core facts, the stored summary (when one rides), and the history messages
+   * — each with the core's own token estimate and the stored row id when the
+   * message is stored. A message the stored summary covers is marked
+   * `summarised` (it is replaced by the summary on the wire, not sent).
+   */
+  const contextBreakdownFor = (chatId: string): ContextBreakdownResult => {
+    const chat = chatState(chatId);
+    const size = effectiveContextSize(config, state.detectedContextSize);
+    const layers = sharedRunTurnOptions(chatId, chat, 'breakdown').systemLayers ?? [];
+    const stored =
+      options.database !== undefined ? getSummary(options.database, chatId) : undefined;
+    const coveredRowIds =
+      stored !== undefined ? coveredRowIdsFor(options.database!, chatId, stored.coveredSeq) : [];
+    const coveredSet = new Set(coveredRowIds);
+    // The rows the chat removed from the context are left OUT of the breakdown
+    // too — the panel shows exactly what the NEXT request carries, and the
+    // request builder leaves those rows out as well.
+    const removedSet = new Set(removedContextRowsFor(chatId));
+    // The request the core would build: the history normalised + the layers
+    // prepended — the SAME composition `runTurn` uses before pruning.
+    const requestMessages = initialMessages(chat.history, layers);
+    const parts: ContextBreakdownPart[] = [];
+    for (const layer of layers) {
+      // The core facts ride as their own labelled layer (stage 4a item 3):
+      // reported separately so the panel can name them, not folded into a
+      // generic "system layer".
+      if (layer.startsWith('Notes about the user')) {
+        parts.push({
+          kind: 'core-fact',
+          label: layer.split('\n')[0]?.slice(0, 60) ?? 'Notes about the user',
+          tokens: estimateMessageTokens({ role: 'system', content: layer }),
+        });
+        continue;
+      }
+      parts.push({
+        kind: 'system-layer',
+        label: layer.split('\n')[0]?.slice(0, 60) ?? 'System layer',
+        tokens: estimateMessageTokens({ role: 'system', content: layer }),
+      });
+    }
+    for (const message of requestMessages) {
+      if (message.role === 'system') continue;
+      const rowId = message.rowId;
+      // A removed row is left OUT of the breakdown (the panel matches the wire).
+      if (rowId !== undefined && removedSet.has(rowId)) continue;
+      const summarised = rowId !== undefined && coveredSet.has(rowId);
+      // A covered message is replaced by the stored summary on the wire — the
+      // breakdown shows exactly what the NEXT request carries, so the covered
+      // rows are left OUT (the summary part carries their record).
+      if (summarised) continue;
+      const label =
+        message.role === 'user'
+          ? `You: ${message.content.slice(0, 40)}`
+          : message.role === 'assistant'
+            ? `Assistant: ${message.content.slice(0, 40)}`
+            : `${message.role}: ${message.content.slice(0, 40)}`;
+      parts.push({
+        kind: message.role === 'tool' ? 'tool-result' : 'message',
+        label,
+        tokens: estimateMessageTokens(message),
+        ...(rowId !== undefined ? { rowId } : {}),
+        role: message.role,
+      });
+    }
+    // The stored summary rides IN PLACE of the covered rows: it is a part too.
+    if (stored !== undefined && coveredRowIds.length > 0) {
+      parts.push({
+        kind: 'summary',
+        label: 'Summary of the earlier conversation',
+        tokens: estimateMessageTokens({
+          role: 'system',
+          content: summaryMessageText(stored.summary),
+        }),
+      });
+    }
+    // The total: every part that rides (the covered rows are already left out,
+    // so nothing is counted twice).
+    let totalTokens = 0;
+    for (const part of parts) {
+      totalTokens += part.tokens;
+    }
+    return {
+      ok: true,
+      ...(size !== undefined ? { size } : {}),
+      breakdown: parts,
+      totalTokens,
+    };
+  };
+
+  /**
+   * Stage 4b fix pass item 4: the row ids this chat removed from the context.
+   * Empty without a database (the in-memory path has nothing to mark).
+   */
+  const removedContextRowsFor = (chatId: string): string[] =>
+    options.database !== undefined ? contextRemovalsFor(options.database, chatId) : [];
+
+  /**
    * The highest `seq` among the covered slice's rows, read from the messages
    * table. The covered messages carry their `rowId` (the DB history stamps
    * one on every message it returns); undefined when the slice carries no
@@ -2631,6 +2744,9 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     // turn is seen by the next one). Undefined without a database — the
     // in-memory path has nothing to store a summary in.
     const compaction = compactionForChat(chatId);
+    // Stage 4b fix pass item 4: the rows this chat removed from the context
+    // (the message stays in the history; the request copy leaves it out).
+    const removedContextRowIds = removedContextRowsFor(chatId);
 
     const result = await runTurn({
       ...sharedRunTurnOptions(chatId, chat, turnId),
@@ -2641,6 +2757,7 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       signal: controller.signal,
       ...(partial !== undefined ? { partial } : {}),
       ...(compaction !== undefined ? { compaction } : {}),
+      ...(removedContextRowIds.length > 0 ? { removedContextRowIds } : {}),
     });
 
     chat.controller = null;
@@ -4409,6 +4526,22 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
           return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
         return handleSetContextPins(cmd);
       },
+      // Stage 4b fix pass item 4: the context panel shows what the NEXT request
+      // will REALLY contain — computed by the core with the same code that
+      // builds the request, so the panel and the wire never drift.
+      'get-context-breakdown': async (cmd: Command) => {
+        if (cmd.type !== 'get-context-breakdown')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        return contextBreakdownFor(chatId);
+      },
+      // Stage 4b fix pass item 4: the panel's "remove from context" — take one
+      // message out of what the NEXT request carries without deleting it from
+      // the history (undoable).
+      'remove-from-context': async (cmd: Command) => {
+        if (cmd.type !== 'remove-from-context')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        return handleRemoveFromContext(cmd);
+      },
       'answer-approval': async (cmd: Command) => {
         if (
           cmd.type !== 'answer-approval' &&
@@ -4880,6 +5013,32 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     setPins(options.database, command.chatId, command.pins);
     emitChatsChanged(command.chatId, 'state');
     return { ok: true, pins: command.pins };
+  };
+
+  /**
+   * Stage 4b fix pass item 4: the context panel's "remove from context" —
+   * take ONE message OUT of what the NEXT request carries WITHOUT deleting it
+   * from the history (the removal is a MARK the request builder reads). A tool
+   * call is removed TOGETHER with its result (never orphaned, decision 044's
+   * rule). The command is undoable: `undo: true` re-rides the message.
+   *
+   * An id that resolves to no row IN THIS CHAT is an honest bad-request and
+   * changes nothing (decision 043's rule — nothing is written, no transaction
+   * is opened).
+   */
+  const handleRemoveFromContext = (command: RemoveFromContextCommand): CommandResult => {
+    if (options.database === undefined) return noDatabaseResult();
+    const db = options.database;
+    if (command.undo === true) {
+      const unmarked = removeContextRemovalForRow(db, command.chatId, command.messageId);
+      if (unmarked.length === 0) return unknownMessageIdResult();
+      emitChatsChanged(command.chatId, 'activity');
+      return { ok: true };
+    }
+    const marked = addContextRemovalForRow(db, command.chatId, command.messageId, Date.now());
+    if (marked === undefined) return unknownMessageIdResult();
+    emitChatsChanged(command.chatId, 'activity');
+    return { ok: true };
   };
 
   const handleBranchFrom = (command: BranchFromCommand): CommandResult => {

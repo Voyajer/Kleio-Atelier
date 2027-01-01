@@ -147,8 +147,9 @@ export function App({
   // a running reply (the core owns the turn, not this component).
   const [sidebarTab, setSidebarTab] = useState<SidebarTabId>('chats');
   const [terminalOpen, setTerminalOpen] = useState(false);
-  // Stage 4b item 5: the context panel — the right-hand slot, one at a time
-  // with the terminal (the same slot, so opening one closes the other).
+  // Stage 4b fix pass item 4: the context panel — the right-hand slot. The
+  // context button WORKS while the terminal is open and REPLACES it (the
+  // panel wins the slot; closing the panel returns the slot empty).
   const [contextOpen, setContextOpen] = useState(false);
   const [hasApiKey, setHasApiKey] = useState(false);
   const [secretWarning, setSecretWarning] = useState<string | undefined>(undefined);
@@ -443,7 +444,13 @@ export function App({
           // is why the real-window check never saw it). The store's
           // `tempWarningShown` flag remains the mechanism that hides it; the
           // store tests cover `markTempWarningShown` on its own.
-          onSend={(text) => void store.send(text)}
+          onSend={(text) => {
+            // Stage 4b fix pass item 4: `/context` opens the panel — the core
+            // still answers the usage text, and the view opens alongside it so
+            // the user sees the breakdown the command describes.
+            if (text.trim() === '/context') setContextOpen(true);
+            void store.send(text);
+          }}
           // Stage 3c item 6: the no-vision prompt. Set when the core refuses a
           // send that carries images to a model without vision; the view
           // renders the choices. The prompt lives in the store (`noVisionPrompt`)
@@ -523,8 +530,20 @@ export function App({
           onRetry={() => void store.retry()}
           onStop={() => void store.stop()}
           onOpenSettings={() => setSettingsOpen(true)}
-          onOpenTerminal={() => setTerminalOpen((open) => !open)}
-          onOpenContext={() => setContextOpen((open) => !open)}
+          // Stage 4b fix pass item 4: the context button works while the
+          // terminal is open and REPLACES it — opening the panel closes the
+          // terminal (the slot is one at a time, the panel wins). Opening
+          // either button closes the other: the right-hand slot holds ONE
+          // workspace at a time, and the LAST button pressed is the one that
+          // shows.
+          onOpenTerminal={() => {
+            setContextOpen(false);
+            setTerminalOpen((open) => !open);
+          }}
+          onOpenContext={() => {
+            setTerminalOpen(false);
+            setContextOpen((open) => !open);
+          }}
           onAnswerApproval={(requestId, decision, note) =>
             void store.answerApproval(requestId, decision, note)
           }
@@ -534,10 +553,10 @@ export function App({
           onAlwaysRule={(input) => void store.createRule(input)}
           onAlwaysSegment={(input) => void store.createRule(input)}
         />
-        {terminalOpen && (
+        {terminalOpen && !contextOpen && (
           <TerminalView store={store} state={state} theme={state.config?.terminalTheme} />
         )}
-        {contextOpen && !terminalOpen && <ContextView store={store} state={state} />}
+        {contextOpen && <ContextView store={store} state={state} />}
       </div>
       {settingsOpen && (
         <SettingsForm

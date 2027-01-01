@@ -266,6 +266,48 @@ export const contextPinsResultSchema = z.object({
 export type ContextPinsResult = z.infer<typeof contextPinsResultSchema>;
 
 /**
+ * Stage 4b fix pass item 4: ONE part of the next request's breakdown — a
+ * section of what the core will really send (a system layer, the core facts,
+ * the summary, a message, a tool result, an attachment). `tokens` is the
+ * core's own estimate (the same rule the budget uses), so the panel's numbers
+ * and the pruning decisions never disagree. `rowId` is present for a stored
+ * message (the panel addresses it); absent for the layers, the summary and
+ * the not-yet-stored parts.
+ */
+export const contextBreakdownPartSchema = z.object({
+  /** What this part is, for the panel's label (e.g. "System prompt"). */
+  kind: z.enum(['system-layer', 'core-fact', 'summary', 'message', 'tool-result', 'attachment']),
+  /** The human label the panel shows. */
+  label: z.string(),
+  /** The core's token estimate for this part. */
+  tokens: z.number().int().min(0),
+  /** The stored row id when this part is a stored message; absent otherwise. */
+  rowId: z.string().optional(),
+  /** The role of the message this part carries (when it is a message). */
+  role: z.string().optional(),
+  /** Whether this part is currently covered by a summary (not on the wire). */
+  summarised: z.boolean().optional(),
+});
+export type ContextBreakdownPart = z.infer<typeof contextBreakdownPartSchema>;
+
+/**
+ * Stage 4b fix pass item 4: the answer to `get-context-breakdown` — what the
+ * NEXT model request will REALLY contain, computed by the core with the same
+ * code that builds the request. The `breakdown` key discriminates it from
+ * `okResult` (the bugfix-5 lesson: most-specific-first).
+ */
+export const contextBreakdownResultSchema = z.object({
+  ok: z.literal(true),
+  /** The effective context size, when known (override ?? detection). */
+  size: z.number().int().positive().optional(),
+  /** The parts of the next request, in the order the core will send them. */
+  breakdown: z.array(contextBreakdownPartSchema),
+  /** The core's total token estimate for the whole next request. */
+  totalTokens: z.number().int().min(0),
+});
+export type ContextBreakdownResult = z.infer<typeof contextBreakdownResultSchema>;
+
+/**
  * Stage 3a item 5: the answer to `open-chat` — the FULL get-state shape for
  * the opened chat (opening a chat IS loading it). Distinct from
  * `stateResultSchema` only by name at the wire level; the discriminating
@@ -416,6 +458,9 @@ export const commandResultSchema = z.union([
   // the context-pins result carries a `pins` key for the same reason.
   chatListResultSchema,
   contextPinsResultSchema,
+  // Stage 4b fix pass item 4: the breakdown result carries a `breakdown` key
+  // that `okResult` would strip, so it must precede it (bugfix-5 lesson).
+  contextBreakdownResultSchema,
   createChatResultSchema,
   keepChatResultSchema,
   chatStateResultSchema,

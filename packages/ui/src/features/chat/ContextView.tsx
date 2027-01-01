@@ -1,59 +1,98 @@
-import type { ContextPin } from '@kleio/protocol';
+import { useEffect, useState } from 'react';
+import type { ContextBreakdownResult, ContextBreakdownPart, ContextPin } from '@kleio/protocol';
 
 import type { ChatStore, ChatStoreState, UiMessage } from '../../state/chat-store.js';
 
 /**
- * Stage 4b item 5: the context panel — the right-hand workspace that shows
- * what the NEXT model request contains, with an approximate token count per
- * message and the total against the context size. Messages can be pinned
- * (they survive pruning and summarising) or removed from what is sent without
- * deleting them from the history.
+ * Stage 4b fix pass item 4: the context panel — the right-hand workspace that
+ * shows what the NEXT model request will REALLY contain.
  *
- * The estimates are the SAME rough rule the core's budget uses (about 4
- * characters per token, one flat constant per image), so the panel's numbers
- * and the pruning decisions never disagree. The core owns the pins
- * (`chats.context_pinned_json`); this view only sends `set-context-pins`
- * with the whole list and renders what comes back.
+ * The breakdown is computed by the CORE with the SAME code that builds the
+ * request (the system layers, the core facts, the summary, the messages, the
+ * tool results and the total), so the panel's numbers and the wire never
+ * drift. This view no longer mirrors the estimate rule.
+ *
+ * Messages can be pinned (they survive pruning and summarising) or removed
+ * from what is sent WITHOUT deleting them from the history — the removal is a
+ * mark the core's request builder reads, a tool call goes together with its
+ * result, and it is undoable. The compaction note rides collapsed with the
+ * summary expandable.
  */
 
-/** The token estimate rule, mirrored from the core's `context-budget.ts`. */
-const CHARS_PER_TOKEN = 4;
-/** One image's flat token estimate, mirrored from the core's budget. */
-const IMAGE_TOKEN_ESTIMATE = 765;
-
-/** The effective context size: the manual override wins, else the detection. */
-export function effectiveContextSize(state: ChatStoreState): number | undefined {
-  return state.config?.contextSizeOverride ?? state.connectionState?.detectedContextSize;
-}
-
-/** The estimated tokens of one message's text (about 4 chars per token). */
-function textTokens(message: UiMessage): number {
-  return Math.ceil(message.content.length / CHARS_PER_TOKEN);
-}
-
-/** The estimated tokens of the images this message carries. */
-function imageTokens(message: UiMessage): number {
-  const images = message.attachments?.length ?? 0;
-  return images * IMAGE_TOKEN_ESTIMATE;
-}
-
-/** The estimated tokens of one message (text + images). */
-export function estimateMessageTokens(message: UiMessage): number {
-  return textTokens(message) + imageTokens(message);
-}
-
-/** The estimated tokens of the whole request the panel describes. */
-export function estimateRequestTokens(messages: readonly UiMessage[]): number {
-  let total = 0;
-  for (const message of messages) total += estimateMessageTokens(message);
-  return total;
-}
-
-/** A pin's human label: the row id, the call id or the attachment name. */
-function pinLabel(pin: ContextPin): string {
-  if (pin.rowId !== undefined) return `message ${pin.rowId}`;
+/** The pin label a pin shows: the message TEXT, not the raw ids. */
+function pinTextFor(pin: ContextPin, messages: readonly UiMessage[]): string {
+  if (pin.rowId !== undefined) {
+    const message = messages.find((entry) => entry.rowId === pin.rowId);
+    if (message !== undefined) {
+      const prefix =
+        message.role === 'user' ? 'You: ' : message.role === 'assistant' ? 'Assistant: ' : `Note: `;
+      return `${prefix}${message.content.slice(0, 60)}`;
+    }
+    return `message ${pin.rowId}`;
+  }
   if (pin.callId !== undefined) return `tool call ${pin.callId}`;
   return pin.attachmentName ?? '';
+}
+
+/** The label a breakdown part shows: its own text, or its kind. */
+function partLabel(part: ContextBreakdownPart): string {
+  return part.label;
+}
+
+/** One part of the breakdown, rendered as a row. */
+function BreakdownRow({
+  part,
+  pinned,
+  removed,
+  onTogglePin,
+  onRemove,
+}: {
+  part: ContextBreakdownPart;
+  pinned: boolean;
+  removed: boolean;
+  onTogglePin: (part: ContextBreakdownPart) => void;
+  onRemove: (part: ContextBreakdownPart, undo: boolean) => void;
+}): React.ReactNode {
+  const rowId = part.rowId;
+  const canPin = rowId !== undefined;
+  const isSummary = part.kind === 'summary';
+  return (
+    <li className="context-row" data-testid={`context-row-${part.label}`}>
+      <span className="context-row-label" title={part.label}>
+        {partLabel(part)}
+      </span>
+      <span className="context-row-tokens" data-testid={`context-tokens-${part.label}`}>
+        ~{part.tokens} tok
+      </span>
+      {isSummary && (
+        <span className="context-row-note" data-testid="context-summary-note">
+          summarised
+        </span>
+      )}
+      {canPin && (
+        <button
+          type="button"
+          className="context-pin-toggle"
+          data-testid={`context-pin-${rowId}`}
+          aria-pressed={pinned}
+          onClick={() => onTogglePin(part)}
+        >
+          {pinned ? 'Pinned' : 'Pin'}
+        </button>
+      )}
+      {canPin && !isSummary && (
+        <button
+          type="button"
+          className="context-remove-toggle"
+          data-testid={`context-remove-${rowId}`}
+          aria-pressed={removed}
+          onClick={() => onRemove(part, removed)}
+        >
+          {removed ? 'Undo' : 'Remove'}
+        </button>
+      )}
+    </li>
+  );
 }
 
 export interface ContextViewProps {
@@ -61,57 +100,25 @@ export interface ContextViewProps {
   state: ChatStoreState;
 }
 
-/**
- * Render one entry of the panel's list. The pin toggle is disabled on a
- * message the core has not stored yet (no row id — nothing to address), the
- * same rule decision 043 gives every message operation.
- */
-function PinRow({
-  message,
-  pinned,
-  onToggle,
-}: {
-  message: UiMessage;
-  pinned: boolean;
-  onToggle: (pin: ContextPin | undefined) => void;
-}): React.ReactNode {
-  const rowId = message.rowId;
-  const label =
-    message.role === 'user'
-      ? `You: ${message.content.slice(0, 40)}`
-      : message.role === 'assistant'
-        ? `Assistant: ${message.content.slice(0, 40)}`
-        : `Note: ${message.content.slice(0, 40)}`;
-  return (
-    <li className="context-row" data-testid={`context-row-${message.id}`}>
-      <span className="context-row-label" title={message.content}>
-        {label}
-      </span>
-      <span className="context-row-tokens" data-testid={`context-tokens-${message.id}`}>
-        ~{estimateMessageTokens(message)} tok
-      </span>
-      {rowId === undefined ? (
-        <span className="context-row-nopin" title="This message is not stored yet">
-          not stored
-        </span>
-      ) : (
-        <button
-          type="button"
-          className="context-pin-toggle"
-          data-testid={`context-pin-${rowId}`}
-          aria-pressed={pinned}
-          onClick={() => onToggle(pinned ? undefined : { rowId })}
-        >
-          {pinned ? 'Pinned' : 'Pin'}
-        </button>
-      )}
-    </li>
-  );
-}
-
 export function ContextView({ store, state }: ContextViewProps): React.ReactNode {
-  const size = effectiveContextSize(state);
-  const total = estimateRequestTokens(state.messages);
+  // The breakdown is the core's answer; the view holds it locally and
+  // refreshes on open and on every message change.
+  const [breakdown, setBreakdown] = useState<ContextBreakdownResult | undefined>(undefined);
+  const [removedRowIds, setRemovedRowIds] = useState<ReadonlySet<string>>(new Set());
+
+  useEffect(() => {
+    let cancelled = false;
+    void store.getContextBreakdown().then((result) => {
+      if (!cancelled) setBreakdown(result);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [store, state.messages]);
+
+  const size = breakdown?.size;
+  const total = breakdown?.totalTokens ?? 0;
+  const parts = breakdown?.breakdown ?? [];
   const pinnedRowIds = new Set(
     state.contextPins
       .map((pin) => pin.rowId)
@@ -119,12 +126,29 @@ export function ContextView({ store, state }: ContextViewProps): React.ReactNode
   );
 
   /** Send the whole list with one pin added or removed. */
-  const togglePin = (message: UiMessage, pin: ContextPin | undefined): void => {
-    const rowId = message.rowId;
+  const togglePin = (part: ContextBreakdownPart): void => {
+    const rowId = part.rowId;
     if (rowId === undefined) return;
     const others = state.contextPins.filter((entry) => entry.rowId !== rowId);
-    const next = pin === undefined ? others : [...others, pin];
+    const next = pinnedRowIds.has(rowId) ? others : [...others, { rowId }];
     void store.setContextPins(next);
+  };
+
+  /** Remove one message from the context (or undo the removal). */
+  const remove = (part: ContextBreakdownPart, undo: boolean): void => {
+    const rowId = part.rowId;
+    if (rowId === undefined) return;
+    void store.removeFromContext(rowId, undo).then(() => {
+      setRemovedRowIds((current) => {
+        const next = new Set(current);
+        if (undo) next.delete(rowId);
+        else next.add(rowId);
+        return next;
+      });
+      // Refresh the breakdown so the panel shows exactly what the next request
+      // carries after the removal (the core is the single holder).
+      void store.getContextBreakdown().then((result) => setBreakdown(result));
+    });
   };
 
   return (
@@ -132,19 +156,25 @@ export function ContextView({ store, state }: ContextViewProps): React.ReactNode
       <header className="context-view-header">
         <h2>Context</h2>
         <p className="context-view-total" data-testid="context-total">
-          {size === undefined
-            ? `About ${total} tokens of the next request — no context size known, nothing is pruned`
-            : `About ${total} of ${size} tokens of the next request`}
+          {breakdown === undefined
+            ? 'Loading the next request…'
+            : size === undefined
+              ? `About ${total} tokens of the next request — no context size known, nothing is pruned`
+              : `About ${total} of ${size} tokens of the next request`}
         </p>
       </header>
       <ul className="context-view-rows" data-testid="context-rows">
-        {state.messages.length === 0 && <li className="context-row-empty">No messages yet.</li>}
-        {state.messages.map((message) => (
-          <PinRow
-            key={message.id}
-            message={message}
-            pinned={message.rowId !== undefined && pinnedRowIds.has(message.rowId)}
-            onToggle={(pin) => togglePin(message, pin)}
+        {breakdown !== undefined && parts.length === 0 && (
+          <li className="context-row-empty">No messages yet.</li>
+        )}
+        {parts.map((part) => (
+          <BreakdownRow
+            key={`${part.kind}-${part.label}-${part.rowId ?? 'none'}`}
+            part={part}
+            pinned={part.rowId !== undefined && pinnedRowIds.has(part.rowId)}
+            removed={part.rowId !== undefined && removedRowIds.has(part.rowId)}
+            onTogglePin={togglePin}
+            onRemove={remove}
           />
         ))}
       </ul>
@@ -157,7 +187,7 @@ export function ContextView({ store, state }: ContextViewProps): React.ReactNode
                 key={`${pin.rowId ?? pin.callId ?? pin.attachmentName}`}
                 data-testid="context-pin-entry"
               >
-                {pinLabel(pin)}
+                {pinTextFor(pin, state.messages)}
               </li>
             ))}
           </ul>

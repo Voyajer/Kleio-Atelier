@@ -15,7 +15,7 @@
 import type { Database } from './database.js';
 
 /** The schema version this build of Kleio writes. Bump it with a new migration. */
-export const SCHEMA_VERSION = 15;
+export const SCHEMA_VERSION = 16;
 
 /**
  * Why opening a database failed. The codes are distinct on purpose: a
@@ -512,6 +512,27 @@ export const MIGRATIONS: Migration[] = [
           created_at INTEGER NOT NULL
         );
         ALTER TABLE chats ADD COLUMN context_pinned_json TEXT;
+      `);
+    },
+  },
+  {
+    version: 16,
+    up(db) {
+      // Stage 4b fix pass item 4: the context removals store.
+      //
+      // "Remove from context" takes a message OUT of what the NEXT request
+      // carries WITHOUT deleting it from the history — the message stays in
+      // the chat and the removal is a MARK the request builder reads. A tool
+      // call is removed together with its result (never orphaned), and the
+      // removal is undoable (undoing re-rides the message). One row per
+      // removed message, keyed by (chat, row id).
+      db.exec(`
+        CREATE TABLE chat_context_removals (
+          chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+          row_id TEXT NOT NULL,
+          removed_at INTEGER NOT NULL,
+          PRIMARY KEY (chat_id, row_id)
+        );
       `);
     },
   },

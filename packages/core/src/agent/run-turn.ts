@@ -230,6 +230,13 @@ export interface RunTurnOptions {
    */
   compaction?: TurnCompaction;
   /**
+   * Stage 4b fix pass item 4: the stored row ids this chat removed from the
+   * context ("remove from context" — the message stays in the history, the
+   * request copy leaves it out). The removal is a MARK, never a delete, and
+   * undoing it re-rides the message. Absent means nothing was removed.
+   */
+  removedContextRowIds?: readonly string[];
+  /**
    * Stage 4 item 1: the resolved preserve-reasoning setting for this turn.
    * Passed straight to the model client as `preserveThinking` /
    * `chatTemplateKwargs`. Absent means the caller has no answer — the client
@@ -430,7 +437,11 @@ function createTurnEvents(options: RunTurnOptions): TurnEvents {
  * request the server accepts. The stored rows and the UI view are NOT changed —
  * the repair works on a copy, for this request only.
  */
-function initialMessages(history: History, layers: string[], instructions?: string): ChatMessage[] {
+export function initialMessages(
+  history: History,
+  layers: string[],
+  instructions?: string,
+): ChatMessage[] {
   const messages: ChatMessage[] = normaliseRequestMessages(history.snapshot());
 
   // Stage 3D item 4: Trim the repeating tail from loop-marked messages before
@@ -1482,6 +1493,16 @@ export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
   // Same order as before the extraction: the request is built first, so a
   // failure while snapshotting the history cannot emit a streaming status.
   let messages = initialMessages(history, options.systemLayers ?? [], options.instructions);
+  // Stage 4b fix pass item 4: the rows the chat removed from the context are
+  // left OUT of the request copy (the history keeps them — the removal is a
+  // mark, never a delete). A tool call removed with its result never rides
+  // half: the whole pair is marked.
+  if (options.removedContextRowIds !== undefined && options.removedContextRowIds.length > 0) {
+    const removed = new Set(options.removedContextRowIds);
+    messages = messages.filter(
+      (message) => message.rowId === undefined || !removed.has(message.rowId),
+    );
+  }
   // Stage 4b item 3: prune the REQUEST copy to fit the context budget before
   // the first model step. The stored history is never touched — only this
   // request copy. A budget of undefined means no pruning (the honest

@@ -3,6 +3,7 @@ import type {
   ChatMessage,
   ChatStateWire,
   CommandResult,
+  ContextBreakdownResult,
   ContextPin,
   IncompleteCause,
   Memory,
@@ -3859,6 +3860,45 @@ export class ChatStore {
     if ('pins' in result) {
       this.set({ contextPins: result.pins });
     }
+    return result;
+  }
+
+  /**
+   * Stage 4b fix pass item 4: ask the core for the breakdown of what the NEXT
+   * model request will REALLY contain. The core computes it with the SAME code
+   * that builds the request, so the panel's numbers and the wire never drift.
+   * The result is returned (not stored): the panel holds it locally and
+   * refreshes on open and on every message change.
+   */
+  async getContextBreakdown(): Promise<ContextBreakdownResult | undefined> {
+    const result = await this.connection.send({
+      type: 'get-context-breakdown',
+      agentId: this.agentId,
+      chatId: this.chatId,
+    });
+    if (!result.ok) {
+      this.recordFailure(result);
+      return undefined;
+    }
+    if ('breakdown' in result) return result;
+    return undefined;
+  }
+
+  /**
+   * Stage 4b fix pass item 4: the context panel's "remove from context" —
+   * take ONE message out of what the NEXT request carries WITHOUT deleting it
+   * from the history (the removal is a MARK the core's request builder reads;
+   * a tool call goes together with its result). `undo` re-rides the message.
+   */
+  async removeFromContext(rowId: string, undo = false): Promise<CommandResult> {
+    const result = await this.connection.send({
+      type: 'remove-from-context',
+      agentId: this.agentId,
+      chatId: this.chatId,
+      messageId: rowId,
+      ...(undo ? { undo: true } : {}),
+    });
+    if (!result.ok) this.recordFailure(result);
     return result;
   }
 
