@@ -15,7 +15,12 @@ import type { Guidance } from './guidance.js';
 import { toWireMessages, type ToWireMessagesOptions } from './image-parts.js';
 import { isAttachmentMime, type ToolImageRefPart } from '../store/parts.js';
 import { normaliseRequestMessages } from './request-shape.js';
-import { matchesPin, pruneToFit, type ContextBudget } from './context-budget.js';
+import {
+  estimateRequestTokens,
+  matchesPin,
+  pruneToFit,
+  type ContextBudget,
+} from './context-budget.js';
 import { applySummaryToMessages, safeCutIndex, type SummaryAnswer } from './compaction.js';
 import type { ToolCall, ToolCallResult, ToolRegistry } from '../tools/tools.js';
 import { noteMessageBody } from '../tools/note-marker.js';
@@ -489,27 +494,44 @@ async function applyCompaction(
   const pins = budget.pinned;
 
   // A stored summary: reuse it when every covered row is still present and
-  // no covered row is pinned.
+  // the request FITS with it. A pinned message in the covered range does NOT
+  // stop the reuse (stage 4b fix pass item 2): the summary is a record of
+  // the older conversation, and the pinned rows still ride — the summary
+  // replaces the covered rows it can, the pinned ones stay (matchesPin skips
+  // them, so a pin is never swallowed by a reused summary either).
   const stored = compaction.stored;
   if (stored !== undefined && stored.coveredRowIds.length > 0) {
     const coveredRows = pruned.messages.filter(
-      (message) => message.rowId !== undefined && stored.coveredRowIds.includes(message.rowId),
+      (message) =>
+        message.rowId !== undefined &&
+        stored.coveredRowIds.includes(message.rowId) &&
+        !matchesPin(message, pins),
     );
-    const coversPinned = coveredRows.some((message) => matchesPin(message, pins));
-    if (!coversPinned) {
-      const replaced = applySummaryToMessages(
-        pruned.messages,
-        stored.summary,
-        stored.coveredRowIds,
+    if (coveredRows.length > 0) {
+      const replaceableIds = stored.coveredRowIds.filter(
+        (rowId) =>
+          !pruned.messages.some((message) => message.rowId === rowId && matchesPin(message, pins)),
       );
+      const replaced = applySummaryToMessages(pruned.messages, stored.summary, replaceableIds);
       if (replaced !== undefined) {
-        compaction.onCompacted?.({ summary: stored.summary, reused: true });
-        return replaced;
+        // Stage 4b fix pass item 2: reuse ONLY when the request fits WITH
+        // the stored summary. When it still does not fit, a NEW summary is
+        // made that INCLUDES the newer messages (the fresh-summary path
+        // below) — a chat can compact more than once.
+        const fits =
+          estimateRequestTokens(replaced) <=
+          budget.size - budget.replyReserve - budget.largeToolResultReserve;
+        if (fits) {
+          compaction.onCompacted?.({ summary: stored.summary, reused: true });
+          return replaced;
+        }
+        // Still over: fall through to a fresh summary INCLUDING the newer
+        // messages. The caller discards the stale stored row on save.
       }
     }
-    // The stored summary is stale (a covered row is gone) or covers a pin:
-    // fall through to a fresh summarising call — the caller discards the
-    // stale row.
+    // The stored summary is stale (a covered row is gone) or unusable: fall
+    // through to a fresh summarising call — the caller discards the stale
+    // row.
   }
 
   // A fresh summary: the oldest messages up to the cut (never the latest

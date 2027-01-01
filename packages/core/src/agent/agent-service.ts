@@ -4748,16 +4748,20 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
 
   const handleEditMessage = (command: EditMessageCommand): CommandResult => {
     if (options.database === undefined) return noDatabaseResult();
-    // Stage 4b item 4: the covered rows BEFORE the edit. An edit rewrites the
-    // addressed row's content but the row SURVIVES (its id is unchanged), so
-    // the discard check below (covered rows that are GONE) keeps the summary —
-    // an edited covered row still covers the same message. The check is here
-    // anyway for the delete-from-here-style removals the edit path can trigger.
+    // Stage 4b fix pass item 2: the covered rows BEFORE the edit. An edit that
+    // addresses a COVERED row makes the stored summary stale — the summary
+    // summarised the message the user just CHANGED, so it must be discarded,
+    // not ridden. (An edit rewrites the row's content in place; the row itself
+    // survives, so the "covered row gone" check below would NOT catch this —
+    // the edited-row-is-covered check does.) The "gone" check stays for the
+    // delete-from-here-style removals the edit path can trigger (an edit drops
+    // every later row, which can remove a covered row outright).
     const storedBeforeEdit = getSummary(options.database, command.chatId);
     const coveredBeforeEdit =
       storedBeforeEdit !== undefined
         ? coveredRowIdsFor(options.database, command.chatId, storedBeforeEdit.coveredSeq)
         : [];
+    const editedRowIsCovered = coveredBeforeEdit.includes(command.messageId);
     const ok = editMessageById(
       options.database,
       command.chatId,
@@ -4765,7 +4769,11 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       command.content,
     );
     if (!ok) return unknownMessageIdResult();
-    discardSummaryIfCoveredGone(options.database, command.chatId, coveredBeforeEdit);
+    if (editedRowIsCovered) {
+      discardSummary(options.database, command.chatId);
+    } else {
+      discardSummaryIfCoveredGone(options.database, command.chatId, coveredBeforeEdit);
+    }
     emitChatsChanged(command.chatId, 'activity');
     return { ok: true };
   };
