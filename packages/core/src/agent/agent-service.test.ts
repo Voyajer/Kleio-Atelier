@@ -6973,6 +6973,90 @@ describe('summary compaction (stage 4b item 4)', () => {
     ).toBe(true);
   });
 
+  it('a Stop CANCELS a running summarising call (stage 4b fix pass item 3)', async () => {
+    // A client whose UTILITY (summary) call hangs until its signal aborts — the
+    // summarising call is the only thing that can hang here, so a hang proves
+    // the summarising path runs and the stop cancels IT.
+    const inner = createFakeModel({ textChunks: ['reply'] });
+    let utilityAborted = false;
+    const hanging: FakeModel = {
+      ...inner,
+      async *stream(
+        request: Parameters<FakeModel['stream']>[0],
+        signal: AbortSignal,
+      ): AsyncGenerator<
+        ReturnType<typeof inner.stream> extends AsyncGenerator<infer T> ? T : never,
+        undefined
+      > {
+        const isUtility =
+          request.messages.length === 2 &&
+          request.messages[0]?.role === 'system' &&
+          request.messages[1]?.role === 'user' &&
+          request.tools === undefined;
+        if (isUtility) {
+          // Hang until the caller's signal aborts — the summarising call.
+          await new Promise<never>((_resolve, reject) => {
+            const onAbort = (): void => {
+              utilityAborted = true;
+              reject(new DOMException('Aborted', 'AbortError'));
+            };
+            if (signal.aborted) {
+              onAbort();
+              return;
+            }
+            signal.addEventListener('abort', onAbort, { once: true });
+          });
+          return;
+        }
+        yield* inner.stream(request, signal);
+      },
+    };
+    const { service } = compactionSetup({ client: hanging });
+    await service.handle({
+      ...base,
+      type: 'set-connection',
+      config: { ...connection, contextSizeOverride: 300 },
+    });
+    // Turn 1 and 2 build the older region; turn 3 triggers the summarising
+    // call, which hangs.
+    await service.handle({ ...base, type: 'send-message', text: 'old question' });
+    await service.handle({ ...base, type: 'send-message', text: 'second' });
+    const running = service.handle({ ...base, type: 'send-message', text: 'latest' });
+    // Let the turn reach the summarising call.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    // Stop must cancel the summarising call (the fix: the turn's signal reaches
+    // requestSummary, not a throwaway AbortController).
+    const stopped = await service.handle({ ...base, type: 'stop' });
+    expect(stopped.ok).toBe(true);
+    await running;
+    expect(utilityAborted).toBe(true);
+  });
+
+  it('the chat shows that it is summarising while the call runs (stage 4b fix pass item 3)', async () => {
+    const { service, events } = compactionSetup({
+      utilitySteps: [{ textChunks: ['the summary'] }],
+    });
+    await service.handle({
+      ...base,
+      type: 'set-connection',
+      config: { ...connection, contextSizeOverride: 300 },
+    });
+    // Three turns: turn 3 triggers the summarising call.
+    await service.handle({ ...base, type: 'send-message', text: 'old question' });
+    await service.handle({ ...base, type: 'send-message', text: 'second' });
+    await service.handle({ ...base, type: 'send-message', text: 'latest' });
+    // The chat was told the summarising is RUNNING (a local_note the user can
+    // see), before the summary itself lands.
+    expect(
+      events.some(
+        (event) =>
+          event.type === 'message-completed' &&
+          event.message.role === 'local_note' &&
+          event.message.content.includes('Summarising'),
+      ),
+    ).toBe(true);
+  });
+
   it('/compact on a short conversation says there is nothing to compact', async () => {
     const { service, summaryRows } = compactionSetup({
       utilitySteps: [{ textChunks: ['the summary'] }],

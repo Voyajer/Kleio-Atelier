@@ -110,8 +110,12 @@ export interface TurnCompaction {
    * up to the cut). Resolves `{ok: true, summary}` on success, `{ok: false}`
    * on failure — the turn then rides UNCOMPACTED and reports the failure
    * through `onCompactionFailure`. Never throws.
+   *
+   * `signal` is the TURN's abort signal (stage 4b fix pass item 3): the user's
+   * Stop must cancel a running summarising call, so the signal rides all the
+   * way down to the summarising request — not a throwaway AbortController.
    */
-  summarise(covered: ChatMessage[]): Promise<SummaryAnswer>;
+  summarise(covered: ChatMessage[], signal: AbortSignal): Promise<SummaryAnswer>;
   /**
    * Report that a summarising call failed (the plain "could not summarise"
    * notice). Absent means the caller reports it elsewhere (the service does).
@@ -483,6 +487,7 @@ async function applyCompaction(
   messages: ChatMessage[],
   budget: ContextBudget,
   compaction: TurnCompaction,
+  signal: AbortSignal,
 ): Promise<ChatMessage[]> {
   const pruned = pruneToFit(messages, budget);
   if (!pruned.stillOverBudget) return pruned.messages;
@@ -548,7 +553,7 @@ async function applyCompaction(
   if (covered.length === 0) return pruned.messages;
   if (coveredRowIdsOf(covered).length === 0) return pruned.messages;
 
-  const answer = await compaction.summarise(covered);
+  const answer = await compaction.summarise(covered, signal);
   if (!answer.ok) {
     // Failure: say so plainly (the caller reports it) and ride uncompacted.
     compaction.onCompactionFailure?.(
@@ -1487,7 +1492,7 @@ export async function runTurn(options: RunTurnOptions): Promise<TurnResult> {
   if (options.contextBudget !== undefined) {
     messages =
       options.compaction !== undefined
-        ? await applyCompaction(messages, options.contextBudget, options.compaction)
+        ? await applyCompaction(messages, options.contextBudget, options.compaction, signal)
         : pruneToFit(messages, options.contextBudget).messages;
   }
   const output: TurnOutput = {

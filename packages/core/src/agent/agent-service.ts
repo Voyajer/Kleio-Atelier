@@ -1608,7 +1608,12 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       ...(stored !== undefined && storedCovered.length > 0
         ? { stored: { summary: stored.summary, coveredRowIds: storedCovered } }
         : {}),
-      summarise: async (covered: ChatMessage[]): Promise<SummaryAnswer> => {
+      summarise: async (covered: ChatMessage[], signal: AbortSignal): Promise<SummaryAnswer> => {
+        // Stage 4b fix pass item 3: the chat is told the summarising is
+        // RUNNING before the call starts (a note the user can see), and the
+        // TURN's signal rides the call so the user's Stop cancels it — not a
+        // throwaway AbortController that nothing ever aborts.
+        emitCompactionNote(chatId, 'Summarising the older conversation…');
         const answer = await requestSummary(
           summaryClient(),
           {
@@ -1616,7 +1621,7 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
             transcript: summaryTranscriptText(covered),
             model: summaryModel(),
           },
-          new AbortController().signal,
+          signal,
         );
         if (!answer.ok) return answer;
         // Store the summary beside the history. The covered seq is the highest
@@ -3228,7 +3233,11 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
           emitSlashReply(chatId, 'Nothing to compact yet — the conversation is too short.');
           return { ok: true };
         }
-        const answer = await compaction.summarise(covered);
+        // The `/compact` path is a slash command, not a turn: there is no turn
+        // signal to ride, so a fresh (never-aborted) signal is honest — the
+        // call runs to its 5-minute backstop. (A turn's summarising call rides
+        // the turn's signal so Stop cancels it; stage 4b fix pass item 3.)
+        const answer = await compaction.summarise(covered, new AbortController().signal);
         if (!answer.ok) {
           // A failed summarising call: say so plainly, history stays as-is.
           emitSlashReply(chatId, 'Could not summarise the older conversation — it is unchanged.');
