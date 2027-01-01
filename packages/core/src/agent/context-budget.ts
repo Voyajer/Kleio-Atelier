@@ -32,7 +32,12 @@ import type { ChatMessage } from '@kleio/protocol';
  * (see `IMAGE_TOKEN_ESTIMATE`) because the real cost depends on resolution
  * and the server's tiling — an estimate is all the budget needs.
  */
-const CHARS_PER_TOKEN = 4;
+/**
+ * The characters-per-token rule of thumb. Exported so the document reader
+ * (stage 4c) can derive its result cap from the SAME constant the budget
+ * uses — one rule, no drift.
+ */
+export const CHARS_PER_TOKEN = 4;
 
 /**
  * The flat token estimate for ONE image (attachment or tool image). A

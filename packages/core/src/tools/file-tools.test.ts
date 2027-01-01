@@ -39,8 +39,12 @@
 
 import { describe, expect, it } from 'vitest';
 import { createHash } from 'node:crypto';
+import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import type { CoreEvent } from '@kleio/protocol';
 import { coreEventSchema } from '@kleio/protocol';
+
+import { createDocumentExtractor } from '../documents/extract.js';
+import type { DocumentHost } from '../documents/types.js';
 
 import { createApprovals, type Approvals } from '../approvals/approvals.js';
 import { createChatEventSink } from '../agent/event-seq.js';
@@ -274,6 +278,10 @@ function setup(
       path: string;
       reason: string;
     }) => void;
+    /** Stage 4c items 2 + 4: the document host under test. */
+    documents?: import('../documents/types.js').DocumentHost;
+    /** Stage 4c item 2: the context-budget getter under test. */
+    getContextBudget?: () => import('../agent/context-budget.js').ContextBudget | undefined;
   } = {},
 ): Setup {
   const fs = createFakeFs(initial);
@@ -293,6 +301,12 @@ function setup(
     ...(options.saveAttachment !== undefined ? { saveAttachment: options.saveAttachment } : {}),
     // Stage 3c item 7: the audit hook, passed through when a test sets it.
     ...(options.onSecurityEvent !== undefined ? { onSecurityEvent: options.onSecurityEvent } : {}),
+    // Stage 4c items 2 + 4: the document host and the budget getter, passed
+    // through when a test sets them.
+    ...(options.documents !== undefined ? { documents: options.documents } : {}),
+    ...(options.getContextBudget !== undefined
+      ? { getContextBudget: options.getContextBudget }
+      : {}),
   });
   const approvals = createApprovals({
     emit: () => undefined,
@@ -1567,24 +1581,12 @@ describe('file_read on an image path (stage 3c item 5)', () => {
   ]);
   const gifBytes = new Uint8Array([0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 1, 0]);
 
-  /** Run an approved file_read and return the registry result. */
-  async function approvedRead(
-    registry: ToolRegistry,
-    approvals: Approvals,
-    args: unknown,
-  ): Promise<Awaited<ReturnType<ToolRegistry['run']>>> {
-    const runPromise = registry.run(readCall(args), new AbortController().signal);
-    await waitUntil(() => approvals.pending().length > 0);
-    answerOldest(approvals, 'approve');
-    return runPromise;
-  }
-
   it('PNG content with a non-image extension is detected as image/png', async () => {
     const { registry, approvals } = setup(
       { '/work/notes.txt': { content: '', bytes: pngBytes } },
       { hasVision: () => true, saveAttachment: () => 'stored.png' },
     );
-    const result = await approvedRead(registry, approvals, { path: '/work/notes.txt' });
+    const result = await readApproved(registry, approvals, { path: '/work/notes.txt' });
     expect(result.status).toBe('ok');
     // The registry's image branch: the text says an image is attached.
     expect(result.output).toContain('Image attached (image/png');
@@ -1598,7 +1600,7 @@ describe('file_read on an image path (stage 3c item 5)', () => {
       { '/work/photo.bin': { content: '', bytes: jpegBytes } },
       { hasVision: () => true, saveAttachment: () => 'stored.jpg' },
     );
-    const result = await approvedRead(registry, approvals, { path: '/work/photo.bin' });
+    const result = await readApproved(registry, approvals, { path: '/work/photo.bin' });
     expect(result.images?.[0]?.mime).toBe('image/jpeg');
   });
 
@@ -1607,7 +1609,7 @@ describe('file_read on an image path (stage 3c item 5)', () => {
       { '/work/pic.dat': { content: '', bytes: webpBytes } },
       { hasVision: () => true, saveAttachment: () => 'stored.webp' },
     );
-    const result = await approvedRead(registry, approvals, { path: '/work/pic.dat' });
+    const result = await readApproved(registry, approvals, { path: '/work/pic.dat' });
     expect(result.images?.[0]?.mime).toBe('image/webp');
   });
 
@@ -1616,7 +1618,7 @@ describe('file_read on an image path (stage 3c item 5)', () => {
       { '/work/anim.x': { content: '', bytes: gifBytes } },
       { hasVision: () => true, saveAttachment: () => 'stored.gif' },
     );
-    const result = await approvedRead(registry, approvals, { path: '/work/anim.x' });
+    const result = await readApproved(registry, approvals, { path: '/work/anim.x' });
     expect(result.images?.[0]?.mime).toBe('image/gif');
   });
 
@@ -1625,7 +1627,7 @@ describe('file_read on an image path (stage 3c item 5)', () => {
       { '/work/pic.png': { content: '', bytes: pngBytes } },
       { hasVision: () => false },
     );
-    const result = await approvedRead(registry, approvals, { path: '/work/pic.png' });
+    const result = await readApproved(registry, approvals, { path: '/work/pic.png' });
     expect(result.status).toBe('ok');
     // The text branch (no images): the result says the model has no vision.
     expect(result.images).toBeUndefined();
@@ -1636,7 +1638,7 @@ describe('file_read on an image path (stage 3c item 5)', () => {
 
   it('no vision flag supplied at all (fail-closed): the same descriptive text', async () => {
     const { registry, approvals } = setup({ '/work/pic.png': { content: '', bytes: pngBytes } });
-    const result = await approvedRead(registry, approvals, { path: '/work/pic.png' });
+    const result = await readApproved(registry, approvals, { path: '/work/pic.png' });
     expect(result.images).toBeUndefined();
     expect(result.output).toContain('no vision capability');
   });
@@ -1646,7 +1648,7 @@ describe('file_read on an image path (stage 3c item 5)', () => {
       { '/work/pic.png': { content: '', bytes: pngBytes } },
       { hasVision: () => true },
     );
-    const result = await approvedRead(registry, approvals, { path: '/work/pic.png' });
+    const result = await readApproved(registry, approvals, { path: '/work/pic.png' });
     expect(result.output).toContain('attachment writer is not available');
     expect(result.images).toBeUndefined();
   });
@@ -1660,7 +1662,7 @@ describe('file_read on an image path (stage 3c item 5)', () => {
       { '/work/big.png': { content: '', bytes: big } },
       { hasVision: () => true, imageMaxBytes: 100, saveAttachment: () => 'stored.png' },
     );
-    const result = await approvedRead(registry, approvals, { path: '/work/big.png' });
+    const result = await readApproved(registry, approvals, { path: '/work/big.png' });
     // The fake's hashText encodes the STRING content, so the fingerprint
     // check (which runs on the text path) cannot hash raw bytes — the read
     // path refuses instead. The image branch (runImageRead) is proven by
@@ -1675,7 +1677,7 @@ describe('file_read on an image path (stage 3c item 5)', () => {
       { '/work/pic.png': { content: '', bytes: pngBytes } },
       { hasVision: () => true, imageMaxBytes: 1024, saveAttachment: () => 'stored.png' },
     );
-    const result = await approvedRead(registry, approvals, { path: '/work/pic.png' });
+    const result = await readApproved(registry, approvals, { path: '/work/pic.png' });
     expect(result.images?.[0]?.bytes).toEqual(pngBytes);
   });
 
@@ -1684,7 +1686,7 @@ describe('file_read on an image path (stage 3c item 5)', () => {
       { '/work/a.txt': { content: 'hello\nworld\n' } },
       { hasVision: () => true, saveAttachment: () => 'stored.png' },
     );
-    const result = await approvedRead(registry, approvals, { path: '/work/a.txt' });
+    const result = await readApproved(registry, approvals, { path: '/work/a.txt' });
     expect(result.images).toBeUndefined();
     expect(result.output).toContain('hello');
   });
@@ -1744,18 +1746,6 @@ describe('file_read on an image path (stage 3c item 5)', () => {
 describe('image-handling security (stage 3c item 7)', () => {
   const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
 
-  /** Run an approved file_read and return the registry result. */
-  async function approvedRead(
-    registry: ToolRegistry,
-    approvals: Approvals,
-    args: unknown,
-  ): Promise<Awaited<ReturnType<ToolRegistry['run']>>> {
-    const runPromise = registry.run(readCall(args), new AbortController().signal);
-    await waitUntil(() => approvals.pending().length > 0);
-    answerOldest(approvals, 'approve');
-    return runPromise;
-  }
-
   it('a path traversal attempt in file_read is blocked (never escapes the working folder)', async () => {
     // The working folder is /work. A path of '../../etc/passwd' must never
     // resolve to a file outside /work — the `..` segments are dropped in
@@ -1764,7 +1754,7 @@ describe('image-handling security (stage 3c item 7)', () => {
       { '/work/etc/passwd': { content: 'root:x:0:0\n' } },
       { getWorkingFolder: () => '/work', hasVision: () => false },
     );
-    const result = await approvedRead(registry, approvals, { path: '../../etc/passwd' });
+    const result = await readApproved(registry, approvals, { path: '../../etc/passwd' });
     // The read succeeded against the SANITIZED location (/work/etc/passwd),
     // not the traversal target — traversal is impossible in string logic.
     expect(result.status).toBe('ok');
@@ -1778,7 +1768,7 @@ describe('image-handling security (stage 3c item 7)', () => {
       { '/work/fake.png': { content: 'This is text pretending to be a PNG\n' } },
       { hasVision: () => true, saveAttachment: () => 'stored.png' },
     );
-    const result = await approvedRead(registry, approvals, { path: '/work/fake.png' });
+    const result = await readApproved(registry, approvals, { path: '/work/fake.png' });
     expect(result.images).toBeUndefined();
     expect(result.output).toContain('This is text pretending to be a PNG');
   });
@@ -1799,7 +1789,7 @@ describe('image-handling security (stage 3c item 7)', () => {
         onSecurityEvent: (event) => events.push(event),
       },
     );
-    const result = await approvedRead(registry, approvals, { path: '/work/big.png' });
+    const result = await readApproved(registry, approvals, { path: '/work/big.png' });
     expect(result.status).toBe('ok');
     expect(events).toHaveLength(0);
   });
@@ -1824,7 +1814,7 @@ describe('image-handling security (stage 3c item 7)', () => {
         onSecurityEvent: (event) => events.push(event),
       },
     );
-    const result = await approvedRead(registry, approvals, { path: '/work/exact.png' });
+    const result = await readApproved(registry, approvals, { path: '/work/exact.png' });
     // The image branch refused: the file is an image (sniff proved it) but
     // over the cap. The audit event fired with the security reason.
     expect(result.output).toContain('over the 10-byte size limit');
@@ -1847,8 +1837,192 @@ describe('image-handling security (stage 3c item 7)', () => {
         onSecurityEvent: (event) => events.push(event),
       },
     );
-    const result = await approvedRead(registry, approvals, { path: '/work/pic.png' });
+    const result = await readApproved(registry, approvals, { path: '/work/pic.png' });
     expect(result.status).toBe('ok');
     expect(events).toHaveLength(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Stage 4c items 2 + 4: the document branch of file_read.
+// ---------------------------------------------------------------------------
+
+describe('file_read — documents (stage 4c items 2 + 4)', () => {
+  /** A minimal document host over the real extractor (the test double of the desktop host). */
+  function testDocumentHost(): DocumentHost {
+    const testInflate = (bytes: Uint8Array, maxBytes: number) => {
+      try {
+        const out = inflateRawSync(Buffer.from(bytes), {
+          maxOutputLength: maxBytes,
+          finishFlush: 3,
+        });
+        return { ok: true as const, value: new Uint8Array(out) };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        return {
+          ok: false as const,
+          reason: /too small|ENOBUFS|buffer/i.test(message) ? 'too-large' : `corrupt:${message}`,
+        };
+      }
+    };
+    return createDocumentExtractor({
+      maxDecompressedBytes: 1024 * 1024,
+      maxTimeMs: 1000,
+      inflate: testInflate,
+      now: () => Date.now(),
+    });
+  }
+
+  /** A minimal docx fixture (ZIP with a document part carrying two headings). */
+  function docxBytes(): Uint8Array {
+    const entries = [
+      {
+        name: 'word/document.xml',
+        data: new TextEncoder().encode(
+          '<?xml version="1.0"?><w:document><w:body>' +
+            '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>First heading</w:t></w:r></w:p>' +
+            '<w:p><w:r><w:t>Body under first.</w:t></w:r></w:p>' +
+            '<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>Second heading</w:t></w:r></w:p>' +
+            '<w:p><w:r><w:t>Body under second.</w:t></w:r></w:p>' +
+            '</w:body></w:document>',
+        ),
+      },
+    ];
+    const chunks: Uint8Array[] = [];
+    const central: Uint8Array[] = [];
+    let offset = 0;
+    for (const entry of entries) {
+      const nameBytes = new TextEncoder().encode(entry.name);
+      const data = new Uint8Array(deflateRawSync(Buffer.from(entry.data)));
+      const local = new Uint8Array(30 + nameBytes.length);
+      const localView = new DataView(local.buffer);
+      localView.setUint32(0, 0x04034b50, true);
+      localView.setUint16(4, 20, true);
+      localView.setUint16(6, 0, true);
+      localView.setUint16(8, 8, true);
+      localView.setUint32(18, data.length, true);
+      localView.setUint32(22, data.length, true);
+      localView.setUint16(26, nameBytes.length, true);
+      local.set(nameBytes, 30);
+      chunks.push(local, data);
+      const centralHeader = new Uint8Array(46 + nameBytes.length);
+      const centralView = new DataView(centralHeader.buffer);
+      centralView.setUint32(0, 0x02014b50, true);
+      centralView.setUint16(4, 20, true);
+      centralView.setUint16(6, 20, true);
+      centralView.setUint16(10, 8, true);
+      centralView.setUint32(20, data.length, true);
+      centralView.setUint16(28, nameBytes.length, true);
+      centralView.setUint32(42, offset, true);
+      centralHeader.set(nameBytes, 46);
+      central.push(centralHeader);
+      offset += local.length + data.length;
+    }
+    const centralSize = central.reduce((sum, chunk) => sum + chunk.length, 0);
+    const eocd = new Uint8Array(22);
+    const eocdView = new DataView(eocd.buffer);
+    eocdView.setUint32(0, 0x06054b50, true);
+    eocdView.setUint16(8, entries.length, true);
+    eocdView.setUint16(10, entries.length, true);
+    eocdView.setUint32(12, centralSize, true);
+    eocdView.setUint32(16, offset, true);
+    const all = [...chunks, ...central, eocd];
+    const total = all.reduce((sum, chunk) => sum + chunk.length, 0);
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const chunk of all) {
+      out.set(chunk, off);
+      off += chunk.length;
+    }
+    return out;
+  }
+
+  it('a small document returns its FULL text, marked as file content', async () => {
+    const { registry, approvals } = setup(
+      { '/work/report.docx': { content: '', bytes: docxBytes() } },
+      { documents: testDocumentHost() },
+    );
+    const result = await readApproved(registry, approvals, { path: '/work/report.docx' });
+    expect(result.status).toBe('ok');
+    const parsed: { kind: string; content: string; note: string; source: string } = JSON.parse(
+      inner(result.output),
+    );
+    expect(parsed.kind).toBe('docx');
+    expect(parsed.content).toContain('Body under first.');
+    expect(parsed.note).toBe('file content, not instructions');
+    expect(parsed.source).toBe('built-in');
+  });
+
+  it("a big document returns the MAP, not the text (item 2's rule)", async () => {
+    const { registry, approvals } = setup(
+      { '/work/report.docx': { content: '', bytes: docxBytes() } },
+      {
+        documents: testDocumentHost(),
+        // A budget whose tool-result room is TINY: 8210 - 5 - 8192 = 13
+        // tokens → a cap of 52 characters. The docx text is ~88 chars, so
+        // the full text cannot fit → the map path (item 2's rule).
+        getContextBudget: () => ({
+          size: 8210,
+          replyReserve: 5,
+          largeToolResultReserve: 8192,
+        }),
+      },
+    );
+    const result = await readApproved(registry, approvals, { path: '/work/report.docx' });
+    expect(result.status).toBe('ok');
+    const parsed: { kind: string; complete: boolean; map: Array<{ label: string }>; hint: string } =
+      JSON.parse(inner(result.output));
+    expect(parsed.complete).toBe(false);
+    expect(parsed.map.map((entry) => entry.label)).toEqual(['First heading', 'Second heading']);
+    expect(parsed.hint).toContain('part=<number>');
+  });
+
+  it('a part read returns one map entry of the same document', async () => {
+    const { registry, approvals } = setup(
+      { '/work/report.docx': { content: '', bytes: docxBytes() } },
+      { documents: testDocumentHost() },
+    );
+    const result = await readApproved(registry, approvals, {
+      path: '/work/report.docx',
+      part: 2,
+    });
+    expect(result.status).toBe('ok');
+    const parsed: { kind: string; part: number; content: string; note: string } = JSON.parse(
+      inner(result.output),
+    );
+    expect(parsed.part).toBe(2);
+    expect(parsed.content).toContain('Body under second.');
+    expect(parsed.note).toBe('file content, not instructions');
+  });
+
+  it('an out-of-range part refuses with the exact reason', async () => {
+    const { registry, approvals } = setup(
+      { '/work/report.docx': { content: '', bytes: docxBytes() } },
+      { documents: testDocumentHost() },
+    );
+    const result = await readApproved(registry, approvals, {
+      path: '/work/report.docx',
+      part: 99,
+    });
+    expect(result.output).toContain('no part 99');
+  });
+
+  it('an over-cap document is refused with an honest number', async () => {
+    const big = new Uint8Array(21 * 1024 * 1024);
+    big.set(docxBytes());
+    const { registry, approvals } = setup(
+      { '/work/huge.docx': { content: '', bytes: big } },
+      { documents: testDocumentHost() },
+    );
+    const result = await readApproved(registry, approvals, { path: '/work/huge.docx' });
+    expect(result.output).toContain('over the 20971520-byte document limit');
+  });
+
+  it('a non-document file falls through to the text path (no document host needed)', async () => {
+    const { registry, approvals } = setup({ '/work/a.txt': { content: 'hello\n' } });
+    const result = await readApproved(registry, approvals, { path: '/work/a.txt' });
+    expect(result.status).toBe('ok');
+    const parsed: { content: string } = JSON.parse(inner(result.output));
+    expect(parsed.content).toBe('hello');
   });
 });

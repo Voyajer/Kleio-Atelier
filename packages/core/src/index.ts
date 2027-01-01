@@ -232,6 +232,19 @@ export {
   type InflateFn,
 } from './documents/extract.js';
 export {
+  DOCUMENT_MAX_BYTES,
+  DOCUMENT_MAX_DECOMPRESSED_BYTES,
+  DOCUMENT_MAX_TIME_MS,
+  documentResultCharCap,
+  mapDocument,
+  readDocument,
+  readDocumentPart,
+  type DocumentMapEntry as ReadDocumentMapEntry,
+  type DocumentPartReadResult,
+  type DocumentReadFailure,
+  type DocumentReadResult,
+} from './documents/read-document.js';
+export {
   extractStreamText,
   parsePdf,
   pdfMap,

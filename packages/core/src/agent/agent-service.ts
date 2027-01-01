@@ -546,6 +546,13 @@ export interface AgentServiceOptions {
    * so a saved change applies without a restart.
    */
   memorySettings?: { saveWithoutAsking?: boolean };
+  /**
+   * Stage 4c items 2 + 4: the injected document host for `file_read` on
+   * document paths (the desktop's `createNodeDocumentHost`, decisions
+   * 008/011/017's injection shape). When absent, documents fall through to
+   * the text path — the fail-closed shape of the other conditions.
+   */
+  documents?: import('../documents/types.js').DocumentHost;
 }
 
 export interface AgentService {
@@ -2071,6 +2078,16 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         fs: options.fs,
         backupsDir: options.backupsDir,
         state: fileState,
+        // Stage 4c items 2 + 4: the injected document host (fail-closed when
+        // absent) and the CURRENT context budget (a getter, so a config
+        // change between calls is picked up). The budget decides "small"
+        // (the full text fits the tool-result reserve) vs "big" (the map).
+        ...(options.documents !== undefined ? { documents: options.documents } : {}),
+        getContextBudget: () =>
+          contextBudgetFor(
+            effectiveContextSize(config, state.detectedContextSize),
+            config.maxOutputTokens,
+          ),
         // Stage 2c item 6 (decision 018(h)): relative paths resolve against
         // the CHAT's working folder, read through a getter so a change
         // between calls is picked up (the user sets it at any time).

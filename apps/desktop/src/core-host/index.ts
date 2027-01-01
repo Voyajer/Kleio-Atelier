@@ -9,12 +9,19 @@ import { copyFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'no
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
-import { createAgentService, migrate } from '@kleio/core';
+import {
+  createAgentService,
+  DOCUMENT_MAX_BYTES,
+  DOCUMENT_MAX_DECOMPRESSED_BYTES,
+  DOCUMENT_MAX_TIME_MS,
+  migrate,
+} from '@kleio/core';
 import type { MigrationFailure } from '@kleio/core';
 import { createDatabaseBackupKeeper } from './database-backup.js';
 import { eventEnvelopeSchema, rpcRequestSchema } from '@kleio/protocol';
 import type { CommandResult, ConnectionConfig, CoreEvent } from '@kleio/protocol';
 
+import { createNodeDocumentHost } from './node-document-host.js';
 import { createNodeFsHost } from './node-fs-host.js';
 import { createNodePtyHost } from './node-pty-host.js';
 import { storedNameFor } from './attachment-name.js';
@@ -241,6 +248,15 @@ const service = createAgentService({
   // in the utility process; the core never imports it. Backups go under
   // `<dataDir>/backups` (STAGE-2.md 2c item 5).
   fs: createNodeFsHost(),
+  // Stage 4c item 1: the REAL document host (the core owns the extraction
+  // logic; this host supplies node:zlib decompression with the cap enforced
+  // inside the zlib call). Item 2: file_read and the attachment pipeline both
+  // read documents through this boundary.
+  documents: createNodeDocumentHost({
+    maxFileBytes: DOCUMENT_MAX_BYTES,
+    maxDecompressedBytes: DOCUMENT_MAX_DECOMPRESSED_BYTES,
+    maxTimeMs: DOCUMENT_MAX_TIME_MS,
+  }),
   // Stage 3c item 2: the chat's attachment FILES go with delete-forever and
   // the 30-day purge — the core never touches Node fs (decision 008), so the
   // removal is injected HERE, in the utility process that owns the real fs.
