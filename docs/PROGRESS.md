@@ -3688,3 +3688,77 @@ green at `730716e`: typecheck clean, lint 0 errors (pre-existing warnings unchan
    protocol schema itself (`string | undefined`), a NULL-modelling fake is the honest follow-up.
 
 **Full report:** `docs/STAGE-4A-REPORT.md`
+
+## Stage 4B: context window management (2026-12-31 → 2027-01-01)
+
+**Status:** COMPLETE. All 6 items implemented, tested and committed; the real-window verification
+passed **3/3 in `all` mode** against the built app with the fake model server and temp HOME/data
+folders. Item 6's run found and fixed one real product bug: a pinned message could be COVERED by a
+summary (compaction ignored pins), contradicting item 5's committed claim that "a pin survives
+pruning AND summarising" — its core test only proved "survives the PRUNE". Fixed in the item-6
+commit (`applyCompaction` now excludes pinned rows from the covered slice; a covered slice left with
+no row ids makes no summarising call) with a regression test. `pnpm check` green at the item-6 head:
+typecheck clean, lint 0 errors (pre-existing warnings unchanged), **2662 tests / 105 files pass**.
+
+**Commits:** `bf9f59d` → `1c6374a` (items 1–5) plus the item-6 commit and this entry's docs commit
+
+### The 6 items
+
+1. **A skipped tool call still ends its row** (`bf9f59d`): calls announced by `tool-call-started`
+   but never run (repeated-call/tool-loop stop, invalid-arguments brake, user stop, error) emit
+   `tool-call-finished` with status `'not-run'` before the skipped message is pushed, so no chat row
+   is left pending. Proof: 4 `run-turn-tools.test.ts` tests, one per skip path.
+2. **"What should Kleio call you?"** (`2dbed64`): a `userName` setting — one system line after the
+   character layer + the name on user bubbles; round-trips through the protocol and persisted
+   settings (absent stays absent). Proof: connection schema, SettingsForm, chat-view bubble tests.
+3. **Context budget + pruning** (`70deb26`): `context-budget.ts` — the token estimate (~4
+   chars/token, 765/image), the budget builder (effective size, reply reserve, 8192 large-tool
+   reserve) and `pruneToFit` (drop OLD images, then whole old tool steps, then shorten old tool
+   outputs; never system layers, pinned items or the latest turn). `runTurn` re-prunes the REQUEST
+   copy before every step; the stored history is never mutated. Proof: 17 unit + 3 runTurn tests.
+4. **Summary compaction** (`41f926f`): `compaction.ts` — when the request still does not fit AFTER
+   pruning, the OLDEST messages are summarised (utility model when set), the summary rides IN PLACE
+   of the covered messages after the system layers labelled as a RECORD, is STORED beside the history
+   (`chat_summaries`, migration 15) and reused; edit/delete of a covered row discards it; `/compact`
+   summarises on demand; a failed call is said so plainly. Proof: 11 unit + the service-level
+   compaction tests.
+5. **The context panel with pins** (`1c6374a`): protocol `contextPinSchema` / `set-context-pins` /
+   `contextPinsResultSchema`; core `chats.context_pinned_json` (migration 15) via `getPins`/
+   `setPins`, the handler (identity-less pin and no-database refused), the pins ride the turn's
+   budget; ui `ContextView` (per-message estimate, total against the effective size, pin toggles,
+   pinned list), the header Context button toggling the right-hand slot (one at a time with the
+   terminal), `/compact` marked implemented. Proof: 4 core + 4 store + 10 view + 2 App tests.
+6. **Real-window checks + the compaction pin fix** (this entry): the fake server's `long-plain`
+   scenario (one long DISTINCT-sentence reply on the first fresh turn) and the driver
+   `apps/desktop/scripts/verify-4b-window.mjs` — **3/3 PASS**: `4b-panel-estimates` (the panel shows
+   "About N of 300 tokens", per-row `~N tok`, a pin toggle), `4b-pin-survives` (with
+   `contextSizeOverride 300`, the pinned first user message rides the second turn's WIRE — read from
+   the fake server's own log — while the panel keeps it Pinned), `4b-panel-slot` (Context opens the
+   panel, Terminal switches the slot and hides it, clicking Context with the terminal open does not
+   close the terminal). The run found the compaction-ignores-pins bug and fixed it (see above).
+   6 PNGs in `docs/screenshots/stage-4b/`, each opened and confirmed.
+
+### What was verified
+
+- **Test counts progressed across the item commits to 2662 tests / 105 files** (`pnpm check` green
+  at the item-6 head: typecheck clean, lint 0 errors, tests green).
+- **Real window:** all 3 checks PASS end to end in `all` mode (exit 0), observed in the built app
+  with the fake model server; the pin-survives wire proof is read from the fake server's own request
+  log, not the UI. Screenshots in `docs/screenshots/stage-4b/`.
+- **Safety rules:** temp data folders everywhere (`mkdtemp` per check); fake server only — no real
+  model server contacted; no real user settings/database touched.
+
+### What could NOT be verified / known gaps
+
+1. **The terminal pane's PTY content is not visible in the headless window screenshots** — the
+   `4b-panel-slot` check asserts the DOM state (`terminalOpen: true`, `contextOpen: false`), which is
+   the honest evidence; the PTY output itself is not rendered in the captured PNG.
+2. **The compaction pin fix's `covered_seq` assertion is an implementation detail** — the property
+   under test (the pinned row rides the wire, never covered) is asserted directly; the stored
+   `covered_seq` is asserted for completeness but its exact value depends on the covered-slice
+   computation.
+3. **The `long-plain` scenario's distinct-sentence change is untested in isolation** — it is
+   exercised end to end by `4b-pin-survives`, but no unit test asserts the sentence-distinctness
+   property itself.
+
+**Full report:** `docs/STAGE-4B-REPORT.md`

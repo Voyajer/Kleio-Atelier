@@ -6929,6 +6929,53 @@ describe('summary compaction (stage 4b item 4)', () => {
     // covered row is still present — which it is).
     expect(summaryRows).toHaveLength(1);
   });
+
+  it('item 6 fix: a pinned message is NEVER covered by a summary', async () => {
+    const { service, client, summaryRows, messageRows } = compactionSetup({
+      utilitySteps: [{ textChunks: ['the summary'] }],
+    });
+    await service.handle({
+      ...base,
+      type: 'set-connection',
+      config: { ...connection, contextSizeOverride: 300 },
+    });
+    // Turn 1: the oldest turn — the one whose USER message gets pinned.
+    await service.handle({ ...base, type: 'send-message', text: 'old question' });
+    // The pin: the stored row id of the old turn's USER message (the first
+    // stored row of the turn; the turn's rows are user, assistant).
+    const oldRowId = messageRows[0]?.id;
+    expect(oldRowId).toBeDefined();
+    const pinned = await service.handle({
+      ...base,
+      type: 'set-context-pins',
+      pins: [{ rowId: oldRowId ?? '' }],
+    });
+    expect(pinned.ok).toBe(true);
+    // Turn 2: a middle turn. Its covered slice (everything before it) is just
+    // the pinned user message + the system layers, so nothing addressable is
+    // covered and NO summary is stored yet.
+    await service.handle({ ...base, type: 'send-message', text: 'middle' });
+    expect(summaryRows).toHaveLength(0);
+    // Turn 3: the latest turn. Now the covered slice (before turn 3) includes
+    // turn 1's assistant reply and turn 2's user message — the pinned user
+    // message (seq 0) is excluded, the rest is covered.
+    await service.handle({ ...base, type: 'send-message', text: 'latest' });
+
+    const lastRequest = client.requests[client.requests.length - 1];
+    const messages = requestMessages(lastRequest);
+    // The pinned message rides the wire — never replaced by the summary.
+    expect(messages.some((message) => message.content.includes('old question'))).toBe(true);
+    // The summary exists (the compaction ran on the OTHER old rows) and the
+    // latest turn rides untouched.
+    expect(messages.some((message) => message.content === 'latest')).toBe(true);
+    expect(summaryRows).toHaveLength(1);
+    expect(summaryRows[0]?.summary).toBe('the summary');
+    // The covered seq is the max seq of the COVERED rows: turn 1's assistant
+    // reply (seq 1) and turn 2's user message (seq 2). The pinned user
+    // message (seq 0) is NOT covered — the wire assertion above proves it
+    // rides. (Turn 2's reply is the latest turn's own row and never covered.)
+    expect(summaryRows[0]?.covered_seq).toBe(2);
+  });
 });
 
 /**

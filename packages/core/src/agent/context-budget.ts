@@ -139,8 +139,15 @@ function isLatestTurn(index: number, latestStart: number): boolean {
   return index >= latestStart;
 }
 
-/** Does this message match a pin? */
-function matchesPin(message: ChatMessage, pins: readonly ContextPin[] | undefined): boolean {
+/**
+ * Does this message match a pin?
+ *
+ * Exported for the compaction module (stage 4b item 4 / item 6 fix): the
+ * summarising path uses the same pin rule as the pruning path, so a pinned
+ * message is never covered by a summary either (commit 1c6374a: "a pin is
+ * never pruned OR SUMMARISED").
+ */
+export function matchesPin(message: ChatMessage, pins: readonly ContextPin[] | undefined): boolean {
   if (pins === undefined || pins.length === 0) return false;
   for (const pin of pins) {
     if (pin.rowId !== undefined && message.rowId === pin.rowId) return true;

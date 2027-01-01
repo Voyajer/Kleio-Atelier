@@ -15,7 +15,7 @@ import type { Guidance } from './guidance.js';
 import { toWireMessages, type ToWireMessagesOptions } from './image-parts.js';
 import { isAttachmentMime, type ToolImageRefPart } from '../store/parts.js';
 import { normaliseRequestMessages } from './request-shape.js';
-import { pruneToFit, type ContextBudget } from './context-budget.js';
+import { matchesPin, pruneToFit, type ContextBudget } from './context-budget.js';
 import { applySummaryToMessages, safeCutIndex, type SummaryAnswer } from './compaction.js';
 import type { ToolCall, ToolCallResult, ToolRegistry } from '../tools/tools.js';
 import { noteMessageBody } from '../tools/note-marker.js';
@@ -482,24 +482,49 @@ async function applyCompaction(
   const pruned = pruneToFit(messages, budget);
   if (!pruned.stillOverBudget) return pruned.messages;
 
-  // A stored summary: reuse it when every covered row is still present.
+  // Stage 4b item 6 fix: a pin is never PRUNED nor SUMMARISED (commit
+  // 1c6374a). A pinned message must ride the request even when the oldest
+  // messages are covered by a summary — so a stored summary never covers a
+  // pinned row, and a fresh summary covers everything EXCEPT the pinned rows.
+  const pins = budget.pinned;
+
+  // A stored summary: reuse it when every covered row is still present and
+  // no covered row is pinned.
   const stored = compaction.stored;
   if (stored !== undefined && stored.coveredRowIds.length > 0) {
-    const replaced = applySummaryToMessages(pruned.messages, stored.summary, stored.coveredRowIds);
-    if (replaced !== undefined) {
-      compaction.onCompacted?.({ summary: stored.summary, reused: true });
-      return replaced;
+    const coveredRows = pruned.messages.filter(
+      (message) => message.rowId !== undefined && stored.coveredRowIds.includes(message.rowId),
+    );
+    const coversPinned = coveredRows.some((message) => matchesPin(message, pins));
+    if (!coversPinned) {
+      const replaced = applySummaryToMessages(
+        pruned.messages,
+        stored.summary,
+        stored.coveredRowIds,
+      );
+      if (replaced !== undefined) {
+        compaction.onCompacted?.({ summary: stored.summary, reused: true });
+        return replaced;
+      }
     }
-    // The stored summary is stale (a covered row is gone): fall through to
-    // a fresh summarising call — the caller discards the stale row.
+    // The stored summary is stale (a covered row is gone) or covers a pin:
+    // fall through to a fresh summarising call — the caller discards the
+    // stale row.
   }
 
   // A fresh summary: the oldest messages up to the cut (never the latest
-  // turn). Nothing safe to cover means nothing to summarise.
+  // turn, never a pinned row). Nothing safe to cover means nothing to
+  // summarise — and a covered slice with NO row ids (only system layers, or
+  // only pinned rows) has nothing addressable to replace, so the summarising
+  // call is NOT made: that is "nothing to cover", not a failed call, and the
+  // failure notice must not fire for it.
   const cut = safeCutIndex(pruned.messages);
   if (cut === undefined) return pruned.messages;
-  const covered = coveredSlice(pruned.messages, cut);
+  const covered = coveredSlice(pruned.messages, cut).filter(
+    (message) => !matchesPin(message, pins),
+  );
   if (covered.length === 0) return pruned.messages;
+  if (coveredRowIdsOf(covered).length === 0) return pruned.messages;
 
   const answer = await compaction.summarise(covered);
   if (!answer.ok) {

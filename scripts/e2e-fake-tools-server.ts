@@ -183,6 +183,12 @@
  *                         must render as markdown, not plain text. The
  *                         DEFAULT stays the plain-text shape.
  *                         KLEIO_E2E_TOOLS_MARKDOWN=1
+ *   --long-reply-sentences <n>
+ *                         the `long-plain` scenario's reply length: the
+ *                         number of repeated sentences in its ONE assistant
+ *                         text message (default 400, roughly 2400 tokens at
+ *                         the 4-chars-per-token estimate the budget uses).
+ *                         KLEIO_E2E_TOOLS_LONG_REPLY_SENTENCES
  *
  * Run it with `node --experimental-strip-types scripts/e2e-fake-tools-server.ts`
  * and point the app's Base URL at `http://127.0.0.1:<port>/v1` through the
@@ -280,7 +286,14 @@ export type Scenario =
   // text and put it all in one bubble. The transcript must show: text
   // before the call ABOVE the row, text after it BELOW. Later requests
   // (the loop's next steps) answer with a plain reply.
-  | 'mid-text-tool';
+  | 'mid-text-tool'
+  // Stage 4b item 6: a LONG plain reply — one assistant text message made of
+  // many repeated sentences, no tool call — so a real-window check can build
+  // a conversation whose request overflows a tiny manual context size and
+  // watch the pruning/compaction path on the wire. The FIRST fresh turn of a
+  // chat answers with the long reply; every later request answers with the
+  // short plain reply.
+  | 'long-plain';
 
 /** The knobs, all settable from the command line or the environment. */
 interface Options {
@@ -362,6 +375,14 @@ interface Options {
    * the plain-text shape.
    */
   markdown: boolean;
+  /**
+   * Stage 4b item 6: the `long-plain` scenario's reply length — the number of
+   * repeated sentences in its ONE assistant text message (default 400, roughly
+   * 2400 tokens at the 4-chars-per-token estimate the budget uses). A tiny
+   * manual context size then overflows on the SECOND turn, which is the
+   * compaction/pruning window the item-6 check drives.
+   */
+  longReplySentences: number;
 }
 
 /** The routes this mode answers, as bare path suffixes. */
@@ -498,6 +519,9 @@ const SCENARIOS: Scenario[] = [
   // Item 2 (this fix pass): first fresh turn streams text, a tool call,
   // then more text in one stream; later requests plain.
   'mid-text-tool',
+  // Stage 4b item 6: first fresh turn streams a LONG plain reply (many
+  // repeated sentences); later requests plain.
+  'long-plain',
 ];
 const ROUTE_MODES: RouteMode[] = ['both', 'v1', 'root'];
 
@@ -551,6 +575,19 @@ function parseTimeoutMs(argv: string[], env: string): number {
   return parsed;
 }
 
+/** Parse `--long-reply-sentences`, a positive integer, refusing to guess. */
+function parseLongReplySentences(argv: string[], env: string): number {
+  const raw = flag(argv, '--long-reply-sentences', env);
+  if (raw === undefined) return 400;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isInteger(parsed) || parsed <= 0 || String(parsed) !== raw.trim()) {
+    throw new Error(
+      `--long-reply-sentences must be a positive integer (got "${raw}"); refusing to guess`,
+    );
+  }
+  return parsed;
+}
+
 function parseOptions(argv: string[]): Options {
   const portRaw = flag(argv, '--port', 'KLEIO_E2E_TOOLS_PORT');
   return {
@@ -579,6 +616,7 @@ function parseOptions(argv: string[]): Options {
     slow: argv.includes('--slow') || process.env.KLEIO_E2E_TOOLS_SLOW === '1',
     twoCalls: argv.includes('--two-calls') || process.env.KLEIO_E2E_TOOLS_TWO_CALLS === '1',
     markdown: argv.includes('--markdown') || process.env.KLEIO_E2E_TOOLS_MARKDOWN === '1',
+    longReplySentences: parseLongReplySentences(argv, 'KLEIO_E2E_TOOLS_LONG_REPLY_SENTENCES'),
   };
 }
 
@@ -838,6 +876,78 @@ function buildToolFollowUpFrames(lead: string): string[] {
       model: MODELS[0],
       choices: [],
       usage: { prompt_tokens: 30, completion_tokens: 12 },
+    })}`,
+  );
+  frames.push('data: [DONE]');
+  return frames;
+}
+
+/**
+ * Stage 4b item 6: the frames of the `long-plain` scenario's reply — ONE
+ * assistant text message made of many DISTINCT sentences, streamed in
+ * fragments, then `finish_reason: 'stop'`, a usage chunk and `[DONE]`. Every
+ * sentence carries its own number and a distinctive word ("zebra",
+ * "quokka"…), so a check can tell whether a SPECIFIC sentence rode the wire
+ * after pruning. The text is deliberately plain: the point is the SIZE (a
+ * tiny manual context size overflows on the request that carries it), not
+ * the content. The sentence count is `--long-reply-sentences` (default 400,
+ * roughly 2400 tokens at the 4-chars-per-token estimate the budget uses).
+ */
+function buildLongPlainFrames(sentences: number): string[] {
+  // A distinct word per sentence index, so sentence #37 is never a copy of
+  // sentence #38 (a wire check can read for one specific sentence).
+  const words = [
+    'zebra',
+    'quokka',
+    'axolotl',
+    'narwhal',
+    'platypus',
+    'echidna',
+    'capuchin',
+    'aardvark',
+    'bilby',
+    'cassowary',
+    'dugong',
+    'ferret',
+    'gerbil',
+    'hyrax',
+    'ibis',
+    'jackal',
+    'koala',
+    'lemur',
+    'manatee',
+    'numbat',
+    'otter',
+    'pangolin',
+    'quail',
+    'egret',
+    'salamander',
+    'tapir',
+    'urchin',
+    'vicuna',
+    'wallaby',
+    'xerus',
+    'yak',
+    'zorilla',
+  ];
+  const text = Array.from(
+    { length: sentences },
+    (_, index) => `Sentence ${index + 1}: the ${words[index % words.length]} crossed the meadow. `,
+  ).join('');
+  const frames: string[] = [frame({ role: 'assistant', content: null })];
+  // Stream in bounded fragments so the SSE body stays chunked like a real
+  // server's, but the whole text is ONE assistant message on the wire.
+  for (let start = 0; start < text.length; start += 512) {
+    frames.push(frame({ content: text.slice(start, start + 512) }));
+  }
+  frames.push(frame({}, 'stop'));
+  frames.push(
+    `data: ${JSON.stringify({
+      id: 'chatcmpl-e2e-tools',
+      object: 'chat.completion.chunk',
+      model: MODELS[0],
+      choices: [],
+      usage: { prompt_tokens: 30, completion_tokens: sentences * 15 },
     })}`,
   );
   frames.push('data: [DONE]');
@@ -2215,6 +2325,32 @@ export function createFakeToolsServer(options: Options) {
       refusalIsLastToolResult,
       userMessageCount,
     } = inspection;
+
+    // Stage 4b item 6: the `long-plain` scenario — the FIRST fresh turn of a
+    // chat answers with the LONG plain reply (many repeated sentences in one
+    // assistant message: the request that carries it overflows a tiny manual
+    // context size, the compaction/pruning window), and EVERY later request
+    // answers with the short plain reply (the loop's next steps and later
+    // turns stay small). Decided from the request's own history (the user
+    // message count), so a second run of the check is answered identically.
+    if (options.scenario === 'long-plain') {
+      if (userMessageCount <= 1 && toolResultCount === 0) {
+        await streamScenarioFrames(
+          response,
+          log,
+          'long-plain long reply',
+          buildLongPlainFrames(options.longReplySentences),
+        );
+        return;
+      }
+      await streamScenarioFrames(
+        response,
+        log,
+        'long-plain plain reply',
+        buildToolFollowUpFrames('Plain reply. '),
+      );
+      return;
+    }
 
     // Stage 3e: the `term-after-plain` scenario — the FIRST fresh turn answers
     // with a plain text reply (the driver's "hello" turn must not hit an
