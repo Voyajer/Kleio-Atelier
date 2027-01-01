@@ -3691,14 +3691,16 @@ green at `730716e`: typecheck clean, lint 0 errors (pre-existing warnings unchan
 
 ## Stage 4B: context window management (2026-12-31 → 2027-01-01)
 
-**Status:** COMPLETE. All 6 items implemented, tested and committed; the real-window verification
-passed **3/3 in `all` mode** against the built app with the fake model server and temp HOME/data
-folders. Item 6's run found and fixed one real product bug: a pinned message could be COVERED by a
-summary (compaction ignored pins), contradicting item 5's committed claim that "a pin survives
-pruning AND summarising" — its core test only proved "survives the PRUNE". Fixed in the item-6
-commit (`applyCompaction` now excludes pinned rows from the covered slice; a covered slice left with
-no row ids makes no summarising call) with a regression test. `pnpm check` green at the item-6 head:
-typecheck clean, lint 0 errors (pre-existing warnings unchanged), **2662 tests / 105 files pass**.
+**Status:** COMPLETE. All 6 items implemented, tested and committed, and the 5-item fix pass
+(2027-01-01) closed five review gaps (see below); the real-window verification passed **3/3 in
+`all` mode** against the built app with the fake model server and temp HOME/data folders, and the
+fix pass added a fourth check (`4b-double-compaction`, a chat compacts TWICE) — **4/4 PASS**.
+Item 6's run found and fixed one real product bug: a pinned message could be COVERED by a summary
+(compaction ignored pins), contradicting item 5's committed claim that "a pin survives pruning AND
+summarising" — its core test only proved "survives the PRUNE". Fixed in the item-6 commit
+(`applyCompaction` now excludes pinned rows from the covered slice; a covered slice left with no row
+ids makes no summarising call) with a regression test. `pnpm check` green at the fix-pass head:
+typecheck clean, lint 0 errors (pre-existing warnings unchanged), **2679 tests / 105 files pass**.
 
 **Commits:** `bf9f59d` → `1c6374a` (items 1–5) plus the item-6 commit and this entry's docs commit
 
@@ -3737,6 +3739,39 @@ typecheck clean, lint 0 errors (pre-existing warnings unchanged), **2662 tests /
    panel, Terminal switches the slot and hides it, clicking Context with the terminal open does not
    close the terminal). The run found the compaction-ignores-pins bug and fixed it (see above).
    6 PNGs in `docs/screenshots/stage-4b/`, each opened and confirmed.
+
+### The 5 fix-pass items (2027-01-01)
+
+A review pass over stage 4B found five gaps; each landed with its failing test first and its own
+commit (`03ab3c7` → the item-5 commit), `pnpm check` green at every commit (last head: **2679
+tests / 105 files**).
+
+1. **Compaction keeps the previous exchange verbatim** (`03ab3c7`): `safeCutIndex` cuts AT THE
+   PREVIOUS EXCHANGE'S START (the user's own words from one turn ago were being summarised away),
+   and the kept region grows backward over any tool step so a cut never splits a call from its
+   result. Proof: `compaction.test.ts` + the service reasoning test.
+2. **Size-check stored-summary reuse, pinned rows ride, edit discards** (`f36582f`): a stored
+   summary is reused ONLY when the request fits WITH it (otherwise a NEW summary INCLUDES the newer
+   messages — a chat can compact more than once); a pinned message in the covered range no longer
+   blocks reuse; editing the last covered row discards the summary. Proof: 3 service tests.
+3. **Stop cancels summarising, 5-minute timeout, chat shows summarising** (`c30d2b8`): the
+   summarising call rides the TURN's signal (Stop cancels it); the chat is told "Summarising the
+   older conversation…" before the call and shows the stored summary note after. Proof: 2 service
+   tests.
+4. **The context panel from the core's breakdown, remove-from-context + undo** (`71e0aa9`):
+   `get-context-breakdown` / `remove-from-context` protocol commands; `contextBreakdownFor()` in
+   the core builds the panel from the SAME code that builds the request (covered + removed rows
+   left OUT); `chat_context_removals` (migration 16) marks a row WITH its tool group, undoable;
+   the view shows pins by TEXT, Remove/Undo per row; the App's context button REPLACES the terminal
+   (one slot) and `/context` opens the panel. Proof: 8 core + 9 view + 3 App tests.
+5. **The real-window double-compaction check** (this entry): the fake tools server answers the
+   summary-shaped request (`isSummaryRequest`, decision 035(e)'s rule) with a fixed summary text;
+   the driver's new `4b-double-compaction` check (tiny size, `long-plain`, four turns) proves a
+   chat compacts TWICE — the fake answered a summary-shaped call, the chat shows the summarising
+   note twice, and the third turn's request carries the `>>> kleio-summary:` marker on the wire
+   (read from the server's own log). **PASS.** The two existing checks were updated to the new
+   semantics (`4b-panel-slot`: the REPLACE rule; `4b-pin-survives`: the pinned list by TEXT) or
+   they would have failed. Screenshots in `docs/screenshots/stage-4b/`.
 
 ### What was verified
 

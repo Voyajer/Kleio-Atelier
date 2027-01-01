@@ -1415,6 +1415,25 @@ function isTitleRequest(raw: string): boolean {
   return first?.role === 'system' && contentText(first.content).startsWith('You name chats.');
 }
 
+/**
+ * Stage 4b fix pass item 5: is this request a SUMMARY (compaction) call? The
+ * summarising path (`packages/core/src/agent/compaction.ts`
+ * `summaryStreamRequest`) sends a two-message request whose FIRST message is
+ * the system prompt starting with 'You summarise a conversation for context
+ * compaction.' — a shape no chat turn ever has, so the request itself carries
+ * the answer (the same rule decision 035(e) gives the title flow).
+ */
+function isSummaryRequest(raw: string): boolean {
+  let body: { messages?: WireMessage[] };
+  try {
+    body = JSON.parse(raw) as { messages?: WireMessage[] };
+  } catch {
+    return false;
+  }
+  const first = body.messages?.[0];
+  return first?.role === 'system' && contentText(first.content).startsWith('You summarise a');
+}
+
 function inspectHistory(raw: string): {
   hasToolResult: boolean;
   sawRefusal: boolean;
@@ -2325,6 +2344,25 @@ export function createFakeToolsServer(options: Options) {
       refusalIsLastToolResult,
       userMessageCount,
     } = inspection;
+
+    // Stage 4b fix pass item 5: the summarising call — the request's FIRST
+    // message is the summary system prompt ('You summarise a conversation for
+    // context compaction.'). It is answered as a SUMMARY (a fixed marker text
+    // the real-window check reads back out of the log), so a real-window run
+    // can prove a compaction happened: the marker rides the NEXT request's
+    // message list, and the summary note shows in the chat. Guarded by
+    // request shape, so every scenario that can reach the compaction path
+    // (plain, long-plain) answers it.
+    if (isSummaryRequest(raw)) {
+      log(`chat request #${chatRequests}: summary call answered with the fixed marker`);
+      await streamScenarioFrames(
+        response,
+        log,
+        'summary call',
+        buildToolFollowUpFrames('A summary of the earlier conversation. '),
+      );
+      return;
+    }
 
     // Stage 4b item 6: the `long-plain` scenario — the FIRST fresh turn of a
     // chat answers with the LONG plain reply (many repeated sentences in one

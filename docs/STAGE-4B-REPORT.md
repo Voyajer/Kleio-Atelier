@@ -3,12 +3,14 @@
 **Date:** 2027-01-01
 **Commit range:** `bf9f59d` → `1c6374a` (items 1–5) plus the item-6 commit (real-window checks +
 the compaction pin fix + this report)
-**Status:** All 6 items of stage 4B are implemented, tested and committed. The real-window
-verification passed **3/3** against the built app with the fake model server and temp HOME/data
-folders. Item 6's run found and fixed one real product bug: a pinned message could be COVERED by a
-summary (compaction ignored pins), contradicting item 5's committed claim that "a pin survives
-pruning AND summarising" — fixed in the item-6 commit with a regression test. `pnpm check` green at
-the item-6 head: typecheck clean, lint 0 errors (pre-existing warnings unchanged), **2662 tests /
+**Status:** All 6 items of stage 4B are implemented, tested and committed, and the 5-item fix pass
+(2027-01-01, see below) closed five review gaps. The real-window verification passed **3/3**
+against the built app with the fake model server and temp HOME/data folders (item 6), and the fix
+pass added a fourth check (`4b-double-compaction`) that proves a chat compacts TWICE — **4/4 PASS**.
+Item 6's run found and fixed one real product bug: a pinned message could be COVERED by a summary
+(compaction ignored pins), contradicting item 5's committed claim that "a pin survives pruning AND
+summarising" — fixed in the item-6 commit with a regression test. `pnpm check` green at the
+fix-pass head: typecheck clean, lint 0 errors (pre-existing warnings unchanged), **2679 tests /
 105 files pass**.
 
 ## What was built, per item
@@ -128,5 +130,77 @@ the item-6 head: typecheck clean, lint 0 errors (pre-existing warnings unchanged
 3. **The `long-plain` scenario's distinct-sentence change is untested in isolation** — it is exercised
    end to end by `4b-pin-survives` (the reply's size overflows the budget and the check reads the
    wire), but no unit test asserts the sentence-distinctness property itself.
+
+## Stage 4B fix pass (5 items, 2027-01-01)
+
+A review pass over stage 4B found five gaps. Each item landed with its failing test first and its
+own commit; `pnpm check` was green at every commit (the last head: **2679 tests / 105 files**).
+
+### Item 1 — compaction keeps the previous exchange verbatim (commit `03ab3c7`)
+
+- `safeCutIndex` now cuts AT THE PREVIOUS EXCHANGE'S START (the last user message before the latest
+  turn), not at the latest turn's start — the user's own words from one turn ago were being
+  summarised away. The kept region grows BACKWARD over any tool step that opens it, so a cut never
+  lands between a tool call and its result.
+- Proof: `compaction.test.ts` cut tests + the service test "the kept previous exchange carries its
+  reasoning when Preserve reasoning is on".
+
+### Item 2 — size-check stored-summary reuse, pinned rows ride, edit discards (commit `f36582f`)
+
+- A stored summary is reused ONLY when the request FITS WITH it; when it still does not fit, a NEW
+  summary is made that INCLUDES the newer messages — a chat can compact more than once.
+- A pinned message inside the covered range no longer blocks reuse (the summary replaces the covered
+  rows it can; the pinned rows still ride).
+- Editing the LAST covered row discards the stored summary even when no later row is deleted.
+- Proof: `agent-service.test.ts` compaction tests (the size-check reuse, the pinned-covered-range
+  reuse, the edit-discards tests).
+
+### Item 3 — Stop cancels summarising, 5-minute timeout, chat shows summarising (commit `c30d2b8`)
+
+- The summarising call rides the TURN's abort signal (not a throwaway controller), so the user's
+  Stop cancels a running summary. A 5-minute timeout is the backstop.
+- The chat is told the summarising is RUNNING ("Summarising the older conversation…") before the
+  call starts, and the stored summary rides as a chat note where the compaction happened.
+- Proof: `agent-service.test.ts` (the Stop-cancels test, the chat-shows-summarising test).
+
+### Item 4 — the context panel from the core's breakdown, remove-from-context + undo (commit `71e0aa9`)
+
+- protocol: `get-context-breakdown` + `remove-from-context` commands; the breakdown result carries
+  the parts (kind, label, tokens, rowId, role), the size and the total.
+- core: `contextBreakdownFor()` builds the breakdown from `initialMessages` + the system layers +
+  the core facts + the stored summary (covered rows and removed rows left OUT); `runTurn` filters
+  `removedContextRowIds`; the removals store (`chat_context_removals`, migration 16) marks a row
+  TOGETHER with its tool group (never orphaned) and is undoable.
+- UI: `ContextView` holds the core's breakdown locally (refreshed on open and on every message
+  change), shows pins by TEXT not raw ids, offers Remove/Undo per stored row, and the compaction
+  note rides collapsed with the summary expandable.
+- App: the context button works while the terminal is open and REPLACES it (the slot is one at a
+  time); `/context` opens the panel (the core still answers the usage text).
+- Proof: 8 core breakdown tests, 9 view tests, 3 App tests (11 App tests total).
+
+### Item 5 — the real-window double-compaction check (this commit)
+
+- **The fake tools server answers the summarising call** (`scripts/e2e-fake-tools-server.ts`): the
+  request whose FIRST message is the summary system prompt ('You summarise a conversation for
+  context compaction.') is detected by shape (`isSummaryRequest`, the same rule decision 035(e)
+  gives the title flow) and answered with a fixed summary text — no chat reply. Proof: two new
+  `e2e-fake-tools-server.test.ts` tests (the summary shape is answered as a summary; a chat-shaped
+  request under `long-plain` still gets the plain reply).
+- **The driver gains `4b-double-compaction`** (`apps/desktop/scripts/verify-4b-window.mjs`): with
+  `contextSizeOverride 300` and the `long-plain` fake, four turns. PASS requires: the fake answered
+  a summary-shaped call, the chat shows the summarising note TWICE (a second compaction happened),
+  and the THIRD turn's request — the first sent after the first compaction — carries the stored
+  summary marker (`>>> kleio-summary:`) on the wire, read from the fake server's own request log.
+  **PASS** (2 summary calls, 2 summarising notes, marker on the wire).
+- **The two existing checks were updated to the new semantics** (they asserted the OLD behaviour and
+  would have failed): `4b-panel-slot` now asserts the REPLACE rule (clicking Context with the
+  terminal open REPLACES it — the terminal closes, the panel renders); `4b-pin-survives` asserts the
+  pinned list by TEXT (the item-4 panel shows pins by message text, not raw ids);
+  `4b-panel-estimates` waits for the async core breakdown instead of a fixed sleep.
+- **Screenshots:** `kleio-4b-double-compaction-first.png` and `kleio-4b-double-compaction-second.png`
+  (the second shows the NOTE "Summarising the older conversation…" and the summary note), each
+  opened and confirmed. The other stage-4b PNGs were re-opened too: the estimates panel ("About 293
+  of 300 tokens", per-row `~N tok`), the pin states ("Pinned" + the pinned list by text), and the
+  slot states (context open / terminal open / context replacing the terminal).
 
 **Full report:** this file. **Progress:** `docs/PROGRESS.md`.

@@ -326,10 +326,20 @@ export function createFakeConnection(options: FakeConnectionOptions = {}): FakeC
     emit(coreEventSchema.parse(full));
   };
 
+  /**
+   * Yield to the macrotask queue only when a real delay is configured. A
+   * 0-delay fake must NOT yield: `setTimeout(resolve, 0)` still lets a
+   * scripted delta land after the test body has finished, and a late delta
+   * reaching the store mid-cleanup rerenders an unmounted root ("Cannot update
+   * an unmounted root" — the known flake in chat-view.test.tsx). Tests that
+   * need the interleaving set `chunkDelayMs`, which keeps this yield.
+   */
   const sleep = (ms: number): Promise<void> =>
-    new Promise((resolve) => {
-      setTimeout(resolve, ms);
-    });
+    ms > 0
+      ? new Promise((resolve) => {
+          setTimeout(resolve, ms);
+        })
+      : Promise.resolve();
 
   /** The error half of a failed turn: an error event and nothing else. */
   const emitFailure = (code: ErrorCode, message: string): void => {

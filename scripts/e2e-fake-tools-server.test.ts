@@ -44,6 +44,7 @@ function options(overrides: Partial<Options> = {}): Options {
     slow: false,
     twoCalls: false,
     markdown: false,
+    longReplySentences: 400,
     ...overrides,
   };
 }
@@ -1895,6 +1896,65 @@ describe('the plain scenario (stage 3a item 10)', () => {
       })
       .join('');
     expect(text).toContain('Plain reply. ');
+  });
+});
+
+describe('the summary (compaction) call (stage 4b fix pass item 5)', () => {
+  /** The summariser's exact request shape (compaction.ts summaryStreamRequest). */
+  function summaryRequest(): Record<string, unknown> {
+    return {
+      model: 'fake-model',
+      messages: [
+        { role: 'system', content: 'You summarise a conversation for context compaction.' },
+        { role: 'user', content: 'User: first message\nKleio: first reply' },
+      ],
+    };
+  }
+
+  it('the summary-shaped request is answered as a summary, not a chat reply', async () => {
+    const logged: string[] = [];
+    const spy = vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+      logged.push(args.map((arg) => String(arg)).join(' '));
+    });
+    try {
+      const baseUrl = await start({ scenario: 'plain', quiet: false });
+      const payloads = await ssePayloads(baseUrl, summaryRequest());
+      const text = jsonPayloads(payloads)
+        .flatMap((chunk) => {
+          const choices = (chunk.choices ?? []) as Array<{ delta?: { content?: string } }>;
+          return choices.map((choice) => choice.delta?.content ?? '');
+        })
+        .join('');
+      // The answer is the summary text (the driver stores it and watches it
+      // ride later requests) — NOT the generic plain reply.
+      expect(text).toContain('summary of the earlier conversation');
+      expect(text).not.toContain('Plain reply. ');
+      expect(payloads.some((payload) => payload.includes('tool_calls'))).toBe(false);
+      expect(logged.join('\n')).toContain('summary call');
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('a long-plain chat turn still gets the plain reply (the guard is by shape)', async () => {
+    const baseUrl = await start({ scenario: 'long-plain', delayMs: 0 });
+    const payloads = await ssePayloads(baseUrl, {
+      messages: [
+        { role: 'system', content: 'You are Kleio, a coding agent.' },
+        { role: 'user', content: 'hello' },
+        { role: 'assistant', content: 'the first reply' },
+        { role: 'user', content: 'hello again' },
+      ],
+    });
+    expect(payloads.some((payload) => payload.includes('tool_calls'))).toBe(false);
+    const text = jsonPayloads(payloads)
+      .flatMap((chunk) => {
+        const choices = (chunk.choices ?? []) as Array<{ delta?: { content?: string } }>;
+        return choices.map((choice) => choice.delta?.content ?? '');
+      })
+      .join('');
+    expect(text).toContain('Plain reply. ');
+    expect(text).not.toContain('summary of the earlier conversation');
   });
 });
 

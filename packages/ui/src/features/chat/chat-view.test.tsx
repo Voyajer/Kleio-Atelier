@@ -5053,6 +5053,14 @@ describe('ChatView: the open chat leaving the active section (stage 4 follow-up 
     });
     const store = new ChatStore(connection, { agentId: 'main', chatId: 'chat-1' });
     store.attach();
+    // The test-only hygiene that `renderChat` registers: this describe's
+    // stores must ALSO be unsubscribed/detached before cleanup() unmounts the
+    // root, or the fake's scripted reply (delivered on timers) can reach the
+    // store after the test body and rerender an unmounted root ("Cannot update
+    // an unmounted root" — the known flake). `renderChat`'s own afterEach
+    // registrations are idempotent, so both stay harmless.
+    pendingUnsubscribes.push(store.subscribe(() => undefined));
+    pendingStores.push(store);
     const emit = (event: CoreEvent): void => {
       for (const listener of listeners) listener(event);
     };

@@ -71,7 +71,12 @@ const REPO_ROOT = new URL('../../..', import.meta.url).pathname;
 const SHOT_DIR =
   process.env.KLEIO_4B_SHOT_DIR ?? join(REPO_ROOT, 'docs', 'screenshots', 'stage-4b');
 /** The checks, in the order the task lists them. */
-const ALL_CHECKS = ['4b-panel-estimates', '4b-pin-survives', '4b-panel-slot'];
+const ALL_CHECKS = [
+  '4b-panel-estimates',
+  '4b-pin-survives',
+  '4b-panel-slot',
+  '4b-double-compaction',
+];
 /**
  * The small MANUAL context size every budget check seeds (tokens). With the
  * default reserves (4096 reply + 8192 large tool result) this size makes the
@@ -218,6 +223,10 @@ const STATE_EXPRESSION = `JSON.stringify({
   terminalOpen: !!document.querySelector('section.terminal-view'),
   terminalPanes: document.querySelectorAll('.terminal-pane').length,
   messageCount: document.querySelectorAll('.message-row').length,
+  messageTexts: Array.prototype.map.call(
+    document.querySelectorAll('.message-row'),
+    (el) => (el.textContent ?? '').trim(),
+  ),
 })`;
 
 /** Read the state above as an object. */
@@ -668,10 +677,17 @@ async function runPanelEstimatesCheck() {
     await sendAndWait(send, 'hello there');
     const afterTurn = await state(send);
 
-    // Open the panel from the header's Context button (a real click).
+    // Open the panel from the header's Context button (a real click). The
+    // breakdown loads asynchronously (the core computes it), so wait for the
+    // total line to stop saying "Loading the next request…" before reading.
     await rawClick(send, '[data-testid="open-context"]', null);
     const opened = await waitFor(send, (s) => s.contextOpen === true, 10000);
-    await sleep(400);
+    await waitFor(
+      send,
+      (s) => s.contextTotal !== null && !s.contextTotal.includes('Loading the next request'),
+      15000,
+    );
+    await sleep(300);
     const observed = await state(send);
     const shot = await screenshot(send, 'panel-estimates');
     const alive = await evaluate(send, '1 + 1');
@@ -806,11 +822,13 @@ async function runPinSurvivesCheck() {
     );
     const lastSecond = secondTurnRequests[secondTurnRequests.length - 1];
     const pinnedOnWire = lastSecond?.messages.some((line) => line.includes(pinnedText)) === true;
-    // The panel must still show the pin as Pinned after the turn.
+    // The panel must still show the pin as Pinned after the turn, and the
+    // pinned list must show it by TEXT (the item-4 panel renders pins by the
+    // message's text, not the raw row id).
     const stillPinned = afterSecond.pinToggles.some(
       (toggle) => toggle.testId === `context-pin-${rowId}` && toggle.pressed === 'true',
     );
-    const pinnedListed = afterSecond.pinnedEntries.some((entry) => entry.includes(rowId));
+    const pinnedListed = afterSecond.pinnedEntries.some((entry) => entry.includes(pinnedText));
 
     const verdict =
       opened.contextOpen === true &&
@@ -852,9 +870,12 @@ async function runPinSurvivesCheck() {
 /**
  * 4b-panel-slot: the header's Context button opens the panel; the Terminal
  * button switches the right-hand slot to the terminal workspace (the context
- * panel is hidden while the terminal is open — App.tsx renders
- * `contextOpen && !terminalOpen`); clicking Context again brings the panel
- * back. PASS requires all three observations in the live DOM.
+ * panel is hidden while the terminal is open); clicking Context while the
+ * terminal is open REPLACES the terminal with the panel (the fix-pass item 4
+ * slot rule: the two share one slot — App.tsx renders `terminalOpen &&
+ * !contextOpen` for the terminal and `contextOpen` for the panel, and each
+ * open handler closes the other). PASS requires all four observations in the
+ * live DOM.
  */
 async function runPanelSlotCheck() {
   const name = '4b-panel-slot';
@@ -888,30 +909,34 @@ async function runPanelSlotCheck() {
     const shotContext = await screenshot(send, 'slot-context-open');
 
     // 2. The Terminal button switches the slot: the terminal workspace
-    // renders and the context panel is hidden (App.tsx: contextOpen &&
-    // !terminalOpen).
+    // renders and the context panel is closed (each open handler closes the
+    // other — App.tsx: onOpenTerminal sets contextOpen false).
     await rawClick(send, '[data-testid="open-terminal"]', null);
     const terminalOpened = await waitFor(send, (s) => s.terminalOpen === true, 10000);
     const shotTerminal = await screenshot(send, 'slot-terminal-open');
     const contextHiddenWhileTerminal = terminalOpened.contextOpen === false;
 
-    // 3. Clicking Context again brings the panel back (the terminal stays
-    // open; the context renders when the terminal is not — the App rule).
+    // 3. Clicking Context while the terminal is open REPLACES the terminal:
+    // the panel renders and the terminal is closed (the fix-pass item 4 slot
+    // rule — the two share one slot, never both open at once).
     await rawClick(send, '[data-testid="open-context"]', null);
-    await sleep(500);
-    const backAgain = await state(send);
+    const backAgain = await waitFor(
+      send,
+      (s) => s.contextOpen === true && s.terminalOpen === false,
+      10000,
+    );
     const shotBack = await screenshot(send, 'slot-context-back');
 
-    // The honest observation of the App rule: with the terminal open the
-    // context panel is NOT rendered (the slot is the terminal's). Clicking
-    // Context while the terminal is open does NOT close the terminal — the
-    // context simply stays hidden. Record what was observed, verdict on the
-    // rule the code actually implements.
+    // The honest observation of the App rule: the two workspaces share ONE
+    // slot. Clicking Context while the terminal is open REPLACES the terminal
+    // (the terminal closes; the panel renders). Record what was observed,
+    // verdict on the rule the code actually implements.
     const verdict =
       contextOpened.contextOpen === true &&
       terminalOpened.terminalOpen === true &&
       contextHiddenWhileTerminal &&
-      backAgain.terminalOpen === true &&
+      backAgain.contextOpen === true &&
+      backAgain.terminalOpen === false &&
       backAgain.errorBanner === null
         ? 'PASS'
         : 'FAIL';
@@ -924,10 +949,142 @@ async function runPanelSlotCheck() {
         terminalOpen: backAgain.terminalOpen,
         contextOpen: backAgain.contextOpen,
       },
-      terminalPanes: backAgain.terminalPanes,
       errorBanner: backAgain.errorBanner,
       screenshots: [shotContext, shotTerminal, shotBack],
-      note: 'PASS requires: the header Context button opens the context panel; the Terminal button switches the right-hand slot to the terminal workspace and the context panel is hidden while the terminal is open (App.tsx renders `contextOpen && !terminalOpen`); clicking Context with the terminal open does not close the terminal (the context stays hidden — the honest App rule, recorded as observed).',
+      note: 'PASS requires: the header Context button opens the context panel; the Terminal button switches the right-hand slot to the terminal workspace and the context panel closes; clicking Context while the terminal is open REPLACES it (the terminal closes, the panel renders) — the two share one slot (App.tsx: each open handler closes the other).',
+    });
+    if (verdict !== 'PASS') {
+      process.exitCode = 1;
+    }
+  } finally {
+    close();
+    await app.kill();
+    await server.kill();
+    copyLogs(base, name);
+    rmSync(base, { recursive: true, force: true });
+  }
+}
+
+/**
+ * 4b-double-compaction: the REAL-WINDOW proof that a chat compacts TWICE. A
+ * tiny manual context size (300 tokens — the pruning limit is negative, so
+ * the compaction path is the one under test) and the `long-plain` fake:
+ * turn 1 streams one long reply, every later request gets the plain reply.
+ * The server's request log is the only observation of the wire, so it is the
+ * proof:
+ *
+ *   - the compaction summary call is answered by the fake (the shape guard in
+ *     `isSummaryRequest`), and the chat shows the summarising note and the
+ *     stored summary note,
+ *   - the SECOND turn's request carries the stored summary marker
+ *     (`>>> kleio-summary:`) — the summary rides the wire, so a compaction
+ *     happened,
+ *   - the chat keeps growing after that: a THIRD turn's request still carries
+ *     the marker (the stored summary is reused) and the chat carries the
+ *     summarising note again when a second fresh summary is made — the chat
+ *     compacts more than once (the request grew again and the stored summary
+ *     no longer fits).
+ *
+ * PASS requires all of the above observed in the real DOM and the server log.
+ */
+async function runDoubleCompactionCheck() {
+  const name = '4b-double-compaction';
+  const { base, home, runtime, data } = makeFolders(name);
+  const port = 9800 + (hashName(name) % 90) * 2;
+  const appPort = port + 1;
+  const env = {
+    ...process.env,
+    HOME: home,
+    XDG_RUNTIME_DIR: runtime,
+    KLEIO_DATA_DIR: data,
+    DISPLAY: process.env.DISPLAY ?? ':1',
+    ELECTRON_RUN_AS_NODE: undefined,
+  };
+
+  // The `long-plain` fake answers the FIRST fresh turn with one long
+  // repeated-sentence reply (the request that carries it overflows the 300
+  // token budget, so the compaction path fires) and every later request with
+  // the short plain reply.
+  const server = await startFakeServer(port, 'long-plain', [], join(base, 'server.log'));
+  const seeded = seedSettings(home, `http://127.0.0.1:${port}/v1`, 'fake-model', TINY_CONTEXT_SIZE);
+  const app = await startApp(appPort, env, join(base, 'app.log'));
+  const { send, close } = await connect(appPort);
+
+  await waitForMount(send);
+  try {
+    // Turn 1: the long reply lands. The SECOND user message's request overflows
+    // the budget, so compaction fires during turn 2 — the summary call is
+    // answered by the fake and the chat is told.
+    await sendAndWait(send, 'first message please', { timeoutMs: 90000 });
+    await sendAndWait(send, 'second message please', { timeoutMs: 90000 });
+    // The chat shows the compaction happened: the summarising note and the
+    // stored summary note (the summary text itself).
+    const chatAfterFirstCompaction = await waitFor(
+      send,
+      (s) => s.messageTexts.some((text) => text.includes('Summarising the older conversation')),
+      20000,
+    );
+    const shotFirst = await screenshot(send, 'double-compaction-first');
+
+    // Turn 3: the chat keeps growing. The stored summary is reused (the
+    // request still carries the marker) — a compaction that happened and is
+    // visible on the wire. (The first summary call happens DURING turn 2,
+    // while the request that overflows is still being built, so the log is
+    // read only after turn 3 has landed.)
+    await sendAndWait(send, 'third message please', { timeoutMs: 90000 });
+
+    // Turn 4: growth continues — a SECOND fresh summary is made when the
+    // stored one no longer fits (the chat shows the summarising note again).
+    await sendAndWait(send, 'fourth message please', { timeoutMs: 90000 });
+    const chatAfterSecondCompaction = await waitFor(
+      send,
+      (s) =>
+        s.messageTexts.filter((text) => text.includes('Summarising the older conversation'))
+          .length >= 2,
+      20000,
+    );
+    const shotSecond = await screenshot(send, 'double-compaction-second');
+    const logAfterThird = readFileSync(join(base, 'server.log'), 'utf-8');
+
+    // The wire: the requests that carry a user message (the chat turns), in
+    // order. The SECOND turn's request is the one that overflows and triggers
+    // the first compaction (the summary is made DURING that turn, so the
+    // marker cannot ride it). The THIRD turn's request is the first one sent
+    // AFTER the first compaction — it must carry the stored summary marker:
+    // the summary rides the wire, so a compaction happened.
+    const requests = requestsFromLog(logAfterThird);
+    const chatRequests = requests.filter((request) =>
+      request.messages.some((line) => line.includes('user: "')),
+    );
+    const thirdTurn = chatRequests.find((request) =>
+      request.messages.some((line) => line.includes('"third message please"')),
+    );
+    const markerOnThirdTurn =
+      thirdTurn?.messages.some((line) => line.includes('>>> kleio-summary:')) === true;
+    const summaryCallsTotal = (logAfterThird.match(/summary call answered/g) ?? []).length;
+    const summarisingNotes = chatAfterSecondCompaction.messageTexts.filter((text) =>
+      text.includes('Summarising the older conversation'),
+    ).length;
+
+    const verdict =
+      markerOnThirdTurn === true &&
+      summaryCallsTotal >= 2 &&
+      summarisingNotes >= 2 &&
+      chatAfterFirstCompaction.errorBanner === null &&
+      chatAfterSecondCompaction.errorBanner === null
+        ? 'PASS'
+        : 'FAIL';
+    record(name, verdict, {
+      seededSettings: seeded,
+      thirdTurnRequestNumber: thirdTurn?.number,
+      thirdTurnSummaryMessage:
+        thirdTurn?.messages.find((line) => line.includes('>>> kleio-summary:')) ?? null,
+      summaryMarkerOnThirdTurn: markerOnThirdTurn,
+      summaryCallsTotal,
+      summarisingNotesShown: summarisingNotes,
+      errorBanner: chatAfterSecondCompaction.errorBanner,
+      screenshots: [shotFirst, shotSecond],
+      note: `PASS requires: with contextSizeOverride ${TINY_CONTEXT_SIZE} and the long-plain fake, the chat compacts (the fake answers a summary-shaped call, the chat shows the summarising note), the THIRD turn's request (the first sent after the first compaction) carries the stored summary marker on the wire, and the chat keeps growing and compacts AGAIN (two summary calls, two summarising notes) — a chat can compact more than once.`,
     });
     if (verdict !== 'PASS') {
       process.exitCode = 1;
@@ -955,6 +1112,7 @@ async function main() {
     if (name === '4b-panel-estimates') await runPanelEstimatesCheck();
     if (name === '4b-pin-survives') await runPinSurvivesCheck();
     if (name === '4b-panel-slot') await runPanelSlotCheck();
+    if (name === '4b-double-compaction') await runDoubleCompactionCheck();
   }
   const failed = report.filter((entry) => entry.verdict !== 'PASS');
   console.log(`\n${report.length} checks run, ${failed.length} failed.`);
