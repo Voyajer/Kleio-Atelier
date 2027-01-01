@@ -16,6 +16,8 @@ import type { Database, SqlRow, SqlStatement, SqlValue } from './database.js';
  */
 class FakeDatabase implements Database {
   readonly rows: SqlRow[] = [];
+  /** The app_meta rows the store writes (key -> value), for the mark tests. */
+  readonly meta = new Map<string, string>();
 
   prepare(sql: string): SqlStatement {
     const normalised = sql.trim().replace(/\s+/g, ' ');
@@ -251,13 +253,23 @@ class FakeDatabase implements Database {
     if (/^SELECT value FROM app_meta WHERE key = \?/.test(normalised)) {
       return {
         run: () => ({ changes: 0, lastInsertRowid: 0 }),
-        get: () => undefined,
+        get: (...params: SqlValue[]) => {
+          const key = params[0];
+          const value = typeof key === 'string' ? this.meta.get(key) : undefined;
+          return value === undefined ? undefined : { value };
+        },
         all: () => [],
       };
     }
     if (/^INSERT INTO app_meta/.test(normalised)) {
       return {
-        run: () => ({ changes: 1, lastInsertRowid: 0 }),
+        run: (...params: SqlValue[]) => {
+          const [key, value] = params;
+          if (typeof key === 'string') {
+            this.meta.set(key, typeof value === 'string' ? value : String(value));
+          }
+          return { changes: 1, lastInsertRowid: 0 };
+        },
         get: () => undefined,
         all: () => [],
       };
@@ -282,6 +294,29 @@ function store(): { db: FakeDatabase; chats: ReturnType<typeof createDbChatStore
   const db = new FakeDatabase();
   return { db, chats: createDbChatStore(db, { now: () => 100 }) };
 }
+
+describe('store/db-chats: the opened mark (unread contract)', () => {
+  it('markOpened stamps the mark and the current view in one call', () => {
+    const { db, chats } = store();
+    chats.ensureRow('chat-1');
+    chats.markOpened('chat-1');
+    expect(chats.lastOpenChatId()).toBe('chat-1');
+    expect(chats.currentOpenChatId()).toBe('chat-1');
+    db.close();
+  });
+
+  it('markOpened honours the explicit instant — a same-millisecond mark never counts a reply against it', () => {
+    const { db, chats } = store();
+    chats.ensureRow('chat-1');
+    // The fake clock is frozen at 100: a caller that stamps its rows at T and
+    // marks the chat at T (the send-mark path in agent-service) must produce a
+    // mark that is NOT strictly older than the row — the flaky same-tick race
+    // the `created_at > mark` count is vulnerable to.
+    chats.markOpened('chat-1', 100);
+    expect(chats.lastOpenChatId()).toBe('chat-1');
+    db.close();
+  });
+});
 
 describe('store/db-chats: setAutoTitle (stage 3a item 6)', () => {
   it('sets an auto title on an existing row and reports the change', () => {

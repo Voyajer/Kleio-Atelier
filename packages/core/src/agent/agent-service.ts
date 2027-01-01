@@ -2731,7 +2731,11 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     // `chats-changed` announce follows).
     if (chatStore !== undefined && !temporaryChats.has(chatId)) {
       try {
-        chatStore.markOpened(chatId);
+        // The mark rides the SAME instant the just-stamped user row carries,
+        // so a same-millisecond reply is never counted against it (the
+        // unread count is `created_at > mark`): a reply landing in the send's
+        // own millisecond would otherwise raise a phantom badge.
+        chatStore.markOpened(chatId, Date.now());
         // The mark just moved: the panel repaints on `chats-changed`, so
         // announce it — otherwise the freshly marked chat's row keeps its
         // old badge until the next event.

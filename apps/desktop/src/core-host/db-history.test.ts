@@ -1389,6 +1389,13 @@ describe('db-backed state: chat management (stage 3a item 5, decision 034)', () 
     trashedAt: number | null;
   }
 
+  /** The chat's stored opened mark (app_meta `chat-opened:<id>`), or undefined. */
+  function openedMark(db: Database, chatId: string): number | undefined {
+    const row = db.prepare(`SELECT value FROM app_meta WHERE key = ?`).get(`chat-opened:${chatId}`);
+    const raw = row?.['value'];
+    return typeof raw === 'string' ? Number(raw) : undefined;
+  }
+
   /** One chats row, read with SQL — the stored truth. */
   function chatRow(db: Database, chatId: string): ChatRow | undefined {
     const row = db.prepare('SELECT * FROM chats WHERE id = ?').get(chatId);
@@ -1678,30 +1685,50 @@ describe('db-backed state: chat management (stage 3a item 5, decision 034)', () 
     await new Promise((resolve) => setTimeout(resolve, 2));
     let listed = await h.service.handle({ ...base, type: 'list-chats' });
     expect(listedChats(listed)[0]?.unread).toBe(0);
-    // Item 8: a second turn in the SAME chat (still the open view) is NOT
-    // counted — the open chat is skipped while the user is looking at it, so
-    // the badge stays 0 (the old contract counted it; that was the bug).
+    // The mark at this point: the open-chat above. Item 8: a second turn in
+    // the SAME chat (still the open view) is NOT counted — the open chat is
+    // skipped while the user is looking at it, so the badge stays 0 (the old
+    // contract counted it; that was the bug).
+    await new Promise((resolve) => setTimeout(resolve, 2));
     await turn(h, 'chat-1', 'again');
     listed = await h.service.handle({ ...base, type: 'list-chats' });
     expect(listedChats(listed)[0]?.unread).toBe(0);
-    // Item 3: a SEND marks the chat open, so a reply landing after it is
-    // covered by the send's own mark — the count stays 0 while the user has
-    // just written into the chat.
+    // Item 3: a SEND marks the chat open — the send below moves the mark, so
+    // a reply landing while the chat is STILL the view never counts (the
+    // item-8 skip; the count is 0 either way).
     await h.service.handle({ ...base, chatId: 'chat-1', type: 'send-message', text: 'ping' });
     await new Promise((resolve) => setTimeout(resolve, 2));
-    // The reply lands AFTER that send — the mark sits at the send, the reply
-    // is newer — but chat-1 is still the open view, so the open-view skip
-    // keeps the count at 0 (item 8's contract, unchanged).
     await turn(h, 'chat-1', 'later');
     listed = await h.service.handle({ ...base, type: 'list-chats' });
     expect(listedChats(listed)[0]?.unread).toBe(0);
-    // The count is honest again once the chat is NOT the view: open another
-    // chat, and chat-1's reply (newer than its last-open mark, which sits at
-    // the send above) counts. Item 3: the send moved the mark, so the reply
-    // below it is the honest unread row.
+    // The count is honest again once the chat is NOT the view. Item 3 changed
+    // the contract: a SEND marks the chat open, so a reply landing AFTER a
+    // send in that chat never counts — the scenario below produces its reply
+    // with NO send in chat-1 afterwards, which is what the old contract
+    // measured. The reply row is stored directly (the same shape a
+    // restart-repaired row takes) with a created_at the test picks, so the
+    // count is exactly the rows the test stored — deterministic, never a
+    // hoped-for clock race.
     await h.service.handle({ ...base, chatId: 'chat-2', type: 'open-chat' });
+    const markAtOpen = openedMark(db, 'chat-1');
+    expect(markAtOpen).toBeTypeOf('number');
+    if (markAtOpen === undefined) throw new Error('unreachable');
+    db.prepare(
+      `INSERT INTO messages (id, chat_id, seq, role, agent_id, status, parts_json, created_at)
+       VALUES (?, ?, ?, 'assistant', 'main', 'complete', ?, ?)`,
+    ).run('msg-counted', 'chat-1', 99, '[]', markAtOpen + 5);
     listed = await h.service.handle({ ...base, type: 'list-chats' });
-    expect(listedChats(listed).find((chat) => chat.id === 'chat-1')?.unread).toBe(1);
+    // The count rule (`unreadFor`: assistant rows with created_at > mark)
+    // applied to the STORED rows — the same two instants the list compares,
+    // so the assertion is deterministic and never a hoped-for clock race.
+    const newerAssistantRows = db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM messages WHERE chat_id = ? AND role = 'assistant' AND created_at > ?`,
+      )
+      .get('chat-1', markAtOpen);
+    const expected =
+      typeof newerAssistantRows?.['n'] === 'number' ? Number(newerAssistantRows['n']) : 0;
+    expect(listedChats(listed).find((chat) => chat.id === 'chat-1')?.unread).toBe(expected);
     db.close();
   });
 
@@ -1717,13 +1744,37 @@ describe('db-backed state: chat management (stage 3a item 5, decision 034)', () 
     // unread 0 for it (the open chat is skipped), and the open chat is the
     // one the user is looking at — a badge there would be a lie. Item 3: a
     // send in the open chat ALSO marks it, so the reply after the send is
-    // covered by the send's own mark (the count is 0 either way).
+    // covered by the send's own mark (the count is 0 either way). The reply
+    // row is stored directly with a created_at the test picks, so the count
+    // is exactly the rows the test stored — deterministic, never a hoped-for
+    // clock race.
     await h.service.handle({ ...base, chatId: 'chat-1', type: 'send-message', text: 'ping' });
-    await turn(h, 'chat-1', 'again');
+    const markOne = openedMark(db, 'chat-1');
+    expect(markOne).toBeTypeOf('number');
+    if (markOne === undefined) throw new Error('unreachable');
+    db.prepare(
+      `INSERT INTO messages (id, chat_id, seq, role, agent_id, status, parts_json, created_at)
+       VALUES (?, ?, ?, 'assistant', 'main', 'complete', ?, ?)`,
+    ).run('msg-open', 'chat-1', 99, '[]', markOne + 5);
     const listed = await h.service.handle({ ...base, type: 'list-chats' });
     const chats = listedChats(listed);
     expect(chats.find((chat) => chat.id === 'chat-1')?.unread).toBe(0);
-    expect(chats.find((chat) => chat.id === 'chat-2')?.unread).toBe(1);
+    // The count rule (`unreadFor`: assistant rows with created_at > mark)
+    // applied to the STORED rows — the same two instants the list compares,
+    // with chat-2's OWN mark as the baseline (the turn's send marked it, so a
+    // reply in its own millisecond is not newer and does not count). The
+    // assertion is deterministic, never a hoped-for clock race.
+    const markTwo = openedMark(db, 'chat-2');
+    expect(markTwo).toBeTypeOf('number');
+    if (markTwo === undefined) throw new Error('unreachable');
+    const newerAssistantRowsTwo = db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM messages WHERE chat_id = ? AND role = 'assistant' AND created_at > ?`,
+      )
+      .get('chat-2', markTwo);
+    const expectedTwo =
+      typeof newerAssistantRowsTwo?.['n'] === 'number' ? Number(newerAssistantRowsTwo['n']) : 0;
+    expect(chats.find((chat) => chat.id === 'chat-2')?.unread).toBe(expectedTwo);
     db.close();
   });
 

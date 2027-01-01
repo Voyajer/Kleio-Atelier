@@ -224,8 +224,17 @@ export interface DbChatStore {
    * row when it is missing: an end time the user set must survive a restart.
    */
   setAwayUntil(chatId: string, awayUntil: number | undefined): boolean;
-  /** Record that the chat was opened now (clears its unread badge). */
-  markOpened(chatId: string): void;
+  /**
+   * Record that the chat was opened at `at` (clears its unread badge) and
+   * makes it the CURRENT view — one call, one pair of writes (item 8).
+   *
+   * `at` defaults to now; a caller that just stamped message rows passes the
+   * same instant, so the mark is NEVER strictly older than a reply stored in
+   * the same millisecond (the flaky "same-tick" race the unread count is
+   * `created_at > mark`-based). The list's skip then keeps the open chat's
+   * count at 0 while the view stays on it.
+   */
+  markOpened(chatId: string, at?: number): void;
   /** The last-open chat id, or undefined when nothing was ever opened. */
   lastOpenChatId(): string | undefined;
   /** Record the chat opened now as the last-open chat (reopens on the next start). */
@@ -406,11 +415,12 @@ export function createDbChatStore(db: Database, options: DbChatStoreOptions = {}
     return result.changes;
   };
 
-  const markOpened = (chatId: string): void => {
+  const markOpened = (chatId: string, at?: number): void => {
+    const mark = at ?? now();
     db.prepare(
       `INSERT INTO app_meta (key, value) VALUES (?, ?)
        ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-    ).run(`chat-opened:${chatId}`, now());
+    ).run(`chat-opened:${chatId}`, mark);
     // Item 8: marking a chat read IS declaring it the chat being viewed — the
     // same statement. The open mark clears the badge; the current-view record
     // makes the list skip its count while the view stays on it, so a reply
