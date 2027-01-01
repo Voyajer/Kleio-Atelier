@@ -56,6 +56,11 @@ export interface ChatViewProps {
   onOpenSettings: () => void;
   /** Stage 2c item 4: toggle the terminal workspace beside the chat. */
   onOpenTerminal: () => void;
+  /**
+   * Stage 4b item 5: toggle the context panel beside the chat. One at a time
+   * with the terminal — the App switches the right-hand slot between them.
+   */
+  onOpenContext: () => void;
   /** Stage 2a: answer a pending approval request. */
   onAnswerApproval: (
     requestId: string,
@@ -1732,6 +1737,7 @@ export function ChatView({
   onStop,
   onOpenSettings,
   onOpenTerminal,
+  onOpenContext,
   onAnswerApproval,
   onAlwaysRule,
   onAlwaysSegment,
@@ -2133,8 +2139,13 @@ export function ChatView({
         {/* Stage 2c item 4 (decision 016): toggle the terminal workspace beside
             the chat. The workspace shows itself only when the chat has terminals
             — an empty strip is the honest state, not an error. */}
-        <button type="button" onClick={onOpenTerminal}>
+        <button type="button" data-testid="open-terminal" onClick={onOpenTerminal}>
           Terminal
+        </button>
+        {/* Stage 4b item 5: toggle the context panel beside the chat. One at a
+            time with the terminal — the App switches the right-hand slot. */}
+        <button type="button" data-testid="open-context" onClick={onOpenContext}>
+          Context
         </button>
         {/* Stage 3b item 8: export through the shell's save dialog. The UI only
             asks; the main process owns the dialog and the file. */}

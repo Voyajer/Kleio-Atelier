@@ -129,6 +129,7 @@ function renderChat(
       onStop={onStop}
       onOpenSettings={() => undefined}
       onOpenTerminal={() => undefined}
+      onOpenContext={() => undefined}
       onAnswerApproval={onAnswerApproval}
       onUpdateApprovalNote={onUpdateApprovalNote}
       onPauseApprovalTimer={onPauseApprovalTimer}
@@ -162,6 +163,7 @@ function renderChat(
         onStop={onStop}
         onOpenSettings={() => undefined}
         onOpenTerminal={() => undefined}
+        onOpenContext={() => undefined}
         onAnswerApproval={onAnswerApproval}
         onUpdateApprovalNote={onUpdateApprovalNote}
         onPauseApprovalTimer={onPauseApprovalTimer}
@@ -412,6 +414,7 @@ describe('ChatView', () => {
         onStop={() => undefined}
         onOpenSettings={onOpenSettings}
         onOpenTerminal={() => undefined}
+        onOpenContext={() => undefined}
         onAnswerApproval={() => undefined}
         onUpdateApprovalNote={() => undefined}
         onPauseApprovalTimer={() => undefined}

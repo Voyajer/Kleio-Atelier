@@ -31,6 +31,7 @@ function renderChat(store: ChatStore, props: { draftChatId?: string } = {}) {
       onStop={() => undefined}
       onOpenSettings={() => undefined}
       onOpenTerminal={() => undefined}
+      onOpenContext={() => undefined}
       onAnswerApproval={() => undefined}
       onUpdateApprovalNote={() => undefined}
       onPauseApprovalTimer={() => undefined}
@@ -47,6 +48,7 @@ function renderChat(store: ChatStore, props: { draftChatId?: string } = {}) {
         onStop={() => undefined}
         onOpenSettings={() => undefined}
         onOpenTerminal={() => undefined}
+        onOpenContext={() => undefined}
         onAnswerApproval={() => undefined}
         onUpdateApprovalNote={() => undefined}
         onPauseApprovalTimer={() => undefined}
@@ -95,6 +97,7 @@ describe('item 5 clauses 2 + 3: composer focus and highlighted draft row', () =>
         onStop={() => undefined}
         onOpenSettings={() => undefined}
         onOpenTerminal={() => undefined}
+        onOpenContext={() => undefined}
         onAnswerApproval={() => undefined}
         onUpdateApprovalNote={() => undefined}
         onPauseApprovalTimer={() => undefined}
@@ -110,6 +113,7 @@ describe('item 5 clauses 2 + 3: composer focus and highlighted draft row', () =>
         onStop={() => undefined}
         onOpenSettings={() => undefined}
         onOpenTerminal={() => undefined}
+        onOpenContext={() => undefined}
         onAnswerApproval={() => undefined}
         onUpdateApprovalNote={() => undefined}
         onPauseApprovalTimer={() => undefined}

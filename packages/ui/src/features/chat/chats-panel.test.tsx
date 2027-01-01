@@ -99,6 +99,8 @@ function renderPanel(
     // Stage 4a item 5: no memories loaded in this test.
     memories: [],
     memoryHits: [],
+    // Stage 4b item 5: nothing pinned in this test.
+    contextPins: [],
   };
   const view = render(
     <ChatsPanel

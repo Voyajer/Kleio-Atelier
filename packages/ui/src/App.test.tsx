@@ -209,3 +209,48 @@ describe('App: the sidebar tabs (stage 4 follow-up)', () => {
     });
   });
 });
+
+describe('App: the context panel (stage 4b item 5)', () => {
+  afterEach(cleanup);
+
+  it('the header button opens the context panel; clicking again closes it', async () => {
+    const store = storeWithMemories();
+    render(<App store={store} />);
+    await waitFor(() => {
+      expect(screen.getByTestId('open-context')).toBeTruthy();
+    });
+    // The panel is NOT there before the button.
+    expect(screen.queryByTestId('context-view')).toBeNull();
+    screen.getByTestId('open-context').click();
+    await waitFor(() => {
+      expect(screen.getByTestId('context-view')).toBeTruthy();
+    });
+    // The same button closes it again.
+    screen.getByTestId('open-context').click();
+    await waitFor(() => {
+      expect(screen.queryByTestId('context-view')).toBeNull();
+    });
+  });
+
+  it('the context panel shares the right-hand slot with the terminal: opening one closes the other', async () => {
+    const store = storeWithMemories();
+    const { container } = render(<App store={store} />);
+    await waitFor(() => {
+      expect(screen.getByTestId('open-terminal')).toBeTruthy();
+      expect(screen.getByTestId('open-context')).toBeTruthy();
+    });
+    // Open the context FIRST: the panel shows (the terminal is not involved).
+    screen.getByTestId('open-context').click();
+    await waitFor(() => {
+      expect(screen.getByTestId('context-view')).toBeTruthy();
+    });
+    // Then the terminal button: the App switches the slot — the terminal
+    // opens and the context closes (one at a time, the App's contract).
+    screen.getByTestId('open-terminal').click();
+    await waitFor(() => {
+      expect(container.querySelector('.terminal-view')).toBeTruthy();
+    });
+    // The context closed when the terminal opened.
+    expect(screen.queryByTestId('context-view')).toBeNull();
+  });
+});

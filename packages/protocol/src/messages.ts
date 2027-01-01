@@ -127,6 +127,36 @@ export const chatMessageSchema = z.object({
   toolImages: z.array(toolImageRefSchema).optional(),
 });
 
+/**
+ * Stage 4b item 5: ONE context pin — an item the user pinned in the context
+ * panel so it SURVIVES pruning and summarising. A pin names one of three
+ * things (exactly one per entry; the core stores them verbatim in
+ * `chats.context_pinned_json`):
+ *
+ * - `rowId` — a message's stored row id (`messages.id`, decision 043): the
+ *   message itself is protected (its image survives pruning, it is not
+ *   summarised away).
+ * - `callId` — a tool-call id: the assistant `tool_calls` message AND the
+ *   `tool` result that answers it are protected together (pruning never
+ *   splits a call from its result anyway).
+ * - `attachmentName` — an attachment file name: the message carrying it is
+ *   protected.
+ *
+ * The pin is addressed data, not a message: it never rides the model wire
+ * (the core reads it from the chat column and builds the request budget from
+ * it — see `contextBudgetFor`).
+ */
+export const contextPinSchema = z.object({
+  /** The message row id this pin protects. */
+  rowId: z.string().min(1).optional(),
+  /** A tool-call id this pin protects (its result rides with it). */
+  callId: z.string().min(1).optional(),
+  /** An attachment file name this pin protects. */
+  attachmentName: z.string().min(1).optional(),
+});
+
+export type ContextPin = z.infer<typeof contextPinSchema>;
+
 export type Role = z.infer<typeof roleSchema>;
 export type ChatMessage = z.infer<typeof chatMessageSchema>;
 

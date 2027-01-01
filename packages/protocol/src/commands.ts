@@ -8,7 +8,7 @@ import {
   settingsLoadProblemSchema,
 } from './connection.js';
 import { agentIdSchema, chatIdSchema } from './ids.js';
-import { attachmentRefSchema, chatMessageSchema } from './messages.js';
+import { attachmentRefSchema, chatMessageSchema, contextPinSchema } from './messages.js';
 
 /**
  * Commands sent from the UI to the core. Every command carries the chat and agent
@@ -1148,6 +1148,19 @@ export type EditMemoryCommand = z.infer<typeof editMemoryCommandSchema>;
 export type DeleteMemoryCommand = z.infer<typeof deleteMemoryCommandSchema>;
 export type MakeMemoryGlobalCommand = z.infer<typeof makeMemoryGlobalCommandSchema>;
 
+/**
+ * Stage 4b item 5: replace the chat's context pins in one write. The context
+ * panel pins and un-pins items; every change is the WHOLE new list (a pin
+ * toggle re-sends the list with the entry added or removed), so the core is
+ * the single holder of the pins and the UI is the display. An empty list
+ * clears the column (the honest "no pins" state).
+ */
+export const setContextPinsCommandSchema = commandBaseSchema.extend({
+  type: z.literal('set-context-pins'),
+  /** The pins after this change — the whole list, not a delta. */
+  pins: z.array(contextPinSchema),
+});
+
 export const commandSchema = z.discriminatedUnion('type', [
   sendMessageCommandSchema,
   listChatsCommandSchema,
@@ -1206,6 +1219,8 @@ export const commandSchema = z.discriminatedUnion('type', [
   swipeRegenerateCommandSchema,
   swipeSwitchCommandSchema,
   setMarkdownToggleCommandSchema,
+  // Stage 4b item 5: the context panel's pins.
+  setContextPinsCommandSchema,
 ]);
 
 export type Command = z.infer<typeof commandSchema>;
@@ -1243,6 +1258,7 @@ export type BranchFromCommand = z.infer<typeof branchFromCommandSchema>;
 export type ExportChatCommand = z.infer<typeof exportChatCommandSchema>;
 export type SwipeRegenerateCommand = z.infer<typeof swipeRegenerateCommandSchema>;
 export type SwipeSwitchCommand = z.infer<typeof swipeSwitchCommandSchema>;
+export type SetContextPinsCommand = z.infer<typeof setContextPinsCommandSchema>;
 export type ChatInfo = z.infer<typeof chatInfoSchema>;
 export type ListChatsCommand = z.infer<typeof listChatsCommandSchema>;
 export type CreateChatCommand = z.infer<typeof createChatCommandSchema>;

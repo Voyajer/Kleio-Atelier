@@ -4255,6 +4255,152 @@ describe('ChatStore markdown toggles (stage 3b fix pass item 3, decision 043)', 
   });
 });
 
+/**
+ * Stage 4b item 5: the context pins. The store carries them as the panel's
+ * source of truth: `load()` / `openChat()` hydrate them from get-state, and
+ * `setContextPins` sends the whole list and takes the pins from the result.
+ */
+describe('ChatStore context pins (stage 4b item 5)', () => {
+  function connectionWithPins(
+    pins: Array<{ rowId?: string; callId?: string; attachmentName?: string }>,
+  ) {
+    const listeners = new Set<(event: CoreEvent) => void>();
+    const sent: Command[] = [];
+    const connection = {
+      ready: true,
+      sent,
+      send: async (command: Command): Promise<CommandResult> => {
+        sent.push(command);
+        if (command.type === 'get-state') {
+          return {
+            ok: true,
+            history: [],
+            running: false,
+            config: {
+              provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://x/v1' },
+              model: 'fake-model',
+            },
+            state: { reachable: true, models: ['fake-model'] },
+            contextPins: pins,
+          };
+        }
+        if (command.type === 'set-context-pins') {
+          return { ok: true, pins: command.pins };
+        }
+        return { ok: true };
+      },
+      onEvent: (listener: (event: CoreEvent) => void): (() => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    return { connection, sent };
+  }
+
+  it('load() carries the context pins from get-state', async () => {
+    const { connection } = connectionWithPins([
+      { rowId: 'row-1' },
+      { attachmentName: 'photo.png' },
+    ]);
+    const store = new ChatStore(connection, { agentId: 'main', chatId: 'chat-1' });
+    store.attach();
+    await store.load();
+    expect(store.getState().contextPins).toEqual([
+      { rowId: 'row-1' },
+      { attachmentName: 'photo.png' },
+    ]);
+  });
+
+  it('an absent field carries no pins — the honest default', async () => {
+    const listeners = new Set<(event: CoreEvent) => void>();
+    const connection = {
+      ready: true,
+      sent: [] as Command[],
+      send: async (command: Command): Promise<CommandResult> => {
+        if (command.type === 'get-state') {
+          return {
+            ok: true,
+            history: [],
+            running: false,
+            config: {
+              provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://x/v1' },
+              model: 'fake-model',
+            },
+            state: { reachable: true, models: ['fake-model'] },
+          };
+        }
+        return { ok: true };
+      },
+      onEvent: (listener: (event: CoreEvent) => void): (() => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, { agentId: 'main', chatId: 'chat-1' });
+    store.attach();
+    await store.load();
+    expect(store.getState().contextPins).toEqual([]);
+  });
+
+  it('setContextPins sends the whole list and takes the pins from the result', async () => {
+    const { connection, sent } = connectionWithPins([]);
+    const store = new ChatStore(connection, { agentId: 'main', chatId: 'chat-1' });
+    store.attach();
+    const result = await store.setContextPins([{ rowId: 'row-2' }]);
+    expect(result.ok).toBe(true);
+    const pinsCommand = sent.find((entry) => entry.type === 'set-context-pins');
+    expect(pinsCommand).toBeDefined();
+    if (pinsCommand?.type !== 'set-context-pins') throw new Error('no pins command sent');
+    expect(pinsCommand.pins).toEqual([{ rowId: 'row-2' }]);
+    // The store's state is the pins the RESULT carried (the core's truth).
+    expect(store.getState().contextPins).toEqual([{ rowId: 'row-2' }]);
+  });
+
+  it('a failed setContextPins surfaces the failure and changes nothing', async () => {
+    const listeners = new Set<(event: CoreEvent) => void>();
+    const sent: Command[] = [];
+    const connection = {
+      ready: true,
+      sent,
+      send: async (command: Command): Promise<CommandResult> => {
+        sent.push(command);
+        if (command.type === 'get-state') {
+          return {
+            ok: true,
+            history: [],
+            running: false,
+            config: {
+              provider: { id: 'p', name: 'p', type: 'openai-compatible', baseUrl: 'http://x/v1' },
+              model: 'fake-model',
+            },
+            state: { reachable: true, models: ['fake-model'] },
+          };
+        }
+        if (command.type === 'set-context-pins') {
+          return { ok: false, code: 'bad-request', message: 'A pin must name a message' };
+        }
+        return { ok: true };
+      },
+      onEvent: (listener: (event: CoreEvent) => void): (() => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, { agentId: 'main', chatId: 'chat-1' });
+    store.attach();
+    const result = await store.setContextPins([{}]);
+    expect(result.ok).toBe(false);
+    expect(store.getState().error?.message).toContain('A pin must name a message');
+    expect(store.getState().contextPins).toEqual([]);
+  });
+});
+
 // Stage 3c item 2: attachments end to end through the fake connection and the
 // store. The store's job here: queue → send → clear on success, restore on
 // failure, replay on retry, and keep the references on the bubble.

@@ -5,6 +5,7 @@ import {
   type ChatMessage,
   type ChatStateWire,
   type Command,
+  type ContextPin,
   type CommandResult,
   type Memory,
   type QueuedApproval,
@@ -170,6 +171,14 @@ export interface FakeConnectionOptions {
    * store then read it through the real command path.
    */
   chatState?: ChatStateWire;
+  /**
+   * Stage 4b item 5: the context pins the fake answers `get-state` with.
+   * Absent by default — an empty list is the honest "nothing pinned", the
+   * same rule as `list-models`. The fake's `set-context-pins` handler swaps
+   * its own list in when the command arrives, so a test can pin, re-read and
+   * assert.
+   */
+  contextPins?: ContextPin[];
 }
 
 export interface FakeConnection {
@@ -293,6 +302,11 @@ export function createFakeConnection(options: FakeConnectionOptions = {}): FakeC
   // told (`set-chat-state`), answers reads with it (`get-chat-state`), and the
   // store updates only from those results and events, never from a guess.
   let chatState: ChatStateWire = options.chatState ?? DEFAULT_CHAT_STATE;
+  // Stage 4b item 5: the fake's context pins. Seeded from the options so a
+  // test can pin in the setup; `set-context-pins` swaps the list in when the
+  // command arrives (the core is the single holder in the real app — the fake
+  // mirrors that with its own list).
+  let contextPins: ContextPin[] = options.contextPins ?? [];
 
   const emit = (event: CoreEvent): void => {
     for (const listener of listeners) listener(event);
@@ -682,7 +696,32 @@ export function createFakeConnection(options: FakeConnectionOptions = {}): FakeC
             state,
             swipeGroups: options.swipeGroups ?? [],
             markdownToggles: options.markdownToggles ?? {},
+            // Stage 4b item 5: the stored pins ride the same result — the
+            // panel renders them after a reload without a second read.
+            ...(contextPins.length > 0 ? { contextPins } : {}),
           };
+        case 'set-context-pins': {
+          // Stage 4b item 5: the fake mirrors the core — the pins are stored
+          // in the fake's list, the UI's job is only to SEND the command and
+          // render what comes back. An identity-less pin is refused like the
+          // core refuses it.
+          if (
+            command.pins.some(
+              (pin) =>
+                pin.rowId === undefined &&
+                pin.callId === undefined &&
+                pin.attachmentName === undefined,
+            )
+          ) {
+            return {
+              ok: false,
+              code: 'bad-request',
+              message: 'A pin must name a message, tool call or attachment',
+            };
+          }
+          contextPins = command.pins;
+          return { ok: true, pins: command.pins };
+        }
         case 'reset-history':
           return { ok: true };
         case 'apply-settings':

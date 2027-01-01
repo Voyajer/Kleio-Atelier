@@ -39,6 +39,7 @@ import {
   type SwipeSwitchCommand,
   type SwipeGroup,
   type SetMarkdownToggleCommand,
+  type SetContextPinsCommand,
   type TerminalInputCommand,
   type TerminalListCommand,
   type TerminalReadCommand,
@@ -171,7 +172,9 @@ import {
   discardSummary,
   discardSummaryIfCoveredGone,
   getSummary,
+  getPins,
   saveSummary,
+  setPins,
 } from '../store/chat-summaries.js';
 import {
   createToolRegistry,
@@ -2586,12 +2589,14 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     // estimate against, so the budget is absent and NOTHING is pruned (the
     // honest "cannot estimate against nothing" case). The reply reserve is
     // the config's `maxOutputTokens` when set, else the module default; the
-    // large-tool-result reserve is a constant. Pins arrive with item 5's
-    // panel and are read from the chat's stored pins (none yet).
+    // large-tool-result reserve is a constant. Stage 4b item 5: the pins are
+    // read from the chat's stored column (`chats.context_pinned_json`) and
+    // protect the pinned items from pruning and summarising; a chat with no
+    // pins carries none (the honest empty state).
     contextBudget: contextBudgetFor(
       effectiveContextSize(config, state.detectedContextSize),
       config.maxOutputTokens,
-      undefined,
+      options.database !== undefined ? getPins(options.database, chatId) : undefined,
     ),
   });
 
@@ -4389,6 +4394,12 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
           return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
         return handleSetMarkdownToggle(cmd);
       },
+      // Stage 4b item 5: the context panel's pins.
+      'set-context-pins': async (cmd: Command) => {
+        if (cmd.type !== 'set-context-pins')
+          return { ok: false, code: 'invalid-command', message: 'Type mismatch' };
+        return handleSetContextPins(cmd);
+      },
       'answer-approval': async (cmd: Command) => {
         if (
           cmd.type !== 'answer-approval' &&
@@ -4575,6 +4586,9 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         // keyed by 1-based position. Absent (empty) when none were ever set.
         const markdownToggles =
           options.database !== undefined ? markdownTogglesFor(options.database, chatId) : {};
+        // Stage 4b item 5: the stored context pins — the panel reads them on a
+        // reload without a second read. Absent when nothing is pinned.
+        const contextPins = options.database !== undefined ? getPins(options.database, chatId) : [];
         return {
           ok: true,
           history,
@@ -4592,6 +4606,7 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
             : {}),
           ...(swipeGroups.length > 0 ? { swipeGroups } : {}),
           ...(Object.keys(markdownToggles).length > 0 ? { markdownToggles } : {}),
+          ...(contextPins.length > 0 ? { contextPins } : {}),
         };
       },
 
@@ -4824,6 +4839,30 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     if (!removed) return unknownMessageIdResult();
     emitChatsChanged(command.chatId, 'activity');
     return { ok: true };
+  };
+
+  /**
+   * Stage 4b item 5: replace the chat's context pins. The pins are addressed
+   * data the context panel writes; the column (`chats.context_pinned_json`,
+   * migration 15) is the single holder. An entry with NO identity key is
+   * refused — a pin must name a row, a call or an attachment, never nothing.
+   * The result carries the pins AFTER the write so the panel shows them
+   * without a second read.
+   */
+  const handleSetContextPins = (command: SetContextPinsCommand): CommandResult => {
+    if (options.database === undefined) return noDatabaseResult();
+    for (const pin of command.pins) {
+      if (pin.rowId === undefined && pin.callId === undefined && pin.attachmentName === undefined) {
+        return {
+          ok: false,
+          code: 'bad-request',
+          message: 'A pin must name a message, tool call or attachment',
+        };
+      }
+    }
+    setPins(options.database, command.chatId, command.pins);
+    emitChatsChanged(command.chatId, 'state');
+    return { ok: true, pins: command.pins };
   };
 
   const handleBranchFrom = (command: BranchFromCommand): CommandResult => {

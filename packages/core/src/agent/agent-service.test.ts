@@ -6385,6 +6385,8 @@ describe('context budget from the effective size (stage 4b item 3)', () => {
  * assert on the EXACT request the fake model received plus the stored summary.
  */
 describe('summary compaction (stage 4b item 4)', () => {
+  // Stage 4b item 5: the same setup serves the context-pins tests (the pin
+  // column lives beside the summary store). The describe's own tests below.
   const connection = {
     provider: { id: 'p', name: 'p', type: 'openai-compatible' as const, baseUrl: 'http://x/v1' },
     model: 'm',
@@ -6429,6 +6431,7 @@ describe('summary compaction (stage 4b item 4)', () => {
     const events: CoreEvent[] = [];
     const messageRows: CompactionMessageRow[] = [];
     const summaryRows: SummaryRow[] = [];
+    const pinRows: Array<{ chat_id: string; context_pinned_json: string | null }> = [];
     let nextMessageId = 0;
     const client =
       options.client ??
@@ -6504,6 +6507,40 @@ describe('summary compaction (stage 4b item 4)', () => {
               const [chatId] = params;
               return messageRows.filter((m) => m.chat_id === chatId).map((m) => ({ id: m.id }));
             },
+          };
+        }
+        // The pin column of a chat (stage 4b item 5): read.
+        if (/^SELECT context_pinned_json FROM chats/.test(normalised)) {
+          return {
+            run: () => ({ changes: 0, lastInsertRowid: 0 }),
+            get: (...params: SqlValue[]) => {
+              const [chatId] = params;
+              const row = pinRows.find((p) => p.chat_id === chatId);
+              return row === undefined
+                ? undefined
+                : { context_pinned_json: row.context_pinned_json };
+            },
+            all: () => [],
+          };
+        }
+        // The pin column of a chat (stage 4b item 5): write.
+        if (/^UPDATE chats SET context_pinned_json/.test(normalised)) {
+          return {
+            run: (...params: SqlValue[]) => {
+              const [value, chatId] = params;
+              const existing = pinRows.find((p) => p.chat_id === chatId);
+              if (existing !== undefined) {
+                existing.context_pinned_json = typeof value === 'string' ? value : null;
+              } else {
+                pinRows.push({
+                  chat_id: String(chatId ?? ''),
+                  context_pinned_json: typeof value === 'string' ? value : null,
+                });
+              }
+              return { changes: 1, lastInsertRowid: 0 };
+            },
+            get: () => undefined,
+            all: () => [],
           };
         }
         // The covered seq of one row (the summary store's covered_seq).
@@ -6688,7 +6725,7 @@ describe('summary compaction (stage 4b item 4)', () => {
       createClient: () => client,
       database: db,
     });
-    return { service, client, events, messageRows, summaryRows };
+    return { service, client, events, messageRows, summaryRows, pinRows };
   }
 
   /** The messages of one recorded request, as {role, content} pairs. */
@@ -6891,5 +6928,246 @@ describe('summary compaction (stage 4b item 4)', () => {
     // the next compaction (the stored summary is reused only while every
     // covered row is still present — which it is).
     expect(summaryRows).toHaveLength(1);
+  });
+});
+
+/**
+ * Stage 4b item 5: the context pins. The pins ride the turn's context budget
+ * (item 3) and protect the items they name: pruning and compaction NEVER
+ * touch a pinned message. These tests drive the real service over a fake
+ * database that holds real message rows and the pin column, and assert on
+ * the EXACT request the fake model received.
+ */
+describe('context pins (stage 4b item 5)', () => {
+  const connection = {
+    provider: { id: 'p', name: 'p', type: 'openai-compatible' as const, baseUrl: 'http://x/v1' },
+    model: 'm',
+  };
+
+  /** One stored message row the fake database answers from. */
+  interface PinsMessageRow {
+    id: string;
+    chat_id: string;
+    seq: number;
+    role: string;
+    parts_json: string;
+  }
+
+  /**
+   * A service over a fake database holding REAL message rows and the pin
+   * column. The fake implements exactly the statements the pins path issues
+   * (history reads/writes, the pin column read/write); anything else is an
+   * honest no-op, so a test can never pass by accident.
+   */
+  function pinsSetup() {
+    const events: CoreEvent[] = [];
+    const messageRows: PinsMessageRow[] = [];
+    const pinRows: Array<{ chat_id: string; context_pinned_json: string | null }> = [];
+    let nextMessageId = 0;
+    // The fake reports the vision detection (stage 3c item 6): an image send
+    // is refused on a no-vision model before anything is stored.
+    const client = createFakeModel({ textChunks: ['reply'], capabilities: { vision: true } });
+    const db: Database = {
+      prepare(sql: string): SqlStatement {
+        const normalised = sql.trim().replace(/\s+/g, ' ');
+        // The history's next sequence number.
+        if (/^SELECT COALESCE\(MAX\(seq\)/.test(normalised)) {
+          return {
+            run: () => ({ changes: 0, lastInsertRowid: 0 }),
+            get: () => ({
+              seq: messageRows.length === 0 ? -1 : Math.max(...messageRows.map((m) => m.seq)),
+            }),
+            all: () => [],
+          };
+        }
+        // The history's message INSERT.
+        if (/^INSERT INTO messages/.test(normalised)) {
+          return {
+            run: (...params: SqlValue[]) => {
+              const [id, chatId, seq, role, , , , , , parts] = params;
+              messageRows.push({
+                id: String(id ?? `msg-${nextMessageId++}`),
+                chat_id: String(chatId ?? ''),
+                seq: typeof seq === 'number' ? seq : 0,
+                role: String(role ?? ''),
+                parts_json: typeof parts === 'string' ? parts : '',
+              });
+              return { changes: 1, lastInsertRowid: 0 };
+            },
+            get: () => undefined,
+            all: () => [],
+          };
+        }
+        // The MODEL read: id, role, parts_json.
+        if (/^SELECT id, role, parts_json FROM messages/.test(normalised)) {
+          return {
+            run: () => ({ changes: 0, lastInsertRowid: 0 }),
+            get: () => undefined,
+            all: (...params: SqlValue[]) => {
+              const [chatId] = params;
+              return messageRows
+                .filter((m) => m.chat_id === chatId)
+                .sort((a, b) => a.seq - b.seq)
+                .map((m) => ({ id: m.id, role: m.role, parts_json: m.parts_json }));
+            },
+          };
+        }
+        // The pin column of a chat: read.
+        if (/^SELECT context_pinned_json FROM chats/.test(normalised)) {
+          return {
+            run: () => ({ changes: 0, lastInsertRowid: 0 }),
+            get: (...params: SqlValue[]) => {
+              const [chatId] = params;
+              const row = pinRows.find((p) => p.chat_id === chatId);
+              return row === undefined
+                ? undefined
+                : { context_pinned_json: row.context_pinned_json };
+            },
+            all: () => [],
+          };
+        }
+        // The pin column of a chat: write.
+        if (/^UPDATE chats SET context_pinned_json/.test(normalised)) {
+          return {
+            run: (...params: SqlValue[]) => {
+              const [value, chatId] = params;
+              const existing = pinRows.find((p) => p.chat_id === chatId);
+              if (existing !== undefined) {
+                existing.context_pinned_json = typeof value === 'string' ? value : null;
+              } else {
+                pinRows.push({
+                  chat_id: String(chatId ?? ''),
+                  context_pinned_json: typeof value === 'string' ? value : null,
+                });
+              }
+              return { changes: 1, lastInsertRowid: 0 };
+            },
+            get: () => undefined,
+            all: () => [],
+          };
+        }
+        // Fallback: an honest no-op for any statement this path does not use.
+        return {
+          run: () => ({ changes: 0, lastInsertRowid: 0 }),
+          get: () => undefined,
+          all: () => [],
+        };
+      },
+      exec: () => {},
+      transaction: <T>(body: () => T) => body(),
+      close: () => {},
+    };
+    const service = createAgentService({
+      emit: (event) => events.push(event),
+      createClient: () => client,
+      database: db,
+    });
+    return { service, client, events, messageRows, pinRows };
+  }
+
+  it('the pins survive a write, read back and ride the next request', async () => {
+    const { service, pinRows } = pinsSetup();
+    await service.handle({
+      ...base,
+      type: 'set-connection',
+      config: { ...connection, contextSizeOverride: 100000 },
+    });
+    await service.handle({ ...base, type: 'send-message', text: 'hello' });
+
+    // The pins the panel wrote: one row pin, one attachment pin.
+    const result = await service.handle({
+      ...base,
+      type: 'set-context-pins',
+      pins: [{ rowId: 'row-1' }, { attachmentName: 'photo.png' }],
+    });
+    expect(result.ok).toBe(true);
+    expect(result).toMatchObject({
+      ok: true,
+      pins: [{ rowId: 'row-1' }, { attachmentName: 'photo.png' }],
+    });
+
+    // The column holds the pins (the single holder, migration 15).
+    expect(pinRows).toHaveLength(1);
+    expect(pinRows[0]?.context_pinned_json).toContain('row-1');
+    expect(pinRows[0]?.context_pinned_json).toContain('photo.png');
+
+    // get-state reads the pins back — the panel reloads without a second read.
+    const state = await service.handle({ ...base, type: 'get-state' });
+    expect(state).toMatchObject({
+      ok: true,
+      contextPins: [{ rowId: 'row-1' }, { attachmentName: 'photo.png' }],
+    });
+  });
+
+  it('a pinned message is NEVER dropped when the budget forces the prune', async () => {
+    const { service, client, messageRows } = pinsSetup();
+    // The budget: 300 tokens. The image message (765 flat) alone busts it, so
+    // the image is the first thing the prune drops. The chat model must HAVE
+    // vision for an image send to go through at all (stage 3c item 6), so the
+    // fake reports the vision detection.
+    await service.handle({
+      ...base,
+      type: 'set-connection',
+      config: { ...connection, contextSizeOverride: 300 },
+    });
+    const ref = {
+      name: 'photo.png',
+      mime: 'image/png' as const,
+      size: 1234,
+      hash: 'a'.repeat(64),
+      width: 64,
+      height: 32,
+    };
+    // Turn 1 carries the image — it is the OLD turn the budget will prune.
+    await service.handle({
+      ...base,
+      type: 'send-message',
+      text: 'old message',
+      attachments: [ref],
+    });
+    // The pin: the stored row id of the old turn's USER message (the first
+    // stored row of the turn; the turn's rows are user, assistant).
+    const oldRowId = messageRows[0]?.id;
+    expect(oldRowId).toBeDefined();
+    expect(messageRows).toHaveLength(2);
+    const pinned = await service.handle({
+      ...base,
+      type: 'set-context-pins',
+      pins: [{ rowId: oldRowId ?? '' }],
+    });
+    expect(pinned.ok).toBe(true);
+
+    // Turn 2: the pinned message survives the prune — its attachment still
+    // rides the request (the budget busts on the image alone otherwise).
+    await service.handle({ ...base, type: 'send-message', text: 'latest' });
+    const lastRequest = client.requests[client.requests.length - 1];
+    const keptAttachment = (lastRequest?.messages ?? []).filter(
+      (message) => message.attachments !== undefined && message.attachments.length > 0,
+    );
+    expect(keptAttachment).toHaveLength(1);
+    expect(keptAttachment[0]?.attachments?.[0]?.name).toBe('photo.png');
+  });
+
+  it('an identity-less pin is refused and stores nothing', async () => {
+    const { service, pinRows } = pinsSetup();
+    const result = await service.handle({ ...base, type: 'set-context-pins', pins: [{}] });
+    expect(result.ok).toBe(false);
+    expect(result).toMatchObject({ code: 'bad-request' });
+    expect(pinRows).toHaveLength(0);
+  });
+
+  it('set-context-pins is refused without a database', async () => {
+    const client = createFakeModel({ textChunks: ['ok'] });
+    const service = createAgentService({
+      emit: () => {},
+      createClient: () => client,
+    });
+    const result = await service.handle({
+      ...base,
+      type: 'set-context-pins',
+      pins: [{ rowId: 'x' }],
+    });
+    expect(result.ok).toBe(false);
+    expect(result).toMatchObject({ code: 'bad-request' });
   });
 });

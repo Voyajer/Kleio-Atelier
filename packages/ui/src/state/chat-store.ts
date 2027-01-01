@@ -3,6 +3,7 @@ import type {
   ChatMessage,
   ChatStateWire,
   CommandResult,
+  ContextPin,
   IncompleteCause,
   Memory,
   MemoryHit,
@@ -732,6 +733,15 @@ export interface ChatStoreState {
   memories: Memory[];
   /** Stage 4a item 5: the last memory search's hits, with snippets. */
   memoryHits: MemoryHit[];
+  /**
+   * Stage 4b item 5: the chat's stored context pins — the items the user
+   * pinned in the context panel so they survive pruning and summarising.
+   * Empty until the core reports any (the honest "nothing pinned" state).
+   * The core is the single holder (the `chats.context_pinned_json` column),
+   * so every pin change is a `set-context-pins` command and the result
+   * carries the pins AFTER the write.
+   */
+  contextPins: ContextPin[];
 }
 
 /**
@@ -847,6 +857,8 @@ export class ChatStore {
     // Stage 4a item 5: no memories loaded yet; the Memory page loads them.
     memories: [],
     memoryHits: [],
+    // Stage 4b item 5: nothing pinned yet; the core reports the pins.
+    contextPins: [],
   };
 
   private readonly listeners = new Set<(state: ChatStoreState) => void>();
@@ -2705,6 +2717,9 @@ export class ChatStore {
         ...('workingFolder' in result ? { workingFolder: result.workingFolder } : {}),
         swipeGroups: 'swipeGroups' in result ? result.swipeGroups : [],
         markdownToggles: normalizeMarkdownToggles(result),
+        // Stage 4b item 5: the stored pins ride the same result — the honest
+        // "nothing pinned" state when the field is absent.
+        contextPins: 'contextPins' in result ? result.contextPins : [],
       });
       // Stage 3e fix pass (item 2): the chat's state rides its own command —
       // `get-chat-state` is the single holder, so the state is read on load.
@@ -3512,6 +3527,8 @@ export class ChatStore {
         ...('workingFolder' in result ? { workingFolder: result.workingFolder } : {}),
         swipeGroups: 'swipeGroups' in result ? result.swipeGroups : [],
         markdownToggles: normalizeMarkdownToggles(result),
+        // Stage 4b item 5: the opened chat's pins replace the visible ones.
+        contextPins: 'contextPins' in result ? result.contextPins : [],
       });
       // Stage 3e fix pass (item 2): the opened chat's state replaces the
       // visible one — the chip must show the NEW chat's state, not the old one.
@@ -3818,6 +3835,29 @@ export class ChatStore {
     }
     if ('chatState' in result) {
       this.set({ chatState: result.chatState });
+    }
+    return result;
+  }
+
+  /**
+   * Stage 4b item 5: replace the chat's context pins — the whole list, not a
+   * delta (the core is the single holder: `chats.context_pinned_json`). The
+   * result carries the pins AFTER the write, so the panel shows them without
+   * a second read. A failed result is surfaced like every other command.
+   */
+  async setContextPins(pins: ContextPin[]): Promise<CommandResult> {
+    const result = await this.connection.send({
+      type: 'set-context-pins',
+      agentId: this.agentId,
+      chatId: this.chatId,
+      pins,
+    });
+    if (!result.ok) {
+      this.recordFailure(result);
+      return result;
+    }
+    if ('pins' in result) {
+      this.set({ contextPins: result.pins });
     }
     return result;
   }

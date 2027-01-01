@@ -42,7 +42,8 @@ export const slashCommands: readonly SlashCommandUi[] = [
   { name: 'model', description: 'Show or switch the chat model', implemented: true },
   { name: 'context', description: 'Show context usage and size', implemented: true },
   { name: 'recap', description: 'Summarize the conversation so far', implemented: false },
-  { name: 'compact', description: 'Compact the conversation context', implemented: false },
+  // Stage 4b item 4: `/compact` summarises the older conversation now.
+  { name: 'compact', description: 'Compact the conversation context', implemented: true },
   { name: 'agents', description: 'List or manage agents', implemented: false },
   { name: 'add', description: 'Add an agent to the chat', implemented: false },
   { name: 'remove', description: 'Remove an agent from the chat', implemented: false },

@@ -14,7 +14,7 @@ import {
 } from './commands.js';
 import { memoryHitSchema, memorySchema } from './memory.js';
 import { coreEventSchema } from './events.js';
-import { chatMessageSchema } from './messages.js';
+import { chatMessageSchema, contextPinSchema } from './messages.js';
 
 /**
  * Result envelopes. Commands are fire-and-forget for streaming (the reply arrives
@@ -255,6 +255,17 @@ export const swipeStateResultSchema = z.object({
 });
 
 /**
+ * Stage 4b item 5: the answer to `set-context-pins` — the pins AFTER the
+ * write, so the panel shows them without a second read. The `pins` key
+ * discriminates it from `okResult` (the bugfix-5 lesson: most-specific-first).
+ */
+export const contextPinsResultSchema = z.object({
+  ok: z.literal(true),
+  pins: z.array(contextPinSchema),
+});
+export type ContextPinsResult = z.infer<typeof contextPinsResultSchema>;
+
+/**
  * Stage 3a item 5: the answer to `open-chat` — the FULL get-state shape for
  * the opened chat (opening a chat IS loading it). Distinct from
  * `stateResultSchema` only by name at the wire level; the discriminating
@@ -297,6 +308,12 @@ export const openChatResultSchema = z.object({
    * left it with.
    */
   markdownToggles: z.record(z.string(), z.boolean()).optional(),
+  /**
+   * Stage 4b item 5: the chat's stored context pins, when any. Absent (or
+   * empty) means nothing is pinned — the honest default. The context panel
+   * renders them on a reload without a second read.
+   */
+  contextPins: z.array(contextPinSchema).optional(),
 });
 
 export const stateResultSchema = z.object({
@@ -350,6 +367,12 @@ export const stateResultSchema = z.object({
    * honest default.
    */
   markdownToggles: z.record(z.string(), z.boolean()).optional(),
+  /**
+   * Stage 4b item 5: the chat's stored context pins, when any. Absent (or
+   * empty) means nothing is pinned — the honest default. The context panel
+   * renders them on a reload without a second read.
+   */
+  contextPins: z.array(contextPinSchema).optional(),
 });
 export const failureResultSchema = z.object({
   ok: z.literal(false),
@@ -389,8 +412,10 @@ export const commandResultSchema = z.union([
   // Stage 3a item 5 (decision 034): the chat results carry discriminating
   // keys (`chats` / `chatId`) that `okResult` would strip, so they must
   // precede it (the bugfix-5 lesson). Stage 3e item 1: the chat-state
-  // results carry a `chatState` key for the same reason.
+  // results carry a `chatState` key for the same reason. Stage 4b item 5:
+  // the context-pins result carries a `pins` key for the same reason.
   chatListResultSchema,
+  contextPinsResultSchema,
   createChatResultSchema,
   keepChatResultSchema,
   chatStateResultSchema,

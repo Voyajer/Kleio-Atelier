@@ -4,6 +4,7 @@ import type { ConnectionConfig } from '@kleio/protocol';
 
 import { ChatsPanel } from './features/chat/ChatsPanel.js';
 import { ChatView } from './features/chat/ChatView.js';
+import { ContextView } from './features/chat/ContextView.js';
 import { MemoryPage } from './features/memory/MemoryPage.js';
 import { SettingsForm } from './features/settings/SettingsForm.js';
 import { readSecretBackend, secretBackendWarning } from './features/settings/secret-backend.js';
@@ -146,6 +147,9 @@ export function App({
   // a running reply (the core owns the turn, not this component).
   const [sidebarTab, setSidebarTab] = useState<SidebarTabId>('chats');
   const [terminalOpen, setTerminalOpen] = useState(false);
+  // Stage 4b item 5: the context panel — the right-hand slot, one at a time
+  // with the terminal (the same slot, so opening one closes the other).
+  const [contextOpen, setContextOpen] = useState(false);
   const [hasApiKey, setHasApiKey] = useState(false);
   const [secretWarning, setSecretWarning] = useState<string | undefined>(undefined);
   // Stage 3a item 5 (decision 034): the chat the view shows. The store's own
@@ -520,6 +524,7 @@ export function App({
           onStop={() => void store.stop()}
           onOpenSettings={() => setSettingsOpen(true)}
           onOpenTerminal={() => setTerminalOpen((open) => !open)}
+          onOpenContext={() => setContextOpen((open) => !open)}
           onAnswerApproval={(requestId, decision, note) =>
             void store.answerApproval(requestId, decision, note)
           }
@@ -532,6 +537,7 @@ export function App({
         {terminalOpen && (
           <TerminalView store={store} state={state} theme={state.config?.terminalTheme} />
         )}
+        {contextOpen && !terminalOpen && <ContextView store={store} state={state} />}
       </div>
       {settingsOpen && (
         <SettingsForm
