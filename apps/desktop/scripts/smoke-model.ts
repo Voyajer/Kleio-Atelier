@@ -243,6 +243,19 @@ const ACTIONS: Array<{ tool: string; label: string; arguments: Record<string, un
     arguments: { path: '/tmp/kleio-smoke-work/notes.txt', startLine: 1, endLine: 20 },
   },
   {
+    // Stage 4c item 4: a document path reads through file_read itself —
+    // the same schema carries the optional `part` for one map entry of a
+    // big document (flat schema, no new tool).
+    tool: 'file_read',
+    label: 'file_read (document path)',
+    arguments: { path: '/tmp/kleio-smoke-work/report.pdf' },
+  },
+  {
+    tool: 'file_read',
+    label: 'file_read (document part)',
+    arguments: { path: '/tmp/kleio-smoke-work/report.pdf', part: 2 },
+  },
+  {
     tool: 'file_edit',
     label: 'file_edit (replace text)',
     arguments: { path: '/tmp/kleio-smoke-work/notes.txt', oldText: 'alpha', newText: 'beta' },
