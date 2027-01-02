@@ -1,24 +1,46 @@
 /**
- * Stage 4c-fix item 3: the killable worker test. A hostile file (a ZIP bomb
- * or a crafted PDF that hangs) must be killed at the time limit, never freeze
- * the core host. This test spawns a real worker, feeds it a file that would
- * overrun the deadline, and verifies the host returns the classified
- * `timeout` failure with a clear message.
+ * Stage 4c-fix item 3: the killable worker test. A hostile file (a ZIP bomb)
+ * must be refused by the extractor's rules, and a worker that never answers
+ * must be KILLED at the time limit — the core host never freezes, no matter
+ * how nasty the input.
  *
- * The file is a minimal ZIP with a huge uncompressed entry (over the
- * decompressed cap) — the extractor's bomb rule refuses it BEFORE its bytes
- * are allocated, but the test also checks the worker-kill path by feeding a
- * file that takes longer than the tiny deadline (100 ms).
+ * 4C fix item 3 (round 2): the timeout test now proves the KILL itself. It
+ * points the host at a stub worker that NEVER answers (it ignores every
+ * message), so the only possible outcome is the host's kill deadline firing:
+ * the test expects EXACTLY `timeout` (with the killed-worker message), never
+ * 'damaged' or 'no-text' — the old test's tolerant assertion accepted those
+ * and proved nothing about the kill.
  */
 
-import { describe, expect, it } from 'vitest';
+import { writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { describe, expect, it } from 'vitest';
 
 import { createNodeDocumentHost } from './node-document-host.js';
 import { ensureCoreHostBundle } from './build-core-host.js';
 
 /** The built worker's absolute path (the bundle is lock-guarded built once). */
 const workerPath = join(ensureCoreHostBundle(), '..', 'document-parse-worker.cjs');
+
+/** A worker that NEVER answers: it stays alive, ignores every message, and
+ *  can only be ended by the host's kill — the timeout path's only input. */
+function writeNeverAnsweringWorker(): string {
+  const path = join(tmpdir(), `kleio-never-worker-${Date.now()}.cjs`);
+  writeFileSync(
+    path,
+    [
+      '// The never-answering parse worker (test fixture).',
+      "// Reads nothing, posts nothing: the host's kill deadline is the only",
+      '// outcome this worker can produce.',
+      "require('node:worker_threads').parentPort?.on('message', () => {});",
+      'setInterval(() => {}, 1000);',
+      '',
+    ].join('\n'),
+    'utf8',
+  );
+  return path;
+}
 
 describe('node-document-host — the killable worker (stage 4c fix item 3)', () => {
   it('a hostile file over the decompressed cap is refused with the bomb rule', async () => {
@@ -49,42 +71,30 @@ describe('node-document-host — the killable worker (stage 4c fix item 3)', () 
     }
   });
 
-  it('a parse over the time limit is killed and returns the timeout failure', async () => {
-    // A tiny deadline (100 ms) against a file that takes longer to parse.
-    // The worker is spawned, the deadline passes, and the host terminates
-    // the worker and returns the classified timeout failure.
-    // We use a simple PDF fixture (the text extraction takes a few ms, but
-    // the worker spawn + load + parse overhead exceeds 100 ms on a slow CI).
-    // Note: the hand-built fixture has no text operators, so with the new
-    // pdf.js reader it is honestly classified 'no-text' (the extractor's
-    // own deadline check may fire first with 'timeout'; a damaged file may
-    // come back 'damaged'). All three are honest, exact failures — the test
-    // verifies the host returns A failure with a classified reason.
-    const pdfBytes = new TextEncoder().encode(
-      '%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n' +
-        '2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n' +
-        '3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]>>endobj\n' +
-        'xref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n' +
-        '0000000058 00000 n \n0000000115 00000 n \n' +
-        'trailer<</Size 4/Root 1 0 R>>\nstartxref\n176\n%%EOF',
-    );
+  it('a worker that never answers is killed and returns ONLY the timeout failure', async () => {
+    // The kill path, proven: the host is pointed at a stub worker that NEVER
+    // answers (it ignores every message), so the ONLY possible outcome is the
+    // kill deadline firing — the test expects EXACTLY 'timeout' with the
+    // killed-worker message. A 'damaged'/'no-text' answer here would mean the
+    // stub answered (impossible) or the wrong worker ran (a bug); neither is
+    // accepted any more.
+    const neverWorkerPath = writeNeverAnsweringWorker();
+    const bytes = new TextEncoder().encode('%PDF-1.4\nnever parsed\n');
 
     const host = createNodeDocumentHost({
       maxFileBytes: 20 * 1024 * 1024,
       maxDecompressedBytes: 64 * 1024 * 1024,
-      maxTimeMs: 100, // 100 ms — far too short for a real parse
-      workerPath,
+      maxTimeMs: 100, // 100 ms — the kill fires at 100 ms + 2 s slack
+      workerPath: neverWorkerPath,
     });
 
-    const result = await host.read(pdfBytes, { maxTextChars: 100_000 });
+    const result = await host.read(bytes, { maxTextChars: 100_000 });
     expect(result.ok).toBe(false);
     if (!result.ok) {
-      // Any of the three honest classifications is fine: 'timeout' (the
-      // extractor's deadline check fired first), 'damaged' (a broken xref
-      // classified before the kill), or 'no-text' (the fixture carries no
-      // text operators and pdf.js reports it honestly). Either way, the
-      // host returns a failure.
-      expect(['timeout', 'damaged', 'no-text']).toContain(result.reason);
+      expect(result.reason).toBe('timeout');
+      expect(result.message).toBe(
+        'the document parse exceeded its time limit (100 ms) and the worker was killed',
+      );
     }
   });
 
