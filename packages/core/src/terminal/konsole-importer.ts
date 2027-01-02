@@ -1,19 +1,12 @@
 /**
- * Stage 2g item 2: Konsole theme importer.
+ * Stage 2g item 2: Konsole theme importer — PURE parsers and types.
  *
- * Reads the user's Konsole profile and colorscheme files, parses them, and
- * maps them to the xterm theme format. Konsole stores:
- * - Profiles in ~/.local/share/konsole/*.profile (INI format)
- * - Color schemes in ~/.local/share/konsole/*.colorscheme or
- *   /usr/share/konsole/*.colorscheme (INI format)
- *
- * The parser is defensive: it never writes to Konsole's files, and it shows
- * a clear message when Konsole files are not found.
+ * Parses Konsole profile and colorscheme files (INI format) and maps them to
+ * the xterm theme format. The Node-dependent functions (findKonsoleProfiles,
+ * findKonsoleColorScheme, readKonsoleColorScheme) live in
+ * apps/desktop/src/main/konsole-importer.ts (stage 4C fix item 3: the core
+ * carries NO Node types).
  */
-
-import { readFileSync, existsSync, readdirSync } from 'node:fs';
-import { join } from 'node:path';
-import { homedir } from 'node:os';
 
 /**
  * A parsed Konsole color scheme. Colors are in "r,g,b" format (0-255 each).
@@ -152,64 +145,6 @@ export function parseKonsoleProfile(content: string): KonsoleProfile {
   }
 
   return profile;
-}
-
-/**
- * Find the Konsole profile files in the user's home directory.
- * Returns the paths to the profile files found.
- */
-export function findKonsoleProfiles(): string[] {
-  const konsoleDir = join(homedir(), '.local', 'share', 'konsole');
-  if (!existsSync(konsoleDir)) {
-    return [];
-  }
-
-  try {
-    const entries = readdirSync(konsoleDir);
-    return entries
-      .filter((name) => name.endsWith('.profile'))
-      .map((name) => join(konsoleDir, name));
-  } catch {
-    // If we cannot read the directory, return an empty array.
-    return [];
-  }
-}
-
-/**
- * Find a Konsole colorscheme file by name.
- * Checks ~/.local/share/konsole/ first, then /usr/share/konsole/.
- */
-export function findKonsoleColorScheme(name: string): string | undefined {
-  const userDir = join(homedir(), '.local', 'share', 'konsole');
-  const systemDir = '/usr/share/konsole';
-
-  const userPath = join(userDir, `${name}.colorscheme`);
-  if (existsSync(userPath)) {
-    return userPath;
-  }
-
-  const systemPath = join(systemDir, `${name}.colorscheme`);
-  if (existsSync(systemPath)) {
-    return systemPath;
-  }
-
-  return undefined;
-}
-
-/**
- * Read and parse a Konsole colorscheme file.
- * Returns undefined if the file cannot be read or parsed.
- */
-export function readKonsoleColorScheme(path: string): KonsoleColorScheme | undefined {
-  try {
-    if (!existsSync(path)) {
-      return undefined;
-    }
-    const content = readFileSync(path, 'utf-8');
-    return parseKonsoleColorScheme(content);
-  } catch {
-    return undefined;
-  }
 }
 
 /**

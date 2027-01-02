@@ -3,14 +3,12 @@ import { writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
+import { formatChatExport, konsoleSchemeToTheme, parseKonsoleProfile } from '@kleio/core';
 import {
   findKonsoleProfiles,
   findKonsoleColorScheme,
-  formatChatExport,
   readKonsoleColorScheme,
-  konsoleSchemeToTheme,
-  parseKonsoleProfile,
-} from '@kleio/core';
+} from './konsole-importer.js';
 import type { Command, CommandResult, ConnectionConfig, CoreEvent } from '@kleio/protocol';
 
 import {

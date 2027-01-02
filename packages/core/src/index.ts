@@ -327,9 +327,6 @@ export {
   type RcfileOptions,
 } from './terminal/rcfile.js';
 export {
-  findKonsoleProfiles,
-  findKonsoleColorScheme,
-  readKonsoleColorScheme,
   konsoleSchemeToTheme,
   parseKonsoleProfile,
   parseKonsoleColorScheme,

@@ -20,7 +20,10 @@ export default defineConfig({
     sourcemap: true,
     emptyOutDir: true,
     rollupOptions: {
-      input: resolve(desktop, 'src/core-host/index.ts'),
+      input: {
+        index: resolve(desktop, 'src/core-host/index.ts'),
+        'document-parse-worker': resolve(desktop, 'src/core-host/document-parse-worker.ts'),
+      },
       // node-pty is a NATIVE module (a .node addon built for Electron's ABI by
       // `pnpm run rebuild:native`): bundling it would break the require of the
       // addon at runtime. Keep it external so the built bundle requires it

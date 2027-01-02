@@ -1,7 +1,4 @@
 import { z } from 'zod';
-import * as os from 'node:os';
-import * as fs from 'node:fs';
-import * as path from 'node:path';
 
 import { ruleSuggestionFor, type RuleStore } from '../approvals/rules.js';
 import { splitCommandForApproval } from '../approvals/command-parser.js';
@@ -39,6 +36,34 @@ import type { TerminalManager } from '../terminal/manager.js';
  */
 
 /**
+ * The Node-seam the cwd resolver needs (stage 4C fix item 3: the core keeps
+ * NO Node types — decision 008's rule; the desktop host injects the real
+ * `node:os`/`node:fs`/`node:path` behaviour, tests inject fakes). Every seam
+ * is optional with a pure default so the tool still works in a plain test.
+ */
+export interface TerminalToolNodeSeam {
+  /** The user's home directory (the `~` expansion target). */
+  homedir?: () => string;
+  /** The environment's HOME (the `$HOME` expansion target). */
+  homeEnv?: () => string | undefined;
+  /** Join path segments (defaults to `/`-joining). */
+  join?: (...segments: string[]) => string;
+  /** Is the path absolute? (defaults to a leading `/`). */
+  isAbsolute?: (path: string) => boolean;
+  /** What IS the path? `undefined` = missing or inaccessible. */
+  statPath?: (path: string) => 'directory' | 'file' | undefined;
+}
+
+/** The pure default seam: `/`-join, leading-`/`-absolute, no fs, no home. */
+const DEFAULT_SEAM: Required<TerminalToolNodeSeam> = {
+  homedir: () => '',
+  homeEnv: () => undefined,
+  join: (...segments) => segments.filter((s) => s.length > 0).join('/'),
+  isAbsolute: (p) => p.startsWith('/'),
+  statPath: () => undefined,
+};
+
+/**
  * Stage 2h item 2: resolve and validate a cwd argument.
  *
  * Expands a leading `~` or `$HOME` to the user's home directory, resolves
@@ -51,7 +76,9 @@ import type { TerminalManager } from '../terminal/manager.js';
 function resolveCwd(
   rawCwd: string | undefined,
   workingFolder: string,
+  seam: TerminalToolNodeSeam,
 ): { ok: true; resolved: string } | { ok: false; message: string } {
+  const s = { ...DEFAULT_SEAM, ...seam };
   // If no cwd provided, use the working folder (already validated elsewhere)
   if (rawCwd === undefined) {
     return { ok: true, resolved: workingFolder };
@@ -61,28 +88,31 @@ function resolveCwd(
 
   // Expand ~ at the start to home directory
   if (expanded.startsWith('~')) {
-    const home = os.homedir();
-    expanded = path.join(home, expanded.slice(1));
+    const home = s.homedir();
+    expanded = s.join(home, expanded.slice(1));
   }
 
   // Expand $HOME at the start to home directory
-  const homeEnv = process.env.HOME;
+  const homeEnv = s.homeEnv();
   if (homeEnv && expanded.startsWith('$HOME')) {
-    expanded = path.join(homeEnv, expanded.slice('$HOME'.length));
+    expanded = s.join(homeEnv, expanded.slice('$HOME'.length));
   }
 
   // Resolve relative paths against the working folder
-  const resolved = path.isAbsolute(expanded) ? expanded : path.join(workingFolder, expanded);
+  const resolved = s.isAbsolute(expanded) ? expanded : s.join(workingFolder, expanded);
 
-  // Check the path exists and is a directory
-  try {
-    const stats = fs.statSync(resolved);
-    if (!stats.isDirectory()) {
-      return { ok: false, message: `Path is not a directory: ${resolved}` };
-    }
-  } catch {
-    // Path doesn't exist or is inaccessible
-    return { ok: false, message: `Path does not exist or is not accessible: ${resolved}` };
+  // Check the path exists and is a directory. The seam reports three states:
+  // a directory, a non-directory (a file), or a missing/inaccessible path —
+  // the refusal names the path either way, exactly like the Node version.
+  const state = s.statPath?.(resolved);
+  if (state === 'file') {
+    return { ok: false, message: `Path is not a directory: ${resolved}` };
+  }
+  if (state === undefined) {
+    return {
+      ok: false,
+      message: `Path does not exist or is not accessible: ${resolved}`,
+    };
   }
 
   return { ok: true, resolved };
@@ -242,6 +272,14 @@ export interface TerminalToolOptions {
   /** The manager the tool drives (decision 011: injected, never imported). */
   manager: TerminalManager;
   /**
+   * The Node seam for cwd resolution (stage 4C fix item 3: the core keeps NO
+   * Node types — decision 008's rule). The desktop host injects the real
+   * `node:os`/`node:fs`/`node:path` behaviour; a plain test may omit it (the
+   * pure default refuses every cwd, which is honest: without a host there is
+   * no filesystem to validate against).
+   */
+  node?: TerminalToolNodeSeam;
+  /**
    * The scheduler for the run wait's polling. REQUIRED (decision 008's rule:
    * the core never names `setTimeout`) — the host supplies the real one,
    * tests supply a fake.
@@ -389,7 +427,7 @@ async function resolveTerminalId(
   manager: TerminalManager,
   ctx: ToolContext,
   input: Extract<TerminalInput, { action: 'run' | 'read' | 'send_input' | 'interrupt' | 'close' }>,
-  options: { defaultCwd: string },
+  options: { defaultCwd: string; node?: TerminalToolNodeSeam },
 ): Promise<{ ok: true; terminalId: string } | { ok: false; refusal: string }> {
   // An explicit id always wins; an unknown one is the manager's refusal to
   // surface (the action body re-checks with info() and refuses honestly).
@@ -409,7 +447,7 @@ async function resolveTerminalId(
     if (input.action === 'run') {
       // Stage 2h item 2: expand and validate the working folder before spawning
       // DESIGN.md:348 — "run with no terminal opens one in the working folder".
-      const cwdResolution = resolveCwd(undefined, options.defaultCwd);
+      const cwdResolution = resolveCwd(undefined, options.defaultCwd, options.node ?? {});
       if (!cwdResolution.ok) {
         return { ok: false, refusal: refusalText(cwdResolution.message) };
       }
@@ -457,7 +495,7 @@ async function runCommand(
   input: Extract<TerminalInput, { action: 'run' }>,
   ctx: ToolContext,
   schedule: TerminalToolOptions['schedule'],
-  options: { defaultCwd: string },
+  options: { defaultCwd: string; node?: TerminalToolNodeSeam },
 ): Promise<ToolRunResult> {
   // Stage 2g item 7: the target may be implicit — resolve it first (an
   // explicit id wins; the single open terminal is the fallback; `run` with
@@ -521,7 +559,7 @@ function readOutput(
   manager: TerminalManager,
   input: Extract<TerminalInput, { action: 'read' }>,
   ctx: ToolContext,
-  options: { defaultCwd: string },
+  options: { defaultCwd: string; node?: TerminalToolNodeSeam },
 ): Promise<ToolRunResult> {
   // Stage 2g item 7: resolve the target first (single-terminal fallback).
   // `read` never opens a terminal — resolveTerminalId refuses honestly.
@@ -584,7 +622,7 @@ function listTerminals(manager: TerminalManager, ctx: ToolContext): ToolRunResul
  * calling chat's terminals (`ctx.chatId`).
  */
 export function createTerminalTool(options: TerminalToolOptions): ToolDefinition {
-  const { manager, schedule, rules } = options;
+  const { manager, schedule, rules, node } = options;
   return defineTool({
     name: 'terminal',
     description:
@@ -711,7 +749,7 @@ export function createTerminalTool(options: TerminalToolOptions): ToolDefinition
       switch (input.action) {
         case 'open': {
           // Stage 2h item 2: expand and validate the cwd before spawning
-          const cwdResolution = resolveCwd(input.cwd, options.defaultCwd);
+          const cwdResolution = resolveCwd(input.cwd, options.defaultCwd, node ?? {});
           if (!cwdResolution.ok) return refusalText(cwdResolution.message);
           const created = manager.create(ctx.chatId, cwdResolution.resolved);
           if (!created.ok) return refusalText(created.message);

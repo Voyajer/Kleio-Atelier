@@ -42,7 +42,7 @@ import {
   type TerminalManager,
 } from '../terminal/manager.js';
 import type { PtyHandle, PtyHost } from '../terminal/pty-host.js';
-import { createTerminalTool } from './terminal-tool.js';
+import { createTerminalTool, type TerminalToolNodeSeam } from './terminal-tool.js';
 import { NOTE_MARKER_LINE } from './note-marker.js';
 import { isUntrustedEnvelope } from './envelope.js';
 import { createToolRegistry, type ToolCall, type ToolRegistry } from './tools.js';
@@ -119,6 +119,31 @@ function realSchedule(delayMs: number, callback: () => void): { cancel(): void }
   return { cancel: () => clearTimeout(handle) };
 }
 
+/**
+ * The real Node seam for the cwd tests (stage 4C fix item 3: the core keeps
+ * NO Node types; tests inject the real `node:fs`/`node:path`/`node:os`
+ * behaviour through the seam interface).
+ */
+function realNodeSeam(): TerminalToolNodeSeam {
+  const fs = require('node:fs') as typeof import('node:fs');
+  const path = require('node:path') as typeof import('node:path');
+  const os = require('node:os') as typeof import('node:os');
+  return {
+    homedir: () => os.homedir(),
+    homeEnv: () => process.env.HOME,
+    join: (...segments) => path.join(...segments),
+    isAbsolute: (p) => path.isAbsolute(p),
+    statPath: (p) => {
+      try {
+        const stat = fs.statSync(p);
+        return stat.isDirectory() ? 'directory' : 'file';
+      } catch {
+        return undefined;
+      }
+    },
+  };
+}
+
 /** Wait until a predicate holds, or fail after a bound. */
 async function waitUntil(predicate: () => boolean, timeoutMs = 2000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -163,6 +188,7 @@ function setup(): Setup {
     manager,
     schedule: realSchedule,
     defaultCwd: '/work',
+    node: realNodeSeam(),
   });
   const registry = createToolRegistry({
     tools: [tool],
@@ -2376,6 +2402,7 @@ describe('cwd resolution and validation (stage 2h item 2)', () => {
         manager,
         schedule: realSchedule,
         defaultCwd: workingFolder,
+        node: realNodeSeam(),
       });
       const registryWithNewCwd = createToolRegistry({
         tools: [tool],

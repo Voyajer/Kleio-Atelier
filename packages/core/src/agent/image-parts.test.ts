@@ -1,5 +1,39 @@
+// 4C fix item 3: the core carries NO Node types (tsconfig has no "node"
+// types), so the fixture deflate uses fflate — the same pinned library the
+// production code uses — instead of node:zlib.
 import { describe, expect, it } from 'vitest';
-import { deflateSync } from 'node:zlib';
+import { deflateSync } from 'fflate';
+
+/**
+ * Wrap raw deflate bytes in a zlib stream (header + Adler-32 trailer) so
+ * pdf.js's FlateDecode filter can inflate them. fflate's deflateSync emits
+ * raw deflate (no zlib wrapper), unlike node:zlib's deflateSync.
+ */
+function withZlibHeader(raw: Uint8Array): Uint8Array {
+  const header = new Uint8Array([0x78, 0x9c]);
+  const adler = adler32(raw);
+  const trailer = new Uint8Array(4);
+  trailer[0] = (adler >>> 24) & 0xff;
+  trailer[1] = (adler >>> 16) & 0xff;
+  trailer[2] = (adler >>> 8) & 0xff;
+  trailer[3] = adler & 0xff;
+  const out = new Uint8Array(header.length + raw.length + trailer.length);
+  out.set(header, 0);
+  out.set(raw, header.length);
+  out.set(trailer, header.length + raw.length);
+  return out;
+}
+
+/** The Adler-32 checksum of a byte array (zlib trailer). */
+function adler32(data: Uint8Array): number {
+  let a = 1;
+  let b = 0;
+  for (let i = 0; i < data.length; i += 1) {
+    a = (a + (data[i] ?? 0)) % 65521;
+    b = (b + a) % 65521;
+  }
+  return ((b << 16) | a) >>> 0;
+}
 
 import type { ChatMessage } from '@kleio/protocol';
 import { createDocumentExtractor } from '../documents/extract.js';
@@ -365,7 +399,10 @@ describe('document attachments (stage 4c item 3)', () => {
       encoder.encode('3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>\nendobj\n'),
     );
     const stream = encoder.encode(`BT /F1 12 Tf 72 720 Td (${pageText}) Tj ET`);
-    const deflated = new Uint8Array(deflateSync(Buffer.from(stream)));
+    // fflate's deflateSync returns RAW deflate (no zlib header); pdf.js's
+    // FlateDecode filter expects a zlib stream, so prepend the standard
+    // zlib header (0x78 0x9C) and the Adler-32 checksum trailer.
+    const deflated = withZlibHeader(deflateSync(stream));
     linear.push(
       encoder.encode(
         `4 0 obj\n<< /Filter /FlateDecode /Length ${String(deflated.length)} >>\nstream\n`,

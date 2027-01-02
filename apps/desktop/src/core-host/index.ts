@@ -248,14 +248,15 @@ const service = createAgentService({
   // in the utility process; the core never imports it. Backups go under
   // `<dataDir>/backups` (STAGE-2.md 2c item 5).
   fs: createNodeFsHost(),
-  // Stage 4c item 1: the REAL document host (the core owns the extraction
-  // logic; this host supplies node:zlib decompression with the cap enforced
-  // inside the zlib call). Item 2: file_read and the attachment pipeline both
-  // read documents through this boundary.
+  // Stage 4c item 1 / 4C fix item 3: the REAL document host — every parse
+  // runs in a KILLABLE worker thread so a slow or hostile file cannot freeze
+  // the core host. The worker path is resolved against the built bundle's
+  // directory (the host entry and the worker sit side by side in out/).
   documents: createNodeDocumentHost({
     maxFileBytes: DOCUMENT_MAX_BYTES,
     maxDecompressedBytes: DOCUMENT_MAX_DECOMPRESSED_BYTES,
     maxTimeMs: DOCUMENT_MAX_TIME_MS,
+    workerPath: join(__dirname, 'document-parse-worker.cjs'),
   }),
   // Stage 3c item 2: the chat's attachment FILES go with delete-forever and
   // the 30-day purge — the core never touches Node fs (decision 008), so the
