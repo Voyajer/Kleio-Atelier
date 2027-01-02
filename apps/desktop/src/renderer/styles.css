@@ -1144,8 +1144,20 @@ button.chat-menu-button:hover {
  * the same pattern `.reasoning-text` uses — makes the code line wrap inside
  * the bubble instead of scrolling the messages area sideways. The wrapper and
  * toolbar inherit the guard from `.message`.
+ *
+ * Fix item 7: the markdown BOX itself is `white-space: normal`. It used to
+ * inherit `pre-wrap` from `.message-content`, and the renderer emits its own
+ * newlines between block elements (a heading, a list, a table), so every
+ * block carried an extra blank line — visible gaps around every heading,
+ * list and table. Block spacing now comes from the UA stylesheets' margins
+ * alone; the code blocks below restate `pre-wrap` so their line breaks stay.
  */
-.message-content-markdown,
+.message-content-markdown {
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .message-content-markdown pre,
 .message-content-markdown pre code,
 .message-content-markdown .code-block-wrapper {

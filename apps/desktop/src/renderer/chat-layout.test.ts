@@ -319,12 +319,27 @@ describe('chat wrapping and scrolling (item 5)', () => {
     // would widen the pane. The wrapping declarations are restated on the
     // markdown box and the pre/code/wrapper selectors (the `.reasoning-text`
     // pattern), not inherited.
-    expect(has('.message-content-markdown', 'white-space: pre-wrap')).toBe(true);
+    // Fix item 7: the markdown BOX is `white-space: normal` — it used to
+    // inherit `pre-wrap` from `.message-content`, and the renderer's own
+    // newlines between block elements (heading, list, table) rendered as
+    // blank lines: visible gaps around every block. The code blocks keep
+    // `pre-wrap` (their line breaks must survive); the box keeps the
+    // min-width/max-width/overflow-wrap guard so a long code line still
+    // cannot widen the pane.
+    expect(has('.message-content-markdown', 'white-space: normal')).toBe(true);
     expect(has('.message-content-markdown', 'overflow-wrap: anywhere')).toBe(true);
+    expect(has('.message-content-markdown', 'min-width: 0')).toBe(true);
     expect(has('.message-content-markdown pre', 'white-space: pre-wrap')).toBe(true);
     expect(has('.message-content-markdown pre', 'overflow-wrap: anywhere')).toBe(true);
     expect(has('.message-content-markdown pre code', 'white-space: pre-wrap')).toBe(true);
     expect(has('.message-content-markdown .code-block-wrapper', 'max-width: 100%')).toBe(true);
+  });
+
+  it('fix item 7: the PLAIN text boxes keep pre-wrap so line breaks survive', () => {
+    // The fix must not lose the model's line breaks in the boxes that are NOT
+    // markdown: the plain reply body and the user bubble's content.
+    expect(has('.message-content', 'white-space: pre-wrap')).toBe(true);
+    expect(has('.message', 'white-space: pre-wrap')).toBe(true);
   });
 
   it('keeps the conversation a flex child that can give up space', () => {
