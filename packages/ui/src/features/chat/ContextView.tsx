@@ -43,21 +43,26 @@ function partLabel(part: ContextBreakdownPart): string {
 function BreakdownRow({
   part,
   pinned,
-  removed,
   onTogglePin,
   onRemove,
 }: {
   part: ContextBreakdownPart;
   pinned: boolean;
-  removed: boolean;
   onTogglePin: (part: ContextBreakdownPart) => void;
   onRemove: (part: ContextBreakdownPart, undo: boolean) => void;
 }): React.ReactNode {
   const rowId = part.rowId;
   const canPin = rowId !== undefined;
   const isSummary = part.kind === 'summary';
+  // Fix item 4: the removed state comes FROM THE CORE (the breakdown part
+  // carries `removed`), so the mark survives a re-mount (reopen): the core
+  // reads the durable mark and re-lists the row the same way.
+  const removed = part.removed === true;
   return (
-    <li className="context-row" data-testid={`context-row-${part.label}`}>
+    <li
+      className={`context-row${removed ? ' context-row-removed' : ''}`}
+      data-testid={`context-row-${part.label}`}
+    >
       <span className="context-row-label" title={part.label}>
         {partLabel(part)}
       </span>
@@ -67,6 +72,11 @@ function BreakdownRow({
       {isSummary && (
         <span className="context-row-note" data-testid="context-summary-note">
           summarised
+        </span>
+      )}
+      {removed && (
+        <span className="context-row-note" data-testid={`context-removed-note-${rowId}`}>
+          removed
         </span>
       )}
       {canPin && (
@@ -80,15 +90,24 @@ function BreakdownRow({
           {pinned ? 'Pinned' : 'Pin'}
         </button>
       )}
-      {canPin && !isSummary && (
+      {canPin && !isSummary && !removed && (
         <button
           type="button"
           className="context-remove-toggle"
           data-testid={`context-remove-${rowId}`}
-          aria-pressed={removed}
-          onClick={() => onRemove(part, removed)}
+          onClick={() => onRemove(part, false)}
         >
-          {removed ? 'Undo' : 'Remove'}
+          Remove
+        </button>
+      )}
+      {canPin && !isSummary && removed && (
+        <button
+          type="button"
+          className="context-restore-toggle"
+          data-testid={`context-restore-${rowId}`}
+          onClick={() => onRemove(part, true)}
+        >
+          Restore
         </button>
       )}
     </li>
@@ -102,9 +121,10 @@ export interface ContextViewProps {
 
 export function ContextView({ store, state }: ContextViewProps): React.ReactNode {
   // The breakdown is the core's answer; the view holds it locally and
-  // refreshes on open and on every message change.
+  // refreshes on open and on every message change. The REMOVED state is the
+  // core's too (each part carries `removed`), so it survives a re-mount: the
+  // mark lives in the store and the core re-lists the row on every breakdown.
   const [breakdown, setBreakdown] = useState<ContextBreakdownResult | undefined>(undefined);
-  const [removedRowIds, setRemovedRowIds] = useState<ReadonlySet<string>>(new Set());
 
   useEffect(() => {
     let cancelled = false;
@@ -139,14 +159,9 @@ export function ContextView({ store, state }: ContextViewProps): React.ReactNode
     const rowId = part.rowId;
     if (rowId === undefined) return;
     void store.removeFromContext(rowId, undo).then(() => {
-      setRemovedRowIds((current) => {
-        const next = new Set(current);
-        if (undo) next.delete(rowId);
-        else next.add(rowId);
-        return next;
-      });
       // Refresh the breakdown so the panel shows exactly what the next request
-      // carries after the removal (the core is the single holder).
+      // carries after the removal (the core is the single holder — it reads
+      // the durable mark and re-lists the row marked or unmarked).
       void store.getContextBreakdown().then((result) => setBreakdown(result));
     });
   };
@@ -172,7 +187,6 @@ export function ContextView({ store, state }: ContextViewProps): React.ReactNode
             key={`${part.kind}-${part.label}-${part.rowId ?? 'none'}`}
             part={part}
             pinned={part.rowId !== undefined && pinnedRowIds.has(part.rowId)}
-            removed={part.rowId !== undefined && removedRowIds.has(part.rowId)}
             onTogglePin={togglePin}
             onRemove={remove}
           />

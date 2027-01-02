@@ -1730,13 +1730,16 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
     for (const message of requestMessages) {
       if (message.role === 'system') continue;
       const rowId = message.rowId;
-      // A removed row is left OUT of the breakdown (the panel matches the wire).
-      if (rowId !== undefined && removedSet.has(rowId)) continue;
       const summarised = rowId !== undefined && coveredSet.has(rowId);
       // A covered message is replaced by the stored summary on the wire — the
       // breakdown shows exactly what the NEXT request carries, so the covered
       // rows are left OUT (the summary part carries their record).
       if (summarised) continue;
+      // Fix item 4: a REMOVED row is still LISTED — the panel shows it marked
+      // "removed" with a Restore button (the mark lives in the store, so the
+      // panel re-lists it after a reopen). It is NOT counted (tokens 0) and
+      // does not ride the next request, so the total matches the wire.
+      const removed = rowId !== undefined && removedSet.has(rowId);
       const label =
         message.role === 'user'
           ? `You: ${message.content.slice(0, 40)}`
@@ -1746,9 +1749,10 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       parts.push({
         kind: message.role === 'tool' ? 'tool-result' : 'message',
         label,
-        tokens: estimateMessageTokens(message),
+        tokens: removed ? 0 : estimateMessageTokens(message),
         ...(rowId !== undefined ? { rowId } : {}),
         role: message.role,
+        ...(removed ? { removed: true } : {}),
       });
     }
     // The stored summary rides IN PLACE of the covered rows: it is a part too.

@@ -8333,7 +8333,42 @@ describe('context breakdown (stage 4b fix pass item 4)', () => {
     expect(wireTexts.some((text) => text.includes('third'))).toBe(true);
   });
 
-  it('the breakdown leaves the removed rows OUT (the panel matches the wire)', async () => {
+  it('fix item 4: the breakdown LISTS a removed row, marked removed and NOT counted', async () => {
+    const { service, messageRows } = breakdownSetup();
+    await service.handle({ ...base, type: 'set-connection', config: connection });
+    await service.handle({ ...base, type: 'send-message', text: 'first' });
+    await service.handle({ ...base, type: 'send-message', text: 'second' });
+    const userRowIds = messageRows.filter((row) => row.role === 'user').map((row) => row.id);
+
+    const before = asBreakdown(await service.handle({ ...base, type: 'get-context-breakdown' }));
+    const firstPartBefore = before.breakdown.find((part) =>
+      String(part.label ?? '').includes('first'),
+    );
+    expect(firstPartBefore).toBeDefined();
+    const tokensBefore = Number(firstPartBefore?.tokens ?? 0);
+    expect(tokensBefore).toBeGreaterThan(0);
+
+    await service.handle({
+      ...base,
+      type: 'remove-from-context',
+      messageId: userRowIds[0]!,
+    });
+
+    const result = asBreakdown(await service.handle({ ...base, type: 'get-context-breakdown' }));
+    // The removed row is STILL LISTED (it did not vanish from the panel)…
+    const removedPart = result.breakdown.find((part) => String(part.label ?? '').includes('first'));
+    expect(removedPart).toBeDefined();
+    // …marked removed…
+    expect(removedPart?.removed).toBe(true);
+    // …and NOT counted (its tokens are 0, the total dropped by its tokens).
+    expect(removedPart?.tokens).toBe(0);
+    const keptPart = result.breakdown.find((part) => String(part.label ?? '').includes('second'));
+    expect(keptPart).toBeDefined();
+    expect(keptPart?.removed).toBeUndefined();
+    expect(result.totalTokens).toBe(before.totalTokens - tokensBefore);
+  });
+
+  it('fix item 4: the removed mark survives a REOPEN (the panel re-lists it from the store)', async () => {
     const { service, messageRows } = breakdownSetup();
     await service.handle({ ...base, type: 'set-connection', config: connection });
     await service.handle({ ...base, type: 'send-message', text: 'first' });
@@ -8346,11 +8381,27 @@ describe('context breakdown (stage 4b fix pass item 4)', () => {
       messageId: userRowIds[0]!,
     });
 
+    // "Reopen": a FRESH breakdown request (the panel re-mounts and asks again
+    // — the mark lives in the store, not in the panel's memory).
     const result = asBreakdown(await service.handle({ ...base, type: 'get-context-breakdown' }));
     const removedPart = result.breakdown.find((part) => String(part.label ?? '').includes('first'));
-    expect(removedPart).toBeUndefined();
-    const keptPart = result.breakdown.find((part) => String(part.label ?? '').includes('second'));
-    expect(keptPart).toBeDefined();
+    expect(removedPart).toBeDefined();
+    expect(removedPart?.removed).toBe(true);
+    expect(removedPart?.tokens).toBe(0);
+    // Undo clears the mark: the row rides again and is counted again.
+    await service.handle({
+      ...base,
+      type: 'remove-from-context',
+      messageId: userRowIds[0]!,
+      undo: true,
+    });
+    const afterUndo = asBreakdown(await service.handle({ ...base, type: 'get-context-breakdown' }));
+    const restoredPart = afterUndo.breakdown.find((part) =>
+      String(part.label ?? '').includes('first'),
+    );
+    expect(restoredPart).toBeDefined();
+    expect(restoredPart?.removed).toBeUndefined();
+    expect(Number(restoredPart?.tokens ?? 0)).toBeGreaterThan(0);
   });
 
   it('undo re-rides the message (undo: true clears the mark)', async () => {

@@ -287,6 +287,13 @@ export const contextBreakdownPartSchema = z.object({
   role: z.string().optional(),
   /** Whether this part is currently covered by a summary (not on the wire). */
   summarised: z.boolean().optional(),
+  /**
+   * Fix item 4: whether this part is a message the user REMOVED from the
+   * context. A removed row is still LISTED (it stays in the history and the
+   * panel shows it, marked, with a Restore button) but its `tokens` are 0 —
+   * it is NOT counted in the total and does not ride the next request.
+   */
+  removed: z.boolean().optional(),
 });
 export type ContextBreakdownPart = z.infer<typeof contextBreakdownPartSchema>;
 

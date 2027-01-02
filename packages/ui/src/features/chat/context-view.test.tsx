@@ -256,6 +256,61 @@ describe('ContextView (stage 4b fix pass item 4)', () => {
     });
   });
 
+  it('fix item 4: a removed part renders marked with a Restore button (survives a re-mount)', async () => {
+    // The CORE lists a removed row (removed: true, tokens 0). The panel shows
+    // it marked "removed" with a Restore button — derived from the breakdown
+    // itself, so a re-mount (reopen) shows the same state.
+    const { connection, sent } = recordingConnection(
+      breakdownResult(
+        [
+          {
+            kind: 'message',
+            label: 'You: first',
+            tokens: 0,
+            rowId: 'row-1',
+            role: 'user',
+            removed: true,
+          },
+          { kind: 'message', label: 'You: second', tokens: 10, rowId: 'row-2', role: 'user' },
+        ],
+        10,
+      ),
+    );
+    const store = new ChatStoreClass(connection, { agentId: 'main', chatId: 'chat-1' });
+    const view = state({
+      messages: [
+        message({ id: 'msg-1', rowId: 'row-1' }),
+        message({ id: 'msg-2', rowId: 'row-2' }),
+      ],
+    });
+    const { unmount } = render(<ContextView store={store} state={view} />);
+    await waitFor(() => {
+      // The removed row is listed, marked, and offers Restore.
+      const row = screen.getByTestId('context-row-You: first');
+      expect(row.textContent).toContain('removed');
+      expect(screen.getByTestId('context-restore-row-1')).toBeDefined();
+      expect(screen.getByTestId('context-restore-row-1').textContent).toContain('Restore');
+      // The kept row offers Remove, not Restore.
+      expect(screen.getByTestId('context-remove-row-2')).toBeDefined();
+      expect(screen.queryByTestId('context-restore-row-2')).toBeNull();
+    });
+    // Restore sends undo: true for that row.
+    fireEvent.click(screen.getByTestId('context-restore-row-1'));
+    await waitFor(() => {
+      const command = sent.find((entry) => entry.type === 'remove-from-context');
+      expect(command).toBeDefined();
+      if (command?.type !== 'remove-from-context') throw new Error('no removal command sent');
+      expect(command.messageId).toBe('row-1');
+      expect(command.undo).toBe(true);
+    });
+    // Re-mount (reopen): the SAME marked state comes back from the breakdown.
+    unmount();
+    render(<ContextView store={store} state={view} />);
+    await waitFor(() => {
+      expect(screen.getByTestId('context-restore-row-1')).toBeDefined();
+    });
+  });
+
   it('the compaction note rides collapsed with the summary expandable', async () => {
     const { connection } = recordingConnection(
       breakdownResult(
