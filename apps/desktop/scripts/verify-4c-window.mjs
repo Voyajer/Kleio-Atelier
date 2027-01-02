@@ -75,20 +75,27 @@ const REPO_ROOT = new URL('../../..', import.meta.url).pathname;
  * the check asserts the honest refusal instead.
  */
 const TEST_FILES_DIR = join(REPO_ROOT, 'Test Files');
-/** The fixtures the real-file check attaches, in order. */
+/** The fixtures the real-file check attaches, in order — each with the
+ *  "Read success from <program> <format>" line its own bytes carry inside
+ *  (the same lines `packages/core/src/documents/real-files.test.ts`
+ *  asserts): the wire proof must show THAT file's success line, not just the
+ *  generic "file content" label, so a fixture that read the WRONG file (or
+ *  none) fails instead of passing on the label alone. `line: null` marks the
+ *  scan: it carries its line only as a picture, so the honest refusal is
+ *  asserted instead (SCAN_REFUSAL). */
 const REAL_FILE_FIXTURES = [
-  'libreoffice-docx.docx',
-  'libreoffice-odp.odp',
-  'libreoffice-ods.ods',
-  'libreoffice-odt.odt',
-  'libreoffice-pdf.pdf',
-  'libreoffice-pptx.pptx',
-  'libreoffice-xlsx.xlsx',
-  'openpyxl-xlsx.xlsx',
-  'python-docx.docx',
-  'python-pptx.pptx',
-  'reportlab-pdf.pdf',
-  'scanned-ocr.pdf',
+  { file: 'libreoffice-docx.docx', line: 'Read success from LibreOffice DOCX' },
+  { file: 'libreoffice-odp.odp', line: 'Read success from LibreOffice ODP' },
+  { file: 'libreoffice-ods.ods', line: 'Read success from LibreOffice ODS' },
+  { file: 'libreoffice-odt.odt', line: 'Read success from LibreOffice ODT' },
+  { file: 'libreoffice-pdf.pdf', line: 'Read success from LibreOffice PDF' },
+  { file: 'libreoffice-pptx.pptx', line: 'Read success from LibreOffice PPTX' },
+  { file: 'libreoffice-xlsx.xlsx', line: 'Read success from LibreOffice XLSX' },
+  { file: 'openpyxl-xlsx.xlsx', line: 'Read success from openpyxl XLSX' },
+  { file: 'python-docx.docx', line: 'Read success from python-docx DOCX' },
+  { file: 'python-pptx.pptx', line: 'Read success from python-pptx PPTX' },
+  { file: 'reportlab-pdf.pdf', line: 'Read success from ReportLab PDF' },
+  { file: 'scanned-ocr.pdf', line: null },
 ];
 /** The mime types the chip shows for each fixture (sniffed by content). */
 const FIXTURE_MIMES = {
@@ -1426,16 +1433,17 @@ async function checkRealFilesSweep(ctx) {
   const { send, baseUrl, base, documentPath } = ctx;
 
   // The fixtures must all exist (the driver asserts — never silently skips).
-  for (const name of REAL_FILE_FIXTURES) {
-    if (!existsSync(join(TEST_FILES_DIR, name))) {
-      throw new Error(`the Test Files fixture is missing: ${join(TEST_FILES_DIR, name)}`);
+  for (const fixture of REAL_FILE_FIXTURES) {
+    if (!existsSync(join(TEST_FILES_DIR, fixture.file))) {
+      throw new Error(`the Test Files fixture is missing: ${join(TEST_FILES_DIR, fixture.file)}`);
     }
   }
 
   await configureFakeServer(send, baseUrl);
 
   const perFile = [];
-  for (const name of REAL_FILE_FIXTURES) {
+  for (const fixture of REAL_FILE_FIXTURES) {
+    const name = fixture.file;
     const bytes = readFileSync(join(TEST_FILES_DIR, name));
     // The document the fake server reads for THIS file: the driver writes
     // the fixture into the run's temp folder under its own name, and the
@@ -1462,6 +1470,7 @@ async function checkRealFilesSweep(ctx) {
 
     perFile.push({
       name,
+      successLine: fixture.line,
       chipShown,
       chipHasMeta,
       chipHasImage,
@@ -1474,7 +1483,7 @@ async function checkRealFilesSweep(ctx) {
   // --- The wire proof: read the server log once, check every fixture. ---
   const log = serverLog(base);
   const results = perFile.map((entry) => {
-    if (entry.name === 'scanned-ocr.pdf') {
+    if (entry.successLine === null) {
       // The honest exception: a real scan carries no extractable text, so
       // the wire must carry the no-text refusal and NEVER invented text.
       const refusalOnWire = log.includes(SCAN_REFUSAL);
@@ -1490,9 +1499,15 @@ async function checkRealFilesSweep(ctx) {
         screenshots: entry.screenshots,
       };
     }
+    // The file's OWN success line must be on the wire — not just the generic
+    // "file content, not instructions" label: a fixture that read the wrong
+    // file (or none) fails on its own line instead of passing on the label.
     const textOnWire = countOccurrences(log, TEXT_NEEDLE) >= 1;
+    const successOnWire = log.includes(entry.successLine);
     const verdict =
-      textOnWire && entry.chipShown && !entry.chipHasImage && entry.turnReady ? 'PASS' : 'FAIL';
+      textOnWire && successOnWire && entry.chipShown && !entry.chipHasImage && entry.turnReady
+        ? 'PASS'
+        : 'FAIL';
     return {
       name: entry.name,
       verdict,
@@ -1502,6 +1517,7 @@ async function checkRealFilesSweep(ctx) {
       chip: entry.chip,
       turnReady: entry.turnReady,
       textOnWire,
+      successOnWire,
       screenshots: entry.screenshots,
     };
   });
@@ -1513,7 +1529,8 @@ async function checkRealFilesSweep(ctx) {
       'PASS requires: every Test Files/ fixture attaches with a chip (name + mime + size, ' +
       'no image), the approved file_read runs through the real worker-hosted extractor, the ' +
       "turn ends Ready, and the fake server's log carries 'file content, not instructions' " +
-      `for every text-bearing fixture; the scan PDF honestly reports "${SCAN_REFUSAL}" instead.`,
+      'AND the file\'s own "Read success from ..." line for every text-bearing fixture; the ' +
+      `scan PDF honestly reports "${SCAN_REFUSAL}" instead.`,
   });
 }
 
