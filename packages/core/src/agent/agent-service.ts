@@ -1645,11 +1645,18 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         // seq of the covered slice's rows — the rows the turn will replace.
         const coveredSeq = coveredSeqOfRows(db, chatId, covered);
         if (coveredSeq === undefined) return { ok: false };
+        // Fix item 2: RECORD the exact row ids the summary covers. The stored
+        // summary replaces ONLY these rows on the wire, so an unpin in the
+        // covered range can never drop a message from both the summary and
+        // the request.
+        const coveredRowIds = covered
+          .map((message) => message.rowId)
+          .filter((id): id is string => id !== undefined);
         // A stale stored summary (a covered row was edited or deleted while
         // the turn ran) is discarded BEFORE the new one is saved: the latest
         // summary is the only one that rides.
         if (stored !== undefined) discardSummary(db, chatId);
-        saveSummary(db, chatId, coveredSeq, answer.summary, now());
+        saveSummary(db, chatId, coveredSeq, answer.summary, now(), coveredRowIds);
         // The note where the compaction happened: the summary rides as a
         // local_note (shown, never sent) so the user can see what happened
         // and expand it.

@@ -6439,6 +6439,7 @@ describe('summary compaction (stage 4b item 4)', () => {
     covered_seq: number;
     summary: string;
     created_at: number;
+    covered_row_ids?: string | null;
   }
 
   /**
@@ -6607,13 +6608,36 @@ describe('summary compaction (stage 4b item 4)', () => {
         }
         // The summary store: read / write / discard.
         if (
-          /^SELECT chat_id, covered_seq, summary, created_at FROM chat_summaries/.test(normalised)
+          /^SELECT chat_id, covered_seq, summary, created_at(, covered_row_ids)? FROM chat_summaries/.test(
+            normalised,
+          )
         ) {
           return {
             run: () => ({ changes: 0, lastInsertRowid: 0 }),
             get: (...params: SqlValue[]) => {
               const [chatId] = params;
-              return summaryRows.find((r) => r.chat_id === chatId) as SqlRow | undefined;
+              const row = summaryRows.find((r) => r.chat_id === chatId);
+              if (row === undefined) return undefined;
+              return {
+                chat_id: row.chat_id,
+                covered_seq: row.covered_seq,
+                summary: row.summary,
+                created_at: row.created_at,
+                covered_row_ids: row.covered_row_ids ?? null,
+              };
+            },
+            all: () => [],
+          };
+        }
+        // Fix item 2: the recorded covered row ids of a stored summary.
+        if (/^SELECT covered_row_ids FROM chat_summaries/.test(normalised)) {
+          return {
+            run: () => ({ changes: 0, lastInsertRowid: 0 }),
+            get: (...params: SqlValue[]) => {
+              const [chatId] = params;
+              const row = summaryRows.find((r) => r.chat_id === chatId);
+              if (row === undefined) return undefined;
+              return { covered_row_ids: row.covered_row_ids ?? null };
             },
             all: () => [],
           };
@@ -6621,18 +6645,20 @@ describe('summary compaction (stage 4b item 4)', () => {
         if (/^INSERT INTO chat_summaries/.test(normalised)) {
           return {
             run: (...params: SqlValue[]) => {
-              const [chatId, coveredSeq, summary, createdAt] = params;
+              const [chatId, coveredSeq, summary, createdAt, coveredRowIds] = params;
               const existing = summaryRows.find((r) => r.chat_id === chatId);
               if (existing !== undefined) {
                 existing.covered_seq = typeof coveredSeq === 'number' ? coveredSeq : 0;
                 existing.summary = typeof summary === 'string' ? summary : '';
                 existing.created_at = typeof createdAt === 'number' ? createdAt : 0;
+                existing.covered_row_ids = typeof coveredRowIds === 'string' ? coveredRowIds : null;
               } else {
                 summaryRows.push({
                   chat_id: String(chatId ?? ''),
                   covered_seq: typeof coveredSeq === 'number' ? coveredSeq : 0,
                   summary: typeof summary === 'string' ? summary : '',
                   created_at: typeof createdAt === 'number' ? createdAt : 0,
+                  covered_row_ids: typeof coveredRowIds === 'string' ? coveredRowIds : null,
                 });
               }
               return { changes: 1, lastInsertRowid: 0 };
@@ -7348,6 +7374,72 @@ describe('summary compaction (stage 4b item 4)', () => {
     expect(messages.some((message) => message.content === 'even later')).toBe(true);
   });
 
+  it('fix item 2: the stored summary RECORDS the rows it covers and only those are replaced', async () => {
+    const { service, client, summaryRows, messageRows } = compactionSetup({
+      utilitySteps: [{ textChunks: ['the summary'] }],
+    });
+    // A LONG turn 1 so the request WITH the summary fits while the UNCOMPACTED
+    // 3-turn request does not (limit 350): the summary fires at turn 3 and
+    // turns 4+ reuse it — the recorded-row path is then exercised.
+    const longTurn1 = `old question ${'x'.repeat(400)}`;
+    await service.handle({
+      ...base,
+      type: 'set-connection',
+      // Limit = 9566 − 1024 − 8192 = 350.
+      config: { ...connection, contextSizeOverride: 9566, maxOutputTokens: 1024 },
+    });
+    await service.handle({ ...base, type: 'send-message', text: longTurn1 });
+    await service.handle({ ...base, type: 'send-message', text: 'second' });
+    // Pin turn 1's user message so the summary at turn 3 NEVER covers it —
+    // the pin protects the row from the covered slice itself.
+    const oldRowId = messageRows[0]?.id;
+    expect(oldRowId).toBeDefined();
+    await service.handle({ ...base, type: 'set-context-pins', pins: [{ rowId: oldRowId ?? '' }] });
+    await service.handle({ ...base, type: 'send-message', text: 'third' });
+    expect(summaryRows).toHaveLength(1);
+    const utilityCallsBefore = client.requests.filter(
+      (request: RecordedRequest) => requestMessages(request).length === 2,
+    );
+    expect(utilityCallsBefore).toHaveLength(1);
+    // The summary RECORDS the exact rows it covers: the pinned row is NOT in
+    // the record (the pin protected it), the covered assistant reply is.
+    const recorded = JSON.parse(summaryRows[0]?.covered_row_ids ?? 'null');
+    expect(Array.isArray(recorded)).toBe(true);
+    expect(recorded).toContain(messageRows[1]?.id);
+    expect(recorded).not.toContain(oldRowId);
+    // UNPIN: the previously-pinned message is now an ordinary row. The LONG
+    // turn-1 text no longer fits the tight budget once un-pinned, so the
+    // stored summary no longer fits WITH it and a fresh, wider summary is
+    // made. The point of the fix: the previously-pinned message is now INSIDE
+    // the recorded range, so it is addressed by the (new) summary — it never
+    // vanishes from BOTH the request and the summary.
+    await service.handle({ ...base, type: 'set-context-pins', pins: [] });
+    await service.handle({ ...base, type: 'send-message', text: 'even later' });
+    const utilityCalls = client.requests.filter(
+      (request: RecordedRequest) => requestMessages(request).length === 2,
+    );
+    // The fresh summary call happened (the old one could no longer fit).
+    expect(utilityCalls.length).toBeGreaterThan(1);
+    // The stored summary now RECORDS the previously-pinned row too.
+    expect(summaryRows).toHaveLength(1);
+    const recordedAfter = JSON.parse(summaryRows[0]?.covered_row_ids ?? 'null');
+    expect(Array.isArray(recordedAfter)).toBe(true);
+    expect(recordedAfter).toContain(oldRowId);
+    expect(recordedAfter).toContain(messageRows[1]?.id);
+    const lastRequest = client.requests[client.requests.length - 1];
+    const messages = requestMessages(lastRequest);
+    expect(messages.some((message) => message.content.includes(SUMMARY_MARKER_LINE))).toBe(true);
+    expect(messages.some((message) => message.content === 'even later')).toBe(true);
+    // The previously-pinned message is gone from the wire as its own message
+    // (replaced by the summary) — but it IS in the recorded range, so the
+    // summary addresses it: it did not vanish.
+    expect(
+      messages.some(
+        (message) => message.role === 'user' && message.content.includes('old question'),
+      ),
+    ).toBe(false);
+  });
+
   it('a stored summary rides the NEXT request even when the request fits the budget (fix item 1)', async () => {
     const { service, client, summaryRows } = compactionSetup({
       utilitySteps: [{ textChunks: ['the summary'] }],
@@ -7663,6 +7755,7 @@ describe('context breakdown (stage 4b fix pass item 4)', () => {
     covered_seq: number;
     summary: string;
     created_at: number;
+    covered_row_ids?: string | null;
   }
 
   /** One stored memory row (the core facts ride the request). */
@@ -7879,13 +7972,36 @@ describe('context breakdown (stage 4b fix pass item 4)', () => {
         }
         // The summary store: read.
         if (
-          /^SELECT chat_id, covered_seq, summary, created_at FROM chat_summaries/.test(normalised)
+          /^SELECT chat_id, covered_seq, summary, created_at(, covered_row_ids)? FROM chat_summaries/.test(
+            normalised,
+          )
         ) {
           return {
             run: () => ({ changes: 0, lastInsertRowid: 0 }),
             get: (...params: SqlValue[]) => {
               const [chatId] = params;
-              return summaryRows.find((r) => r.chat_id === chatId) as SqlRow | undefined;
+              const row = summaryRows.find((r) => r.chat_id === chatId);
+              if (row === undefined) return undefined;
+              return {
+                chat_id: row.chat_id,
+                covered_seq: row.covered_seq,
+                summary: row.summary,
+                created_at: row.created_at,
+                covered_row_ids: row.covered_row_ids ?? null,
+              };
+            },
+            all: () => [],
+          };
+        }
+        // Fix item 2: the recorded covered row ids of a stored summary.
+        if (/^SELECT covered_row_ids FROM chat_summaries/.test(normalised)) {
+          return {
+            run: () => ({ changes: 0, lastInsertRowid: 0 }),
+            get: (...params: SqlValue[]) => {
+              const [chatId] = params;
+              const row = summaryRows.find((r) => r.chat_id === chatId);
+              if (row === undefined) return undefined;
+              return { covered_row_ids: row.covered_row_ids ?? null };
             },
             all: () => [],
           };

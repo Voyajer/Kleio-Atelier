@@ -13,6 +13,42 @@ import {
 import type { Database, SqlRow, SqlStatement, SqlValue } from './database.js';
 
 /**
+ * A fake Database that records the EXACT statements the summary store issues,
+ * so a test can assert on the covered-row ids `saveSummary` writes (fix item
+ * 2: the summary must record the rows it ACTUALLY covers, not a seq range).
+ */
+class RecordingDatabase implements Database {
+  /** Every statement prepared, in order, normalised. */
+  readonly statements: string[] = [];
+  /** The params of every `run` call, in order. */
+  readonly runs: Array<{ sql: string; params: SqlValue[] }> = [];
+
+  prepare(sql: string): SqlStatement {
+    this.statements.push(sql.trim().replace(/\s+/g, ' '));
+    return {
+      run: (...params: SqlValue[]) => {
+        this.runs.push({ sql: sql.trim().replace(/\s+/g, ' '), params });
+        return { changes: 1, lastInsertRowid: 0 };
+      },
+      get: () => undefined,
+      all: () => [],
+    };
+  }
+
+  exec(): void {
+    // The fake carries no DDL of its own.
+  }
+
+  transaction<T>(body: () => T): T {
+    return body();
+  }
+
+  close(): void {
+    // Nothing to close.
+  }
+}
+
+/**
  * Stage 4b item 4: the chat summaries store and the context pins.
  *
  * A tiny in-memory fake Database with just enough SQL for the
@@ -31,7 +67,12 @@ class SummaryFakeDatabase implements Database {
 
   prepare(sql: string): SqlStatement {
     const normalised = sql.trim().replace(/\s+/g, ' ');
-    if (/^SELECT chat_id, covered_seq, summary, created_at FROM chat_summaries/.test(normalised)) {
+    if (
+      /^SELECT chat_id, covered_seq, summary, created_at, covered_row_ids FROM chat_summaries/.test(
+        normalised,
+      ) ||
+      /^SELECT chat_id, covered_seq, summary, created_at FROM chat_summaries/.test(normalised)
+    ) {
       return {
         run: () => ({ changes: 0, lastInsertRowid: 0 }),
         get: (...params: SqlValue[]) => {
@@ -41,16 +82,30 @@ class SummaryFakeDatabase implements Database {
         all: () => [],
       };
     }
+    if (/^SELECT covered_row_ids FROM chat_summaries/.test(normalised)) {
+      return {
+        run: () => ({ changes: 0, lastInsertRowid: 0 }),
+        get: (...params: SqlValue[]) => {
+          const [chatId] = params;
+          const row = this.summaries.get(String(chatId ?? ''));
+          if (row === undefined) return undefined;
+          const value = row['covered_row_ids'];
+          return { covered_row_ids: value === undefined ? null : value };
+        },
+        all: () => [],
+      };
+    }
     if (/^INSERT INTO chat_summaries/.test(normalised)) {
       return {
         run: (...params: SqlValue[]) => {
-          const [chatId, coveredSeq, summary, createdAt] = params;
+          const [chatId, coveredSeq, summary, createdAt, coveredRowIds] = params;
           const existing = this.summaries.get(String(chatId ?? ''));
           this.summaries.set(String(chatId ?? ''), {
             chat_id: chatId ?? '',
             covered_seq: coveredSeq ?? 0,
             summary: summary ?? '',
             created_at: createdAt ?? 0,
+            covered_row_ids: coveredRowIds ?? null,
           });
           return { changes: existing === undefined ? 1 : 0, lastInsertRowid: 0 };
         },
@@ -171,7 +226,6 @@ describe('store/chat-summaries (stage 4b item 4)', () => {
     expect(getSummary(db, 'chat-1')).toBeUndefined();
     expect(discardSummary(db, 'chat-1')).toBe(false);
   });
-
   it('coveredRowIdsFor lists the covered rows in seq order', () => {
     const db = new SummaryFakeDatabase();
     db.messages.push(
@@ -182,6 +236,56 @@ describe('store/chat-summaries (stage 4b item 4)', () => {
       { id: 'other', seq: 1, chat_id: 'chat-2' },
     );
     expect(coveredRowIdsFor(db, 'chat-1', 5)).toEqual(['r1', 'r2', 'r3']);
+  });
+
+  it('fix item 2: saveSummary RECORDS the exact covered row ids it is given', () => {
+    const db = new RecordingDatabase();
+    saveSummary(db, 'chat-1', 3, 'the summary', 1000, ['r1', 'r3']);
+    const insert = db.runs.find((run) => run.sql.startsWith('INSERT INTO chat_summaries'));
+    expect(insert).toBeDefined();
+    // The recorded ids ride as the LAST parameter (the column added by
+    // migration 17), in the order given.
+    expect(insert?.params.at(-1)).toBe(JSON.stringify(['r1', 'r3']));
+  });
+
+  it('fix item 2: coveredRowIdsFor returns the RECORDED ids when one exists', () => {
+    const db = new SummaryFakeDatabase();
+    db.messages.push(
+      { id: 'r1', seq: 0, chat_id: 'chat-1' },
+      { id: 'r2', seq: 1, chat_id: 'chat-1' },
+      { id: 'r3', seq: 2, chat_id: 'chat-1' },
+    );
+    // The summary was made from r1 and r3 ONLY (r2 was a pinned row that
+    // rode, never covered — fix item 2). The recorded list is the truth:
+    // coveredRowIdsFor must NOT widen it to the seq range.
+    saveSummary(db, 'chat-1', 2, 'the summary', 1000, ['r1', 'r3']);
+    expect(coveredRowIdsFor(db, 'chat-1', 2)).toEqual(['r1', 'r3']);
+  });
+
+  it('fix item 2: a summary stored by an older build (no recorded ids) keeps the seq-range rule', () => {
+    const db = new SummaryFakeDatabase();
+    db.messages.push(
+      { id: 'r1', seq: 0, chat_id: 'chat-1' },
+      { id: 'r2', seq: 1, chat_id: 'chat-1' },
+      { id: 'r3', seq: 2, chat_id: 'chat-1' },
+    );
+    // A row written before migration 17: covered_row_ids is NULL (never set).
+    saveSummary(db, 'chat-1', 2, 'the summary', 1000);
+    expect(db.summaries.get('chat-1')?.['covered_row_ids']).toBeNull();
+    // The seq-range fallback still works for such a row.
+    expect(coveredRowIdsFor(db, 'chat-1', 2)).toEqual(['r1', 'r2', 'r3']);
+  });
+
+  it('fix item 2: a recorded id that is no longer a row of the chat is dropped', () => {
+    const db = new SummaryFakeDatabase();
+    db.messages.push(
+      { id: 'r1', seq: 0, chat_id: 'chat-1' },
+      { id: 'r3', seq: 2, chat_id: 'chat-1' },
+    );
+    // r2 was recorded but is GONE (deleted): the covered list answers with
+    // the rows that still exist, in the recorded order.
+    saveSummary(db, 'chat-1', 2, 'the summary', 1000, ['r1', 'r2', 'r3']);
+    expect(coveredRowIdsFor(db, 'chat-1', 2)).toEqual(['r1', 'r3']);
   });
 
   it('the discard check keeps a summary whose covered rows are all present', () => {

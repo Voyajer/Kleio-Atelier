@@ -15,7 +15,7 @@
 import type { Database } from './database.js';
 
 /** The schema version this build of Kleio writes. Bump it with a new migration. */
-export const SCHEMA_VERSION = 16;
+export const SCHEMA_VERSION = 17;
 
 /**
  * Why opening a database failed. The codes are distinct on purpose: a
@@ -533,6 +533,26 @@ export const MIGRATIONS: Migration[] = [
           removed_at INTEGER NOT NULL,
           PRIMARY KEY (chat_id, row_id)
         );
+      `);
+    },
+  },
+  {
+    version: 17,
+    up(db) {
+      // Fix item 2: the summary records the EXACT rows it covers.
+      //
+      // The old `covered_seq` is a RANGE: every row with seq <= coveredSeq is
+      // "covered". But a summary is made from the covered slice with PINNED
+      // rows EXCLUDED (a pin is never summarised), so the range can claim a
+      // row the summary never included — and after unpinning, that row was
+      // then in NEITHER the summary NOR the request (the request builder
+      // skipped it as "covered", yet it was never summarised). The new
+      // `covered_row_ids` column records the rows the summary ACTUALLY
+      // covers, in order, as a JSON array. NULL means "recorded by an older
+      // build" — the seq-range rule still applies to such a row (backward
+      // compatibility).
+      db.exec(`
+        ALTER TABLE chat_summaries ADD COLUMN covered_row_ids TEXT;
       `);
     },
   },

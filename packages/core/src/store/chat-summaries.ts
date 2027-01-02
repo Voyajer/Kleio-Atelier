@@ -41,6 +41,28 @@ export interface StoredSummary {
   createdAt: number;
 }
 
+/**
+ * Fix item 2: parse the recorded covered row ids of a stored row. The column
+ * is a JSON array of row ids (migration 17); anything else — NULL (a row
+ * written by an older build), a corrupt value, a non-array — reads as
+ * `undefined`, and the caller falls back to the seq-range rule.
+ */
+function parseCoveredRowIds(raw: SqlValue): string[] | undefined {
+  if (typeof raw !== 'string' || raw.length === 0) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return undefined;
+    const ids: string[] = [];
+    for (const entry of parsed) {
+      if (typeof entry === 'string' && entry.length > 0) ids.push(entry);
+    }
+    return ids.length > 0 ? ids : undefined;
+  } catch {
+    // A corrupt column reads as "no record" — the seq-range fallback applies.
+    return undefined;
+  }
+}
+
 /** One context pin as stored (a JSON entry of `chats.context_pinned_json`). */
 export interface StoredPin {
   /** The message row id this pin protects. */
@@ -55,7 +77,7 @@ export interface StoredPin {
 export function getSummary(db: Database, chatId: string): StoredSummary | undefined {
   const row = db
     .prepare(
-      `SELECT chat_id, covered_seq, summary, created_at FROM chat_summaries WHERE chat_id = ?`,
+      `SELECT chat_id, covered_seq, summary, created_at, covered_row_ids FROM chat_summaries WHERE chat_id = ?`,
     )
     .get(chatId);
   const storedChatId = row?.chat_id;
@@ -77,6 +99,11 @@ export function getSummary(db: Database, chatId: string): StoredSummary | undefi
  * Store (or replace) the summary of a chat. One row per chat: a second
  * compaction of the same chat REPLACES the first (the latest summary is the
  * only one that rides).
+ *
+ * Fix item 2: `coveredRowIds` records the EXACT rows the summary covers (the
+ * covered slice minus the pinned rows that rode). It is stored as a JSON
+ * array in `covered_row_ids` (migration 17). Absent means "no record" — the
+ * seq-range rule still applies when reading such a row (backward compat).
  */
 export function saveSummary(
   db: Database,
@@ -84,15 +111,19 @@ export function saveSummary(
   coveredSeq: number,
   summary: string,
   createdAt: number,
+  coveredRowIds?: readonly string[],
 ): void {
+  const recorded =
+    coveredRowIds !== undefined && coveredRowIds.length > 0 ? JSON.stringify(coveredRowIds) : null;
   db.prepare(
-    `INSERT INTO chat_summaries (chat_id, covered_seq, summary, created_at)
-     VALUES (?, ?, ?, ?)
+    `INSERT INTO chat_summaries (chat_id, covered_seq, summary, created_at, covered_row_ids)
+     VALUES (?, ?, ?, ?, ?)
      ON CONFLICT(chat_id) DO UPDATE SET
        covered_seq = excluded.covered_seq,
        summary = excluded.summary,
-       created_at = excluded.created_at`,
-  ).run(chatId, coveredSeq, summary, createdAt);
+       created_at = excluded.created_at,
+       covered_row_ids = excluded.covered_row_ids`,
+  ).run(chatId, coveredSeq, summary, createdAt, recorded);
 }
 
 /** Discard the stored summary of a chat. False when there was none. */
@@ -101,12 +132,38 @@ export function discardSummary(db: Database, chatId: string): boolean {
 }
 
 /**
- * The row ids of the messages a stored summary covers: every row of the chat
- * with `seq <= coveredSeq`. The caller (the agent service) reads these to
- * check whether the summary is still usable — a covered row that is GONE
- * (edited away, deleted) means the summary is stale and must be discarded.
- */
+ /**
+  * The row ids of the messages a stored summary covers.
+  *
+  * Fix item 2: when the row RECORDS the exact covered rows (`covered_row_ids`,
+  * migration 17), those are the answer — the summary was made from exactly
+  * those rows (the covered slice minus the pinned rows that rode), so the
+  * recorded list is the truth and the seq range is NOT widened. Rows that are
+  * no longer part of the chat (deleted) are dropped.
+  *
+  * A row written by an OLDER build (no record — NULL) keeps the seq-range
+  * rule: every row of the chat with `seq <= coveredSeq`. The caller (the agent
+  * service) reads these to check whether the summary is still usable — a
+  * covered row that is GONE (edited away, deleted) means the summary is stale
+  * and must be discarded.
+  */
 export function coveredRowIdsFor(db: Database, chatId: string, coveredSeq: number): string[] {
+  const summaryRow = db
+    .prepare(`SELECT covered_row_ids FROM chat_summaries WHERE chat_id = ?`)
+    .get(chatId);
+  const recorded = parseCoveredRowIds(summaryRow?.covered_row_ids ?? null);
+  if (recorded !== undefined) {
+    // The recorded ids are the covered set — keep only the rows that still
+    // exist (a delete during the chat must not leave a ghost id behind).
+    const present = new Set(
+      db
+        .prepare(`SELECT id FROM messages WHERE chat_id = ?`)
+        .all(chatId)
+        .map((row) => row.id)
+        .filter((id): id is string => typeof id === 'string'),
+    );
+    return recorded.filter((id) => present.has(id));
+  }
   const rows = db
     .prepare(`SELECT id FROM messages WHERE chat_id = ? AND seq <= ? ORDER BY seq`)
     .all(chatId, coveredSeq);
@@ -117,7 +174,6 @@ export function coveredRowIdsFor(db: Database, chatId: string, coveredSeq: numbe
   }
   return ids;
 }
-
 /**
  * Discard the stored summary when one of its covered rows is GONE. The
  * caller passes the covered row ids it read BEFORE the edit/delete happened;
