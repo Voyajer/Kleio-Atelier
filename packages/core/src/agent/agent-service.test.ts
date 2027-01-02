@@ -7347,6 +7347,53 @@ describe('summary compaction (stage 4b item 4)', () => {
     expect(messages.some((message) => message.content.includes(SUMMARY_MARKER_LINE))).toBe(true);
     expect(messages.some((message) => message.content === 'even later')).toBe(true);
   });
+
+  it('a stored summary rides the NEXT request even when the request fits the budget (fix item 1)', async () => {
+    const { service, client, summaryRows } = compactionSetup({
+      utilitySteps: [{ textChunks: ['the summary'] }],
+    });
+    // A BIG context size: every request fits WITHOUT compaction, so the old
+    // budget-gated path never applied the stored summary. The chat is the
+    // user's own request: /compact said the older conversation is summarised,
+    // so the summary must ride the next request regardless of the budget.
+    await service.handle({
+      ...base,
+      type: 'set-connection',
+      config: { ...connection, contextSizeOverride: 100000 },
+    });
+    // Three turns: turn 1 is covered by the summary, turn 2 is the previous
+    // exchange, turn 3 is the latest.
+    await service.handle({ ...base, type: 'send-message', text: 'old question' });
+    await service.handle({ ...base, type: 'send-message', text: 'second' });
+    await service.handle({ ...base, type: 'send-message', text: 'latest' });
+    // /compact stores the summary (the conversation is long enough to cover).
+    await service.handle({ ...base, type: 'send-message', text: '/compact' });
+    expect(summaryRows).toHaveLength(1);
+    // The panel the user just saw says "summarised" — the next request must
+    // MATCH the panel: the summary rides in place of the covered rows.
+    const breakdown = await service.handle({ ...base, type: 'get-context-breakdown' });
+    expect(breakdown.ok).toBe(true);
+    expect(
+      breakdown.ok && 'breakdown' in breakdown
+        ? breakdown.breakdown.some((part) => part.kind === 'summary')
+        : false,
+    ).toBe(true);
+    // Turn 4: the stored summary rides WITHOUT a second summarising call and
+    // the covered "old question" text is GONE from the wire — the panel and
+    // the request now say the same thing.
+    await service.handle({ ...base, type: 'send-message', text: 'even later' });
+    const lastRequest = client.requests[client.requests.length - 1];
+    const messages = requestMessages(lastRequest);
+    expect(messages.some((message) => message.content.includes(SUMMARY_MARKER_LINE))).toBe(true);
+    expect(messages.some((message) => message.content.includes('the summary'))).toBe(true);
+    expect(messages.some((message) => message.content.includes('old question'))).toBe(false);
+    expect(messages.some((message) => message.content === 'even later')).toBe(true);
+    // No SECOND summarising call: the stored summary was reused, not re-made.
+    const utilityCalls = client.requests.filter(
+      (request: RecordedRequest) => requestMessages(request).length === 2,
+    );
+    expect(utilityCalls).toHaveLength(1);
+  });
 });
 
 /**

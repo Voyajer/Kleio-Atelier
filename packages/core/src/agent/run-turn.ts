@@ -477,19 +477,29 @@ export function initialMessages(
 }
 
 /**
- * Stage 4b item 4: apply the summary compaction to the request copy when the
- * budget says the request still does not fit AFTER pruning.
+ * Stage 4b item 4: apply the summary compaction to the request copy.
  *
  * The order (DESIGN.md "Compaction"): drop old screenshots, shorten old tool
- * output (pruneToFit already did that), THEN summarise. The covered range is
- * everything before the latest turn; the summary rides AFTER the system
- * layers in place of the covered messages, labelled as a record.
+ * output (pruneToFit), THEN summarise. The covered range is everything before
+ * the latest turn; the summary rides AFTER the system layers in place of the
+ * covered messages, labelled as a record.
  *
- * A stored summary is reused WITHOUT a model call when it is still usable
- * (every covered row still present in the request). Otherwise the caller's
- * `summarise` asks the model; on failure the request rides UNCOMPACTED and
- * the failure is reported through `onCompactionFailure` — the history stays
- * as-is, exactly like the pruning path.
+ * Fix item 1: the STORED summary is tried FIRST, whatever the budget says.
+ * `/compact` summarises on demand "regardless of the budget" (compaction.ts),
+ * so once a summary exists it must ride the next request in place of the rows
+ * it covers — a request that happens to FIT must not send the full history
+ * while the context panel shows it as summarised. The reuse stays honest:
+ * when the covered rows are no longer all present (a delete/edit during the
+ * chat), a pinned row in the range still rides, or the stored summary does
+ * not fit the budget, the caller falls through to the budget-gated paths
+ * below.
+ *
+ * Without a stored summary the budget rules the rest: when the request does
+ * not fit AFTER pruning, a fresh summary is made (the fresh-summary path);
+ * when it fits, it rides uncompacted. On a failed summarising call the
+ * request rides UNCOMPACTED and the failure is reported through
+ * `onCompactionFailure` — the history stays as-is, exactly like the pruning
+ * path.
  *
  * Returns the (possibly compaction-applied) messages. The input array is
  * never mutated.
@@ -500,15 +510,14 @@ async function applyCompaction(
   compaction: TurnCompaction,
   signal: AbortSignal,
 ): Promise<ChatMessage[]> {
-  const pruned = pruneToFit(messages, budget);
-  if (!pruned.stillOverBudget) return pruned.messages;
-
   // Stage 4b item 6 fix: a pin is never PRUNED nor SUMMARISED (commit
   // 1c6374a). A pinned message must ride the request even when the oldest
   // messages are covered by a summary — so a stored summary never covers a
   // pinned row, and a fresh summary covers everything EXCEPT the pinned rows.
   const pins = budget.pinned;
+  const limit = budget.size - budget.replyReserve - budget.largeToolResultReserve;
 
+  // ---- Fix item 1: the stored summary rides FIRST, regardless of budget. ----
   // A stored summary: reuse it when every covered row is still present and
   // the request FITS with it. A pinned message in the covered range does NOT
   // stop the reuse (stage 4b fix pass item 2): the summary is a record of
@@ -517,7 +526,7 @@ async function applyCompaction(
   // them, so a pin is never swallowed by a reused summary either).
   const stored = compaction.stored;
   if (stored !== undefined && stored.coveredRowIds.length > 0) {
-    const coveredRows = pruned.messages.filter(
+    const coveredRows = messages.filter(
       (message) =>
         message.rowId !== undefined &&
         stored.coveredRowIds.includes(message.rowId) &&
@@ -526,29 +535,31 @@ async function applyCompaction(
     if (coveredRows.length > 0) {
       const replaceableIds = stored.coveredRowIds.filter(
         (rowId) =>
-          !pruned.messages.some((message) => message.rowId === rowId && matchesPin(message, pins)),
+          !messages.some((message) => message.rowId === rowId && matchesPin(message, pins)),
       );
-      const replaced = applySummaryToMessages(pruned.messages, stored.summary, replaceableIds);
+      const replaced = applySummaryToMessages(messages, stored.summary, replaceableIds);
       if (replaced !== undefined) {
         // Stage 4b fix pass item 2: reuse ONLY when the request fits WITH
         // the stored summary. When it still does not fit, a NEW summary is
         // made that INCLUDES the newer messages (the fresh-summary path
         // below) — a chat can compact more than once.
-        const fits =
-          estimateRequestTokens(replaced) <=
-          budget.size - budget.replyReserve - budget.largeToolResultReserve;
+        const fits = estimateRequestTokens(replaced) <= limit;
         if (fits) {
-          compaction.onCompacted?.({ summary: stored.summary, reused: true });
-          return replaced;
+          // The stored summary rides — prune the RESULT so a reused summary
+          // never ships an over-budget request either.
+          return pruneToFit(replaced, budget).messages;
         }
         // Still over: fall through to a fresh summary INCLUDING the newer
         // messages. The caller discards the stale stored row on save.
       }
     }
     // The stored summary is stale (a covered row is gone) or unusable: fall
-    // through to a fresh summarising call — the caller discards the stale
-    // row.
+    // through to the budget-gated paths below.
   }
+
+  // ---- No usable stored summary: the budget decides the rest. ----
+  const pruned = pruneToFit(messages, budget);
+  if (!pruned.stillOverBudget) return pruned.messages;
 
   // A fresh summary: the oldest messages up to the cut (never the latest
   // turn, never a pinned row). Nothing safe to cover means nothing to
