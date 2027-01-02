@@ -167,6 +167,15 @@ export const chatMessageSchema = z.object({
    * before the message rides the wire.
    */
   toolImages: z.array(toolImageRefSchema).optional(),
+  /**
+   * Fix item 5: this message is a COMPACTION note — the human-facing record
+   * of a summary. The stored row carries the flag (the text part's
+   * `compaction`), so the UI can render the note as ONE collapsed line with
+   * the summary expandable, even after a reopen. OPTIONAL and additive:
+   * absent on every other message; a `local_note` the core stores for a
+   * compaction carries it.
+   */
+  compaction: z.boolean().optional(),
 });
 
 /**

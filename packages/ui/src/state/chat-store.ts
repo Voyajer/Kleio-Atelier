@@ -248,6 +248,14 @@ export interface UiMessage {
   rowId?: string;
   role: 'user' | 'assistant' | 'local_note';
   content: string;
+  /**
+   * Fix item 5: this message is a COMPACTION note — the human-facing record
+   * of a summary. The bubble renders it as ONE collapsed line with the
+   * summary expandable, instead of a full note. Carried from the core's
+   * `message-completed` event and from the stored row's text part, so it
+   * survives a reopen.
+   */
+  compaction?: boolean;
   /** Reasoning text, shown collapsed. Empty when the model sent none. */
   reasoning: string;
   /** True while this message is still receiving deltas. */
@@ -1571,6 +1579,9 @@ export class ChatStore {
       ...(message.rowId !== undefined ? { rowId: message.rowId } : {}),
       role: 'local_note',
       content: message.content,
+      // Fix item 5: a compaction note carries the flag on the stored row, so
+      // the collapsed-with-summary rendering survives a reopen.
+      ...(message.compaction === true ? { compaction: true } : {}),
       reasoning: '',
       streaming: false,
     };
@@ -2055,6 +2066,9 @@ export class ChatStore {
         ...(event.message.rowId !== undefined ? { rowId: event.message.rowId } : {}),
         role: event.message.role,
         content: event.message.content,
+        // Fix item 5: a compaction note carries the flag, so the bubble it
+        // appends renders collapsed with the summary expandable.
+        ...(event.message.compaction === true ? { compaction: true } : {}),
         reasoning: event.message.reasoning ?? '',
         streaming: false,
         ...(event.message.step !== undefined ? { step: event.message.step } : {}),
@@ -2093,12 +2107,23 @@ export class ChatStore {
             // attachments); a bubble with no streamed content (a slash
             // reply, an older core's completion) still takes the event's
             // content. The streamed text is what the user watched arrive.
+            //
+            // Fix item 5: a compaction completion REPLACES the running note's
+            // content — the "Summarising…" text is overwritten by the summary
+            // on the SAME bubble (the core rewrote the row in place), so the
+            // rule above (keep streamed content) must not keep the stale text.
             content:
-              message.content.length > 0 && event.message.role !== 'user'
-                ? message.content
-                : event.message.content,
+              event.message.compaction === true ||
+              message.content.length === 0 ||
+              event.message.role === 'user'
+                ? event.message.content
+                : message.content,
             reasoning: event.message.reasoning ?? message.reasoning,
             streaming: false,
+            // Fix item 5: the compaction flag stamps the bubble, so the UI
+            // renders it collapsed with the summary expandable — both on the
+            // live replacement and after a reopen (the flag rides the row).
+            ...(event.message.compaction === true ? { compaction: true } : {}),
             // Stage 2g item 11: the step this message belongs to rides the
             // completion. Absent stays absent (an older core sends no step).
             ...(event.message.step !== undefined ? { step: event.message.step } : {}),

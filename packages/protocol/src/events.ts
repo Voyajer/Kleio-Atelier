@@ -147,6 +147,13 @@ export const messageCompletedEventSchema = eventBaseSchema.extend({
      * `image_url` parts are built at request time, stage 3c item 4).
      */
     attachments: z.array(attachmentRefSchema).optional(),
+    /**
+     * Fix item 5: this message is a COMPACTION note — the human-facing record
+     * of a summary. The UI renders it as ONE collapsed line ("Summarised the
+     * earlier conversation") with the summary expandable, instead of a full
+     * note bubble. OPTIONAL and additive: absent on every other message.
+     */
+    compaction: z.boolean().optional(),
   }),
 });
 

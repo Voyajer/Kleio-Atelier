@@ -2144,6 +2144,28 @@ describe('message addressing by stored row id (decision 043)', () => {
     expect(parsed.message.rowId).toBeUndefined();
   });
 
+  it('fix item 5: carries the compaction flag on a message-completed event', () => {
+    const parsed = messageCompletedEventSchema.parse({
+      ...base,
+      seq: 1,
+      type: 'message-completed',
+      message: { id: 'ui-1', role: 'local_note', content: 'Summarised.', compaction: true },
+    });
+    if (parsed.type !== 'message-completed') throw new Error('unreachable');
+    expect(parsed.message.compaction).toBe(true);
+  });
+
+  it('fix item 5: the compaction flag is OPTIONAL (absent on a normal note)', () => {
+    const parsed = messageCompletedEventSchema.parse({
+      ...base,
+      seq: 1,
+      type: 'message-completed',
+      message: { id: 'ui-1', role: 'local_note', content: 'Available commands:' },
+    });
+    if (parsed.type !== 'message-completed') throw new Error('unreachable');
+    expect(parsed.message.compaction).toBeUndefined();
+  });
+
   it('has NO position field on a swipe group any more', () => {
     // The positional field is REMOVED, not ignored: a group is matched to a
     // rendered reply by the active candidate's row id.

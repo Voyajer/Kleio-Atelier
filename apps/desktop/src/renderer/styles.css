@@ -1046,6 +1046,25 @@ button.chat-menu-button:hover {
 }
 
 /*
+ * Fix item 5: the compaction note is ONE collapsed line — a toggle reveals
+ * the summary. Same accent styling as the reasoning toggle, so the note
+ * reads as the same kind of quiet, expandable line.
+ */
+.compaction-toggle {
+  background: none;
+  border: none;
+  color: var(--accent);
+  cursor: pointer;
+  font-size: 12px;
+  padding: 0;
+  margin: 0;
+}
+
+.message-compaction .message-content {
+  margin-top: 6px;
+}
+
+/*
  * The reasoning body: the element that carries the model's thinking, and the
  * one that must not widen the page (stage 1.6 item 5).
  *

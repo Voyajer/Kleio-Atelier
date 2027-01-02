@@ -2223,6 +2223,109 @@ describe('ChatView transcript order and banner position (stage 2e items 4-5)', (
 });
 
 /**
+ * Fix item 5: the compaction note renders as ONE collapsed line with the
+ * summary expandable. The core REPLACES the "Summarising…" note's row in
+ * place, so the UI shows a single bubble (the running note's text is gone),
+ * collapsed by default, with the summary revealed on click.
+ */
+describe('ChatView compaction note (fix item 5)', () => {
+  afterEach(cleanup);
+
+  /** A store wired to a connection the test can push raw core events through. */
+  function storeWithEvents(): {
+    store: ChatStore;
+    emit: (event: CoreEvent) => void;
+  } {
+    const listeners = new Set<(event: CoreEvent) => void>();
+    const connection = {
+      ready: true,
+      sent: [] as Command[],
+      send: async (_command: Command): Promise<CommandResult> => ({ ok: true }),
+      onEvent: (listener: (event: CoreEvent) => void): (() => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      stop: async (): Promise<void> => undefined,
+      settled: async (): Promise<void> => undefined,
+    };
+    const store = new ChatStore(connection, { agentId: 'main', chatId: 'chat-1' });
+    store.attach();
+    return {
+      store,
+      emit: (event: CoreEvent): void => {
+        for (const listener of listeners) listener(event);
+      },
+    };
+  }
+
+  it('renders the compaction note as ONE collapsed line with the summary expandable', () => {
+    const { store, emit } = storeWithEvents();
+    const { unsubscribe } = renderChat(store);
+
+    // The running note, then its replacement on the SAME row (the core's
+    // replaceNoteById path): same rowId, summary content, compaction flag.
+    emit({
+      type: 'message-completed',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 0,
+      message: {
+        id: 'note-1',
+        rowId: 'row-9',
+        role: 'local_note',
+        content: 'Summarising the older conversation…',
+      },
+    });
+    emit({
+      type: 'message-completed',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 1,
+      message: {
+        id: 'note-2',
+        rowId: 'row-9',
+        role: 'local_note',
+        content: 'the summary',
+        compaction: true,
+      },
+    });
+
+    // ONE bubble, not two — the running note's text is REPLACED.
+    const bubbles = document.querySelectorAll('.message');
+    expect(bubbles).toHaveLength(1);
+    // The stale running text is GONE from the screen.
+    expect(screen.queryByText('Summarising the older conversation…')).toBeNull();
+    // The collapsed line shows a toggle; the summary is NOT shown yet.
+    const toggle = screen.getByRole('button', { name: /summar/i });
+    expect(toggle).toBeTruthy();
+    expect(screen.queryByText('the summary')).toBeNull();
+    // Expanding reveals the summary.
+    fireEvent.click(toggle);
+    expect(screen.getByText('the summary')).toBeTruthy();
+    unsubscribe();
+  });
+
+  it('a plain local_note (no compaction flag) keeps the normal rendering', () => {
+    const { store, emit } = storeWithEvents();
+    const { unsubscribe } = renderChat(store);
+
+    emit({
+      type: 'message-completed',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 0,
+      message: { id: 'note-1', role: 'local_note', content: 'Available commands:' },
+    });
+
+    // A plain note is a normal bubble, no collapse toggle.
+    expect(document.querySelectorAll('.message')).toHaveLength(1);
+    expect(screen.getByText('Available commands:')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /summar/i })).toBeNull();
+    unsubscribe();
+  });
+});
+
+/**
  * Stage 2c item 6 (decision 018(i)): the chat's working folder in the header.
  * The UI is a DISPLAY: it renders what the core announces through a
  * `working-folder-changed` event and nothing before that — the honest "not

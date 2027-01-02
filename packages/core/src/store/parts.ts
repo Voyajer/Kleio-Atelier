@@ -23,6 +23,14 @@
 export interface TextPart {
   kind: 'text';
   text: string;
+  /**
+   * Fix item 5: this text part is a COMPACTION note — the human-facing record
+   * of a summary. The stored row carries the flag so the UI can render the
+   * note as ONE collapsed line with the summary expandable, even after a
+   * reopen (the flag lives on the row, not in the event that introduced it).
+   * OPTIONAL: absent on every other text part.
+   */
+  compaction?: boolean;
 }
 
 /** A reasoning part (the model's thinking). */
@@ -225,13 +233,15 @@ function asPart(value: unknown): MessagePart | undefined {
   }
 }
 
-/** A `text` or `reasoning` part: one string field. */
+/** A `text` or `reasoning` part: one string field, plus the compaction flag on a text part. */
 function asTextPart(
   kind: 'text' | 'reasoning',
   record: Record<string, unknown>,
 ): MessagePart | undefined {
   const text = record.text;
-  return typeof text === 'string' ? { kind, text } : undefined;
+  if (typeof text !== 'string') return undefined;
+  if (kind === 'text' && record.compaction === true) return { kind, text, compaction: true };
+  return { kind, text };
 }
 
 /** A `tool_call` part: callId, name, raw arguments. */

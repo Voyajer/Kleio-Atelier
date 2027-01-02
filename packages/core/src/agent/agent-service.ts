@@ -1621,6 +1621,12 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       return clientFor(clientCfg);
     };
     const summaryModel = (): string => config.utilityModel?.model ?? config.model;
+    // Fix item 5: the "Summarising…" note is REPLACED by the result — ONE
+    // note per compaction, never a stale "Summarising…" left in the chat.
+    // The row id of the running note is remembered while the call runs; the
+    // result writes over THAT row (same position, same row), and the failure
+    // path writes over it too.
+    let summarisingNoteRowId: string | undefined;
     return {
       ...(stored !== undefined && storedCovered.length > 0
         ? { stored: { summary: stored.summary, coveredRowIds: storedCovered } }
@@ -1630,7 +1636,7 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         // RUNNING before the call starts (a note the user can see), and the
         // TURN's signal rides the call so the user's Stop cancels it — not a
         // throwaway AbortController that nothing ever aborts.
-        emitCompactionNote(chatId, 'Summarising the older conversation…');
+        summarisingNoteRowId = emitCompactionNote(chatId, 'Summarising the older conversation…');
         const answer = await requestSummary(
           summaryClient(),
           {
@@ -1657,10 +1663,12 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         // summary is the only one that rides.
         if (stored !== undefined) discardSummary(db, chatId);
         saveSummary(db, chatId, coveredSeq, answer.summary, now(), coveredRowIds);
-        // The note where the compaction happened: the summary rides as a
-        // local_note (shown, never sent) so the user can see what happened
-        // and expand it.
-        emitCompactionNote(chatId, answer.summary);
+        // Fix item 5: the note where the compaction happened REPLACES the
+        // "Summarising…" note (same row, same position) — the summary rides
+        // as a collapsed local_note (shown, never sent) so the user can see
+        // what happened and expand it. The stale running note is gone.
+        replaceCompactionNote(chatId, summarisingNoteRowId, answer.summary);
+        summarisingNoteRowId = undefined;
         return answer;
       },
       onCompacted: (info) => {
@@ -1672,9 +1680,11 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
       },
       onCompactionFailure: (problem) => {
         // A failed summarising call: say so plainly, keep the history as-is.
-        // The notice rides as a local_note (shown, never sent) so the user
-        // sees it without a model round-trip.
-        emitCompactionNote(chatId, problem);
+        // The notice REPLACES the "Summarising…" note (same row) — the stale
+        // running note is gone; the failure rides as a local_note (shown,
+        // never sent) so the user sees it without a model round-trip.
+        replaceCompactionNote(chatId, summarisingNoteRowId, problem);
+        summarisingNoteRowId = undefined;
       },
     };
   };
@@ -1816,13 +1826,13 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
    * failure) rides as a local_note — shown in the chat, never sent to the
    * model (the same rule as every slash reply note). The summary is stored
    * separately (chat_summaries); the note is the human-facing record.
+   *
+   * Fix item 5: returns the STORED row id of the note (undefined on the
+   * in-memory path), so the caller can REPLACE this note in place when the
+   * result lands — the "Summarising…" note is never left in the chat.
    */
-  const emitCompactionNote = (chatId: string, text: string): void => {
-    chatState(chatId).history.append({ role: 'local_note', content: text });
-    const noteRowId =
-      options.database !== undefined
-        ? latestRowIdFor(options.database, chatId, 'local_note')
-        : undefined;
+  const emitCompactionNote = (chatId: string, text: string): string | undefined => {
+    const noteRowId = chatState(chatId).history.append({ role: 'local_note', content: text });
     emitFor(chatId, {
       type: 'message-completed',
       message: {
@@ -1830,6 +1840,50 @@ export function createAgentService(options: AgentServiceOptions): AgentService {
         role: 'local_note',
         content: text,
         ...(noteRowId !== undefined ? { rowId: noteRowId } : {}),
+      },
+    });
+    return noteRowId;
+  };
+
+  /**
+   * Fix item 5: REPLACE a compaction note's row in place with the result —
+   * the same row keeps its position (seq), its text becomes the summary and
+   * carries the compaction flag, so the chat shows ONE collapsed line with
+   * the summary expandable instead of a stale "Summarising…" plus a second
+   * note. Emits a `message-completed` for the SAME row id so the UI updates
+   * the bubble it already holds. Falls back to a fresh note when the row is
+   * gone or the history cannot replace it (the in-memory path).
+   */
+  const replaceCompactionNote = (chatId: string, rowId: string | undefined, text: string): void => {
+    const history = chatState(chatId).history;
+    const replaced =
+      rowId !== undefined && history.replaceNoteById !== undefined
+        ? history.replaceNoteById(rowId, text)
+        : false;
+    if (replaced) {
+      emitFor(chatId, {
+        type: 'message-completed',
+        message: {
+          id: `compaction-${chatId}-${Date.now()}`,
+          role: 'local_note',
+          content: text,
+          rowId,
+          compaction: true,
+        },
+      });
+      return;
+    }
+    // No row to replace (the in-memory path, or the note was deleted mid-call):
+    // a fresh note carries the result, still flagged as a compaction.
+    const noteRowId = history.append({ role: 'local_note', content: text, compaction: true });
+    emitFor(chatId, {
+      type: 'message-completed',
+      message: {
+        id: `compaction-${chatId}-${Date.now()}`,
+        role: 'local_note',
+        content: text,
+        ...(noteRowId !== undefined ? { rowId: noteRowId } : {}),
+        compaction: true,
       },
     });
   };

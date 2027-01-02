@@ -3912,6 +3912,53 @@ describe('ChatStore slash-command reply (stage 3b item 9 integration fix)', () =
     expect(messages[0]?.streaming).toBe(false);
   });
 
+  // Fix item 5: the core REPLACES the "Summarising…" note's row in place when
+  // the summary lands — the UI gets a `message-completed` for the SAME row id
+  // carrying the summary and the compaction flag. The bubble must be UPDATED
+  // (one bubble, summary content, flagged), never a second bubble, and the
+  // stale "Summarising…" text must be gone.
+  it('fix item 5: a compaction completion REPLACES the running note (same row, summary, flag)', () => {
+    const { store, emit } = storeWithEventSink();
+    // The running note, as the core emits it (row id, no flag).
+    emit({
+      type: 'message-completed',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 0,
+      message: {
+        id: 'note-1',
+        rowId: 'row-9',
+        role: 'local_note',
+        content: 'Summarising the older conversation…',
+      },
+    });
+    expect(store.getState().messages).toHaveLength(1);
+    expect(store.getState().messages[0]?.content).toBe('Summarising the older conversation…');
+    // The replacement: the SAME row id, the summary, the compaction flag.
+    emit({
+      type: 'message-completed',
+      agentId: 'main',
+      chatId: 'chat-1',
+      seq: 1,
+      message: {
+        id: 'note-2',
+        rowId: 'row-9',
+        role: 'local_note',
+        content: 'the summary',
+        compaction: true,
+      },
+    });
+    const messages = store.getState().messages;
+    // ONE bubble, not two.
+    expect(messages).toHaveLength(1);
+    // The stale running text is REPLACED by the summary, and the flag stamped.
+    expect(messages[0]?.content).toBe('the summary');
+    expect(messages[0]?.compaction).toBe(true);
+    expect(messages[0]?.rowId).toBe('row-9');
+    // The transcript carries the same single bubble.
+    expect(store.getState().transcript).toHaveLength(1);
+  });
+
   it('decision 043: a USER completion with a rowId stamps the optimistic bubble (no duplicate)', async () => {
     const { store, emit } = storeWithEventSink();
     // `send()` puts the optimistic bubble on screen with a store-generated id.

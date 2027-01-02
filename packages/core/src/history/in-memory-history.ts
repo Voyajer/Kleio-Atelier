@@ -91,6 +91,14 @@ export interface History {
    * implements it.
    */
   clearPartial?(meta: Pick<HistoryAppendMeta, 'turnId' | 'step'>): void;
+  /**
+   * Fix item 5: replace the text of an existing `local_note` row (the
+   * compaction note's "Summarising…" is REPLACED by the result). OPTIONAL:
+   * the in-memory history has no rows to address, so it is not implemented
+   * there (the DB history owns notes). Returns false when the row is gone or
+   * is not a local_note.
+   */
+  replaceNoteById?(rowId: string, content: string): boolean;
   replaceAll(messages: ChatMessage[]): void;
   clear(): void;
   get length(): number;

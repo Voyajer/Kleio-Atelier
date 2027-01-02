@@ -465,6 +465,11 @@ function MessageBubble({
   toolRender?: (call: ToolCallUi) => React.ReactNode;
 }): React.ReactNode {
   const [open, setOpen] = useState(false);
+  // Fix item 5: a compaction note renders as ONE collapsed line with the
+  // summary expandable — the toggle starts closed, the summary is revealed
+  // on click. The flag comes from the store (the live replacement event or
+  // the stored row after a reopen).
+  const [summaryOpen, setSummaryOpen] = useState(false);
   const failed = message.failed;
   // Stage 4 follow-up (item 2): the bubble's split points and the tool calls
   // they point at (the store's tool list is the single holder; the bubble
@@ -477,6 +482,34 @@ function MessageBubble({
   const isAssistant = message.role === 'assistant';
   const shouldRenderMarkdown =
     isAssistant && hasMarkdown(message.content) && !message.streaming && !showRaw;
+
+  // Fix item 5: a compaction note is ONE collapsed line — a toggle button
+  // reveals the summary. The stale "Summarising…" text never survives (the
+  // core replaced the row in place), so the toggle only ever carries the
+  // summary. Plain notes (no flag) keep the normal rendering below.
+  if (message.role === 'local_note' && message.compaction === true) {
+    return (
+      <div
+        className="message message-local_note message-compaction"
+        data-testid={`compaction-note-${message.rowId ?? message.id}`}
+      >
+        <div className="message-role">Note</div>
+        <button
+          type="button"
+          className="compaction-toggle"
+          aria-expanded={summaryOpen}
+          onClick={() => setSummaryOpen((previous) => !previous)}
+        >
+          {summaryOpen ? 'Hide summary' : 'Show summary'}
+        </button>
+        {summaryOpen && (
+          <div className="message-content">
+            <div className="message-content-text">{message.content}</div>
+          </div>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div

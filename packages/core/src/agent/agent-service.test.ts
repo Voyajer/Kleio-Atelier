@@ -6755,6 +6755,35 @@ describe('summary compaction (stage 4b item 4)', () => {
             },
           };
         }
+        // Fix item 5: the role of one row — the note-replacement guard
+        // (replaceNoteById replaces ONLY a local_note row).
+        if (/^SELECT role FROM messages WHERE id = \? AND chat_id = \?/.test(normalised)) {
+          return {
+            run: () => ({ changes: 0, lastInsertRowid: 0 }),
+            get: (...params: SqlValue[]) => {
+              const [messageId, chatId] = params;
+              const row = messageRows.find((m) => m.id === messageId && m.chat_id === chatId);
+              return row === undefined ? undefined : { role: row.role };
+            },
+            all: () => [],
+          };
+        }
+        // Fix item 5: rewrite a row's parts — the compaction note's row is
+        // REPLACED in place with the result (same row, same seq, flagged).
+        if (
+          /^UPDATE messages SET parts_json = \? WHERE id = \? AND chat_id = \?/.test(normalised)
+        ) {
+          return {
+            run: (...params: SqlValue[]) => {
+              const [parts, messageId, chatId] = params;
+              const row = messageRows.find((m) => m.id === messageId && m.chat_id === chatId);
+              if (row !== undefined && typeof parts === 'string') row.parts_json = parts;
+              return { changes: row === undefined ? 0 : 1, lastInsertRowid: 0 };
+            },
+            get: () => undefined,
+            all: () => [],
+          };
+        }
         if (/^DELETE FROM messages WHERE id = \? AND chat_id = \?/.test(normalised)) {
           return {
             run: (...params: SqlValue[]) => {
@@ -7183,6 +7212,77 @@ describe('summary compaction (stage 4b item 4)', () => {
           event.message.content.includes('Summarising'),
       ),
     ).toBe(true);
+  });
+
+  it('fix item 5: the "Summarising…" note is REPLACED in place — same row, summary, compaction flag', async () => {
+    const { service, events, messageRows } = compactionSetup({
+      utilitySteps: [{ textChunks: ['the summary'] }],
+    });
+    await service.handle({
+      ...base,
+      type: 'set-connection',
+      // Limit = 300 − 1024 − 8192 is NEGATIVE: the fresh-summary path fires and
+      // the (negative) limit makes the cut WIDEN over the previous exchange
+      // (fix item 3) — TWO summarising rounds, TWO running notes. This proves
+      // the replacement invariant holds for EVERY round, not just one.
+      config: { ...connection, contextSizeOverride: 300, maxOutputTokens: 1024 },
+    });
+    // Three turns: turn 3 triggers the summarising call(s).
+    await service.handle({ ...base, type: 'send-message', text: 'old question' });
+    await service.handle({ ...base, type: 'send-message', text: 'second' });
+    await service.handle({ ...base, type: 'send-message', text: 'latest' });
+
+    // The chat WAS told the summarising is running (the old behaviour stays).
+    expect(
+      events.some(
+        (event) =>
+          event.type === 'message-completed' &&
+          event.message.role === 'local_note' &&
+          event.message.content.includes('Summarising'),
+      ),
+    ).toBe(true);
+
+    // THE FIX: EVERY running note's row is REPLACED by a flagged completion
+    // carrying the SAME row id — never a second note joining the first.
+    const notes = events.filter(
+      (event) => event.type === 'message-completed' && event.message.role === 'local_note',
+    );
+    const running = notes.filter(
+      (event) =>
+        event.type === 'message-completed' &&
+        event.message.role === 'local_note' &&
+        event.message.content.includes('Summarising'),
+    );
+    const completions = notes.filter(
+      (event) => event.type === 'message-completed' && event.message.compaction === true,
+    );
+    // At least one running note and one flagged completion each.
+    expect(running.length).toBeGreaterThan(0);
+    expect(completions.length).toBeGreaterThan(0);
+    // Every running note has a completion on the SAME row id.
+    for (const note of running) {
+      if (note.type !== 'message-completed' || note.message.rowId === undefined) continue;
+      const replacement = completions.find(
+        (event) => event.type === 'message-completed' && event.message.rowId === note.message.rowId,
+      );
+      expect(replacement).toBeDefined();
+    }
+    // The running notes and their completions pair up 1:1 (no extra notes).
+    expect(completions).toHaveLength(running.length);
+    // Every completion carries the summary, not the running text.
+    for (const completion of completions) {
+      if (completion.type !== 'message-completed') continue;
+      expect(completion.message.content).toBe('the summary');
+      expect(completion.message.compaction).toBe(true);
+    }
+
+    // The STORED rows were replaced in place: no row keeps the stale
+    // "Summarising" text, and each note row now holds the summary + flag.
+    const noteRows = messageRows.filter((row) => row.role === 'local_note');
+    expect(noteRows.length).toBeGreaterThan(0);
+    expect(noteRows.every((row) => !row.parts_json.includes('Summarising'))).toBe(true);
+    expect(noteRows.every((row) => row.parts_json.includes('the summary'))).toBe(true);
+    expect(noteRows.every((row) => row.parts_json.includes('"compaction":true'))).toBe(true);
   });
 
   it('/compact on a short conversation says there is nothing to compact', async () => {

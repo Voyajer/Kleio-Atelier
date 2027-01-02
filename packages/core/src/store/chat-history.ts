@@ -243,6 +243,26 @@ export function createDbHistory(
       return insertMessage(message, meta);
     },
 
+    replaceNoteById(rowId: string, content: string): boolean {
+      // Fix item 5: the "Summarising…" note is REPLACED by the result — the
+      // same row keeps its position (seq), its text becomes the summary and
+      // carries the compaction flag, so the chat shows ONE collapsed line
+      // instead of a stale "Summarising…" plus a second note. False when the
+      // row is gone or is not a local_note (nothing replaced).
+      ensureChat();
+      const row = db
+        .prepare(`SELECT role FROM messages WHERE id = ? AND chat_id = ?`)
+        .get(rowId, chatId);
+      if (row?.role !== 'local_note') return false;
+      db.prepare(`UPDATE messages SET parts_json = ? WHERE id = ? AND chat_id = ?`).run(
+        serialiseParts([{ kind: 'text', text: content, compaction: true }]),
+        rowId,
+        chatId,
+      );
+      touchChat();
+      return true;
+    },
+
     upsertPartial(message: ChatMessage, meta: HistoryAppendMeta): void {
       const identity = partialMeta(meta);
       if (
@@ -405,6 +425,11 @@ function partsFromMessage(
   message: ChatMessage,
   meta: HistoryAppendMeta | undefined,
 ): MessagePart[] {
+  if (message.role === 'local_note' && message.compaction === true) {
+    // Fix item 5: a compaction note stores its text part WITH the flag, so
+    // the row itself says "this is the summary record" (the UI collapses it).
+    return [{ kind: 'text', text: message.content, compaction: true }];
+  }
   if (message.role === 'tool') {
     // Stage 3c item 4 (decision 045): a tool message that produced images
     // stores the refs as `tool_image_ref` parts AFTER the `tool_result`
@@ -693,7 +718,13 @@ function messageFromParts(
   }
   if (role === 'local_note') {
     const text = parts.find((part) => part.kind === 'text');
-    return { role: 'local_note', content: text !== undefined ? text.text : '' };
+    const content = text !== undefined ? text.text : '';
+    // Fix item 5: the compaction flag rides the stored row, so the UI can
+    // render the note collapsed with the summary expandable after a reopen.
+    if (text !== undefined && text.kind === 'text' && text.compaction === true) {
+      return { role: 'local_note', content, compaction: true };
+    }
+    return { role: 'local_note', content };
   }
   return undefined;
 }
