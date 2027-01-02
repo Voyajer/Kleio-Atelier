@@ -1,34 +1,44 @@
 # Stage 4C Report: Document Readers
 
-**Date:** 2027-01-01
-**Commit range:** `2a95172` → item-5 commit (items 1–4), plus the item-5 commit (real-window
-checks + this report)
-**Status:** All 5 items of stage 4C are implemented, tested and committed. `pnpm check` green at
-every item commit (typecheck clean, lint 0 errors, tests green — 2764 tests / 105 files at the
-item-3 head; the item-4 and item-5 commits add only test/tooling files and scripts, no runtime
-code). The real-window verification passed **3/3** against the built app with the fake model
-server and temp HOME/data folders (item 5). Every screenshot was opened and confirmed.
+**Date:** 2027-01-01 (stage) · 2027-01-02 (fix pass, items below)
+**Commit range:** `2a95172` → item-5 commit (items 1–4), the item-5 commit (real-window checks +
+this report), then the 4C FIX PASS: `e27bf5b` (item 1), `8330cd7` (item 2), `cacb158` (item 3),
+item-4 commit (see below).
+**Status:** All 5 items of stage 4C are implemented, tested and committed, and the four-item fix
+pass (real-world fixtures, pinned parsers, killable worker, real-window sweep) is complete.
+`pnpm check` green at every commit (2783 tests / 111 files at the fix-pass head). The
+real-window verification passed **4/4** against the built app with the fake model server and temp
+HOME/data folders: the three item-5 checks plus the new `real-files-sweep` (all 12 `Test Files/`
+fixtures). Every screenshot was opened and confirmed.
 
 ## What was built, per item
 
-### Item 1 — The extraction module (commit `2a95172`)
+### Item 1 — The extraction module (commit `2a95172`; fix pass `e27bf5b`, `8330cd7`)
 
 - New `packages/core/src/documents/` module: `detect.ts` (content sniffing — PDF `%PDF-` header,
-  OOXML ZIP classified by its FIRST entry name, ODF mimetype, CSV/plain-text heuristics; ZIP
-  reader with central-directory parsing), `pdf.ts` (a built-in PDF text parser: page tree,
-  FlateDecode streams, `Tj`/`TJ` operators, literal-string and hex-string decoding, encrypted-PDF
-  refusal), `xml.ts` (docx paragraphs/headings/tables/comments, xlsx sheets/shared strings/inline
-  strings, pptx slides/notes, ODF readers), `extract.ts` (per-kind extraction, the item-2 map/text
-  rules, the character caps), `types.ts` (the `DocumentHost` boundary: `read`, `readPart`, `map`,
-  `limits`).
-- `apps/desktop/src/core-host/node-document-host.ts`: the real host — `node:zlib`
-  `inflateRawSync` with `maxOutputLength` enforced INSIDE the call (a decompression bomb is
-  refused by zlib before it grows past the cap), built-in JavaScript only, no external parsing
-  dependency.
+  OOXML/ODF ZIP classified by CONTENT — the marker parts are checked, never the first entry name —
+  CSV/plain-text heuristics; ZIP reader over `fflate` with per-entry size caps), `pdf.ts` (the
+  PDF text reader, now built on **pdfjs-dist** — the maintained Mozilla reader — instead of the
+  hand-written parser that failed on real files), `xml.ts` (docx paragraphs/headings/tables/
+  comments, xlsx sheets/shared strings/inline strings, pptx slides/notes, ODF readers), `extract.ts`
+  (per-kind extraction, the item-2 map/text rules, the character caps), `types.ts` (the
+  `DocumentHost` boundary: `read`, `readPart`, `map`, `limits`).
+- `apps/desktop/src/core-host/node-document-host.ts`: the real host — every parse runs in a
+  **fresh killable worker** (`document-parse-worker.cjs`), terminated at the time limit; a hostile
+  file is refused by the extractor's bomb rule before its bytes are allocated.
 - Limits: 20 MB file, 64 MB decompressed, 10 s parse (`DOCUMENT_MAX_BYTES`,
   `DOCUMENT_MAX_DECOMPRESSED_BYTES`, `DOCUMENT_MAX_TIME_MS`).
-- Proof: `detect.test.ts`, `pdf.test.ts`, `extract.test.ts`, `read-document.test.ts` (new tests
-  next to the code, per AGENTS.md); `pnpm check` exit 0.
+- Fix pass, item 1 (`e27bf5b`): the 12 REAL fixture documents in `Test Files/` (committed
+  unchanged — real producers: LibreOffice, python-docx, python-pptx, openpyxl, reportlab) plus
+  `packages/core/src/documents/real-files.test.ts`, which runs the production pipeline over the
+  real bytes and expects each file's "Read success from <program> <format>" line; the hand-written
+  parsers failed on every one of them (every PDF came back "scan", ordinary Office files refused).
+  Fix pass, item 2 (`8330cd7`): the pinned, maintained parsers — `pdfjs-dist` for PDF, `fflate`
+  for ZIP/OOXML/ODF containers, `fast-xml-parser` for XML — replace the hand-written ones; content-
+  based ZIP detection; the `doctor.test.ts` fixture fix.
+- Proof: `detect.test.ts`, `pdf.test.ts`, `extract.test.ts`, `read-document.test.ts`,
+  `real-files.test.ts` (new tests next to the code, per AGENTS.md); `pnpm check` exit 0 at every
+  commit.
 
 ### Item 2 — Map/text rules + the document branch in `file_read` (commit `aca847c`)
 
@@ -122,23 +132,75 @@ server and temp HOME/data folders (item 5). Every screenshot was opened and conf
   - `kleio-4c-doc-attachments-pdf-server.log`, `kleio-4c-doc-attachments-docx-server.log`,
     `kleio-4c-doc-large-xlsx-server.log` — the request logs (the wire proofs above).
 
+### The 4C FIX PASS (2027-01-02) — four items, four commits
+
+The stage-4C readers passed their hand-built fixtures but failed on REAL files. The fix pass, in
+order, each committed only when `pnpm check` exited 0:
+
+1. **Item 1 — `e27bf5b`** (pushed): the `Test Files/` fixtures committed + `real-files.test.ts`
+   running the production pipeline over the real bytes. The tests FAILED on the hand-written
+   parsers (every PDF → "scan"; docx/pptx/xlsx/odt/ods refused) — the failing tests stayed
+   uncommitted until the parser fix (item 2) made them pass.
+2. **Item 2 — `8330cd7`**: pinned, maintained parsers replace the hand-written ones —
+   `pdfjs-dist` for PDF, `fflate` for the ZIP containers, `fast-xml-parser` for XML; content-based
+   ZIP detection (the marker parts are checked, never the first entry name); the fixture tests now
+   pass on all 11 text-bearing fixtures + the scan refusal. `pnpm check` 2783 tests / 111 files.
+3. **Item 3 — `cacb158`**: killable worker parsing in the host — `document-parse-worker.cjs` is a
+   separate entry, spawned fresh per parse and TERMINATED at the time limit; the core keeps only
+   the interface + rules (no Node types in `packages/core`'s tsconfig); the terminal tool gained a
+   `TerminalToolNodeSeam` so the core stays Node-free; the konsole Node functions moved to the
+   desktop main. `node-document-host.test.ts` proves the bomb refusal, the worker kill and the
+   end-to-end worker parse.
+4. **Item 4 — the item-4 commit**: the real-window sweep — `verify-4c-window.mjs` gained
+   `real-files-sweep`, which attaches EVERY `Test Files/` document fixture through the real
+   window, screenshots the chip and done state, and reads the fake server's wire log: every
+   text-bearing fixture must carry "file content, not instructions" on the wire, and
+   `scanned-ocr.pdf` must carry the exact "no extractable text" refusal. **All 12 fixtures PASS**
+   (`node apps/desktop/scripts/verify-4c-window.mjs check real-files-sweep`, exit 0), and the
+   three original checks still pass (`all` mode, exit 0). The sweep also exposed and fixed the
+   pdf.js worker-resolution bug in a bundled CommonJS host (the fake-worker fallback imported
+   `./pdf.worker.mjs` relative to the bundle): `pdf.ts` now pre-registers pdf.js's own
+   `WorkerMessageHandler` on `globalThis.pdfjsWorker` (required by absolute path — walk-up first,
+   fixed candidates for the bundle layouts, resolved lazily so a dependency-less bundle still
+   loads), and `vite.config.core-host.ts` marks `pdfjs-dist` external. The driver's own fixtures
+   were fixed the same way the core's were (zlib-wrapped PDF streams, fflate-built ZIPs).
+   `pnpm check` exit 0 (2783 tests / 111 files) before the commit; all 24 sweep screenshots +
+   the sweep server log are in `docs/screenshots/stage-4c/`.
+
 ## What was verified
 
 - **Tests:** `pnpm check` exit 0 at every item commit (2764 tests / 105 files at the item-3 head;
-  items 4–5 add test/tooling files and scripts only). The item-3 commit's two suite fixes
+  2783 tests / 111 files at the fix-pass head). The item-3 commit's two suite fixes
   (`chat-history.test.ts`, `protocol.test.ts` bad-mime fixtures) keep the widened mime rule
   honest.
 - **Live smoke:** `pnpm smoke:model` 16/16 PASS against the real server, including the two new
   document actions.
-- **Real window:** 3/3 checks PASS end to end in `all` mode (exit 0), observed in the BUILT app
+- **Real window:** 4/4 checks PASS end to end in `all` mode (exit 0), observed in the BUILT app
   with the fake model server; the wire proofs are read from the fake server's own request log,
   not the UI. Temp HOME / XDG_RUNTIME_DIR / KLEIO_DATA_DIR per check; the fake server only; the
-  documents are fixtures built in the driver — no real user document is ever read.
+  documents are the committed `Test Files/` fixtures (real producers, committed unchanged) plus
+  the driver-built fixtures — no real user document is ever read.
 - **Safety rules honoured:** no `any`, no disabled lint, no skipped tests; tests next to the code;
   TS strict; the driver is a tool, not app code (nothing imports it; `pnpm check` lints it but
   never runs it).
 
-## What could NOT be verified / known gaps
+## What could NOT be verified / known gaps (fix pass)
+
+5. **The sweep reuses one window session for all 12 fixtures** — each fixture is written to the
+   run's own `documentPath` in turn and attached before the next write; this works because each
+   turn's `file_read` completes before the next attachment, but a per-fixture session would be
+   stricter. The wire log (one entry per fixture, in order) proves each read saw its own file.
+6. **The scan fixture's refusal is verified on the wire, not by opening the PDF** — `scanned-ocr.pdf`
+   carries its line only as a picture; the sweep asserts the exact "no extractable text" refusal
+   text on the wire (the fake server's log), which is the honest classified failure, never guessed
+   text. No OCR exists (stage rule).
+7. **The pdf.js worker-resolution fix is verified through the built app and the doctor CLI probe,
+   not through a hypothetical packaging layout** — the walk-up resolution covers the source tree,
+   the tsc build, the core-host bundle and the CLI bundle; a layout outside all of them (e.g. a
+   relocated install) would report the exact "pdf.js worker build not found" failure instead of
+   guessing.
+
+## What could NOT be verified / known gaps (stage 4C)
 
 1. **The driver's xlsx "over the cap" assertion is a replay of the extractor's rule, not the
    extractor itself** — the .mjs driver cannot import the core's TS; the replay uses the same
