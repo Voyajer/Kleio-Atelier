@@ -21,13 +21,23 @@
  * `timeout` even inside a worker that outlives the budget.
  */
 
-// The non-legacy build extracts the same text in Node as the legacy one and
-// has no canvas-polyfill block, but it prints one import-time warning ("Please
-// use the `legacy` build in Node.js environments") — a host must stay silent,
-// so the warning is captured (console.warn is saved/restored around the
-// dynamic import) and re-checked: if ANY other warning appears the failure is
-// reported loudly, never swallowed. `types/src/pdf.d.ts` carries the real
-// declarations (the package's `types` field); the build folder has no .d.mts.
+// 4C fix item 1 (Node version matrix): the parse now runs on the `legacy`
+// build. Two real bugs killed the non-legacy build on the Node versions the
+// app ships on:
+//  - Node 24: its `Uint8Array.prototype.toHex` (a brand-new V8 addition the
+//    pdf.js worker's fingerprint getter calls) is NOT a function under the
+//    vitest/bundled environment — "hashOriginal.toHex is not a function".
+//    The legacy build polyfills `toHex` itself (its core-js block), so the
+//    call always resolves.
+//  - Node 22: the non-legacy build hit an unhandled rejection ("Promise.try
+//    is not a function") during the fake-worker message loop and hung the
+//    suite; the legacy build does not (its core-js polyfills include it).
+// The legacy build also prints the import-time warning "Please use the
+// `legacy` build in Node.js environments" from the NON-legacy entry, so that
+// warning is captured (console.warn is saved/restored around the import) and
+// re-checked: if ANY other warning appears the failure is reported loudly,
+// never swallowed. `types/src/pdf.d.ts` carries the real declarations (the
+// package's `types` field); the build folder has no .d.mts.
 import { existsSync } from 'node:fs';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 import { dirname, join } from 'node:path';
@@ -55,13 +65,12 @@ import { createRequire } from 'node:module';
 // workspace entirely).
 const here = dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
-
-/** Walk up from `start` until `pdfjs-dist/build/pdf.worker.mjs` exists
+/** Walk up from `start` until `pdfjs-dist/legacy/build/pdf.worker.mjs` exists
  *  under a `node_modules` folder; undefined when nothing is found. */
 function findWorkerPath(start: string): string | undefined {
   let dir = start;
   for (;;) {
-    const candidate = join(dir, 'node_modules', 'pdfjs-dist', 'build', 'pdf.worker.mjs');
+    const candidate = join(dir, 'node_modules', 'pdfjs-dist', 'legacy', 'build', 'pdf.worker.mjs');
     if (existsSync(candidate)) return candidate;
     const parent = dirname(dir);
     if (parent === dir) return undefined;
@@ -70,8 +79,8 @@ function findWorkerPath(start: string): string | undefined {
 }
 
 const workerCandidateRoots = [
-  join(here, '..', 'node_modules', 'pdfjs-dist', 'build', 'pdf.worker.mjs'),
-  join(here, '..', '..', 'node_modules', 'pdfjs-dist', 'build', 'pdf.worker.mjs'),
+  join(here, '..', 'node_modules', 'pdfjs-dist', 'legacy', 'build', 'pdf.worker.mjs'),
+  join(here, '..', '..', 'node_modules', 'pdfjs-dist', 'legacy', 'build', 'pdf.worker.mjs'),
   join(
     here,
     '..',
@@ -83,6 +92,7 @@ const workerCandidateRoots = [
     'core',
     'node_modules',
     'pdfjs-dist',
+    'legacy',
     'build',
     'pdf.worker.mjs',
   ),
@@ -170,8 +180,10 @@ async function loadPdfjs(): Promise<PdfjsModule> {
     // ABSOLUTE path, exactly like the worker build above: the same file
     // the package's own entry resolves to, from the package's own
     // node_modules location.
-    // The worker build lives in `build/`; the package entry sits one level
-    // up (`build/pdf.mjs`), the same folder the worker was resolved from.
+    // The worker build lives in `legacy/build/`; the package entry sits one
+    // level up (`legacy/build/pdf.mjs`), the same folder the worker was
+    // resolved from — the legacy build carries the polyfills (Uint8Array
+    // .toHex, Promise.try, ...) the non-legacy build lacks on Node 22/24.
     const mod = (await require(join(resolveWorkerPath(), '..', 'pdf.mjs'))) as PdfjsModule & {
       default?: PdfjsModule;
     };
