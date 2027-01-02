@@ -28,7 +28,17 @@ export default defineConfig({
       // `pnpm run rebuild:native`): bundling it would break the require of the
       // addon at runtime. Keep it external so the built bundle requires it
       // from node_modules at runtime, exactly like a normal Node dependency.
-      external: ['node-pty'],
+      // 4C fix item 4 (real-window pass): pdf.js's in-process "fake worker"
+      // fallback resolves `workerSrc` ("./pdf.worker.mjs") against the
+      // importing module — under the CJS bundle that is the output folder,
+      // where the worker file is not. `packages/core/src/documents/pdf.ts`
+      // pre-registers pdf.js's own `WorkerMessageHandler` on
+      // `globalThis.pdfjsWorker` (resolved by absolute path from the module
+      // location), so the fallback never imports anything; marking
+      // `pdfjs-dist` external keeps the bundle from inlining the ~795 kB
+      // pdf.mjs again and keeps the absolute-path resolution honest: the
+      // built bundle requires the REAL package from node_modules at runtime.
+      external: ['node-pty', 'pdfjs-dist'],
       output: {
         // utilityProcess.fork() loads the entry with require(), so it must be
         // CommonJS. The .cjs extension keeps that true regardless of the

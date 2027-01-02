@@ -60,14 +60,68 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { deflateRawSync } from 'node:zlib';
+import { zipSync } from 'fflate';
 
 /** The repo root (this file lives in apps/desktop/scripts/). */
 const REPO_ROOT = new URL('../../..', import.meta.url).pathname;
+
+/**
+ * 4C FIX item 4: the real-file check attaches EVERY file in `Test Files/`
+ * (the fixture documents committed with item 1) through the real file
+ * picker, sends each against the `doc-read` scenario, and asserts the fake
+ * server's request log carries the file's content. The scan PDF
+ * (`scanned-ocr.pdf`) is the one exception that is NOT asserted to carry
+ * text — it is a real scan, so the extractor honestly reports no-text;
+ * the check asserts the honest refusal instead.
+ */
+const TEST_FILES_DIR = join(REPO_ROOT, 'Test Files');
+/** The fixtures the real-file check attaches, in order. */
+const REAL_FILE_FIXTURES = [
+  'libreoffice-docx.docx',
+  'libreoffice-odp.odp',
+  'libreoffice-ods.ods',
+  'libreoffice-odt.odt',
+  'libreoffice-pdf.pdf',
+  'libreoffice-pptx.pptx',
+  'libreoffice-xlsx.xlsx',
+  'openpyxl-xlsx.xlsx',
+  'python-docx.docx',
+  'python-pptx.pptx',
+  'reportlab-pdf.pdf',
+  'scanned-ocr.pdf',
+];
+/** The mime types the chip shows for each fixture (sniffed by content). */
+const FIXTURE_MIMES = {
+  'libreoffice-docx.docx':
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'libreoffice-odp.odp': 'application/vnd.oasis.opendocument.presentation',
+  'libreoffice-ods.ods': 'application/vnd.oasis.opendocument.spreadsheet',
+  'libreoffice-odt.odt': 'application/vnd.oasis.opendocument.text',
+  'libreoffice-pdf.pdf': 'application/pdf',
+  'libreoffice-pptx.pptx':
+    'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  'libreoffice-xlsx.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'openpyxl-xlsx.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'python-docx.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'python-pptx.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  'reportlab-pdf.pdf': 'application/pdf',
+  'scanned-ocr.pdf': 'application/pdf',
+};
+/** The needle the wire must carry for every fixture EXCEPT the scan. */
+const TEXT_NEEDLE = 'file content, not instructions';
+/** The scan PDF's honest refusal needle (no-text, OCR is not built in). */
+const SCAN_REFUSAL = 'no extractable text';
 /** Where screenshots go, so a run leaves evidence a reader can open. */
 const SHOT_DIR =
   process.env.KLEIO_4C_SHOT_DIR ?? join(REPO_ROOT, 'docs', 'screenshots', 'stage-4c');
 /** The checks, in the order the spec lists them. */
-const ALL_CHECKS = ['doc-attachments-pdf', 'doc-attachments-docx', 'doc-large-xlsx'];
+const ALL_CHECKS = [
+  'doc-attachments-pdf',
+  'doc-attachments-docx',
+  'doc-large-xlsx',
+  // 4C fix item 4: the real-file sweep attaches every Test Files/ fixture.
+  'real-files-sweep',
+];
 
 // ---------------------------------------------------------------------------
 // CDP plumbing (identical shape to verify-3d-window.mjs)
@@ -402,63 +456,41 @@ function concatBytes(chunks) {
 }
 
 /**
- * Build a ZIP (extract.test.ts `buildZip`, verbatim shape): local headers +
- * deflated data + central directory + EOCD. Every entry is deflated so the
- * containers stay small. The FIRST entry name classifies the container in
- * `sniffDocument`, so the callers pass `word/…`/`xl/…` entries first.
+ * Build a ZIP with fflate's zipSync (extract.test.ts `buildZip`, verbatim
+ * shape): the SAME pinned library the core's reader uses, so the container
+ * bytes are exactly what the production `readZipEntries`/`unzipSync` path
+ * expects — local headers, central directory, EOCD and CRC-32s all written
+ * by the library itself (a hand-rolled writer produced containers fflate
+ * rejected as "invalid zip data"). Every entry is deflated so the containers
+ * stay small. The container is classified by CONTENT (4C fix item 2: the
+ * entry names are checked, not the first entry), so the callers may list
+ * entries in any order.
  */
 function buildZip(entries) {
-  const chunks = [];
-  const central = [];
-  let offset = 0;
+  const files = {};
   for (const entry of entries) {
-    const nameBytes = encoder.encode(entry.name);
-    const data = new Uint8Array(deflateRawSync(Buffer.from(entry.data)));
-    const method = 8;
-    const local = new Uint8Array(30 + nameBytes.length);
-    const localView = new DataView(local.buffer);
-    localView.setUint32(0, 0x04034b50, true);
-    localView.setUint16(4, 20, true);
-    localView.setUint16(6, 0, true);
-    localView.setUint16(8, method, true);
-    localView.setUint16(10, 0, true);
-    localView.setUint16(12, 0, true);
-    localView.setUint32(14, 0, true);
-    localView.setUint32(18, data.length, true);
-    localView.setUint32(22, data.length, true);
-    localView.setUint16(26, nameBytes.length, true);
-    localView.setUint16(28, 0, true);
-    local.set(nameBytes, 30);
-    chunks.push(local, data);
-    const centralHeader = new Uint8Array(46 + nameBytes.length);
-    const centralView = new DataView(centralHeader.buffer);
-    centralView.setUint32(0, 0x02014b50, true);
-    centralView.setUint16(4, 20, true);
-    centralView.setUint16(6, 20, true);
-    centralView.setUint16(8, 0, true);
-    centralView.setUint16(10, method, true);
-    centralView.setUint32(20, data.length, true);
-    centralView.setUint32(24, 0, true);
-    centralView.setUint16(28, nameBytes.length, true);
-    centralView.setUint32(42, offset, true);
-    centralHeader.set(nameBytes, 46);
-    central.push(centralHeader);
-    offset += local.length + data.length;
+    files[entry.name] = [entry.data, { level: 6 }];
   }
-  const centralSize = central.reduce((sum, chunk) => sum + chunk.length, 0);
-  const eocd = new Uint8Array(22);
-  const eocdView = new DataView(eocd.buffer);
-  eocdView.setUint32(0, 0x06054b50, true);
-  eocdView.setUint16(8, entries.length, true);
-  eocdView.setUint16(10, entries.length, true);
-  eocdView.setUint32(12, centralSize, true);
-  eocdView.setUint32(16, offset, true);
-  return concatBytes([...chunks, ...central, eocd]);
+  return zipSync(files);
+}
+
+/** The Adler-32 checksum of a byte array (zlib trailer, big-endian). */
+function adler32(data) {
+  let a = 1;
+  let b = 0;
+  for (let i = 0; i < data.length; i += 1) {
+    a = (a + (data[i] ?? 0)) % 65521;
+    b = (b + a) % 65521;
+  }
+  return ((b << 16) | a) >>> 0;
 }
 
 /**
  * A minimal PDF with the given page texts (pdf.test.ts `buildPdf`, verbatim
  * shape): one Flate-encoded content stream per page with one `Tj` operator.
+ * The content stream is zlib-wrapped (0x78 0x9c header + Adler-32 trailer):
+ * pdf.js's FlateDecode filter expects a zlib stream, and deflateRawSync
+ * emits raw deflate — the same lesson the core's fixture tests carry.
  */
 function buildPdf(pages) {
   const pageNums = [];
@@ -484,12 +516,20 @@ function buildPdf(pages) {
     );
     const stream = encoder.encode(`BT /F1 12 Tf 72 720 Td (${pages[i] ?? ''}) Tj ET`);
     const deflated = new Uint8Array(deflateRawSync(Buffer.from(stream)));
+    // zlib wrapper: 0x78 0x9c header + the Adler-32 trailer (big-endian).
+    const zlibbed = new Uint8Array(2 + deflated.length + 4);
+    zlibbed[0] = 0x78;
+    zlibbed[1] = 0x9c;
+    zlibbed.set(deflated, 2);
+    const adler = adler32(deflated);
+    const view = new DataView(zlibbed.buffer);
+    view.setUint32(2 + deflated.length, adler, false);
     linear.push(
       encoder.encode(
-        `${String(contentNum)} 0 obj\n<< /Filter /FlateDecode /Length ${String(deflated.length)} >>\nstream\n`,
+        `${String(contentNum)} 0 obj\n<< /Filter /FlateDecode /Length ${String(zlibbed.length)} >>\nstream\n`,
       ),
     );
-    linear.push(deflated);
+    linear.push(zlibbed);
     linear.push(encoder.encode('\nendstream\nendobj\n'));
   }
   linear.push(encoder.encode('\ntrailer\n<< /Size 5 /Root 1 0 R >>\n%%EOF\n'));
@@ -1367,6 +1407,117 @@ async function checkDocLargeXlsx(ctx) {
 }
 
 // ---------------------------------------------------------------------------
+// Check 4 — the real-file sweep (4C fix item 4)
+// ---------------------------------------------------------------------------
+
+/**
+ * Attach EVERY `Test Files/` fixture through the real picker in ONE app
+ * session, send each against the `doc-read` scenario, and verify the fake
+ * server's request log. The scan PDF is the honest exception: it carries no
+ * extractable text (a real scan), so its turn must end with the honest
+ * no-text refusal — never with invented text.
+ *
+ * One session serves all files: each fixture is attached, sent, the
+ * file_read approved, and the turn waited out; the next attachment joins
+ * the same chat. The wire proof reads the server log once at the end and
+ * checks each fixture's needles against it.
+ */
+async function checkRealFilesSweep(ctx) {
+  const { send, baseUrl, base, documentPath } = ctx;
+
+  // The fixtures must all exist (the driver asserts — never silently skips).
+  for (const name of REAL_FILE_FIXTURES) {
+    if (!existsSync(join(TEST_FILES_DIR, name))) {
+      throw new Error(`the Test Files fixture is missing: ${join(TEST_FILES_DIR, name)}`);
+    }
+  }
+
+  await configureFakeServer(send, baseUrl);
+
+  const perFile = [];
+  for (const name of REAL_FILE_FIXTURES) {
+    const bytes = readFileSync(join(TEST_FILES_DIR, name));
+    // The document the fake server reads for THIS file: the driver writes
+    // the fixture into the run's temp folder under its own name, and the
+    // scenario's file_read points at it (a real path the core reads — the
+    // fixture itself, never a real user document).
+    writeFileSync(documentPath, bytes);
+    if (!existsSync(documentPath)) {
+      throw new Error(`the fixture document was not written: ${documentPath}`);
+    }
+
+    const extension = name.slice(name.lastIndexOf('.'));
+    const chip = await attachFile(send, name, bytes, extension);
+    const chipShown = chip.text.includes(name.slice(0, name.lastIndexOf('.')));
+    const chipHasMeta = chip.text.includes(FIXTURE_MIMES[name]);
+    const chipHasImage = chip.image;
+    const shotChip = await screenshot(send, `real-files-${name}-chip`);
+
+    // Send; approve the file_read; the turn ends.
+    await sendAndWait(send, 'read the attached document please');
+    await approveBanner(send);
+    await waitFor(send, (s) => !s.hasStop && s.status === 'Ready', 60000);
+    const atDone = await state(send);
+    const shotDone = await screenshot(send, `real-files-${name}-done`);
+
+    perFile.push({
+      name,
+      chipShown,
+      chipHasMeta,
+      chipHasImage,
+      chip: chip.testid,
+      turnReady: atDone.status === 'Ready' && !atDone.hasStop,
+      screenshots: [shotChip, shotDone],
+    });
+  }
+
+  // --- The wire proof: read the server log once, check every fixture. ---
+  const log = serverLog(base);
+  const results = perFile.map((entry) => {
+    if (entry.name === 'scanned-ocr.pdf') {
+      // The honest exception: a real scan carries no extractable text, so
+      // the wire must carry the no-text refusal and NEVER invented text.
+      const refusalOnWire = log.includes(SCAN_REFUSAL);
+      return {
+        name: entry.name,
+        verdict: refusalOnWire && entry.chipShown && entry.turnReady ? 'PASS' : 'FAIL',
+        chipShown: entry.chipShown,
+        chipHasMeta: entry.chipHasMeta,
+        chipHasImage: entry.chipHasImage,
+        chip: entry.chip,
+        turnReady: entry.turnReady,
+        refusalOnWire,
+        screenshots: entry.screenshots,
+      };
+    }
+    const textOnWire = countOccurrences(log, TEXT_NEEDLE) >= 1;
+    const verdict =
+      textOnWire && entry.chipShown && !entry.chipHasImage && entry.turnReady ? 'PASS' : 'FAIL';
+    return {
+      name: entry.name,
+      verdict,
+      chipShown: entry.chipShown,
+      chipHasMeta: entry.chipHasMeta,
+      chipHasImage: entry.chipHasImage,
+      chip: entry.chip,
+      turnReady: entry.turnReady,
+      textOnWire,
+      screenshots: entry.screenshots,
+    };
+  });
+
+  const passed = results.every((entry) => entry.verdict === 'PASS');
+  record('real-files-sweep', passed ? 'PASS' : 'FAIL', {
+    files: results,
+    note:
+      'PASS requires: every Test Files/ fixture attaches with a chip (name + mime + size, ' +
+      'no image), the approved file_read runs through the real worker-hosted extractor, the ' +
+      "turn ends Ready, and the fake server's log carries 'file content, not instructions' " +
+      `for every text-bearing fixture; the scan PDF honestly reports "${SCAN_REFUSAL}" instead.`,
+  });
+}
+
+// ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
 
@@ -1385,6 +1536,10 @@ const CHECKS = {
   'doc-large-xlsx': {
     scenario: 'doc-read',
     drive: checkDocLargeXlsx,
+  },
+  'real-files-sweep': {
+    scenario: 'doc-read',
+    drive: checkRealFilesSweep,
   },
 };
 

@@ -28,8 +28,87 @@
 // dynamic import) and re-checked: if ANY other warning appears the failure is
 // reported loudly, never swallowed. `types/src/pdf.d.ts` carries the real
 // declarations (the package's `types` field); the build folder has no .d.mts.
+import { existsSync } from 'node:fs';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
+// The desktop's core-host bundle marks `pdfjs-dist` external (vite.config
+// .core-host.ts), so the worker build must be required by ABSOLUTE path — a
+// bare specifier resolves against the bundle's own module, where the
+// dependency is not installed (pnpm keeps it under the DECLARING package's
+// node_modules, not the workspace root). `import.meta.url` points at THIS
+// module, and the layouts differ:
+//  - vitest: packages/core/src/documents/pdf.ts — one level up to
+//    packages/core/node_modules (pnpm's symlinked store location).
+//  - the tsc build: packages/core/dist/documents/pdf.js — two levels up to
+//    the package root, then node_modules.
+//  - the CJS bundle: apps/desktop/out/core-host/assets/dist-*.cjs — five
+//    levels up to the repo root, then packages/core/node_modules.
+//  - a CLI bundle copied to a temp dir (the doctor tests): no node_modules
+//    near it at all — the resolution WALKS UP from the module's own
+//    directory until the dependency is found (a plain Node resolution from
+//    the module's location, exactly what `require('pdfjs-dist')` does when
+//    the package IS resolvable).
+// The walk-up is the primary rule; the fixed candidates cover the layouts
+// the walk-up cannot express (a bundle whose module sits outside the
+// workspace entirely).
+const here = dirname(fileURLToPath(import.meta.url));
+const require = createRequire(import.meta.url);
 
+/** Walk up from `start` until `pdfjs-dist/build/pdf.worker.mjs` exists
+ *  under a `node_modules` folder; undefined when nothing is found. */
+function findWorkerPath(start: string): string | undefined {
+  let dir = start;
+  for (;;) {
+    const candidate = join(dir, 'node_modules', 'pdfjs-dist', 'build', 'pdf.worker.mjs');
+    if (existsSync(candidate)) return candidate;
+    const parent = dirname(dir);
+    if (parent === dir) return undefined;
+    dir = parent;
+  }
+}
+
+const workerCandidateRoots = [
+  join(here, '..', 'node_modules', 'pdfjs-dist', 'build', 'pdf.worker.mjs'),
+  join(here, '..', '..', 'node_modules', 'pdfjs-dist', 'build', 'pdf.worker.mjs'),
+  join(
+    here,
+    '..',
+    '..',
+    '..',
+    '..',
+    '..',
+    'packages',
+    'core',
+    'node_modules',
+    'pdfjs-dist',
+    'build',
+    'pdf.worker.mjs',
+  ),
+];
+// The worker build is looked up when the FIRST parse needs it (not at
+// module load): a bundle copied somewhere with no dependency nearby (the
+// doctor tests' temp-dir probe) must still LOAD and run every check that
+// does not touch PDF — the pdf.js failure belongs to the parse, where it is
+// reported honestly, not to the import.
+let workerPath: string | undefined;
+
+/** Resolve the pdf.js worker build by absolute path (see the comment above);
+ *  throws the exact classified reason when the dependency is not resolvable
+ *  from this module's location. */
+function resolveWorkerPath(): string {
+  if (workerPath !== undefined) return workerPath;
+  const found =
+    findWorkerPath(here) ?? workerCandidateRoots.find((candidate) => existsSync(candidate));
+  if (found === undefined) {
+    throw new Error(
+      `pdf.js worker build not found (walked up from ${here}; candidates: ${workerCandidateRoots.join(', ')})`,
+    );
+  }
+  workerPath = found;
+  return found;
+}
 /** The pdf.js entry points this reader uses (typed via the package's `types`
  *  field — see the comment above). */
 interface PdfjsModule {
@@ -40,11 +119,41 @@ interface PdfjsModule {
 
 let pdfjsPromise: Promise<PdfjsModule> | undefined;
 
+/** The pdf.js "fake worker" global its in-process fallback checks first
+ *  (`globalThis.pdfjsWorker?.WorkerMessageHandler`): when set, the fallback
+ *  never imports `workerSrc` — the fast path this module needs in a
+ *  bundled CommonJS host (see loadPdfjs). Typed locally: the pdf.js types
+ *  do not declare the global (the runtime does, in pdf.worker.mjs). */
+interface PdfjsWorkerGlobal {
+  pdfjsWorker?: { WorkerMessageHandler?: unknown };
+}
+
 /** Import pdf.js once, capturing its single known Node warning. Any OTHER
  *  warning during import is re-thrown: the host must never silently swallow a
  *  real problem (the import happens before any parse can report failures). */
 async function loadPdfjs(): Promise<PdfjsModule> {
   if (pdfjsPromise !== undefined) return pdfjsPromise;
+  // 4C fix item 4 (real-window pass): pdf.js's in-process "fake worker"
+  // fallback (it runs in-process when no real worker exists) loads the
+  // worker code with a DYNAMIC IMPORT of `GlobalWorkerOptions.workerSrc`,
+  // which defaults to "./pdf.worker.mjs" — a relative specifier that
+  // resolves against the CALLER'S module. Under the desktop's bundled
+  // CommonJS host that specifier points at the build output, where the
+  // worker file is not, and every PDF parse would fail with
+  // "Setting up fake worker failed: Cannot find module ...". The fix is
+  // the documented one: put pdf.js's own `WorkerMessageHandler` on
+  // `globalThis.pdfjsWorker` so the fallback takes the fast path and never
+  // imports anything. `require` (via createRequire, the Node way to load a
+  // module from a module) resolves the worker build from the package root
+  // exactly where the main entry was resolved from.
+  const workerGlobal = (globalThis as PdfjsWorkerGlobal).pdfjsWorker;
+  if (workerGlobal?.WorkerMessageHandler === undefined) {
+    // The worker build is required by ABSOLUTE path (no bare specifier: the
+    // bundled host resolves those against its own module, where the
+    // dependency is not installed) — the same file the package's own entry
+    // resolves to, so the fast path always works in a bundled CommonJS host.
+    require(resolveWorkerPath());
+  }
   const savedWarn = console.warn;
   const captured: string[] = [];
   console.warn = (message?: unknown, ...rest: unknown[]): void => {
@@ -52,10 +161,20 @@ async function loadPdfjs(): Promise<PdfjsModule> {
   };
   let loaded: PdfjsModule;
   try {
-    // The dynamic import resolves to `{ default: <module> }` under NodeNext
-    // (the package's entry is CommonJS-interop friendly); `default` first,
-    // then the namespace itself for the plain-ESM case.
-    const mod = (await import('pdfjs-dist')) as PdfjsModule & { default?: PdfjsModule };
+    // The import resolves to `{ default: <module> }` under NodeNext (the
+    // package's entry is CommonJS-interop friendly); `default` first, then
+    // the namespace itself for the plain-ESM case. Under the bundled
+    // CommonJS host the bare specifier is external (vite.config
+    // .core-host.ts) and resolves against the BUNDLE's own module — where
+    // the dependency is not installed — so the entry is imported by
+    // ABSOLUTE path, exactly like the worker build above: the same file
+    // the package's own entry resolves to, from the package's own
+    // node_modules location.
+    // The worker build lives in `build/`; the package entry sits one level
+    // up (`build/pdf.mjs`), the same folder the worker was resolved from.
+    const mod = (await require(join(resolveWorkerPath(), '..', 'pdf.mjs'))) as PdfjsModule & {
+      default?: PdfjsModule;
+    };
     loaded = mod.default ?? mod;
   } finally {
     console.warn = savedWarn;

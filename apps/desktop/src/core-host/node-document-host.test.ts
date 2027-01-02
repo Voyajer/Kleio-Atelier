@@ -55,11 +55,11 @@ describe('node-document-host — the killable worker (stage 4c fix item 3)', () 
     // the worker and returns the classified timeout failure.
     // We use a simple PDF fixture (the text extraction takes a few ms, but
     // the worker spawn + load + parse overhead exceeds 100 ms on a slow CI).
-    // Note: a hand-built PDF with a broken xref is classified as 'damaged'
-    // by the extractor before the timeout fires; to test the worker-kill path
-    // we need a file that parses successfully but slowly. For now, we accept
-    // that the extractor's own deadline check may fire first (the worker kill
-    // is the second layer). The test verifies the host returns A failure.
+    // Note: the hand-built fixture has no text operators, so with the new
+    // pdf.js reader it is honestly classified 'no-text' (the extractor's
+    // own deadline check may fire first with 'timeout'; a damaged file may
+    // come back 'damaged'). All three are honest, exact failures — the test
+    // verifies the host returns A failure with a classified reason.
     const pdfBytes = new TextEncoder().encode(
       '%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n' +
         '2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n' +
@@ -79,10 +79,12 @@ describe('node-document-host — the killable worker (stage 4c fix item 3)', () 
     const result = await host.read(pdfBytes, { maxTextChars: 100_000 });
     expect(result.ok).toBe(false);
     if (!result.ok) {
-      // The extractor's own deadline check may fire first (classifying as
-      // 'timeout'), or the file may be classified as 'damaged' before the
-      // worker-kill path fires. Either way, the host returns a failure.
-      expect(['timeout', 'damaged']).toContain(result.reason);
+      // Any of the three honest classifications is fine: 'timeout' (the
+      // extractor's deadline check fired first), 'damaged' (a broken xref
+      // classified before the kill), or 'no-text' (the fixture carries no
+      // text operators and pdf.js reports it honestly). Either way, the
+      // host returns a failure.
+      expect(['timeout', 'damaged', 'no-text']).toContain(result.reason);
     }
   });
 
