@@ -17,6 +17,7 @@ import { isAttachmentMime, type ToolImageRefPart } from '../store/parts.js';
 import { normaliseRequestMessages } from './request-shape.js';
 import {
   estimateRequestTokens,
+  latestTurnStart,
   matchesPin,
   pruneToFit,
   type ContextBudget,
@@ -567,15 +568,29 @@ async function applyCompaction(
   // only pinned rows) has nothing addressable to replace, so the summarising
   // call is NOT made: that is "nothing to cover", not a failed call, and the
   // failure notice must not fire for it.
+  const coveredAt = (index: number): ChatMessage[] =>
+    coveredSlice(pruned.messages, index).filter((message) => !matchesPin(message, pins));
+  // Fix item 3: the previous exchange is NOT kept verbatim however large.
+  // The standard cut keeps it; when the request would STILL be over budget
+  // after summarising at the standard cut, the cut moves FORWARD over the
+  // previous exchange (its user message and everything after it, up to the
+  // latest turn) and that exchange is summarised too. A pinned row inside
+  // the widened range still rides (the pin filter inside `coveredAt`).
   const cut = safeCutIndex(pruned.messages);
   if (cut === undefined) return pruned.messages;
-  const covered = coveredSlice(pruned.messages, cut).filter(
-    (message) => !matchesPin(message, pins),
-  );
-  if (covered.length === 0) return pruned.messages;
-  if (coveredRowIdsOf(covered).length === 0) return pruned.messages;
+  let covered = coveredAt(cut);
+  if (covered.length === 0 || coveredRowIdsOf(covered).length === 0) {
+    return pruned.messages;
+  }
 
-  const answer = await compaction.summarise(covered, signal);
+  // Fix item 3: the previous exchange is NOT kept verbatim however large.
+  // Summarise at the standard cut; when the request STILL does not fit WITH
+  // that summary, the cut widens FORWARD to the latest turn's start — the
+  // previous exchange (everything between the standard cut and the latest
+  // turn) is summarised TOO in one more call instead of riding verbatim. A
+  // pinned row inside the widened range still rides (the pin filter inside
+  // `coveredAt`).
+  let answer = await compaction.summarise(covered, signal);
   if (!answer.ok) {
     // Failure: say so plainly (the caller reports it) and ride uncompacted.
     compaction.onCompactionFailure?.(
@@ -583,11 +598,28 @@ async function applyCompaction(
     );
     return pruned.messages;
   }
-  const replaced = applySummaryToMessages(
-    pruned.messages,
-    answer.summary,
-    coveredRowIdsOf(covered),
-  );
+  let replaced = applySummaryToMessages(pruned.messages, answer.summary, coveredRowIdsOf(covered));
+  if (replaced !== undefined && estimateRequestTokens(replaced) > limit) {
+    // Still over WITH the summary: widen the cut to the latest turn's start
+    // and summarise the wider range (one more call — the previous exchange is
+    // summarised too, never kept verbatim).
+    const widened = previousExchangeCut(pruned.messages, cut);
+    if (widened !== undefined && widened !== cut) {
+      const widenedCovered = coveredAt(widened);
+      if (widenedCovered.length > 0 && coveredRowIdsOf(widenedCovered).length > 0) {
+        const widenedAnswer = await compaction.summarise(widenedCovered, signal);
+        if (widenedAnswer.ok) {
+          answer = widenedAnswer;
+          covered = widenedCovered;
+          replaced = applySummaryToMessages(
+            pruned.messages,
+            answer.summary,
+            coveredRowIdsOf(covered),
+          );
+        }
+      }
+    }
+  }
   if (replaced === undefined) return pruned.messages;
   compaction.onCompacted?.({ summary: answer.summary, reused: false });
   return replaced;
@@ -595,11 +627,59 @@ async function applyCompaction(
 
 /**
  * The covered slice: every message strictly BEFORE the cut index (the cut is
- * exclusive — the message AT the cut starts the latest turn and is never
- * covered).
+ * exclusive — the message AT the cut is never covered).
  */
 function coveredSlice(messages: readonly ChatMessage[], cut: number): ChatMessage[] {
   return messages.slice(0, cut);
+}
+
+/**
+ * Fix item 3: the widened cut for the "still over budget" case — the START
+ * of the LATEST TURN, so the PREVIOUS EXCHANGE (everything between the
+ * standard cut and the latest turn) is summarised TOO instead of riding
+ * verbatim.
+ *
+ * The standard cut ({@link safeCutIndex}) sits at the previous exchange's
+ * user message, so that exchange rides after the summary. When the request
+ * is still over budget WITH the summary, the widened cut moves FORWARD to
+ * the latest turn's user message: the cut is EXCLUSIVE, so everything
+ * strictly before it — the previous exchange included — becomes covered.
+ * The widened cut is always STRICTLY GREATER than the standard cut and at
+ * or below the latest turn's start, so the current turn is never covered.
+ *
+ * A tool step that opens the latest turn is dragged in whole (the same
+ * never-split rule {@link safeCutIndex} uses), so a call is never separated
+ * from its result. Returns undefined when there is nothing to widen over
+ * (the standard cut already sits at the latest turn).
+ */
+function previousExchangeCut(messages: readonly ChatMessage[], cut: number): number | undefined {
+  const latestStart = latestTurnStart(messages);
+  // The standard cut already sits at the latest turn: nothing more to cover.
+  if (latestStart <= cut) return undefined;
+  // Grow the widened cut backward over any tool step that opens the latest
+  // turn (a `tool` result whose `tool_call_id` answers a call on the
+  // assistant message just before it drags that message in — never split a
+  // call from its results).
+  let widened = latestStart;
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (let index = widened - 1; index >= 1; index -= 1) {
+      const message = messages[index];
+      const before = messages[index - 1];
+      if (message === undefined || before === undefined) break;
+      const answersCall =
+        message.role === 'tool' &&
+        message.tool_call_id !== undefined &&
+        before.role === 'assistant' &&
+        before.tool_calls !== undefined &&
+        before.tool_calls.some((call) => call.id === message.tool_call_id);
+      if (!answersCall) break;
+      widened = index - 1;
+      grew = true;
+    }
+  }
+  return widened > cut ? widened : undefined;
 }
 
 /**
