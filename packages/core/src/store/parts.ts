@@ -142,6 +142,12 @@ export interface AttachmentRefPart {
   /** The attachment's stored file name under the chat's attachments folder. */
   name: string;
   /**
+   * Fix item 6: the ORIGINAL file name (pre-hash). The stored `name`
+   * carries the 12-hex content-hash prefix; the chip shows this so the
+   * user never sees the hash. Absent on an older build's reference.
+   */
+  originalName?: string;
+  /**
    * The type sniffed from the file's CONTENT (never the extension): one of
    * the four image types, or a document type (`application/pdf`, the OOXML/
    * ODF types, `text/csv`, `text/plain`, …) — any `type/subtype`.
@@ -320,11 +326,21 @@ function asAttachmentRefPart(record: Record<string, unknown>): AttachmentRefPart
   ) {
     return undefined;
   }
+  // Fix item 6: the pre-hash ORIGINAL name, when the reference carried one.
+  const originalName = record.originalName;
   const width = record.width;
   const height = record.height;
+  const base: AttachmentRefPart = {
+    kind: 'attachment_ref',
+    name,
+    ...(typeof originalName === 'string' && originalName.length > 0 ? { originalName } : {}),
+    mime,
+    size,
+    hash,
+  };
   return typeof width === 'number' && typeof height === 'number'
-    ? { kind: 'attachment_ref', name, mime, size, hash, width, height }
-    : { kind: 'attachment_ref', name, mime, size, hash };
+    ? { ...base, width, height }
+    : base;
 }
 
 /** Is `value` a known tool-result status? */

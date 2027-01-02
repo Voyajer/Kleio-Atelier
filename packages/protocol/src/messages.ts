@@ -103,6 +103,13 @@ export type AttachmentMimeWire = z.infer<typeof attachmentMimeSchema>;
 
 export const attachmentRefSchema = z.object({
   name: z.string().min(1),
+  /**
+   * Fix item 6: the ORIGINAL file name, before the main process prefixes
+   * the stored name with the 12-hex content hash. The chip shows this so
+   * the user never sees the hash; absent on an older build's reference
+   * (the UI then strips the prefix from `name` as a fallback).
+   */
+  originalName: z.string().min(1).optional(),
   mime: attachmentMimeSchema,
   size: z.number().int().min(0),
   hash: z.string().min(1),

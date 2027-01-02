@@ -4321,6 +4321,201 @@ describe('ChatView: image attachments (stage 3c item 2)', () => {
     });
     await waitFor(() => expect(screen.queryByTestId('attachment-lightbox-shot.png')).toBeNull());
   });
+
+  // Fix item 6: the attachment chips in a SENT message show the ORIGINAL
+  // file name — never the stored name with its 12-hex content-hash prefix.
+  // The reference carries `originalName` (new saves); an older stored
+  // reference has none, so the chip falls back to stripping the prefix. The
+  // stored name itself keeps its meaning: the test ids and the bytes read
+  // stay keyed by it, so the file path never changes.
+  it('fix item 6: a sent IMAGE thumbnail shows the originalName, and the hash name is never visible', async () => {
+    const { store } = setup({ replyChunks: ['ok'], rowIds: ['row-user'] });
+    const bridge = fakeBridge(store);
+    const onSend = (text: string): void => void store.send(text);
+    renderChat(store, { onSend, attachments: bridge });
+
+    const stored = { ...ref, name: 'abcdef012345shot.png', originalName: 'shot.png' };
+    store.addPendingAttachment(stored);
+    fireEvent.change(screen.getByTestId('composer'), { target: { value: 'look' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+
+    // The stored name keys the thumbnail (the bytes read through the shell
+    // surface use it — the file on disk has that name).
+    await waitFor(() =>
+      expect(screen.getByTestId('attachment-thumb-abcdef012345shot.png')).toBeTruthy(),
+    );
+    const thumb = screen.getByTestId('attachment-thumb-abcdef012345shot.png');
+    expect(thumb.getAttribute('aria-label')).toBe('View shot.png larger');
+    expect(thumb.querySelector('img')?.getAttribute('alt')).toBe('shot.png');
+    // The hash-prefixed name is never shown anywhere in the bubble.
+    expect(screen.queryByText('abcdef012345shot.png')).toBeNull();
+
+    // The larger view names the file the same way.
+    await act(async () => {
+      fireEvent.click(thumb);
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId('attachment-lightbox-abcdef012345shot.png')).toBeTruthy(),
+    );
+    const lightbox = screen.getByTestId('attachment-lightbox-abcdef012345shot.png');
+    expect(lightbox.getAttribute('aria-label')).toBe('shot.png larger view');
+  });
+
+  it('a sent IMAGE thumbnail WITHOUT originalName strips the prefix (older references)', async () => {
+    const { store } = setup({ replyChunks: ['ok'], rowIds: ['row-user'] });
+    const bridge = fakeBridge(store);
+    const onSend = (text: string): void => void store.send(text);
+    renderChat(store, { onSend, attachments: bridge });
+
+    const legacy = { ...ref, name: 'abcdef012345shot.png' };
+    store.addPendingAttachment(legacy);
+    fireEvent.change(screen.getByTestId('composer'), { target: { value: 'look' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+
+    await waitFor(() =>
+      expect(screen.getByTestId('attachment-thumb-abcdef012345shot.png')).toBeTruthy(),
+    );
+    const thumb = screen.getByTestId('attachment-thumb-abcdef012345shot.png');
+    expect(thumb.getAttribute('aria-label')).toBe('View shot.png larger');
+    expect(screen.queryByText('abcdef012345shot.png')).toBeNull();
+  });
+
+  it('a sent IMAGE thumbnail with no hash prefix shows its name as-is', async () => {
+    const { store } = setup({ replyChunks: ['ok'], rowIds: ['row-user'] });
+    const bridge = fakeBridge(store);
+    const onSend = (text: string): void => void store.send(text);
+    renderChat(store, { onSend, attachments: bridge });
+
+    // A name without the 12-hex prefix (an older build, or a plain name) is
+    // shown unchanged — stripping is only ever a fallback, never a guess.
+    store.addPendingAttachment(ref);
+    fireEvent.change(screen.getByTestId('composer'), { target: { value: 'look' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+
+    await waitFor(() => expect(screen.getByTestId('attachment-thumb-shot.png')).toBeTruthy());
+    expect(screen.getByTestId('attachment-thumb-shot.png').getAttribute('aria-label')).toBe(
+      'View shot.png larger',
+    );
+  });
+
+  it('a stored message shows the original name after reopening (originalName)', async () => {
+    // The history carries the reference the main process saved — with the
+    // originalName — so the restored bubble shows the real file name.
+    const { store } = setup({
+      history: [
+        {
+          role: 'user',
+          content: 'look',
+          rowId: 'row-user',
+          attachments: [
+            {
+              name: 'abcdef012345shot.png',
+              originalName: 'shot.png',
+              mime: 'image/png',
+              size: 1024,
+              hash: 'abc123',
+            },
+          ],
+        },
+      ],
+    });
+    const bridge = fakeBridge(store);
+    await store.load();
+    renderChat(store, { attachments: bridge });
+
+    await waitFor(() =>
+      expect(screen.getByTestId('attachment-thumb-abcdef012345shot.png')).toBeTruthy(),
+    );
+    expect(
+      screen.getByTestId('attachment-thumb-abcdef012345shot.png').getAttribute('aria-label'),
+    ).toBe('View shot.png larger');
+    expect(screen.queryByText('abcdef012345shot.png')).toBeNull();
+  });
+
+  it('a stored message shows the stripped name after reopening (no originalName)', async () => {
+    // An OLDER stored reference has no originalName: the chip strips the
+    // 12-hex prefix from the stored name instead.
+    const { store } = setup({
+      history: [
+        {
+          role: 'user',
+          content: 'look',
+          rowId: 'row-user',
+          attachments: [
+            { name: 'abcdef012345shot.png', mime: 'image/png', size: 1024, hash: 'abc123' },
+          ],
+        },
+      ],
+    });
+    const bridge = fakeBridge(store);
+    await store.load();
+    renderChat(store, { attachments: bridge });
+
+    await waitFor(() =>
+      expect(screen.getByTestId('attachment-thumb-abcdef012345shot.png')).toBeTruthy(),
+    );
+    expect(
+      screen.getByTestId('attachment-thumb-abcdef012345shot.png').getAttribute('aria-label'),
+    ).toBe('View shot.png larger');
+    expect(screen.queryByText('abcdef012345shot.png')).toBeNull();
+  });
+
+  it('a sent DOCUMENT chip shows the original name (hash name never visible)', async () => {
+    const { store } = setup({ replyChunks: ['ok'], rowIds: ['row-user'] });
+    const bridge = fakeBridge(store);
+    const onSend = (text: string): void => void store.send(text);
+    renderChat(store, { onSend, attachments: bridge });
+
+    const pdf = {
+      name: 'abcdef012345report.pdf',
+      originalName: 'report.pdf',
+      mime: 'application/pdf',
+      size: 2048,
+      hash: 'def456',
+    };
+    store.addPendingAttachment(pdf);
+    fireEvent.change(screen.getByTestId('composer'), { target: { value: 'read this' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+
+    await waitFor(() =>
+      expect(screen.getByTestId('attachment-document-abcdef012345report.pdf')).toBeTruthy(),
+    );
+    expect(screen.getByTestId('attachment-document-abcdef012345report.pdf').textContent).toBe(
+      'report.pdf',
+    );
+    expect(screen.queryByText('abcdef012345report.pdf')).toBeNull();
+  });
+
+  it('a stored DOCUMENT chip strips the prefix when it has no originalName', async () => {
+    const { store } = setup({
+      history: [
+        {
+          role: 'user',
+          content: 'read this',
+          rowId: 'row-user',
+          attachments: [
+            {
+              name: 'abcdef012345report.pdf',
+              mime: 'application/pdf',
+              size: 2048,
+              hash: 'def456',
+            },
+          ],
+        },
+      ],
+    });
+    const bridge = fakeBridge(store);
+    await store.load();
+    renderChat(store, { attachments: bridge });
+
+    await waitFor(() =>
+      expect(screen.getByTestId('attachment-document-abcdef012345report.pdf')).toBeTruthy(),
+    );
+    expect(screen.getByTestId('attachment-document-abcdef012345report.pdf').textContent).toBe(
+      'report.pdf',
+    );
+    expect(screen.queryByText('abcdef012345report.pdf')).toBeNull();
+  });
 });
 
 /**

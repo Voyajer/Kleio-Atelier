@@ -211,6 +211,13 @@ function restoredToolNote(output: string): string | undefined {
  */
 export interface AttachmentRefUi {
   name: string;
+  /**
+   * Fix item 6: the ORIGINAL file name (pre-hash). The stored `name`
+   * carries the 12-hex content-hash prefix; the chip shows this so the
+   * user never sees the hash. Absent on an older reference (the UI then
+   * strips the prefix from `name` as a fallback).
+   */
+  originalName?: string;
   mime: string;
   size: number;
   hash: string;

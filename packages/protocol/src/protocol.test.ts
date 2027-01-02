@@ -198,6 +198,41 @@ describe('commands', () => {
     }
   });
 
+  it('fix item 6: an attachment reference carries the ORIGINAL file name', () => {
+    // The stored name carries the 12-hex content-hash prefix; the reference
+    // ALSO carries the pre-hash original name so the UI can show it without
+    // stripping (an older build's reference has no originalName — absent).
+    const parsed = commandSchema.parse({
+      ...base,
+      type: 'send-message',
+      text: '',
+      attachments: [
+        {
+          name: 'abcdef012345shot.png',
+          originalName: 'shot.png',
+          mime: 'image/png',
+          size: 1024,
+          hash: 'abc123',
+        },
+      ],
+    });
+    if (parsed.type === 'send-message') {
+      expect(parsed.attachments?.[0]?.originalName).toBe('shot.png');
+      expect(parsed.attachments?.[0]?.name).toBe('abcdef012345shot.png');
+    }
+
+    // Absent is allowed (an older build's reference has no originalName).
+    const legacy = commandSchema.parse({
+      ...base,
+      type: 'send-message',
+      text: '',
+      attachments: [{ name: 'shot.png', mime: 'image/png', size: 1024, hash: 'abc123' }],
+    });
+    if (legacy.type === 'send-message') {
+      expect(legacy.attachments?.[0]?.originalName).toBeUndefined();
+    }
+  });
+
   it('rejects an attachment reference with a mime that is not a type', () => {
     // Stage 4c item 3: user attachments carry any content-sniffed type
     // (documents included), so the wire mime is validated as a MIME type —

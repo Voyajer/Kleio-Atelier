@@ -111,6 +111,13 @@ export interface SniffedImage {
 export interface SaveAttachmentRef {
   name: string;
   /**
+   * Fix item 6: the ORIGINAL file name (sanitized, pre-hash). The stored
+   * `name` carries the 12-hex content-hash prefix; the chip shows this so
+   * the user never sees the hash. Absent when the original name is unknown
+   * (an older build's reference, or a read-back with no sidecar).
+   */
+  originalName?: string;
+  /**
    * The type sniffed from the content: one of the four image types, or a
    * document type (`application/pdf`, the OOXML/ODF types, `text/csv`,
    * `text/plain`, …) — stage 4c item 3 widened user attachments to documents.
@@ -414,9 +421,13 @@ export async function saveAttachment(
   const hash = hashBytes(bytes);
   const mime = sniffed.kind === 'image' ? sniffed.mime : sniffed.mime;
   const documentKind = sniffed.kind === 'document' ? sniffed.documentKind : undefined;
-  const name = uniqueStoredName(sanitizeFileName(fileName, mime, documentKind), hash);
+  const originalName = sanitizeFileName(fileName, mime, documentKind);
+  const name = uniqueStoredName(originalName, hash);
   const ref: SaveAttachmentRef = {
     name,
+    // Fix item 6: the reference carries the pre-hash ORIGINAL name, so the
+    // chip shows the file's real name instead of the hash-prefixed one.
+    originalName,
     mime,
     size: bytes.length,
     hash,

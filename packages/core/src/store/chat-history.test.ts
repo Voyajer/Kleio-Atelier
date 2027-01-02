@@ -628,6 +628,39 @@ describe('attachment references (stage 3c item 2)', () => {
     expect(history.snapshot()).toEqual([{ role: 'user', content: '', attachments: [ref], rowId }]);
   });
 
+  it('fix item 6: originalName round-trips through the attachment_ref parts', () => {
+    // The reference carries the pre-hash ORIGINAL name so the UI chip can
+    // show it without stripping the stored name's hash prefix.
+    const db = new RecordingDatabase();
+    const history = createDbHistory(db, 'chat-1');
+    const ref = {
+      name: 'abcdef012345shot.png',
+      originalName: 'shot.png',
+      mime: 'image/png' as const,
+      size: 1234,
+      hash: 'a'.repeat(64),
+    };
+    const rowId = history.append({ role: 'user', content: 'look', attachments: [ref] });
+    expect(history.snapshot()).toEqual([
+      { role: 'user', content: 'look', attachments: [ref], rowId },
+    ]);
+
+    // The stored part carries it too (the structured form keeps every field).
+    const insert = db.inserts.find((row) => row[3] === 'user');
+    const stored = parseParts(String(insert?.[9]));
+    expect(stored).toEqual([
+      { kind: 'text', text: 'look' },
+      {
+        kind: 'attachment_ref',
+        name: 'abcdef012345shot.png',
+        originalName: 'shot.png',
+        mime: 'image/png',
+        size: 1234,
+        hash: 'a'.repeat(64),
+      },
+    ]);
+  });
+
   it('a text-only message carries no attachments field (the exact shape today)', () => {
     const db = new RecordingDatabase();
     const history = createDbHistory(db, 'chat-1');

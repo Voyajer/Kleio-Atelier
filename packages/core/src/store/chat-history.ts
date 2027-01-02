@@ -460,6 +460,8 @@ function partsFromMessage(
     parts.push({
       kind: 'attachment_ref',
       name: ref.name,
+      // Fix item 6: the pre-hash ORIGINAL name rides the stored part.
+      ...(ref.originalName !== undefined ? { originalName: ref.originalName } : {}),
       mime: ref.mime,
       size: ref.size,
       hash: ref.hash,
@@ -663,6 +665,8 @@ function userMessageFromParts(parts: MessagePart[]): ChatMessage {
   if (refs.length > 0) {
     message.attachments = refs.map((part) => ({
       name: part.name,
+      // Fix item 6: the pre-hash ORIGINAL name rides the rebuilt reference.
+      ...(part.originalName !== undefined ? { originalName: part.originalName } : {}),
       mime: part.mime,
       size: part.size,
       hash: part.hash,

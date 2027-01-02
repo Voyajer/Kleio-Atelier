@@ -4484,6 +4484,25 @@ describe('ChatStore: image attachments (stage 3c item 2)', () => {
     expect(store.getState().messages.map((message) => message.role)).toEqual(['user', 'assistant']);
   });
 
+  it('fix item 6: originalName rides the command and the bubble (never stripped)', async () => {
+    // The reference the main process saved carries the pre-hash ORIGINAL
+    // name; the store must carry it verbatim to the core AND keep it on the
+    // optimistic bubble, so the chip shows the real file name.
+    const { connection, store } = setup({ replyChunks: ['ok'], rowIds: ['row-user'] });
+    const stored = { ...ref, name: 'abcdef012345shot.png', originalName: 'shot.png' };
+    store.addPendingAttachment(stored);
+
+    await store.send('look at this');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    const sentMessage = connection.sent.find((command) => command.type === 'send-message');
+    if (sentMessage?.type === 'send-message') {
+      expect(sentMessage.attachments).toEqual([stored]);
+    }
+    const user = store.getState().messages.find((message) => message.role === 'user');
+    expect(user?.attachments).toEqual([stored]);
+  });
+
   it('an attachment-only send (no text) is allowed and sent', async () => {
     const { connection, store } = setup({ replyChunks: ['ok'] });
     store.addPendingAttachment(ref);

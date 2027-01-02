@@ -306,13 +306,16 @@ function AttachmentThumbnail({
 }): React.ReactNode {
   if (!isImageAttachment(attachment)) {
     // Stage 4c item 3: a document chip — name, type and size, no image.
+    // Fix item 6: the chip shows the ORIGINAL name (the reference's
+    // `originalName`, else the stored name minus its hash prefix) — never
+    // the hash-prefixed stored name.
     return (
       <span
         className="attachment-thumb attachment-thumb-document"
         data-testid={`attachment-document-${attachment.name}`}
         title={`${attachment.mime}, ${String(attachment.size)} bytes`}
       >
-        {attachment.name}
+        {attachment.originalName ?? stripStoredNamePrefix(attachment.name)}
       </span>
     );
   }
@@ -334,6 +337,10 @@ function ImageAttachmentThumbnail({
 }): React.ReactNode {
   const [dataUrl, setDataUrl] = useState<string | undefined>(undefined);
   const [larger, setLarger] = useState(false);
+  // Fix item 6: the DISPLAY name — the reference's `originalName`, else the
+  // stored name minus its 12-hex hash prefix (an older reference). The
+  // test ids, keys and the bytes read stay keyed by the STORED name.
+  const displayName = attachment.originalName ?? stripStoredNamePrefix(attachment.name);
   // The overlay is a dialog: Escape closes it (the same rule as the
   // slash-menu's Escape), and the overlay itself is click-to-close.
   useEffect(() => {
@@ -361,7 +368,7 @@ function ImageAttachmentThumbnail({
         className="attachment-thumb attachment-thumb-inert"
         data-testid={`attachment-inert-${attachment.name}`}
       >
-        {attachment.name}
+        {displayName}
       </span>
     );
   }
@@ -381,10 +388,10 @@ function ImageAttachmentThumbnail({
         type="button"
         className="attachment-thumb"
         data-testid={`attachment-thumb-${attachment.name}`}
-        aria-label={`View ${attachment.name} larger`}
+        aria-label={`View ${displayName} larger`}
         onClick={() => setLarger(true)}
       >
-        <img src={dataUrl} alt={attachment.name} className="attachment-thumb-img" />
+        <img src={dataUrl} alt={displayName} className="attachment-thumb-img" />
       </button>
       {larger && (
         // The overlay is a click-to-close dialog. The a11y rule wants every
@@ -395,11 +402,11 @@ function ImageAttachmentThumbnail({
         <div
           className="attachment-lightbox"
           role="dialog"
-          aria-label={`${attachment.name} larger view`}
+          aria-label={`${displayName} larger view`}
           data-testid={`attachment-lightbox-${attachment.name}`}
           onClick={() => setLarger(false)}
         >
-          <img src={dataUrl} alt={attachment.name} className="attachment-lightbox-img" />
+          <img src={dataUrl} alt={displayName} className="attachment-lightbox-img" />
         </div>
       )}
     </>
@@ -1548,7 +1555,9 @@ function PendingAttachmentChip({
     };
   }, [attachment.name, chatId, read]);
 
-  const originalName = stripStoredNamePrefix(attachment.name);
+  // Fix item 6: prefer the reference's own `originalName`; strip the stored
+  // name's hash prefix only as the fallback (an older reference).
+  const originalName = attachment.originalName ?? stripStoredNamePrefix(attachment.name);
   const removeButton = (
     <button
       type="button"

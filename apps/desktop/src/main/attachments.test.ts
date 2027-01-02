@@ -257,6 +257,46 @@ describe('saveAttachment (stage 3c item 2)', () => {
     );
   });
 
+  it('fix item 6: the reference carries the ORIGINAL (pre-hash) file name', async () => {
+    // The stored name keeps the 12-hex content-hash prefix, but the chip
+    // must show the file's REAL name — so the reference carries it too.
+    const result = await saveAttachment('chat-1', tinyPng(), 'screenshot.png');
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.ref.name).toBe(`${hashBytes(tinyPng()).slice(0, 12)}screenshot.png`);
+      expect(result.ref.originalName).toBe('screenshot.png');
+    }
+  });
+
+  it('fix item 6: the original name is the SANITIZED name (never a path)', async () => {
+    const result = await saveAttachment('chat-1', tinyPng(), '../../etc/passwd.png');
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      // sanitizeFileName collapses separators and `..` — the originalName is
+      // that cleaned label, never a traversal path.
+      expect(result.ref.originalName).toBe('etc-passwd.png');
+    }
+  });
+
+  it('fix item 6: a pasted file (no name) gets the fallback original name', async () => {
+    const result = await saveAttachment('chat-1', tinyPng(), undefined);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.ref.originalName).toBe('image.png');
+    }
+  });
+
+  it('fix item 6: the name that LIES keeps its own label as originalName', async () => {
+    // A GIF named "photo.png" stores as `<hash>photo.png.gif` (the name is
+    // only a label; the SNIFFED type decides the extension, and the stem
+    // stays untouched). The chip shows the sanitized label, not the hash.
+    const result = await saveAttachment('chat-1', tinyGif(), 'photo.png');
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.ref.originalName).toBe('photo.png.gif');
+    }
+  });
+
   it('refuses an over-cap file with a clear error, writing nothing', async () => {
     const huge = new Uint8Array(ATTACHMENT_MAX_BYTES + 1);
     const result = await saveAttachment('chat-1', huge, 'huge.png');
