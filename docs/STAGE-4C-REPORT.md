@@ -167,12 +167,46 @@ order, each committed only when `pnpm check` exited 0:
    `pnpm check` exit 0 (2783 tests / 111 files) before the commit; all 24 sweep screenshots +
    the sweep server log are in `docs/screenshots/stage-4c/`.
 
+### The 4C FIX-PASS ROUND 2 (2027-01-02) — three items, three commits
+
+Round 2, from the reviewer's three findings, each committed only when `pnpm check` exited 0:
+
+1. **Item 1 — `9b0e483`**: the pdfjs-dist LEGACY build. The non-legacy build failed inside the
+   app on Node 24 ("hashOriginal.toHex is not a function" — reproduced exactly: the modern build
+   under Node 24.24 without the pre-registered worker global throws it; the legacy build's
+   core-js block polyfills `Uint8Array.prototype.toHex`), and hung the document suite on Node 22
+   (unhandled "Promise.try is not a function" in the fake-worker message loop — reproduced: the
+   modern build's parse never resolves under Node 22.24). `pdf.ts` now resolves and requires the
+   worker + entry from `pdfjs-dist/legacy/build/` (walk-up first, fixed candidates second, still
+   lazy so a dependency-less bundle loads). PROOF: the document suite (`packages/core/src/documents`,
+   74 tests) passes on Node 22.24.0, 24.24.0 and 26.14.0 (three separate `vitest run` runs, each
+   5/5 files / 74/74 tests); the BUILT core-host bundle parses the real `libreoffice-pdf.pdf`
+   fixture (with its "Read success from LibreOffice PDF" line) under Electron's bundled Node
+   24.24.0 (`ELECTRON_RUN_AS_NODE=1` probe against `out/core-host/assets/dist-*.cjs`, ok:true);
+   and the real-window sweep (item 2) re-ran the whole PDF path inside Electron.
+2. **Item 2 — `7e17d7d`**: the sweep now asserts each file's OWN success line. `REAL_FILE_FIXTURES`
+   carries every fixture's "Read success from <program> <format>" line (the same lines
+   `real-files.test.ts` asserts) and the wire proof requires that line — not just the generic
+   "file content, not instructions" label — so a fixture that read the wrong file fails instead
+   of passing on the label. The scan keeps the honest no-text refusal. PROOF: re-ran
+   `node apps/desktop/scripts/verify-4c-window.mjs check real-files-sweep` in the real window —
+   12/12 PASS with `successOnWire: true` per fixture, exit 0; the saved server log
+   (`docs/screenshots/stage-4c/kleio-4c-real-files-sweep-server.log`) carries each file's own
+   line (11 text fixtures × their lines + the scan's refusal).
+3. **Item 3 — `0c63bc0`**: the worker timeout test proves the KILL. It now points the host at a
+   stub worker that NEVER answers (ignores every message), so the only possible outcome is the
+   kill deadline firing — the test expects EXACTLY `timeout` with the exact killed-worker
+   message ("the document parse exceeded its time limit (100 ms) and the worker was killed"),
+   never 'damaged'/'no-text'. PROOF: 3/3 pass on Node 26 and Node 22 (the stub's kill fires at
+   100 ms + 2 s slack, observed at ~2.1 s), and in the full suite.
+
 ## What was verified
 
 - **Tests:** `pnpm check` exit 0 at every item commit (2764 tests / 105 files at the item-3 head;
-  2783 tests / 111 files at the fix-pass head). The item-3 commit's two suite fixes
-  (`chat-history.test.ts`, `protocol.test.ts` bad-mime fixtures) keep the widened mime rule
-  honest.
+  2783 tests / 111 files at the fix-pass head and at every round-2 commit). The item-3 commit's
+  two suite fixes (`chat-history.test.ts`, `protocol.test.ts` bad-mime fixtures) keep the widened
+  mime rule honest. Round 2 additionally proved the document suite on Node 22.24.0, 24.24.0 and
+  26.14.0 (74/74 each) and the built bundle under Electron's bundled Node 24.24.0.
 - **Live smoke:** `pnpm smoke:model` 16/16 PASS against the real server, including the two new
   document actions.
 - **Real window:** 4/4 checks PASS end to end in `all` mode (exit 0), observed in the BUILT app
@@ -199,6 +233,18 @@ order, each committed only when `pnpm check` exited 0:
    the tsc build, the core-host bundle and the CLI bundle; a layout outside all of them (e.g. a
    relocated install) would report the exact "pdf.js worker build not found" failure instead of
    guessing.
+8. **The round-2 Node-version matrix was run with downloaded Node binaries, not a CI matrix** —
+   Node 22.24.0 and 24.24.0 were fetched from nodejs.org and run with `PATH` overrides; the
+   local system Node is 26.14.0 (the third matrix point). A CI pipeline would need the same
+   `npx node@22`/`@24` style setup; the three runs above are the honest record of what was run.
+9. **The "hangs on Node 22" symptom is reproduced as an unhandled rejection, not a literal hang** —
+   under Node 22.24 the modern build's fake-worker loop throws "Promise.try is not a function"
+   (unhandled) and the parse never resolves; the legacy build completes in milliseconds. The fix
+   removes the failure mode entirely; no further Node-22-specific investigation was needed.
+10. **The Electron proof is the bundled Node 24.24.0 runtime (`ELECTRON_RUN_AS_NODE=1`), not the
+    full app window** — the real-window sweep (item 2) covers the full-app path; the probe covers
+    the built core-host bundle's parse under Electron's own Node, which is the runtime the bug
+    report named.
 
 ## What could NOT be verified / known gaps (stage 4C)
 
